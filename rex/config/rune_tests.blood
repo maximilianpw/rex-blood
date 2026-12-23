@@ -1,0 +1,208 @@
+namespace rex.config
+
+/// The imported config, which has to parse without a problem whatever Rex Rune's files hold.
+priv fn config_of(imported: Imported) -> Config fails { SyntaxError } {
+    let parsed = parse(imported.config_toml)?
+    if parsed.problems.is_empty() { parsed.config } else { fail SyntaxError { line: 0, column: 0, message: parsed.problems[0].message.clone() } }
+}
+
+test "no files give the defaults and no notes" {
+    let imported = import_rune(.None, .None)
+    assert config_of(imported)? == Config {}
+    assert read_state(imported.state_toml) == StateRead { state: State {}, problems: [] }
+    assert imported.notes == []
+}
+
+test "settings, hosts and sessions of a workspace" {
+    let imported = import_rune(.Some("""
+{
+  "hosts": [
+    {"label": "Local", "endpoint": "unix:///run/user/1234/rex/server.sock", "collapsed": false},
+    {"label": "Garden", "endpoint": "ws://garden.example:7000", "remote_control": true},
+    {"label": "Far", "endpoint": "https://far.example"},
+    {"label": "Shell", "endpoint": "ssh://someone@far.example"}
+  ],
+  "client_label": "desk",
+  "last_host": "ws://garden.example:7000",
+  "sessions": {
+    "unix:///run/user/1234/rex/server.sock": "session:one",
+    "ws://garden.example:7000": "session:two",
+    "https://far.example": "session:three"
+  },
+  "sidebar_width": 251.6, "sidebar_open": true, "window_size": [1200.4, 800.0],
+  "vertical_tabs": true, "tabs_by_state": true,
+  "pane_density": "comfortable", "pane_header": "hidden", "pane_padding": 6.0,
+  "font_size": 13.0, "font_size_unit": "pt", "font_family": "Invented Mono", "font_fallbacks": ["Invented Emoji"],
+  "terminal": {
+    "font": {"style": "bold", "line_height": 15, "spacing": 1, "ligatures": true},
+    "cursor_style": "bar", "cursor_blink": "custom", "cursor_blink_ms": 900,
+    "copy_on_selection": true, "new_tab_cwd": "custom", "new_tab_cwd_path": "~/work"
+  },
+  "interface": {"toolbar": "always", "tab_icon_color": "active_tab", "fade_inactive_panes": true, "close_confirm": "if_program", "undo_close": "30s"},
+  "notifications": {"show_in_tabs": true, "play_sounds": true, "done": false},
+  "match_system_appearance": true, "chrome_theme": "midnight",
+  "dark_chrome_theme": "rose_pine", "light_chrome_theme": "custom:mine",
+  "terminal_theme": "named:rex/gruvbox_dark",
+  "ui_scale": 1.0, "updates": {"check": true}
+}
+"""), .None)
+    let config = config_of(imported)?
+    assert config.font == Font { family: "Invented Mono", size: 13.0, weight: 700, fallbacks: ["Invented Emoji"], line_height: 1.15 }
+    assert config.appearance == Appearance { dark_theme: "rose-pine", terminal_theme: .Named("gruvbox-dark") }
+    assert config.sidebar == Sidebar { open: true, width: 252 }
+    assert config.tabs == Tabs { position: .Sidebar, icon_color: .Always }
+    assert config.panes == Panes {
+        density: .Comfortable, headers: .Hidden, padding: 6.0, fade_inactive: true, fade_inactive_headers: false,
+        fade_headers_in_inactive_window: false, highlight_active: true,
+    }
+    assert config.notifications == Notifications { show_in_tabs: true, done: false }
+    assert config.clipboard.copy_on_select
+    assert config.terminal == Terminal { cursor_style: .Bar, cursor_blink: .Normal }
+    assert config.closing == Closing { confirm: .IfProgram, undo: .HalfMinute }
+    assert config.client == Client { label: .Some("desk") }
+    assert config.hosts == []
+
+    assert read_state(imported.state_toml) == StateRead {
+        state: State {
+            window: .Some(WindowSize { width: 1200, height: 800 }),
+            hosts: [
+                Host { name: "Local", address: "unix:///run/user/1234/rex/server.sock" },
+                Host { name: "Garden", address: "ws://garden.example:7000" },
+            ],
+            recent: [
+                Visit { host: "ws://garden.example:7000", session_id: "session:two" },
+                Visit { host: "unix:///run/user/1234/rex/server.sock", session_id: "session:one" },
+            ],
+        },
+        problems: [],
+    }
+
+    let notes = std.text.join(imported.notes, "\n")
+    for named in [
+        "hosts.collapsed", "hosts.remote_control", "Garden could control", "Far (https://far.example)", "over HTTPS",
+        "Shell (ssh://someone@far.example)", "over SSH", "tabs_by_state", "terminal.font.spacing",
+        "terminal.font.ligatures", "cursor_blink_ms", "new_tab_cwd_path is \"~/work\"", "interface.toolbar",
+        "active_tab", "notifications.play_sounds", "chrome_theme (midnight)", "custom:mine", "ui_scale", "updates",
+    ] {
+        assert notes.contains(named)
+    }
+}
+
+test "what Rex Rune leaves out of its file is its default, not rex-blood's" {
+    let config = config_of(import_rune(.Some("{}"), .None))?
+    assert config == Config {
+        font: Font { family: "JetBrainsMono Nerd Font", size: 11.0, weight: 400 },
+        appearance: Appearance { mode: .Dark, dark_theme: "midnight", terminal_theme: .FollowServer },
+        sidebar: Sidebar { open: false },
+        tabs: Tabs { position: .Top },
+        panes: Panes {
+            density: .Comfortable, fade_inactive: false, fade_inactive_headers: false,
+            fade_headers_in_inactive_window: false, highlight_active: true,
+        },
+        notifications: Notifications { show_in_tabs: true },
+    }
+}
+
+test "a font size without a unit is in pixels" {
+    assert config_of(import_rune(.Some("{\"font_size\": 18}"), .None))?.font.size == 13.5
+    assert config_of(import_rune(.Some("{\"font_size\": 18, \"font_size_unit\": \"pt\"}"), .None))?.font.size == 18.0
+    assert config_of(import_rune(.Some("{\"font_size\": 900}"), .None))?.font.size == 48.0
+}
+
+test "one theme all the time becomes light or dark mode" {
+    let light = import_rune(.Some("{\"chrome_theme\": \"catppuccin_latte\", \"light_chrome_theme\": \"alpine-milk\"}"), .None)
+    assert config_of(light)?.appearance.mode == .Light
+    assert config_of(light)?.appearance.light_theme == "catppuccin-latte"
+    assert std.text.join(light.notes, " ").contains("light_chrome_theme (alpine-milk)")
+}
+
+test "a value rex-blood can't use is named and the default stays" {
+    let imported = import_rune(.Some("{\"pane_header\": \"on_hover\", \"pane_padding\": \"wide\", \"interface\": {\"tab_icon_count\": 9}}"), .None)
+    let config = config_of(imported)?
+    assert config.panes.headers == .Auto && config.panes.padding == 8.0 && config.tabs.icon_count == 1
+    assert imported.notes == [
+        "interface.tab_icon_count has a value that rex-blood can't use. tabs.icon_count takes a whole number from 0 to 5.",
+        "pane_header has a value that rex-blood can't use. panes.headers takes \"auto\", \"always\" or \"hidden\".",
+        "pane_padding has a value that rex-blood can't use. panes.padding takes a number from 0 to 32.",
+    ]
+}
+
+test "shortcuts, freed keys and recorded changes" {
+    let imported = import_rune(.Some("""
+{"recorded_shortcuts": [
+  {"keys": ["ctrl+k"], "action": "session.switch", "remove": true},
+  {"keys": ["alt+z"], "action": "pane.zoom", "remove": true},
+  {"keys": ["ctrl+b", "c"], "action": "client.tab.new", "mode": "resize"}
+]}
+"""), .Some("""
+{"shortcuts": [
+  {"keys": "Shift+Control+D", "action": "pane.split.down"},
+  {"keys": "ctrl+shift+d", "action": null},
+  {"keys": "ctrl+shift+d", "action": "pane.split.right"},
+  {"keys": "alt+z", "action": "pane.zoom"},
+  {"keys": "ctrl+b>d", "action": "pane.split", "args": {"direction": "down", "lines": -2147483647}},
+  {"keys": "alt+g", "action": "client.find.next", "args": {"when": "searching"}}
+]}
+"""))
+    let shortcuts = config_of(imported)?.shortcuts
+    assert [(std.text.join(shortcut.binding.keys, " "), shortcut.binding.action.clone(), shortcut.binding.args.clone()) for shortcut in shortcuts.bindings] == [
+        ("ctrl+shift+d", "pane.split.right", "{}"),
+        ("ctrl+b d", "pane.split", "{\"direction\":\"down\",\"lines\":-2147483647}"),
+        ("alt+g", "client.find.next", "{}"),
+        ("ctrl+b c", "client.tab.new", "{}"),
+    ]
+    assert shortcuts.bindings[2].when == .Searching
+    assert shortcuts.bindings[3].binding.mode == .Some("resize")
+    assert shortcuts.removals == [
+        rex.wire.Removal { keys: ["ctrl+shift+d"] },
+        rex.wire.Removal { keys: ["ctrl+k"], action: .Some("session.switch") },
+        rex.wire.Removal { keys: ["alt+z"], action: .Some("pane.zoom") },
+    ]
+    assert imported.notes == []
+}
+
+test "a shortcut that can't be carried over is named and the rest stay" {
+    let imported = import_rune(.None, .Some("""
+[
+  {"keys": "alt+a"},
+  {"keys": "alt+b >", "action": "pane.zoom"},
+  {"keys": "alt+c", "action": "pane.zoom", "args": {"at": null}},
+  {"keys": "alt+d", "action": "pane.zoom", "mode": "resize"},
+  "alt+e",
+  {"keys": "alt+f", "action": 5},
+  {"keys": "alt+h", "action": "pane.zoom", "args": null}
+]
+"""))
+    let bindings = config_of(imported)?.shortcuts.bindings
+    assert [shortcut.binding.keys[0].clone() for shortcut in bindings] == ["alt+h"]
+    assert imported.notes.len() == 6
+    for i in 0..6 { assert imported.notes[i].starts_with("shortcuts[$i]") }
+}
+
+test "files that aren't what they should be are named" {
+    assert import_rune(.Some("{"), .Some("[")).notes.len() == 2
+    assert import_rune(.Some("[]"), .Some("{\"shortcuts\": 5}")).notes.len() == 2
+    assert import_rune(.None, .Some("  \n")).notes == []
+    let odd = import_rune(.Some("{\"hosts\": 1, \"sessions\": [], \"window_size\": [1], \"recorded_shortcuts\": {}, \"last_host\": \"ws://a\", \"interface\": 5, \"terminal\": null}"), .None)
+    config_of(odd)?
+    assert std.text.join(odd.notes, "\n").contains("interface")
+    assert odd.notes.len() == 6
+}
+
+test "importing any JSON gives a config without problems" (seed: u64) {
+    verify.property(seed: seed, trials: 80) { mut t =>
+        let keys = [
+            "font_size", "font_size_unit", "font_family", "pane_density", "pane_header", "pane_padding", "sidebar_width",
+            "hosts", "sessions", "last_host", "window_size", "recorded_shortcuts", "match_system_appearance",
+            "chrome_theme", "terminal_theme", "vertical_tabs", "client_label", "font_fallbacks", "made_up",
+        ]
+        let values = [
+            "null", "true", "\"\"", "\"compact\"", "\"named:\"", "\"named:x\"", "1e300", "-5", "12.5", "[]", "[1, 2]", "{}", "[null]",
+            "[{\"endpoint\": \"ws://a\", \"label\": \"\"}, {\"endpoint\": 5}]", "{\"ws://a\": \"s\"}", "[{\"keys\": [\"x\"], \"action\": \"a\", \"args\": {\"b c\": [1, {\"d\": \"\\u0007\"}]}}]",
+        ]
+        let members = t.vec(8) { mut t => "\"${keys[t.pick(keys.len())]}\": ${values[t.pick(values.len())]}" }
+        let imported = import_rune(.Some("{${std.text.join(members, ",")}}"), .None)
+        let clean = try { parse(imported.config_toml)?.problems.is_empty() } catch { SyntaxError { .. } => false }
+        clean && read_state(imported.state_toml).problems.is_empty()
+    }
+}

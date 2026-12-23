@@ -1,0 +1,221 @@
+namespace rex.wire.ask
+
+priv fn sends(request: rex.wire.Request, method: str, payload: str) -> bool {
+    try { request.method == method && std.json.Value.parse(request.payload)? == std.json.Value.parse(payload)? } catch {
+        std.json.Bad { .. } => false
+    }
+}
+
+priv fn some_sends(request: Option<rex.wire.Request>, method: str, payload: str) -> bool {
+    match request { .Some(r) => sends(r, method, payload), .None => false }
+}
+
+priv fn refuses(request: Result<rex.wire.Request, std.json.Bad>) -> bool { request.is_err() }
+
+priv fn floating() -> rex.wire.Frac { rex.wire.Frac { x: 0.1, y: 0.2, w: 0.5, h: 0.25 } }
+
+test "hello matches the protocol" {
+    let got = std.json.Value.parse(rex.wire.hello("rex-blood", "0.1.0", "desk", .None))?
+    assert got == std.json.Value.parse("{\"type\":\"hello\",\"api_revision\":31,\"api_min_revision\":31,\"client\":{\"kind\":\"app\",\"platform\":\"linux\",\"name\":\"rex-blood\",\"version\":\"0.1.0\",\"label\":\"desk\"}}")?
+    let again = std.json.Value.parse(rex.wire.hello("rex-blood", "0.1.0", "", .Some("token-1")))?
+    assert again == std.json.Value.parse("{\"type\":\"hello\",\"api_revision\":31,\"api_min_revision\":31,\"reconnect_token\":\"token-1\",\"client\":{\"kind\":\"app\",\"platform\":\"linux\",\"name\":\"rex-blood\",\"version\":\"0.1.0\"}}")?
+}
+
+priv fn label_sent(label: str) -> Option<str> fails { std.json.Bad, NotFound } {
+    let client = std.json.Value.parse(rex.wire.hello("rex-blood", "0.1.0", label, .None))?.get("client")?
+    match client.get_view("label") { .Some(sent) => sent.as_str(), .None => .None }
+}
+
+test "a label is cut to 64 bytes between characters and loses its control characters" {
+    assert label_sent("a\u{0}b\n\u{7f}\u{85}c")? == .Some("abc")
+    assert label_sent("\n\t")? == .None
+    assert label_sent("x".repeat(100))? == .Some("x".repeat(64))
+    assert label_sent("é".repeat(40))? == .Some("é".repeat(32))
+    assert label_sent("€".repeat(40))? == .Some("€".repeat(21))
+    assert label_sent("${"\n".repeat(80)}${"€".repeat(40)}")? == .Some("€".repeat(21))
+}
+
+test "hello stays under 512 bytes whatever it is given" {
+    let quotes = "\"".repeat(400)
+    let long = rex.wire.hello(quotes, quotes, quotes, .Some("t".repeat(22)))
+    assert long.len() < 512
+    assert long.contains("tttttttttttttttttttttt")
+    assert rex.wire.hello("rex-blood", "0.1.0", "desk", .Some("t".repeat(5000))).len() < 512
+    assert rex.wire.hello(quotes, quotes, quotes, .Some(quotes.clone())).len() < 512
+}
+
+test "a framed request keeps its id as text and its payload whole" {
+    let framed = rex.wire.frame_request(18446744073709551615, focus_block("session:1", "block:\"1"))
+    assert std.json.Value.parse(framed)? == std.json.Value.parse("{\"type\":\"request\",\"id\":\"18446744073709551615\",\"method\":\"session.focus_block\",\"payload\":{\"session_id\":\"session:1\",\"block_id\":\"block:\\\"1\"}}")?
+    assert std.json.Value.parse(rex.wire.frame_request(1, undo_close()))? == std.json.Value.parse("{\"type\":\"request\",\"id\":\"1\",\"method\":\"client.undo_close\",\"payload\":{}}")?
+}
+
+test "connecting" {
+    assert sends(bootstrap(.None), "session.bootstrap", "{\"event_scope\":\"all\"}")
+    assert sends(bootstrap(.Some("s")), "session.bootstrap", "{\"event_scope\":\"all\",\"preferred_session_id\":\"s\"}")
+    assert sends(list_sessions(), "session.list", "{}")
+    assert sends(attach_session("s"), "session.attach", "{\"session_id\":\"s\"}")
+    assert sends(detach_session("s"), "session.detach", "{\"session_id\":\"s\"}")
+    assert sends(view("s"), "session.view", "{\"session_id\":\"s\"}")
+    assert sends(data_connect("s", "b"), "data.connect", "{\"session_id\":\"s\",\"block_id\":\"b\",\"data_ref_id\":\"terminal\",\"subprotocol\":\"rex.data.terminal.v1\"}")
+    assert sends(server_version(), "server.version", "{}")
+    assert sends(reload_config(), "server.config_reload", "{}")
+}
+
+test "a keymap request carries actions and layers" {
+    let split = rex.wire.ActionInfo { name: "pane.split", title: "Split Pane", kind: .Client, category: "Pane", repeats: true, args_schema: "{\"type\":\"object\",\"required\":[\"direction\"]}", needs_args: true }
+    let plain = rex.wire.ActionInfo { name: "pane.zoom", title: "", kind: .Client }
+    let linux = rex.wire.KeyLayer {
+        name: "linux",
+        bindings: [
+            rex.wire.Binding { keys: ["ctrl+b", "d"], action: "pane.split", args: "{\"direction\":\"right\"}", source: "here" },
+            rex.wire.Binding { keys: ["h"], action: "pane.zoom", mode: .Some("resize") },
+        ],
+        removals: [],
+    }
+    let settings = rex.wire.KeyLayer {
+        name: "settings",
+        bindings: [],
+        removals: [rex.wire.Removal { keys: ["ctrl+w"] }, rex.wire.Removal { keys: [], action: .Some("a"), mode: .Some("m") }],
+    }
+    assert sends(keymap([split, plain], [linux], [settings])?, "client.keymap", "{\"actions\":[{\"name\":\"pane.split\",\"kind\":\"client\",\"title\":\"Split Pane\",\"category\":\"Pane\",\"repeats\":true,\"args\":{\"type\":\"object\",\"required\":[\"direction\"]}},{\"name\":\"pane.zoom\",\"kind\":\"client\"}],\"server_actions\":\"all\",\"defaults\":[{\"name\":\"linux\",\"bindings\":[{\"keys\":[\"ctrl+b\",\"d\"],\"action\":\"pane.split\",\"args\":{\"direction\":\"right\"}},{\"keys\":[\"h\"],\"action\":\"pane.zoom\",\"mode\":\"resize\"}],\"removals\":[]}],\"overrides\":[{\"name\":\"settings\",\"bindings\":[],\"removals\":[{\"keys\":[\"ctrl+w\"]},{\"keys\":[],\"action\":\"a\",\"mode\":\"m\"}]}]}")
+    assert sends(keymap([], [], [])?, "client.keymap", "{\"actions\":[],\"server_actions\":\"all\",\"defaults\":[],\"overrides\":[]}")
+}
+
+test "arguments that aren't JSON are refused" {
+    let broken = rex.wire.KeyLayer { name: "x", bindings: [rex.wire.Binding { keys: ["a"], action: "b", args: "{" }], removals: [] }
+    assert refuses(try keymap([], [broken], []))
+    assert refuses(try keymap([rex.wire.ActionInfo { name: "a", title: "", kind: .Client, args_schema: "}" }], [], []))
+    assert refuses(try client_action("a", "{\"x\":1},\"action\":\"b\"", .Key, "s", .None))
+    assert refuses(try reply_result("c", ""))
+    assert refuses(try reply_result("c", "1,2"))
+}
+
+test "running an action" {
+    assert sends(client_action("dev_layout", "{\"file\":\"app.log\"}", .Palette, "s", .Some("b"))?, "client.action", "{\"action\":\"dev_layout\",\"args\":{\"file\":\"app.log\"},\"origin\":\"palette\",\"session_id\":\"s\",\"block_id\":\"b\"}")
+    for none in ["{}", "", " { } "] {
+        assert sends(client_action("com.superlogical.terminal.reset", none, .Key, "s", .None)?, "client.action", "{\"action\":\"com.superlogical.terminal.reset\",\"origin\":\"key\",\"session_id\":\"s\"}")
+    }
+}
+
+test "keys" {
+    let g = rex.wire.KeyPress { key: "key_g", mods: "ctrl", text: "g", unshifted_codepoint: 103 }
+    let sent = "{\"key\":\"key_g\",\"mods\":\"ctrl\",\"consumed_mods\":\"\",\"text\":\"g\",\"unshifted_codepoint\":103,\"composing\":false,\"action\":\"press\"}"
+    assert sends(client_key("s", "b", g, []), "client.key", "{\"session_id\":\"s\",\"block_id\":\"b\",\"key\":$sent}")
+    assert sends(client_key("s", "b", g, ["ctrl+b", "x"]), "client.key", "{\"session_id\":\"s\",\"block_id\":\"b\",\"prefix\":[\"ctrl+b\",\"x\"],\"key\":$sent}")
+    assert sends(key_event("s", "b", g), "block.event", "{\"session_id\":\"s\",\"block_id\":\"b\",\"event\":{\"type\":\"key\",\"payload\":$sent}}")
+    let held = rex.wire.KeyPress { key: "arrow_left", motion: .Repeat }
+    assert key_event("s", "b", held).payload.contains("\"action\":\"repeat\"")
+    assert key_event("s", "b", rex.wire.KeyPress { motion: .Release, ..held }).payload.contains("\"action\":\"release\"")
+}
+
+priv fn event_sent(request: rex.wire.Request, event: str) -> bool {
+    sends(request, "block.event", "{\"session_id\":\"s\",\"block_id\":\"b\",\"event\":$event}")
+}
+
+test "paste, mouse, wheel and focus" {
+    assert event_sent(paste("s", "b", "echo \"hi\"\n\u{1b}"), "{\"type\":\"paste\",\"payload\":{\"text\":\"echo \\\"hi\\\"\\n\\u001b\"}}")
+    assert event_sent(mouse("s", "b", .Press(.Left), 20, 2, ""), "{\"type\":\"mouse\",\"payload\":{\"action\":\"press\",\"button\":\"left\",\"x\":20,\"y\":2,\"mods\":\"\"}}")
+    assert event_sent(mouse("s", "b", .Motion(.None), 21, 2, "shift+ctrl+alt"), "{\"type\":\"mouse\",\"payload\":{\"action\":\"motion\",\"x\":21,\"y\":2,\"mods\":\"ctrl+alt\"}}")
+    assert event_sent(mouse("s", "b", .Motion(.Some(.Middle)), 0, 0, "shift"), "{\"type\":\"mouse\",\"payload\":{\"action\":\"motion\",\"button\":\"middle\",\"x\":0,\"y\":0,\"mods\":\"\"}}")
+    assert event_sent(mouse("s", "b", .Release(.Right), 65535, 1, ""), "{\"type\":\"mouse\",\"payload\":{\"action\":\"release\",\"button\":\"right\",\"x\":65535,\"y\":1,\"mods\":\"\"}}")
+    assert event_sent(wheel("s", "b", 20, 2, 0, -1), "{\"type\":\"wheel\",\"payload\":{\"x\":20,\"y\":2,\"delta_x\":0,\"delta_y\":-1}}")
+    assert event_sent(focus_event("s", "b", true), "{\"type\":\"focus\",\"payload\":{\"action\":\"in\"}}")
+    assert event_sent(focus_event("s", "b", false), "{\"type\":\"focus\",\"payload\":{\"action\":\"out\"}}")
+}
+
+test "replies" {
+    assert sends(reply_result("c", "null")?, "client.reply", "{\"call_id\":\"c\",\"result\":null}")
+    assert sends(reply_result("c", "{\"block_id\":\"b\"}")?, "client.reply", "{\"call_id\":\"c\",\"result\":{\"block_id\":\"b\"}}")
+    assert sends(reply_error("c", "refused", "Remote control is off."), "client.reply", "{\"call_id\":\"c\",\"error\":{\"code\":\"refused\",\"message\":\"Remote control is off.\"}}")
+    assert sends(reply_text("c", " typed "), "client.reply", "{\"call_id\":\"c\",\"result\":{\"text\":\" typed \"}}")
+    assert sends(reply_ids("c", ["a", "b"]), "client.reply", "{\"call_id\":\"c\",\"result\":{\"ids\":[\"a\",\"b\"]}}")
+    assert sends(reply_ids("c", []), "client.reply", "{\"call_id\":\"c\",\"result\":{\"ids\":[]}}")
+    assert sends(reply_cancelled("c"), "client.reply", "{\"call_id\":\"c\",\"result\":{\"cancelled\":true}}")
+}
+
+test "owning names the blocks, and never none" {
+    assert some_sends(own_blocks("s", ["a", "b"], .Take), "session.own_block", "{\"session_id\":\"s\",\"block_ids\":[\"a\",\"b\"],\"mode\":\"take\"}")
+    assert some_sends(own_blocks("s", ["a"], .Request), "session.own_block", "{\"session_id\":\"s\",\"block_ids\":[\"a\"],\"mode\":\"request\"}")
+    assert some_sends(disown_blocks("s", ["a"]), "session.disown_block", "{\"session_id\":\"s\",\"block_ids\":[\"a\"]}")
+    assert own_blocks("s", [], .Take).is_none()
+    assert disown_blocks("s", []).is_none()
+}
+
+test "size and colours" {
+    assert sends(resize("s", "b", 120, 40, 9, 18), "com.superlogical.terminal.resize", "{\"session_id\":\"s\",\"block_id\":\"b\",\"args\":{\"columns\":120,\"rows\":40,\"cell_width_px\":9,\"cell_height_px\":18}}")
+    assert sends(resize("s", "b", 0, 0, 0, 18), "com.superlogical.terminal.resize", "{\"session_id\":\"s\",\"block_id\":\"b\",\"args\":{\"columns\":1,\"rows\":1}}")
+    let theme = Theme { foreground: "#d6deeb", background: "#011627", cursor: "", palette: ["1=#ef5350"], dark: true }
+    assert sends(set_theme("s", "b", theme), "com.superlogical.terminal.set_theme", "{\"session_id\":\"s\",\"block_id\":\"b\",\"args\":{\"foreground\":\"#d6deeb\",\"background\":\"#011627\",\"cursor\":\"\",\"palette\":[\"1=#ef5350\"],\"scheme\":\"dark\"}}")
+}
+
+test "making sessions, tabs and panes" {
+    let shell = "{\"block\":{\"flavor\":\"com.superlogical.terminal.shell\",\"options\":{}}}"
+    let in_tmp = "{\"block\":{\"flavor\":\"com.superlogical.terminal.shell\",\"options\":{\"cwd\":\"/tmp\"}}}"
+    assert sends(create_session(.Some("work"), .Some("/tmp"), "key-1"), "session.create", "{\"label\":\"work\",\"initial_windows\":[{\"layout\":$in_tmp}],\"idempotency_key\":\"key-1\"}")
+    assert sends(create_session(.None, .None, "key-1"), "session.create", "{\"initial_windows\":[{\"layout\":$shell}],\"idempotency_key\":\"key-1\"}")
+    assert sends(new_tab("s", .Some("logs"), .Some("/tmp")), "session.new_window", "{\"session_id\":\"s\",\"window_label\":\"logs\",\"layout\":$in_tmp,\"focus\":true}")
+    assert sends(new_tab("s", .None, .None), "session.new_window", "{\"session_id\":\"s\",\"layout\":$shell,\"focus\":true}")
+    assert sends(new_split("s", "b", .Horizontal, .After, .None), "session.new_split", "{\"session_id\":\"s\",\"anchor_id\":\"b\",\"direction\":\"horizontal\",\"side\":\"after\",\"layout\":$shell,\"focus\":true}")
+    assert sends(new_split("s", "b", .Vertical, .Before, .Some("/tmp")), "session.new_split", "{\"session_id\":\"s\",\"anchor_id\":\"b\",\"direction\":\"vertical\",\"side\":\"before\",\"layout\":$in_tmp,\"focus\":true}")
+    assert sends(new_floating("s", floating(), .None), "session.new_layer", "{\"session_id\":\"s\",\"bounds\":[0.1,0.2,0.5,0.25],\"layout\":$shell,\"focus\":true}")
+}
+
+test "arranging panes" {
+    assert sends(float_block("s", "b", floating()), "session.float_block", "{\"session_id\":\"s\",\"block_id\":\"b\",\"bounds\":[0.1,0.2,0.5,0.25]}")
+    assert sends(move_block("s", "b", "a", .Vertical, .Before), "session.move_block", "{\"session_id\":\"s\",\"block_id\":\"b\",\"anchor_block_id\":\"a\",\"direction\":\"vertical\",\"side\":\"before\"}")
+    assert sends(swap_blocks("s", "a", "b"), "session.swap_blocks", "{\"session_id\":\"s\",\"block_id\":\"a\",\"other_block_id\":\"b\"}")
+    assert sends(zoom("s", "b", .None), "session.zoom_block", "{\"session_id\":\"s\",\"block_id\":\"b\"}")
+    assert sends(zoom("s", "b", .Some(false)), "session.zoom_block", "{\"session_id\":\"s\",\"block_id\":\"b\",\"zoom\":false}")
+    assert sends(resize_pane("s", .Horizontal, "a", "b", 0.375), "session.resize_pane", "{\"session_id\":\"s\",\"direction\":\"horizontal\",\"before_block_id\":\"a\",\"after_block_id\":\"b\",\"ratio\":0.375}")
+    assert sends(set_layer_state("s", "l", .Minimized), "session.set_layer_state", "{\"session_id\":\"s\",\"layer_id\":\"l\",\"state\":\"minimized\"}")
+    assert sends(set_layer_state("s", "l", .Shown), "session.set_layer_state", "{\"session_id\":\"s\",\"layer_id\":\"l\",\"state\":\"normal\"}")
+    assert sends(set_layer_state("s", "l", .Focused), "session.set_layer_state", "{\"session_id\":\"s\",\"layer_id\":\"l\",\"state\":\"normal\",\"focus\":true}")
+}
+
+test "closing can be undone" {
+    assert sends(close_block("s", "b"), "block.close", "{\"session_id\":\"s\",\"block_id\":\"b\",\"undoable\":true}")
+    assert sends(close_tab("s", "w"), "session.close_window", "{\"session_id\":\"s\",\"window_id\":\"w\",\"undoable\":true}")
+    assert sends(close_session("s"), "session.destroy", "{\"session_id\":\"s\",\"undoable\":true}")
+    assert sends(undo_close(), "client.undo_close", "{}")
+}
+
+test "focus" {
+    assert sends(focus_block("s", "b"), "session.focus_block", "{\"session_id\":\"s\",\"block_id\":\"b\"}")
+    assert sends(focus_tab("s", "w"), "session.focus_window", "{\"session_id\":\"s\",\"window_id\":\"w\"}")
+    assert sends(focus_next_tab("s"), "session.focus_next_window", "{\"session_id\":\"s\",\"wrap\":true}")
+    assert sends(focus_previous_tab("s"), "session.focus_previous_window", "{\"session_id\":\"s\",\"wrap\":true}")
+    assert sends(focus_next_pane("s"), "session.focus_next_pane", "{\"session_id\":\"s\",\"wrap\":true}")
+    assert sends(focus_previous_pane("s"), "session.focus_previous_pane", "{\"session_id\":\"s\",\"wrap\":true}")
+    assert sends(focus_direction("s", .Up, false), "session.focus_direction", "{\"session_id\":\"s\",\"direction\":\"up\",\"wrap\":false}")
+    assert sends(focus_direction("s", .Left, true), "session.focus_direction", "{\"session_id\":\"s\",\"direction\":\"left\",\"wrap\":true}")
+}
+
+test "tabs and names" {
+    assert sends(move_tab("s", "w", .None), "session.move_window", "{\"session_id\":\"s\",\"window_id\":\"w\"}")
+    assert sends(move_tab("s", "w", .Some("v")), "session.move_window", "{\"session_id\":\"s\",\"window_id\":\"w\",\"before_window_id\":\"v\"}")
+    assert sends(move_tab_to_session("s", "w", "t", true), "session.transfer_window", "{\"session_id\":\"s\",\"window_id\":\"w\",\"to_session_id\":\"t\",\"focus\":true}")
+    assert sends(rename_tab("s", "w", "logs"), "session.set_window_label", "{\"session_id\":\"s\",\"window_id\":\"w\",\"label\":\"logs\"}")
+    assert sends(rename_session("s", ""), "session.set_label", "{\"session_id\":\"s\",\"label\":\"\"}")
+    assert sends(rename_block("s", "b", "x"), "session.set_block_label", "{\"session_id\":\"s\",\"block_id\":\"b\",\"label\":\"x\"}")
+}
+
+test "reading a terminal" {
+    let bare = "{\"session_id\":\"s\",\"block_id\":\"b\",\"args\":{}}"
+    assert sends(program_status("s", "b"), "com.superlogical.terminal.program_status", bare)
+    assert sends(title("s", "b"), "com.superlogical.terminal.title", bare)
+    assert sends(program("s", "b"), "com.superlogical.terminal.process", bare)
+    assert sends(size("s", "b"), "com.superlogical.terminal.size", bare)
+    assert sends(clear("s", "b"), "com.superlogical.terminal.clear", bare)
+    assert sends(reset("s", "b"), "com.superlogical.terminal.reset", bare)
+    let part = "{\"session_id\":\"s\",\"block_id\":\"b\",\"args\":{\"id\":7,\"offset\":262144,\"max_bytes\":4096}}"
+    assert sends(blob_read("s", "b", 7, 262144, 4096), "com.superlogical.terminal.blob_read", part)
+    assert sends(clipboard_read("s", "b", 7, 262144, 4096), "com.superlogical.terminal.clipboard_read", part)
+    let screen = format_vt("s", "b", 262144)
+    assert screen.method == "com.superlogical.terminal.format"
+    let args = std.json.Value.parse(screen.payload)?.get("args")?
+    assert args.get("format")?.as_str() == .Some("vt")
+    assert args.get("max_bytes")?.as_u64() == .Some(262144)
+    assert args.get("extra_scrolling_region")?.as_bool() == .Some(true)
+    assert args.get_view("unwrap").is_none()
+}

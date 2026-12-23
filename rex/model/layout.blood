@@ -1,0 +1,494 @@
+namespace rex.model
+
+/// The fewest points a drag leaves either side of a border.
+pub const MIN_PANE: f32 = 48.0
+
+priv const MIN_RATIO: f64 = 0.05
+priv const MAX_RATIO: f64 = 0.95
+priv const SAME_RATIO: f64 = 0.000001
+
+/// How much of a floating layer stays inside the tab, whatever bounds the server gives it.
+priv const VISIBLE: f32 = 48.0
+
+/// Coordinates stay in the range where `f32` holds whole numbers and their sums exactly.
+priv const FARTHEST: f32 = 1000000.0
+
+/// A rectangle in points.
+@derive(Copy, Eq, Show)
+pub struct Area {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub w: f32 = 0.0
+    pub h: f32 = 0.0
+}
+
+pub fn Area.right(a: Area) -> f32 { a.x + a.w }
+
+pub fn Area.bottom(a: Area) -> f32 { a.y + a.h }
+
+/// The right and bottom edges belong to the next area.
+pub fn Area.contains(a: Area, x: f32, y: f32) -> bool {
+    x >= a.x && x < a.right() && y >= a.y && y < a.bottom()
+}
+
+@derive(Eq, Show)
+pub enum Place { Tiled, Floating { layer_id: str } }
+
+@derive(Eq, Show)
+pub struct Placed {
+    pub block_id: str
+    pub area: Area
+    pub place: Place
+}
+
+/// The border of one split. `before_block` and `after_block` name exactly this split in
+/// `session.resize_pane`.
+@derive(Eq, Show)
+pub struct Divider {
+    pub split_id: str
+    pub direction: rex.wire.Direction
+    /// The gap itself. It has no thickness when the gap is 0.
+    pub line: Area
+    /// Everything the split divides.
+    pub span: Area
+    pub before_block: str
+    pub after_block: str
+    pub ratio: f64
+    pub place: Place
+}
+
+/// The whole of a floating layer, gaps included.
+@derive(Eq, Show)
+pub struct Frame {
+    pub layer_id: str
+    pub area: Area
+}
+
+@derive(Eq, Show)
+pub struct Minimized {
+    pub layer_id: str
+    pub block_ids: Vec<str>
+}
+
+/// What to draw for a tab. Panes and frames are back to front.
+@derive(Eq, Show)
+pub struct Placement {
+    pub panes: Vec<Placed>
+    pub dividers: Vec<Divider>
+    pub frames: Vec<Frame>
+    pub minimized: Vec<Minimized>
+}
+
+@derive(Copy, Eq, Show)
+pub enum Toward { Left, Right, Up, Down }
+
+/// The arguments of one `session.resize_pane`.
+@derive(Eq, Show)
+pub struct Resize {
+    pub direction: rex.wire.Direction
+    pub before_block: str
+    pub after_block: str
+    pub ratio: f64
+}
+
+@derive(Copy)
+priv struct Span { priv from: f32, priv to: f32 }
+
+priv fn Span.len(s: Span) -> f32 { s.to - s.from }
+
+/// The whole point at a share of the span.
+priv fn Span.edge(s: Span, share: f64) -> f32 { s.from + std.f64.round(s.len().to_f64() * share).to_f32() }
+
+priv fn Area.span(a: Area, direction: rex.wire.Direction) -> Span {
+    match direction {
+        .Horizontal => Span { from: a.x, to: a.right() }
+        .Vertical => Span { from: a.y, to: a.bottom() }
+    }
+}
+
+priv fn Area.with_span(a: Area, direction: rex.wire.Direction, s: Span) -> Area {
+    match direction {
+        .Horizontal => Area { x: s.from, w: s.len(), ..a }
+        .Vertical => Area { y: s.from, h: s.len(), ..a }
+    }
+}
+
+priv fn across(direction: rex.wire.Direction) -> rex.wire.Direction {
+    match direction { .Horizontal => .Vertical, .Vertical => .Horizontal }
+}
+
+priv fn Toward.direction(toward: Toward) -> rex.wire.Direction {
+    match toward {
+        .Left | .Right => .Horizontal
+        .Up | .Down => .Vertical
+    }
+}
+
+/// Lays a tab out in `area`, which is first snapped to whole points, as `gap` is.
+pub fn place(tab: rex.wire.Tab, area: Area, gap: f32) -> Placement {
+    let out = Placement {
+        panes: []
+        dividers: []
+        frames: []
+        minimized: [
+            Minimized { layer_id: layer.layer_id.clone(), block_ids: blocks_in(layer) }
+            for layer in tab.layers if layer.minimized
+        ]
+    }
+    let whole = snapped(area)
+    let space = whole_point(gap, 0.0)
+    if full_zoom(tab) is .Some(block_id) {
+        out.panes.push(Placed { block_id: block_id.to_owned(), area: whole, place: .Tiled })
+        return out
+    }
+    let zoom = tiled_zoom(tab)
+    let tiled = tiled_layer(tab)
+    for i in 0..tab.layers.len() {
+        let layer = tab.layers[i]
+        if layer.minimized { continue }
+        let .Some(root) = layer.layout else { continue }
+        if tiled == .Some(i) {
+            match zoom {
+                .Some(block_id) => out.panes.push(Placed { block_id: block_id.to_owned(), area: whole, place: .Tiled })
+                .None => lay_out(mut out, root, whole, space, .Tiled)
+            }
+        } else {
+            let frame = floating_area(layer.bounds, whole)
+            out.frames.push(Frame { layer_id: layer.layer_id.clone(), area: frame })
+            lay_out(mut out, root, frame, space, .Floating { layer_id: layer.layer_id.clone() })
+        }
+    }
+    out
+}
+
+priv fn lay_out(mut out: Placement, node: rex.wire.Node, area: Area, gap: f32, place: Place) {
+    match node {
+        .Leaf { block_id } => out.panes.push(Placed { block_id: block_id.clone(), area, place: place.clone() })
+        .Split { split_id, direction, ratio, before, after } => {
+            let ratio = sound_ratio(ratio)
+            let whole = area.span(direction)
+            let thickness = std.f32.min(gap, whole.len())
+            let first = Span { from: whole.from, to: whole.to - thickness }.edge(ratio)
+            let line = Span { from: first, to: first + thickness }
+            let before_block = last_leaf(before.view())
+            let after_block = first_leaf(after.view())
+            if before_block != after_block {
+                out.dividers.push(Divider {
+                    split_id: split_id.clone()
+                    direction
+                    line: area.with_span(direction, line)
+                    span: area
+                    before_block
+                    after_block
+                    ratio
+                    place: place.clone()
+                })
+            }
+            lay_out(mut out, before.view(), area.with_span(direction, Span { from: whole.from, to: line.from }), gap, place)
+            lay_out(mut out, after.view(), area.with_span(direction, Span { from: line.to, to: whole.to }), gap, place)
+        }
+    }
+}
+
+priv fn sound_ratio(ratio: f64) -> f64 {
+    if std.f64.is_finite(ratio) { std.f64.clamp(ratio, 0.0, 1.0) } else { 0.5 }
+}
+
+priv fn whole_point(x: f32, least: f32) -> f32 {
+    if std.f32.is_finite(x) { std.f32.clamp(std.f32.round(x), least, FARTHEST) } else { 0.0 }
+}
+
+priv fn snapped(area: Area) -> Area {
+    let x = whole_point(area.x, -FARTHEST)
+    let y = whole_point(area.y, -FARTHEST)
+    Area {
+        x
+        y
+        w: std.f32.max(whole_point(area.right(), -FARTHEST) - x, 0.0)
+        h: std.f32.max(whole_point(area.bottom(), -FARTHEST) - y, 0.0)
+    }
+}
+
+priv fn floating_area(bounds: rex.wire.Frac, whole: Area) -> Area {
+    whole
+        .with_span(.Horizontal, floating_span(bounds.x, bounds.w, whole.span(.Horizontal)))
+        .with_span(.Vertical, floating_span(bounds.y, bounds.h, whole.span(.Vertical)))
+}
+
+priv fn floating_span(at: f64, size: f64, whole: Span) -> Span {
+    let start = if std.f64.is_finite(at) { std.f64.clamp(at, -1.0, 1.0) } else { 0.0 }
+    let end = start + sound_ratio(size)
+    let visible = std.f32.min(VISIBLE, whole.len())
+    let len = std.f32.max(whole.edge(end) - whole.edge(start), visible)
+    let from = std.f32.clamp(whole.edge(start), whole.from + visible - len, whole.to - visible)
+    Span { from, to: from + len }
+}
+
+/// The block drawn over the whole tab, in front of every layer.
+priv fn full_zoom(tab: rex.wire.Tab) -> Option<view str> {
+    let .Some(block_id) = tab.zoomed_block_id else { return .None }
+    if tab.tiled_zoomed_block_id is .Some(tiled) && tiled == block_id { return .None }
+    let drawn = tab.layers.any { layer => !layer.minimized && draws(layer, block_id) }
+    if drawn { .Some(block_id) } else { .None }
+}
+
+/// The block that fills the tiled layer, behind the floating ones.
+priv fn tiled_zoom(tab: rex.wire.Tab) -> Option<view str> {
+    let .Some(block_id) = tab.tiled_zoomed_block_id else { return .None }
+    let .Some(i) = tiled_layer(tab) else { return .None }
+    if draws(tab.layers[i], block_id) { .Some(block_id) } else { .None }
+}
+
+/// A second tiled layer would cover the first, so only one counts and the rest float.
+priv fn tiled_layer(tab: rex.wire.Tab) -> Option<u64> {
+    tab.layers.find_index { layer => layer.kind == .Tiled }
+}
+
+priv fn draws(layer: rex.wire.Layer, block_id: str) -> bool {
+    layer.layout is .Some(root) && has_leaf(root, block_id)
+}
+
+priv fn has_leaf(node: rex.wire.Node, block_id: str) -> bool {
+    match node {
+        .Leaf { block_id: id } => id == block_id
+        .Split { before, after, .. } => has_leaf(before.view(), block_id) || has_leaf(after.view(), block_id)
+    }
+}
+
+priv fn first_leaf(node: rex.wire.Node) -> str {
+    match node {
+        .Leaf { block_id } => block_id.clone()
+        .Split { before, .. } => first_leaf(before.view())
+    }
+}
+
+priv fn last_leaf(node: rex.wire.Node) -> str {
+    match node {
+        .Leaf { block_id } => block_id.clone()
+        .Split { after, .. } => last_leaf(after.view())
+    }
+}
+
+/// The layer in front at a point. A floating layer covers what is behind its gaps too.
+priv fn Placement.place_at(p: Placement, x: f32, y: f32) -> Place {
+    let front = Place.Tiled
+    for frame in p.frames {
+        if frame.area.contains(x, y) { front = .Floating { layer_id: frame.layer_id.clone() } }
+    }
+    front
+}
+
+/// The pane a point is on, or `.None` in a gap.
+pub fn Placement.pane_at(p: Placement, x: f32, y: f32) -> Option<view Placed> {
+    let place = p.place_at(x, y)
+    let .Some(i) = p.panes.find_index { pane => pane.place == place && pane.area.contains(x, y) } else { return .None }
+    .Some(p.panes[i])
+}
+
+/// The nearest border within `slop` points, unless a floating layer covers it there.
+pub fn Placement.divider_at(p: Placement, x: f32, y: f32, slop: f32) -> Option<view Divider> {
+    let place = p.place_at(x, y)
+    let best: Option<(f32, u64)> = .None
+    for i in 0..p.dividers.len() {
+        let divider = p.dividers[i]
+        if divider.place != place { continue }
+        let (along, beside) = match divider.direction { .Horizontal => (x, y), .Vertical => (y, x) }
+        let line = divider.line.span(divider.direction)
+        let reach = divider.line.span(across(divider.direction))
+        let away = std.f32.max(std.f32.max(line.from - along, along - line.to), 0.0)
+        if away <= slop && beside >= reach.from && beside < reach.to && (best is .None || best is .Some((least, _)) && away < least) {
+            best = .Some((away, i))
+        }
+    }
+    let .Some((_, i)) = best else { return .None }
+    .Some(p.dividers[i])
+}
+
+pub fn Placement.area_of(p: Placement, block_id: str) -> Option<Area> {
+    let .Some(i) = p.panes.find_index { pane => pane.block_id == block_id } else { return .None }
+    .Some(p.panes[i].area)
+}
+
+/// The pane beside a block in its own layer: the nearest, and of equals the one that shares the
+/// most of the edge. `wrap` goes on from the opposite edge of the layer when there is none.
+pub fn neighbour(placement: Placement, block_id: str, toward: Toward, wrap: bool) -> Option<str> {
+    let .Some(i) = placement.panes.find_index { pane => pane.block_id == block_id } else { return .None }
+    let from = placement.panes[i]
+    let found = nearest(placement, from, from.area, toward)
+    if found is .None && wrap {
+        found = nearest(placement, from, before_everything(from.area, toward), toward)
+    }
+    let .Some(at) = found else { return .None }
+    .Some(placement.panes[at].block_id.clone())
+}
+
+/// `area` moved so far back that every other pane lies ahead of it.
+priv fn before_everything(area: Area, toward: Toward) -> Area {
+    let far = FARTHEST * 4.0
+    match toward {
+        .Left => Area { x: area.x + far, ..area }
+        .Right => Area { x: area.x - far, ..area }
+        .Up => Area { y: area.y + far, ..area }
+        .Down => Area { y: area.y - far, ..area }
+    }
+}
+
+priv fn nearest(placement: Placement, pane: Placed, start: Area, toward: Toward) -> Option<u64> {
+    let side = start.span(across(toward.direction()))
+    let best: Option<(f32, f32, u64)> = .None
+    for i in 0..placement.panes.len() {
+        let other = placement.panes[i]
+        if other.block_id == pane.block_id || other.place != pane.place { continue }
+        let distance = match toward {
+            .Left => start.x - other.area.right()
+            .Right => other.area.x - start.right()
+            .Up => start.y - other.area.bottom()
+            .Down => other.area.y - start.bottom()
+        }
+        let shared = overlap(side, other.area.span(across(toward.direction())))
+        if distance < 0.0 || shared <= 0.0 { continue }
+        let better = match best {
+            .Some((least, most, _)) => distance < least || distance == least && shared > most
+            .None => true
+        }
+        if better { best = .Some((distance, shared, i)) }
+    }
+    let .Some((_, _, i)) = best else { return .None }
+    .Some(i)
+}
+
+priv fn overlap(a: Span, b: Span) -> f32 { std.f32.min(a.to, b.to) - std.f32.max(a.from, b.from) }
+
+/// The ratio that puts the middle of a border under the pointer, keeping both sides usable.
+pub fn drag_ratio(divider: Divider, x: f32, y: f32) -> f64 {
+    let whole = divider.span.span(divider.direction)
+    let gap = divider.line.span(divider.direction).len()
+    let room = (whole.len() - gap).to_f64()
+    let at = match divider.direction { .Horizontal => x, .Vertical => y }
+    let asked = ((at - whole.from).to_f64() - gap.to_f64() / 2.0) / room
+    let ratio = if room > 0.0 && std.f64.is_finite(asked) { asked } else { sound_ratio(divider.ratio) }
+    let least = if room > 0.0 { std.f64.clamp(MIN_PANE.to_f64() / room, MIN_RATIO, 0.5) } else { MIN_RATIO }
+    std.f64.clamp(ratio, least, 1.0 - least)
+}
+
+/// Moves a border of a block by a percentage of the split it divides: the one after the block, or
+/// the one before it when the block has none there. `.None` when there is no such border, it can't
+/// go further, or zoom hides it.
+pub fn resize_step(tab: rex.wire.Tab, block_id: str, toward: Toward, amount_percent: f64) -> Option<Resize> {
+    if !std.f64.is_finite(amount_percent) || amount_percent <= 0.0 || full_zoom(tab).is_some() { return .None }
+    let hidden: Option<u64> = if tiled_zoom(tab).is_some() { tiled_layer(tab) } else { .None }
+    for i in 0..tab.layers.len() {
+        let layer = tab.layers[i]
+        if layer.minimized || hidden == .Some(i) { continue }
+        let .Some(root) = layer.layout else { continue }
+        let .Some(borders) = borders_of(root, block_id, toward.direction()) else { continue }
+        return match move borders {
+            Borders { after: .Some(border), .. } => stepped(move border, toward, amount_percent / 100.0)
+            Borders { before: .Some(border), .. } => stepped(move border, toward, amount_percent / 100.0)
+            Borders { .. } => .None
+        }
+    }
+    .None
+}
+
+priv fn stepped(move border: Resize, toward: Toward, amount: f64) -> Option<Resize> {
+    let way = match toward { .Left | .Up => -1.0, .Right | .Down => 1.0 }
+    // Whole hundredths of a percent, so repeated steps don't gather rounding noise.
+    let asked = std.f64.round((border.ratio + way * amount) * 10000.0) / 10000.0
+    let ratio = std.f64.clamp(asked, MIN_RATIO, MAX_RATIO)
+    if (ratio - border.ratio) * way <= SAME_RATIO { return .None }
+    border.ratio = ratio
+    .Some(border)
+}
+
+priv struct Borders { priv before: Option<Resize> = .None, priv after: Option<Resize> = .None }
+
+/// The innermost splits in `direction` with the block on either side, whose lines are its edges.
+priv fn borders_of(node: rex.wire.Node, block_id: str, direction: rex.wire.Direction) -> Option<Borders> {
+    match node {
+        .Leaf { block_id: id } => if id == block_id { .Some(Borders {}) } else { .None }
+        .Split { direction: way, ratio, before, after, .. } => {
+            if borders_of(before.view(), block_id, direction) is .Some(found) {
+                if way == direction && found.after is .None {
+                    found.after = .Some(resize_of(direction, before.view(), after.view(), sound_ratio(ratio)))
+                }
+                return .Some(found)
+            }
+            if borders_of(after.view(), block_id, direction) is .Some(found) {
+                if way == direction && found.before is .None {
+                    found.before = .Some(resize_of(direction, before.view(), after.view(), sound_ratio(ratio)))
+                }
+                return .Some(found)
+            }
+            .None
+        }
+    }
+}
+
+priv fn resize_of(direction: rex.wire.Direction, before: rex.wire.Node, after: rex.wire.Node, ratio: f64) -> Resize {
+    Resize { direction, before_block: last_leaf(before), after_block: first_leaf(after), ratio }
+}
+
+/// The resizes that give every pane along a row or column the same size, outermost first. Borders
+/// already in place are left out, because the server announces every call as a change.
+pub fn balance(tab: rex.wire.Tab) -> Vec<Resize> {
+    let out: Vec<Resize> = []
+    for layer in tab.layers {
+        if !layer.minimized && layer.layout is .Some(root) { even_out(root, mut out) }
+    }
+    out
+}
+
+priv fn even_out(node: rex.wire.Node, mut out: Vec<Resize>) {
+    let .Split { direction, ratio, before, after, .. } = node else { return }
+    let first = lanes(before.view(), direction).to_f64()
+    let even = first / (first + lanes(after.view(), direction).to_f64())
+    if !(std.f64.abs(even - ratio) <= SAME_RATIO) { out.push(resize_of(direction, before.view(), after.view(), even)) }
+    even_out(before.view(), mut out)
+    even_out(after.view(), mut out)
+}
+
+/// How many panes or crossing splits stand side by side in `direction`.
+priv fn lanes(node: rex.wire.Node, direction: rex.wire.Direction) -> u64 {
+    match node {
+        .Split { direction: way, before, after, .. } if way == direction => lanes(before.view(), direction) + lanes(after.view(), direction)
+        .Split { .. } | .Leaf { .. } => 1
+    }
+}
+
+/// How `auto` splits a pane: across its longer side, with the new pane after it.
+pub fn split_for(area: Area) -> (rex.wire.Direction, rex.wire.Side) {
+    (if area.h > area.w { .Vertical } else { .Horizontal }, .After)
+}
+
+/// Every block of a tab in layout order, minimized layers included.
+pub fn blocks_of(tab: rex.wire.Tab) -> Vec<str> {
+    let out: Vec<str> = []
+    for layer in tab.layers { out.append_move(blocks_in(layer)) }
+    out
+}
+
+/// A block listed without a place in the layout still counts.
+priv fn blocks_in(layer: rex.wire.Layer) -> Vec<str> {
+    let ids: Set<str> = Set.new()
+    if layer.layout is .Some(root) { add_leaves(root, mut ids) }
+    for block in layer.blocks { ids.insert(block.block_id.clone()) }
+    ids.items()
+}
+
+priv fn add_leaves(node: rex.wire.Node, mut ids: Set<str>) {
+    match node {
+        .Leaf { block_id } => { let _ = ids.insert(block_id.clone()) }
+        .Split { before, after, .. } => {
+            add_leaves(before.view(), mut ids)
+            add_leaves(after.view(), mut ids)
+        }
+    }
+}
+
+/// The index of the tab a block is in.
+pub fn tab_of(view: rex.wire.View, block_id: str) -> Option<u64> {
+    view.tabs.find_index { tab =>
+        tab.layers.any { layer => draws(layer, block_id) || layer.blocks.any { block => block.block_id == block_id } }
+    }
+}

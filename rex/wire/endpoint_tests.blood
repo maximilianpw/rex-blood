@@ -1,0 +1,107 @@
+namespace rex.wire
+
+priv fn parsed(text: str) -> str {
+    try { Endpoint.parse(text)?.format() } catch { BadEndpoint { why } => "refused: $why" }
+}
+
+priv fn why(text: str) -> str {
+    try { let _ = Endpoint.parse(text)?; "accepted" } catch { BadEndpoint { why } => why }
+}
+
+test "reads every accepted form" {
+    assert Endpoint.parse("unix:///run/user/1000/rex/server.sock")? == .Unix { path: "/run/user/1000/rex/server.sock" }
+    assert Endpoint.parse("/run/rex/server.sock")? == .Unix { path: "/run/rex/server.sock" }
+    assert Endpoint.parse("http://studio.example:7297")? == .Tcp { host: "studio.example", port: 7297 }
+    assert Endpoint.parse("http://[::1]:7297")? == .Tcp { host: "::1", port: 7297 }
+    assert Endpoint.parse("studio:8000")? == .Tcp { host: "studio", port: 8000 }
+    assert Endpoint.parse("[fe80::2]:1")? == .Tcp { host: "fe80::2", port: 1 }
+    assert Endpoint.parse("192.0.2.7:65535")? == .Tcp { host: "192.0.2.7", port: 65535 }
+}
+
+test "decodes a percent-encoded path once and leaves a bare path alone" {
+    assert Endpoint.parse("unix:///tmp/a%20b%2525")? == .Unix { path: "/tmp/a b%25" }
+    assert Endpoint.parse("unix:///tmp/caf%C3%A9")? == .Unix { path: "/tmp/café" }
+    assert Endpoint.parse("/tmp/a%20b")? == .Unix { path: "/tmp/a%20b" }
+}
+
+test "spellings of one endpoint share one text" {
+    assert parsed("HTTP://Studio.Example:07297") == "http://studio.example:7297"
+    assert parsed(" studio.example:7297 ") == "http://studio.example:7297"
+    assert parsed("http://[2001:DB8:0:0::1]:7297") == "http://[2001:db8::1]:7297"
+    assert parsed("UNIX:///tmp/a%20b") == parsed("/tmp/a b")
+    assert parsed("/tmp/a b") == "unix:///tmp/a%20b"
+}
+
+test "says why an address is refused" {
+    assert why("https://studio.example").contains("HTTPS")
+    assert why("https://studio.example:7297/").contains("HTTPS")
+    assert why("ssh://me@studio.example").contains("SSH")
+    assert why("http://me:secret@studio.example:7297").contains("password")
+    assert why("me@studio.example:7297").contains("password")
+    assert why("http://studio.example").contains("7297")
+    assert why("http://studio.example:").contains("http://studio.example:7297")
+    assert why("studio.example").contains("7297")
+    assert why("http://[::1]").contains("http://[::1]:7297")
+    assert why("http://studio.example:7297/x").contains("follow the port")
+    assert why("http://studio.example:7297?x=1").contains("follow the port")
+    assert why("http://studio.example:7297#x").contains("follow the port")
+    assert why("http://::1:7297").contains("brackets")
+    assert why("ws://studio.example:7297").contains("unix://")
+    assert why("").contains("empty")
+    assert why("   ").contains("empty")
+    assert !why("http://me:secret@studio.example:7297").contains("secret")
+}
+
+test "refuses control characters, written or encoded" {
+    assert why("http://studio\u{0}:7297").contains("control")
+    assert why("/tmp/a\nb").contains("control")
+    assert why("/tmp/a\n").contains("control")
+    assert why("unix:///tmp/a%0Ab").contains("control")
+    assert why("unix:///tmp/a%00").contains("control")
+    assert why("unix:///tmp/a%C2%85").contains("control")
+}
+
+test "refuses broken hosts, paths and ports" {
+    for text in ["unix://tmp/a", "unix://", "unix:///tmp/%zz", "unix:///tmp/%", "unix:///tmp/%ff"] {
+        assert why(text).contains("path")
+    }
+    for text in ["http://:7297", ":7297", "http://a b:7297", "http://stu\"dio:1", "http://münchen:1"] {
+        assert why(text).contains("host name")
+    }
+    for text in ["a:0", "a:65536", "a:99999999999999999999999", "a:+1", "a:1x", "a: 1", "[::1]:0"] {
+        assert why(text).contains("1 to 65535")
+    }
+    for text in ["[::1", "[]:1", "[1.2.3.4]:1", "[::1]7297", "[fe80::1%eth0]:1"] {
+        assert why(text).contains("IPv6")
+    }
+}
+
+test "the user's own server" {
+    assert Endpoint.default_local("/run/user/1000") == .Unix { path: "/run/user/1000/rex/server.sock" }
+    assert Endpoint.default_local("/run/user/1000/") == Endpoint.default_local("/run/user/1000")
+}
+
+test "format and parse agree" {
+    verify.property(seed: 11, trials: 400) { mut t =>
+        let path = "/"
+        for _ in 0..t.pick(20) {
+            let c = t.uint_span(32, 1000).to_u32()
+            if !(c >= 127 && c < 160) { path.push_scalar(c) }
+        }
+        let unix = Endpoint.Unix { path }
+        let tcp = Endpoint.Tcp { host: "h${t.pick(9999)}.example", port: t.uint_span(1, 65535).to_u16() }
+        parsed(unix.format()) == unix.format()
+            && (try { Endpoint.parse(unix.format())? == unix } catch { BadEndpoint { .. } => false })
+            && (try { Endpoint.parse(tcp.format())? == tcp } catch { BadEndpoint { .. } => false })
+    }
+}
+
+test "no text makes the parser trap" {
+    verify.property(seed: 12, trials: 2000) { mut t =>
+        let parts = ["unix://", "http://", "https://", "[", "]", ":", "/", "@", "%", "%2", "%41", "::", "a", "7297", "é", " ", "\u{0}", "#", "?"]
+        let text = ""
+        for _ in 0..t.pick(8) { text.push(parts[t.pick(parts.len())]) }
+        let shown = parsed(text)
+        shown.starts_with("refused: ") || parsed(shown) == shown
+    }
+}

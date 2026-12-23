@@ -1,0 +1,138 @@
+namespace rex.wire
+
+priv const NONCE: u64 = 298
+
+/// A snapshot made of a record with `payload` and the closing one.
+priv fn snapshot_of(payload: str) -> Vec<u8> {
+    let out = std.bytes.of_str("GHOSTSNP\x01\0\x01\0")
+    out.push(payload.len().to_u8())
+    out.push_bytes([0u8, 0, 0, 9, 9, 9, 9])
+    out.push_str(payload)
+    out.push_bytes([6u8, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    out
+}
+
+/// What a stream cut at the given places splits into, with neighbouring output joined again.
+priv fn split(whole: [u8], cuts: [u64]) -> Vec<StreamPart> fails { Malformed } {
+    let stream = TerminalStream.new(NONCE)
+    let parts: Vec<StreamPart> = Vec.new()
+    let from = 0u64
+    for cut in cuts {
+        stream.push(whole[from..cut], mut parts)?
+        from = cut
+    }
+    stream.push(whole[from..], mut parts)?
+    let joined: Vec<StreamPart> = Vec.new()
+    let output: Vec<u8> = Vec.new()
+    for part in parts {
+        if part is .Output(bytes) { output.push_bytes(bytes) } else {
+            push_output(mut output, mut joined)
+            joined.push(part.clone())
+        }
+    }
+    push_output(mut output, mut joined)
+    joined
+}
+
+priv fn text(s: str) -> StreamPart { .Output(std.bytes.of_str(s)) }
+
+priv fn grid(cols: u16, rows: u16) -> StreamPart {
+    .Resized(GridSize { cols, rows, cell_width: 9, cell_height: 18 })
+}
+
+priv fn resize(cols: u16, rows: u16) -> str {
+    "\x1b_rex1;$NONCE;{\"type\":\"resize\",\"cols\":$cols,\"rows\":$rows,\"cell_width_px\":9,\"cell_height_px\":18,\"owner\":null}\x1b\\"
+}
+
+/// A stream that has everything in it, and what it means.
+priv fn sample() -> (Vec<u8>, Vec<StreamPart>) {
+    let foreign = "\x1b_rex1;299;{\"type\":\"child_exited\",\"exit_code\":1}\x1b\\"
+    let whole = snapshot_of("some terminal state")
+    whole.push_str(resize(80, 24))
+    whole.push_str("\x1b[1mbold é\x1b\x1b[0m")
+    whole.push_str("\x1b_rex1;$NONCE;{\"type\":\"theme\",\"scheme\":\"dark\"}\x1b\\")
+    whole.push_str(foreign)
+    whole.push_str(resize(100, 30))
+    whole.push_str("\x1b_Gkitty\x1b\\end")
+    whole.push_str("\x1b_rex1;$NONCE;{\"type\":\"child_exited\",\"exit_code\":3}\x1b\\")
+    let output = std.text.concat("\x1b[1mbold é\x1b\x1b[0m", foreign)
+    (move whole, [
+        StreamPart.Snapshot(snapshot_of("some terminal state")),
+        grid(80, 24),
+        .Output(std.bytes.of_str(output)),
+        grid(100, 30),
+        text("\x1b_Gkitty\x1b\\end"),
+        .Exited { code: 3 },
+    ])
+}
+
+test "a stream splits into its snapshot, output and messages" {
+    let (whole, meaning) = sample()
+    assert split(whole, [])? == meaning
+}
+
+test "one cut anywhere changes nothing" {
+    let (whole, meaning) = sample()
+    for cut in 0u64..=whole.len() { assert split(whole, [cut])? == meaning }
+}
+
+test "any number of cuts changes nothing" {
+    let (whole, meaning) = sample()
+    verify.property(seed: 5, trials: 300) { mut t =>
+        let cuts: Vec<u64> = Vec.new()
+        let at = 0u64
+        while at < whole.len() {
+            at = std.num.min(whole.len(), at + t.uint_span(0, 40))
+            cuts.push(at)
+            if t.pick(12) == 0 { break }
+        }
+        try { split(whole, cuts)? == meaning } catch { Malformed { .. } => false }
+    }
+}
+
+test "a stream that isn't a snapshot is refused at once" {
+    assert try { split(std.bytes.of_str("HTTP"), [])?; false } catch { Malformed { .. } => true }
+    assert split(std.bytes.of_str("GHOS"), [])?.is_empty()
+}
+
+test "a record that claims to be huge is refused before it arrives" {
+    let whole = std.bytes.of_str("GHOSTSNP\x01\0\x01\0")
+    whole.push_bytes([0xFFu8, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0])
+    assert try { split(whole, [])?; false } catch { Malformed { .. } => true }
+}
+
+test "a resize to nothing is ignored" {
+    let whole = snapshot_of("")
+    whole.push_str(resize(0, 24))
+    whole.push_str("x")
+    assert split(whole, [])? == [StreamPart.Snapshot(snapshot_of("")), text("x")]
+}
+
+test "greetings have the documented bytes" {
+    let ticket = Ticket.parse("AAECAwQFBgcICQoLDA0ODw")?
+    assert ticket.hello() == [1u8, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+
+    let welcome: Vec<u8> = [0x81u8]
+    for _ in 0u64..16 { welcome.push(7) }
+    welcome.push_bytes([0u8, 0, 0, 0x60, 0xea, 0, 0, 0x2a, 1, 0, 0, 0, 0, 0, 0])
+    let .Welcome(mark) = Greeting.read(welcome)? else { assert false; return }
+    assert (mark.keep_ms, mark.nonce) == (60000, NONCE)
+    let resume = mark.resume(123_456)
+    assert resume.len() == 25
+    assert resume[0] == 2
+    assert resume[17..] == [0x40u8, 0xe2, 1, 0, 0, 0, 0, 0]
+
+    for (reason, meaning) in [(1u8, Rejection.Expired), (2, .AlreadyConnected), (3, .Unavailable), (4, .Busy), (6, .Busy), (7, .Refused { reason: 7 })] {
+        let .Rejected(rejection) = Greeting.read([0x82u8, reason])? else { assert false; return }
+        assert rejection == meaning
+    }
+}
+
+test "bad tickets and greetings are refused" {
+    for bad in ["", "AAEC", "not base64!", "AAECAwQFBgcICQoLDA0ODxAR"] {
+        assert try { let _ = Ticket.parse(bad)?; false } catch { Malformed { .. } => true }
+    }
+    for bad in [Vec.new<u8>(), Vec.filled<u8>(32, 0), Vec.filled<u8>(2, 0x81)] {
+        assert try { let _ = Greeting.read(bad)?; false } catch { Malformed { .. } => true }
+    }
+}

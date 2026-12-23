@@ -1,0 +1,241 @@
+namespace rex.keys
+
+fn map_with(move bindings: Vec<rex.wire.Binding>, move modes: Vec<rex.wire.KeyMode>) -> rex.wire.Keymap {
+    rex.wire.Keymap { modes, ..keymap_of(bindings) }
+}
+
+fn layer_of(
+    name: str,
+    move bindings: Vec<rex.wire.Binding>,
+    move removals: Vec<rex.wire.Removal>,
+) -> rex.wire.KeyLayer {
+    rex.wire.KeyLayer { name: name.clone(), bindings, removals }
+}
+
+fn spelled(keymap: rex.wire.Keymap) -> Vec<str> {
+    let lines: Vec<str> = []
+    for binding in keymap.bindings {
+        let keys = std.text.join(binding.keys, ">")
+        lines.push(if binding.mode is .Some(mode) { "$mode/$keys ${binding.action}" } else { "$keys ${binding.action}" })
+    }
+    lines
+}
+
+test "a shortcut with arguments that don't fit is reported" {
+    let table = Table.build(keymap_of([
+        rex.wire.Binding { source: "init.lua:4", ..bound_with("ctrl+b>s", "pane.split", "{\"direction\":\"in\"}") },
+        bound("ctrl+q", "client.somewhere.else"),
+        rex.wire.Binding { keys: [], action: "pane.zoom" },
+    ]))
+    assert table.diagnostics == [
+        rex.wire.Diagnostic {
+            severity: .Warning,
+            message: "This shortcut can't be used: the arguments don't fit pane.split.",
+            source: "init.lua:4",
+            key: "ctrl+b s",
+        },
+        rex.wire.Diagnostic { severity: .Warning, message: "This shortcut can't be used: the key is empty." },
+    ]
+}
+
+test "a blocked key that can't be read is reported" {
+    let table = Table.build(map_with([], [mode_of("resize", true, ["ctrl+Nope", "x"])]))
+    assert table.diagnostics.len() == 1
+    assert table.diagnostics[0].key == "ctrl+Nope"
+    assert table.is_exclusive("resize")
+    assert !table.is_exclusive("other")
+}
+
+test "the label is the highest shortcut's" {
+    let table = Table.build(keymap_of([
+        bound("ctrl+alt+t", "client.tab.new"),
+        bound("ctrl+shift+t", "client.tab.new"),
+        bound("ctrl+b>v", "pane.split.right"),
+        bound_with("ctrl+shift+left", "pane.focus", "{\"direction\":\"left\"}"),
+        bound("ctrl+y", "tidy_up"),
+        bound("ctrl+l", "client.key.forward"),
+    ]))
+    assert table.shortcut_for("client.tab.new", .None) == .Some("Ctrl+Alt+T")
+    assert table.shortcut_for("pane.split.right", .None) == .Some("Ctrl+B then V")
+    assert table.shortcut_for("pane.split", .Some("{\"direction\":\"right\"}")) == .Some("Ctrl+B then V")
+    assert table.shortcut_for("pane.split", .Some("{\"direction\":\"down\"}")) == .None
+    assert table.shortcut_for("pane.focus.left", .None) == .Some("Ctrl+Shift+Left")
+    assert table.shortcut_for("pane.focus", .None) == .Some("Ctrl+Shift+Left")
+    assert table.shortcut_for("tidy_up", .None) == .Some("Ctrl+Y")
+    assert table.shortcut_for("client.key.forward", .None) == .Some("Ctrl+L")
+    assert table.shortcut_for("pane.zoom", .None) == .None
+    assert table.shortcut_for("nothing", .None) == .None
+}
+
+test "an alias shows the shortcut of the action it stands for" {
+    let table = Table.build(keymap_of([bound("alt+shift+c", "pane.copy_mode")]))
+    assert table.shortcut_for("pane.copy_mode.enter", .None) == .Some("Alt+Shift+C")
+}
+
+test "a server action's arguments are compared as values" {
+    let table = Table.build(keymap_of([bound_with("ctrl+y", "tidy_up", "{\"deep\": true}")]))
+    assert table.shortcut_for("tidy_up", .Some("{\"deep\":true}")) == .Some("Ctrl+Y")
+    assert table.shortcut_for("tidy_up", .Some("{\"deep\":false}")) == .None
+    assert table.shortcut_for("tidy_up", .Some("nonsense")) == .None
+}
+
+test "a shortcut that can't fire has no label" {
+    let table = Table.build(keymap_of([
+        bound("ctrl+k", "client.key.forward"),
+        bound("ctrl+k", "session.switch"),
+        bound("ctrl+b>z", "pane.zoom"),
+        bound("ctrl+b", "client.sidebar.toggle"),
+        bound("ctrl+x", "client.settings"),
+        bound("ctrl+x>y", "client.tab.new"),
+    ]))
+    assert table.shortcut_for("session.switch", .None) == .None
+    assert table.shortcut_for("client.sidebar.toggle", .None) == .None
+    assert table.shortcut_for("client.tab.new", .None) == .None
+    assert table.shortcut_for("pane.zoom", .None) == .Some("Ctrl+B then Z")
+}
+
+test "a shortcut that never runs doesn't hide another" {
+    // The sequence on top stops ctrl+x from running, so the lowest one still starts.
+    let table = Table.build(keymap_of([
+        bound("ctrl+x>y", "client.tab.new"),
+        bound("ctrl+x", "client.settings"),
+        bound("ctrl+x>z", "pane.zoom"),
+        bound("ctrl+q", "client.somewhere.else"),
+        bound("ctrl+q", "client.close"),
+    ]))
+    assert table.shortcut_for("pane.zoom", .None) == .Some("Ctrl+X then Z")
+    assert table.shortcut_for("client.close", .None) == .Some("Ctrl+Q")
+}
+
+test "a shortcut for searching hides nothing the rest of the time" {
+    let table = Table.build(keymap_of([
+        bound_with("alt+g", "client.find.next", "{\"when\":\"searching\"}"),
+        bound("alt+g", "tidy_up"),
+    ]))
+    assert table.shortcut_for("client.find.next", .None) == .Some("Alt+G")
+    assert table.shortcut_for("tidy_up", .None) == .Some("Alt+G")
+}
+
+test "a mode's shortcuts have no label outside it" {
+    let table = Table.build(keymap_of([in_mode("resize", "=", "pane.balance", "{}")]))
+    assert table.shortcut_for("pane.balance", .None) == .None
+}
+
+test "later layers and later bindings win" {
+    let resolved = resolve_locally(
+        [layer_of("linux", [bound("Ctrl+Shift+T", "client.tab.new"), bound("ctrl+j", "pane.zoom")], [])],
+        [
+            layer_of("settings", [bound("ctrl+j", "client.close"), bound("ctrl+j", "client.settings")], []),
+            layer_of("recorded", [], [rex.wire.Removal { keys: ["ctrl+j"], action: .Some("client.settings") }]),
+        ],
+    )
+    assert spelled(resolved) == ["ctrl+j client.close", "ctrl+j pane.zoom", "ctrl+shift+t client.tab.new"]
+    assert resolved.bindings[0].source == "settings"
+    assert resolved.diagnostics.is_empty()
+}
+
+test "a removal takes one chord or sequence from the layers beneath it" {
+    let removals: Vec<rex.wire.Removal> = [
+        rex.wire.Removal { keys: ["CTRL+b"] },
+        rex.wire.Removal { keys: ["cmd+[KeyD]"] },
+        rex.wire.Removal { keys: ["ctrl+Nope"] },
+    ]
+    let resolved = resolve_locally(
+        [layer_of("linux", [bound("ctrl+b", "pane.zoom"), bound("ctrl+b>c", "client.tab.new"), bound("cmd+d", "client.close")], [])],
+        [layer_of("settings", [bound("ctrl+b", "client.settings")], removals)],
+    )
+    assert spelled(resolved) == ["ctrl+b client.settings", "cmd+d client.close", "ctrl+b>c client.tab.new"]
+    // The physical key is another key than the character, and an unreadable one is let be.
+    assert resolved.diagnostics[0].message == "nothing is bound to \"cmd+[KeyD]\""
+    assert resolved.diagnostics[1].message == "key sequence \"ctrl+b c\" (linux) cannot start, because \"ctrl+b\" is bound to \"client.settings\" above it (settings)"
+    assert resolved.diagnostics.len() == 2
+}
+
+test "defaults may remove what isn't there" {
+    let resolved = resolve_locally([layer_of("linux", [], [rex.wire.Removal { keys: ["ctrl+q"] }])], [])
+    assert resolved.diagnostics.is_empty()
+}
+
+test "removing a key in a mode blocks it there" {
+    let resolved = resolve_locally(
+        [layer_of("linux", [in_mode("resize", "left", "pane.focus.left", "{}"), bound("left", "pane.zoom")], [])],
+        [layer_of("settings", [], [
+            rex.wire.Removal { keys: ["left"], mode: .Some("resize") },
+            rex.wire.Removal { keys: ["LEFT"], mode: .Some("resize") },
+        ])],
+    )
+    assert spelled(resolved) == ["left pane.zoom"]
+    assert resolved.modes == [mode_of("resize", false, ["left"])]
+    assert resolved.diagnostics.is_empty()
+}
+
+test "removing an action in a mode doesn't block the key" {
+    let resolved = resolve_locally(
+        [layer_of("linux", [in_mode("resize", "left", "pane.focus.left", "{}")], [])],
+        [layer_of("settings", [], [
+            rex.wire.Removal { keys: ["left"], mode: .Some("resize"), action: .Some("pane.focus.left") },
+        ])],
+    )
+    assert resolved.bindings.is_empty()
+    assert resolved.modes == [mode_of("resize", false, [])]
+}
+
+test "removing a whole mode" {
+    let resolved = resolve_locally(
+        [layer_of("linux", [in_mode("resize", "left", "pane.focus.left", "{}"), in_mode("other", "x", "pane.zoom", "{}")], [])],
+        [layer_of("settings", [], [rex.wire.Removal { keys: [], mode: .Some("resize") }])],
+    )
+    assert spelled(resolved) == ["other/x pane.zoom"]
+    assert resolved.modes == [mode_of("other", false, [])]
+}
+
+test "a layer made from a keymap resolves to the same keymap" {
+    let original = map_with(
+        [
+            bound("ctrl+k", "client.settings"),
+            in_mode("resize", "left", "pane.resize", "{\"direction\":\"left\"}"),
+            in_mode("resize", "x", "pane.zoom", "{}"),
+            bound("ctrl+k", "client.close"),
+            bound("ctrl+b>c", "client.tab.new"),
+            bound("ctrl+[KeyT]", "client.tab.new"),
+        ],
+        [mode_of("resize", false, ["x", "g>g"])],
+    )
+    let layer = as_layer(original, "home")
+    let again = resolve_locally([layer.clone()], [])
+    assert spelled(again) == spelled(original)
+    assert again.modes == original.modes
+    // The layer's blocks reach what is beneath it, not its own shortcuts.
+    let beneath = layer_of("linux", [in_mode("resize", "x", "pane.balance", "{}")], [])
+    assert spelled(resolve_locally([beneath, layer], [])) == spelled(original)
+}
+
+test "the Linux defaults all work and leave Super alone" {
+    let layer = linux_defaults()
+    assert layer.name == "linux"
+    assert layer.bindings.len() > 30
+    let resolved = resolve_locally([layer], [])
+    assert resolved.diagnostics.is_empty()
+    let table = Table.build(resolved)
+    assert table.diagnostics.is_empty()
+    let m = Matcher.new()
+    for binding in resolved.bindings {
+        let chord = Chord.parse(binding.keys[0])?
+        assert binding.keys.len() == 1
+        assert !chord.mods.cmd
+        // Plain keys and Ctrl with a letter belong to the program in the pane.
+        assert chord.mods.ctrl || chord.mods.shift
+        if chord.mods == (Mods { ctrl: true }) && chord.key is .Char(c) { assert !(c >= 'a' && c <= 'z') }
+        assert !is_alias(binding.action)
+        let .Some(command) = Command.parse(binding.action, binding.args) else { assert false; continue }
+        assert tap(mut m, table, binding.keys[0]) == .Perform { command }
+        assert table.shortcut_for(binding.action, .None).is_some()
+    }
+    assert table.shortcut_for("client.tab.next", .None) == .Some("Ctrl+Tab")
+    assert table.shortcut_for("client.font.increase", .None) == .Some("Ctrl+=")
+}
+
+test "Escape can't finish a sequence" {
+    let table = Table.build(keymap_of([bound("ctrl+b>escape", "pane.zoom")]))
+    assert table.shortcut_for("pane.zoom", .None) == .None
+}

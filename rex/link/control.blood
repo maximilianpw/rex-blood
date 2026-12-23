@@ -1,0 +1,185 @@
+namespace rex.link
+
+fn Machine.dial_control(mut m: Machine, now: u64) {
+    m.control.socket = m.open_socket()
+    m.control.phase = .Dialing { until: now + DIAL_TIMEOUT }
+    m.emit(.Connecting)
+}
+
+/// Drops the control connection and tries again later.
+fn Machine.lose_control(mut m: Machine, why: str, now: u64) {
+    m.drop_control(now)
+    let wait = match m.control.failures {
+        0 => SECOND / 2,
+        1 => 2 * SECOND,
+        2 => 4 * SECOND,
+        _ => 8 * SECOND,
+    }
+    m.control.failures += 1
+    m.control.phase = .Waiting { retry_at: now + wait }
+    m.emit(.Waiting { retry_at: now + wait, why: why.clone() })
+}
+
+fn Machine.stop_control(mut m: Machine, why: str, now: u64) {
+    m.drop_control(now)
+    m.control.phase = .Stopped
+    m.emit(.Unsupported { why: why.clone() })
+}
+
+fn Machine.drop_control(mut m: Machine, now: u64) {
+    m.close_socket(m.control.socket)
+    m.control.socket = 0
+    m.control.ws = http.WsClient.closed()
+    m.early.clear()
+    m.fail_calls()
+    for i in 0u64..m.panes.len() {
+        if m.panes[i].phase is .AwaitingTicket { m.panes[i].phase = .Idle }
+        if m.panes[i].rebuild is .Some(_) { m.restart(i, "", now) }
+    }
+}
+
+fn Machine.fail_calls(mut m: Machine) {
+    for call in std.mem.replace(mut m.calls, Vec.new()) {
+        if call.purpose is .Caller { id } { m.answer(id, .Err(.Lost)) }
+    }
+}
+
+fn Machine.answer(mut m: Machine, id: u64, move result: Result<std.json.Value, CallError>) {
+    m.events.push(.Answered { host: m.host, id, result: move result })
+}
+
+fn Machine.call(mut m: Machine, id: u64, request: rex.wire.Request) {
+    if !(m.control.phase is .Online) || m.control.ws.tx_view().len() > MAX_UNSENT {
+        m.answer(id, .Err(.NotSent))
+    } else if request.payload.len() + request.method.len() + 128 > m.control.max_message {
+        m.answer(id, .Err(.TooLong))
+    } else {
+        m.ask(.Caller { id }, request)
+    }
+}
+
+/// Only while the control socket is open.
+fn Machine.ask(mut m: Machine, move purpose: Purpose, request: rex.wire.Request) {
+    let id = m.next_request
+    m.next_request += 1
+    m.calls.push(InFlight { id, purpose: move purpose })
+    m.say(rex.wire.frame_request(id, request))
+}
+
+fn Machine.say(mut m: Machine, text: str) {
+    let sent: Result<(), http.WsError> = try { .Ok(m.control.ws.send_text(text, m.mask())?) } catch { e => .Err(e) }
+    // It fails only while the socket is closing. The end of the socket then settles every request.
+    let _ = sent
+}
+
+fn Machine.on_control(mut m: Machine, move event: http.WsEvent, now: u64) {
+    match move event {
+        .Opened { protocol } => {
+            if protocol != .Some(CONTROL_PROTOCOL) {
+                m.stop_control("There is no Rex server at this address.", now)
+                return
+            }
+            m.say(rex.wire.hello(m.identity.name, m.identity.version, m.identity.label, m.control.token))
+        }
+        .Message(.Text(text)) => {
+            let frame = try { rex.wire.read_frame(text)? } catch {
+                rex.wire.Malformed { why } => {
+                    m.lose_control("The Rex server sent something rex-blood can't read: $why.", now)
+                    return
+                }
+            }
+            m.on_frame(move frame, now)
+        }
+        .Message(.Binary(_)) | .Ping(_) | .Pong(_) => {}
+        .Closed(closed) => {
+            match closed {
+                .Clean(.Status { code: 1008, reason }) => {
+                    if reason.contains("API revision") {
+                        m.stop_control("rex-blood needs Rex 1.0.1 or newer on this host.", now)
+                        return
+                    }
+                }
+                _ => {}
+            }
+            m.lose_control("The Rex server closed the connection.", now)
+        }
+    }
+}
+
+fn Machine.on_frame(mut m: Machine, move frame: rex.wire.Frame, now: u64) {
+    match move frame {
+        .Welcome(welcome) => {
+            if !(m.control.phase is .Greeting { .. }) { return }
+            m.control.token = .Some(welcome.reconnect_token.clone())
+            m.control.max_message = welcome.max_message_bytes
+            m.control.phase = .Bootstrapping { until: now + REPLY_TIMEOUT }
+            m.attached.clear()
+            m.ask(.Bootstrap, rex.wire.ask.bootstrap(m.preferred))
+        }
+        .Event { seq, event } => match m.control.phase {
+            .Online => m.events.push(.Server { host: m.host, event: move event }),
+            _ => m.early.push((seq, move event)),
+        },
+        .Answer { id, seq, result } => {
+            for i in 0u64..m.calls.len() {
+                if m.calls[i].id != id { continue }
+                let .Some(call) = m.calls.try_remove(i) else { return }
+                m.on_answer(call.purpose, seq, move result, now)
+                return
+            }
+        }
+        .Unknown => {}
+    }
+}
+
+fn Machine.on_answer(
+    mut m: Machine,
+    purpose: Purpose,
+    seq: u64,
+    move result: Result<std.json.Value, rex.wire.ServerError>,
+    now: u64,
+) {
+    match purpose {
+        .Caller { id } => m.answer(id, match move result {
+            .Ok(value) => .Ok(move value),
+            .Err(e) => .Err(.Refused(move e)),
+        }),
+        .Bootstrap => m.on_bootstrap(seq, move result, now),
+        .AttachSession { session } => {
+            let refusal: Option<str> = if result is .Err(e) { .Some(e.message.clone()) } else { .None }
+            if refusal is .None { m.attached.push(session.clone()) }
+            for i in 0u64..m.panes.len() {
+                if m.panes[i].session != session || !(m.panes[i].phase is .AwaitingTicket) { continue }
+                if refusal is .Some(why) { m.end(i, why) } else { m.ask_ticket(i) }
+            }
+        }
+        .Ticket { pane } => if m.pane_at(pane) is .Some(i) { m.on_ticket(i, result, now) },
+        .Contents { pane } => if m.pane_at(pane) is .Some(i) { m.on_contents(i, result, now) },
+    }
+}
+
+fn Machine.on_bootstrap(mut m: Machine, seq: u64, move result: Result<std.json.Value, rex.wire.ServerError>, now: u64) {
+    let start = match move result {
+        .Ok(value) => try { rex.wire.read_bootstrap(value)? } catch {
+            rex.wire.Malformed { why } => {
+                m.lose_control("The Rex server sent something rex-blood can't read: $why.", now)
+                return
+            }
+        },
+        .Err(e) => {
+            m.lose_control(e.message, now)
+            return
+        }
+    }
+    if start.selected is .Some(view) { m.attached.push(view.session_id.clone()) }
+    for view in start.attached { m.attached.push(view.session_id.clone()) }
+    m.control.phase = .Online
+    m.control.failures = 0
+    m.emit(.Online(move start))
+    for (at, event) in std.mem.replace(mut m.early, Vec.new()) {
+        if at > seq { m.events.push(.Server { host: m.host, event: move event }) }
+    }
+    for i in 0u64..m.panes.len() {
+        if m.panes[i].phase is .Idle { m.ask_ticket(i) }
+    }
+}

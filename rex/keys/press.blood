@@ -1,0 +1,111 @@
+namespace rex.keys
+
+/// A key press as the window reports it.
+@derive(Eq, Show)
+pub struct Press {
+    /// For a character, the one that was typed, so `%` for Shift+5 on a US keyboard.
+    pub key: Key
+    pub mods: Mods = Mods {}
+    pub text: str = ""
+    pub repeat: bool = false
+}
+
+/// The press that a chord stands for, typing what a US keyboard would.
+pub fn Press.from_chord(chord: Chord) -> Press {
+    let key = match chord.key {
+        .Char(c) => if chord.mods.shift { Key.Char(us_shifted(c)) } else { chord.key },
+        _ => chord.key,
+    }
+    Press { key, mods: chord.mods }
+}
+
+/// The key without Shift applied. Control bytes and characters that have a key of their own turn
+/// into that key.
+priv fn Press.base_key(press: Press) -> Key {
+    let .Char(c) = press.key else { return press.key }
+    match c {
+        ' ' => .Space,
+        8 | 127 => .Backspace,
+        9 => .Tab,
+        10 | 13 => .Enter,
+        27 => .Escape,
+        _ => if c > 0 && c < 27 && press.mods.ctrl {
+            Key.Char('a' + c - 1)
+        } else if press.mods.shift {
+            Key.Char(us_unshifted(c))
+        } else {
+            Key.Char(lower_scalar(c))
+        },
+    }
+}
+
+/// The chord to look up in a keymap.
+pub fn Press.chord(press: Press) -> Chord {
+    Chord { mods: press.mods, key: press.base_key() }
+}
+
+priv fn wire_name(key: Key) -> str {
+    if key is .Char(c) {
+        if is_ascii_letter(c) { return "key_${scalar_text(lower_scalar(c))}" }
+        for us in US_KEYS {
+            if us.plain == c || us.shifted == c { return us.wire.clone() }
+        }
+        return "unidentified"
+    }
+    match named_key(key) {
+        .Some(named) => named.wire.clone(),
+        .None => "unidentified",
+    }
+}
+
+priv fn printable(text: str) -> str {
+    let out = ""
+    for c in text.chars() {
+        if !is_control(c) { out.push(scalar_text(c)) }
+    }
+    out
+}
+
+priv fn Press.typed_text(press: Press, base: Key) -> str {
+    let mods = press.mods
+    if mods.cmd { return "" }
+    match base {
+        .Enter => if mods.ctrl || mods.alt { "" } else { "\n" },
+        .Tab => if mods.ctrl || mods.alt { "" } else { "\t" },
+        .Space => if mods.ctrl { "" } else { " " },
+        .Char(plain) => {
+            let own = if press.key is .Char(c) && !is_control(c) { c } else { plain }
+            let shown = if mods.shift && own == plain { us_shifted(plain) } else { own }
+            let given = if mods.ctrl { "" } else { printable(press.text) }
+            if given.is_empty() { printable(scalar_text(shown)) } else { given }
+        },
+        _ => "",
+    }
+}
+
+/// The key as the server wants it. The physical name assumes a US keyboard; the text and the
+/// unshifted character carry what the person's layout typed.
+pub fn Press.to_wire(press: Press) -> rex.wire.KeyPress {
+    let base = press.base_key()
+    let text = press.typed_text(base)
+    let mods: Vec<str> = []
+    if press.mods.shift { mods.push("shift") }
+    if press.mods.ctrl { mods.push("ctrl") }
+    if press.mods.alt { mods.push("alt") }
+    if press.mods.cmd { mods.push("super") }
+    let unshifted: u32 = match base {
+        .Char(c) if !printable(scalar_text(c)).is_empty() => c,
+        .Space => ' ',
+        _ => 0,
+    }
+    // Shift stays unconsumed on a Ctrl chord. Otherwise Ctrl+Shift+C would reach a program as Ctrl+C.
+    let shift_typed = press.mods.shift && !press.mods.ctrl && base is .Char(_) && text != scalar_text(unshifted)
+    rex.wire.KeyPress {
+        key: wire_name(base),
+        mods: std.text.join(mods, "+"),
+        consumed_mods: if shift_typed && !text.is_empty() { "shift" } else { "" },
+        text,
+        unshifted_codepoint: unshifted,
+        motion: if press.repeat { .Repeat } else { .Press },
+    }
+}

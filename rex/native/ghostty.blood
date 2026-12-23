@@ -1,0 +1,287 @@
+namespace rex.native
+
+/// A terminal as VT that recreates it in an empty terminal of the same size.
+@derive(Eq, Show)
+pub struct Restored {
+    cols: u16
+    rows: u16
+    vt: Vec<u8>
+    /// The start of a sequence whose end is still to come. It goes between `vt` and the live output.
+    unfinished: Vec<u8>
+}
+
+@derive(Copy, Eq, Show)
+pub enum Rejected {
+    NotASnapshot,
+    /// This build reads version 1 only.
+    Version { found: u16 },
+    Damaged,
+    OutOfMemory,
+}
+
+/// Reads the snapshot that opens every Rex terminal stream.
+pub shareable service Snapshots {
+    /// `snapshot` runs from `GHOSTSNP` to the end of its last record.
+    fn decode(snapshot: [u8]) -> Restored fails { Rejected };
+}
+
+pub shareable extern service GhosttySys {
+    priv fn decoder_new(allocator: u64, mut out: u64, bytes: [u8]) -> i32 = "ghostty_snapshot_decoder_new_buf";
+    priv fn decoder_set_bool(decoder: u64, option: i32, mut value: u8) -> i32 = "ghostty_snapshot_decoder_set";
+    priv fn decoder_decode(decoder: u64, mut terminal: u64) -> i32 = "ghostty_snapshot_decoder_decode";
+    priv fn decoder_free(decoder: u64) = "ghostty_snapshot_decoder_free";
+    priv fn terminal_get_u16(terminal: u64, data: i32, mut out: u16) -> i32 = "ghostty_terminal_get";
+    priv fn terminal_get_i32(terminal: u64, data: i32, mut out: i32) -> i32 = "ghostty_terminal_get";
+    priv fn terminal_get_bytes(terminal: u64, data: i32, @ptr mut out: [u8]) -> i32 = "ghostty_terminal_get";
+    priv fn terminal_set_bytes(terminal: u64, option: i32, @ptr value: [u8]) -> i32 = "ghostty_terminal_set";
+    priv fn terminal_vt_write(terminal: u64, bytes: [u8]) = "ghostty_terminal_vt_write";
+    priv fn terminal_continuation(terminal: u64, mut into: [u8], mut written: u64) -> i32 = "ghostty_terminal_continuation_buf";
+    priv fn terminal_free(terminal: u64) = "ghostty_terminal_free";
+    priv fn formatter_new(allocator: u64, mut out: u64, terminal: u64) -> i32 = "ghostty_formatter_terminal_new";
+    priv fn formatter_set_i32(formatter: u64, option: i32, mut value: i32) -> i32 = "ghostty_formatter_set";
+    priv fn formatter_set_bool(formatter: u64, option: i32, mut value: u8) -> i32 = "ghostty_formatter_set";
+    priv fn formatter_format(formatter: u64, mut into: [u8], mut written: u64) -> i32 = "ghostty_formatter_format_buf";
+    priv fn formatter_free(formatter: u64) = "ghostty_formatter_free";
+    priv fn render_new(allocator: u64, mut out: u64) -> i32 = "ghostty_render_state_new";
+    priv fn render_update(state: u64, terminal: u64) -> i32 = "ghostty_render_state_update";
+    priv fn render_get_i32(state: u64, data: i32, mut out: i32) -> i32 = "ghostty_render_state_get";
+    priv fn render_get_bool(state: u64, data: i32, mut out: u8) -> i32 = "ghostty_render_state_get";
+    priv fn render_free(state: u64) = "ghostty_render_state_free";
+}
+
+// Values from the 1.0.2 headers. They moved between releases, so check them when the library changes.
+priv const OUT_OF_MEMORY: i32 = -1
+priv const OUT_OF_SPACE: i32 = -3
+priv const DECODER_RETAIN_CONTINUATION: i32 = 2
+priv const TERMINAL_COLS: i32 = 1
+priv const TERMINAL_ROWS: i32 = 2
+priv const TERMINAL_ACTIVE_SCREEN: i32 = 6
+priv const TERMINAL_FOREGROUND: i32 = 18
+priv const TERMINAL_BACKGROUND: i32 = 19
+priv const TERMINAL_CURSOR: i32 = 20
+priv const TERMINAL_PALETTE: i32 = 21
+priv const TERMINAL_FOREGROUND_DEFAULT: i32 = 22
+priv const TERMINAL_BACKGROUND_DEFAULT: i32 = 23
+priv const TERMINAL_CURSOR_DEFAULT: i32 = 24
+priv const TERMINAL_PALETTE_DEFAULT: i32 = 25
+priv const TERMINAL_SET_MODE: i32 = 35
+priv const TERMINAL_GET_MODE: i32 = 37
+priv const FORMATTER_EMIT: i32 = 1
+priv const FORMATTER_UNWRAP: i32 = 2
+priv const FORMATTER_TRIM: i32 = 3
+priv const FORMATTER_EXTRAS: i32 = 5
+priv const ALTERNATE_MODES: [u16; 3] = [1049, 1047, 47]
+priv const EMIT_VT: i32 = 1
+priv const RENDER_CURSOR_STYLE: i32 = 10
+priv const RENDER_CURSOR_BLINKING: i32 = 12
+/// Everything but the palette and the working directory: the formatter writes all 256 colours as
+/// overrides, which would pin the theme, and a stray NUL inside OSC 7.
+priv const EXTRAS_WHOLE: i32 = 0xFEE
+/// The state each screen keeps for itself: cursor, style, link, protection, Kitty keys, charsets.
+priv const EXTRAS_SCREEN: i32 = 0xFC0
+
+pub layer Snapshots.Ghostty: Snapshots needs { GhosttySys } {
+    fn decode(snapshot: [u8]) -> Restored fails { Rejected } {
+        check_header(snapshot)?
+        restore(snapshot)?
+    }
+}
+
+/// Snapshots as `plain_snapshot` writes them.
+pub layer Snapshots.Plain: Snapshots {
+    fn decode(snapshot: [u8]) -> Restored fails { Rejected } {
+        check_header(snapshot)?
+        if snapshot.len() < PLAIN_TEXT + RECORD_HEADER { fail .Damaged }
+        Restored {
+            cols: u16_le(snapshot, PLAIN_TEXT - 4)
+            rows: u16_le(snapshot, PLAIN_TEXT - 2)
+            vt: snapshot[PLAIN_TEXT..snapshot.len() - RECORD_HEADER].to_vec()
+            unfinished: Vec.new()
+        }
+    }
+}
+
+priv const MAGIC: str = "GHOSTSNP"
+priv const RECORD_HEADER: u64 = 10
+/// Where the text starts: after the file's header, a record's header, and the size.
+priv const PLAIN_TEXT: u64 = 24
+
+/// Framed like a real snapshot, with a size and VT in its only record, for tests without Ghostty.
+pub fn plain_snapshot(cols: u16, rows: u16, vt: [u8]) -> Vec<u8> {
+    let out = std.bytes.of_str(MAGIC)
+    let len = vt.len() + 4
+    for word in [1u16, 1, (len & 0xFFFF).to_u16(), (len >> 16).to_u16(), 0, 0, cols, rows] {
+        out.push((word & 0xFF).to_u8())
+        out.push((word >> 8).to_u8())
+    }
+    out.push_bytes(vt)
+    out.push_bytes([6u8, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    out
+}
+
+priv fn u16_le(bytes: [u8], at: u64) -> u16 {
+    bytes[at].to_u16() | (bytes[at + 1].to_u16() << 8)
+}
+
+priv fn check_header(snapshot: [u8]) fails { Rejected } {
+    if snapshot.len() < 10 || snapshot[..8] != std.bytes.of_str(MAGIC) { fail .NotASnapshot }
+    let version = u16_le(snapshot, 8)
+    if version != 1 { fail .Version { found: version } }
+}
+
+priv fn restore(snapshot: [u8]) -> Restored needs { GhosttySys } fails { Rejected } {
+    let terminal = decode_terminal(snapshot)?
+    defer GhosttySys.terminal_free(terminal)
+    // A synchronized update that was open would keep the receiving terminal from drawing.
+    set_mode(terminal, 2026, false)?
+
+    let out: Vec<u8> = Vec.new()
+    let screen = 0i32
+    check(GhosttySys.terminal_get_i32(terminal, TERMINAL_ACTIVE_SCREEN, mut screen))?
+    if screen == 1 {
+        // The formatter writes the active screen only, so the primary one comes from a second copy.
+        let mode = alternate_mode(terminal)?
+        let primary = decode_terminal(snapshot)?
+        defer GhosttySys.terminal_free(primary)
+        GhosttySys.terminal_vt_write(primary, std.bytes.of_str("\x18\x1b[?${mode}l"))
+        format(primary, EXTRAS_SCREEN, mut out)?
+        // The formatter expects a plain pen, and the primary screen's is still in place here.
+        out.push_str("\x1b[?${mode}h\x1b[0m\x1b[0\"q\x1b]8;;\x1b\\\x1b(B\x1b)B\x0f")
+    }
+    // One of these can still be on after another one left the alternate screen.
+    for mode in ALTERNATE_MODES { set_mode(terminal, mode, false)? }
+    format(terminal, EXTRAS_WHOLE, mut out)?
+    write_colors(terminal, mut out)?
+    write_cursor_shape(terminal, mut out)?
+
+    let cols = 0u16
+    let rows = 0u16
+    check(GhosttySys.terminal_get_u16(terminal, TERMINAL_COLS, mut cols))?
+    check(GhosttySys.terminal_get_u16(terminal, TERMINAL_ROWS, mut rows))?
+    Restored { cols, rows, vt: out, unfinished: unfinished(terminal)? }
+}
+
+/// Which of the three modes that show the alternate screen is on.
+priv fn alternate_mode(terminal: u64) -> u16 needs { GhosttySys } fails { Rejected } {
+    for mode in ALTERNATE_MODES {
+        let query = mode_config(mode, false)
+        check(GhosttySys.terminal_get_bytes(terminal, TERMINAL_GET_MODE, mut query[..]))?
+        if query[2] != 0 { return mode }
+    }
+    1049
+}
+
+priv fn set_mode(terminal: u64, mode: u16, on: bool) needs { GhosttySys } fails { Rejected } {
+    check(GhosttySys.terminal_set_bytes(terminal, TERMINAL_SET_MODE, mode_config(mode, on)[..]))?
+}
+
+/// `GhosttyTerminalModeConfig`: the mode number, then whether it is on.
+priv fn mode_config(mode: u16, on: bool) -> [u8; 4] {
+    [(mode & 0xFF).to_u8(), (mode >> 8).to_u8(), if on { 1 } else { 0 }, 0]
+}
+
+priv fn check(result: i32) fails { Rejected } {
+    if result == OUT_OF_MEMORY { fail .OutOfMemory }
+    if result != 0 { fail .Damaged }
+}
+
+priv fn decode_terminal(snapshot: [u8]) -> u64 needs { GhosttySys } fails { Rejected } {
+    let decoder = 0u64
+    check(GhosttySys.decoder_new(0, mut decoder, snapshot))?
+    defer GhosttySys.decoder_free(decoder)
+    let retain = 1u8
+    check(GhosttySys.decoder_set_bool(decoder, DECODER_RETAIN_CONTINUATION, mut retain))?
+    let terminal = 0u64
+    check(GhosttySys.decoder_decode(decoder, mut terminal))?
+    terminal
+}
+
+priv fn format(terminal: u64, extras: i32, mut out: Vec<u8>) needs { GhosttySys } fails { Rejected } {
+    let formatter = 0u64
+    check(GhosttySys.formatter_new(0, mut formatter, terminal))?
+    defer GhosttySys.formatter_free(formatter)
+    let emit = EMIT_VT
+    let unwrap = 1u8
+    let trim = 0u8
+    let wanted = extras
+    check(GhosttySys.formatter_set_i32(formatter, FORMATTER_EMIT, mut emit))?
+    check(GhosttySys.formatter_set_bool(formatter, FORMATTER_UNWRAP, mut unwrap))?
+    check(GhosttySys.formatter_set_bool(formatter, FORMATTER_TRIM, mut trim))?
+    check(GhosttySys.formatter_set_i32(formatter, FORMATTER_EXTRAS, mut wanted))?
+
+    let size = 0u64
+    let measured = GhosttySys.formatter_format(formatter, mut out[out.len()..], mut size)
+    if measured != OUT_OF_SPACE { check(measured)? }
+    if size == 0 { return }
+    let start = out.len()
+    out.resize_u8(start + size, 0)
+    check(GhosttySys.formatter_format(formatter, mut out[start..], mut size))?
+    out.truncate(start + size)
+}
+
+priv fn unfinished(terminal: u64) -> Vec<u8> needs { GhosttySys } fails { Rejected } {
+    let size = 0u64
+    let out: Vec<u8> = Vec.new()
+    let measured = GhosttySys.terminal_continuation(terminal, mut out[..], mut size)
+    if measured != OUT_OF_SPACE { check(measured)? }
+    if size == 0 { return out }
+    out.resize_u8(size, 0)
+    check(GhosttySys.terminal_continuation(terminal, mut out[..], mut size))?
+    out.truncate(size)
+    out
+}
+
+/// Colours a program set itself. The rest stay with the receiving terminal's theme.
+priv fn write_colors(terminal: u64, mut out: Vec<u8>) needs { GhosttySys } fails { Rejected } {
+    let palette: [u8; 768] = [0u8; 768]
+    let palette_default: [u8; 768] = [0u8; 768]
+    check(GhosttySys.terminal_get_bytes(terminal, TERMINAL_PALETTE, mut palette[..]))?
+    check(GhosttySys.terminal_get_bytes(terminal, TERMINAL_PALETTE_DEFAULT, mut palette_default[..]))?
+    for i in 0u64..256 {
+        let color = palette[i * 3..i * 3 + 3]
+        if color != palette_default[i * 3..i * 3 + 3] {
+            push_color(mut out, "4;$i", color)
+        }
+    }
+    for (code, set, unset) in [
+        (10u8, TERMINAL_FOREGROUND, TERMINAL_FOREGROUND_DEFAULT),
+        (11u8, TERMINAL_BACKGROUND, TERMINAL_BACKGROUND_DEFAULT),
+        (12u8, TERMINAL_CURSOR, TERMINAL_CURSOR_DEFAULT),
+    ] {
+        let color: [u8; 3] = [0u8; 3]
+        if GhosttySys.terminal_get_bytes(terminal, set, mut color[..]) != 0 { continue }
+        let default_color: [u8; 3] = [0u8; 3]
+        let has_default = GhosttySys.terminal_get_bytes(terminal, unset, mut default_color[..]) == 0
+        if !has_default || color != default_color {
+            push_color(mut out, "$code", color[..])
+        }
+    }
+}
+
+/// `code` is the start of the OSC, up to the colour.
+priv fn push_color(mut out: Vec<u8>, code: str, color: [u8]) {
+    out.push_str("\x1b]$code;rgb:")
+    for i in 0u64..3 {
+        if i > 0 { out.push_str("/") }
+        out.push_hex(color[i].to_u64(), 2, .Lower)
+    }
+    out.push_str("\x1b\\")
+}
+
+priv fn write_cursor_shape(terminal: u64, mut out: Vec<u8>) needs { GhosttySys } fails { Rejected } {
+    let state = 0u64
+    check(GhosttySys.render_new(0, mut state))?
+    defer GhosttySys.render_free(state)
+    check(GhosttySys.render_update(state, terminal))?
+    let style = 0i32
+    let blinking = 0u8
+    check(GhosttySys.render_get_i32(state, RENDER_CURSOR_STYLE, mut style))?
+    check(GhosttySys.render_get_bool(state, RENDER_CURSOR_BLINKING, mut blinking))?
+    let steady = if blinking == 0 { 1u8 } else { 0u8 }
+    let shape = match style {
+        0 => 5u8 + steady
+        2 => 3u8 + steady
+        _ => 1u8 + steady
+    }
+    out.push_str("\x1b[$shape q")
+}

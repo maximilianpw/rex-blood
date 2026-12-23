@@ -1,0 +1,303 @@
+namespace rex.config
+
+priv fn problems_of(text: str) -> Vec<str> fails { SyntaxError } {
+    let parsed = parse(text)?
+    [spelled(problem) for problem in parsed.problems]
+}
+
+priv fn spelled(problem: Problem) -> str { "${problem.line}:${problem.column} ${problem.path}: ${problem.message}" }
+
+test "an empty file is the defaults" {
+    let parsed = parse("")?
+    assert parsed == Parsed { config: Config {}, set: [], problems: [] }
+    assert parsed.config.font == Font { family: "Maple Mono NF", size: 14.5, weight: 500, line_height: 1.0 }
+    assert parsed.config.font.bold() == 800
+}
+
+/// Every setting, none at its default. A new field has to be added here before the next test passes.
+priv const EVERYTHING: str = """
+[font]
+family = "Invented Mono"
+size = 12
+weight = 400
+bold_weight = 650
+fallbacks = ["Invented Emoji"]
+line_height = 1.25
+[appearance]
+mode = "dark"
+dark_theme = "midnight"
+light_theme = "alpine-milk"
+terminal_theme = "rose-pine"
+background_opacity = 0.9
+[sidebar]
+open = false
+width = 300
+[tabs]
+position = "top"
+icon_count = 3
+icon_color = "always"
+new_tab_directory = "home"
+[panes]
+density = "comfortable"
+headers = "always"
+padding = 4.5
+padding_vertical = 2
+fade_inactive = false
+fade_inactive_headers = false
+fade_headers_in_inactive_window = false
+highlight_active = true
+focus_follows_mouse = true
+[notifications]
+show_in_tabs = true
+show_working_in_tabs = true
+system_notifications = false
+blocked = false
+error = false
+done = false
+working = true
+program_messages = false
+[clipboard]
+copy_on_select = true
+write = "deny"
+[terminal]
+cursor_style = "bar"
+cursor_blink = "slow"
+scroll_multiplier = 2.5
+links_open_apps = "never_open"
+images = false
+[closing]
+confirm = "if_program"
+undo = "5m"
+[client]
+label = "desk"
+remote_control = true
+local_rex_config = false
+[[hosts]]
+name = "Garden"
+address = "ws://garden.example:7000"
+[shortcuts]
+replace_defaults = true
+[[shortcuts.bindings]]
+keys = "alt+t"
+action = "client.tab.new"
+[[shortcuts.removals]]
+keys = "ctrl+k"
+"""
+
+test "every setting is read, and survives being written and read again" {
+    let parsed = parse(EVERYTHING)?
+    assert parsed.problems == []
+    for setting in settings() {
+        assert parsed.set.contains(setting.path)
+    }
+    assert parsed.set.len() == settings().len()
+    let again = parse(config_text(parsed.config))?
+    assert again.problems == []
+    let missing = [path.clone() for path in parsed.set if !again.set.contains(path)]
+    assert missing == []
+    assert without_lines(again.config) == without_lines(parsed.config)
+}
+
+/// How many fields a value has, not counting the groups they are in.
+priv fn fields_in(shown: str) -> u64 { shown.split(": ").len() - 1 - (shown.split(" { ").len() - 2) }
+
+test "every field of Config and State is a setting" {
+    assert fields_in(std.text.show(Config {})) == settings().len()
+    let w = idle_walk()
+    let state = State {}
+    walk_state(mut w, mut state)
+    assert fields_in(std.text.show(State {})) == w.settings.len()
+}
+
+priv fn without_lines(config: Config) -> Config {
+    let plain = config.clone()
+    for shortcut in mut plain.shortcuts.bindings { shortcut.binding.source = "" }
+    plain
+}
+
+test "every setting is documented and shown in the example" {
+    provide { std.sys.SystemFs } {
+        let reference = std.sys.Fs.read_text("docs/config.md")?
+        let example = parse(std.sys.Fs.read_text("docs/examples/config.toml")?)?
+        assert example.problems == []
+        for setting in settings() {
+            let default = if setting.default is .Some(text) { "`$text`" } else { "none" }
+            let row = "| `${setting.path}` | $default | ${setting.accepts.replace("|", "\\|")} | ${setting.about} |"
+            assert reference.contains(row)
+            assert example.set.contains(setting.path)
+        }
+    }
+}
+
+test "the example's scalar settings are the defaults" {
+    provide { std.sys.SystemFs } {
+        let config = parse(std.sys.Fs.read_text("docs/examples/config.toml")?)?.config
+        assert config.font.bold() == Config {}.font.bold()
+        config.font.bold_weight = .None
+        config.panes.padding_vertical = .None
+        config.client.label = .None
+        config.hosts = []
+        config.shortcuts = Shortcuts {}
+        assert config == Config {}
+    }
+}
+
+test "a mistake is found at its place and leaves the rest alone" {
+    let text = "[font]\nsize = 200\nweight = \"bold\"\nfamily = \"Invented Mono\"\n[appearance]\n  mode =   \"night\"\n"
+    let parsed = parse(text)?
+    assert [spelled(problem) for problem in parsed.problems] == [
+        "2:8 font.size: Use a number from 8 to 48.",
+        "3:10 font.weight: Use a whole number from 1 to 1000.",
+        "6:12 appearance.mode: Use \"system\", \"light\" or \"dark\".",
+    ]
+    assert parsed.config == Config { font: Font { family: "Invented Mono" } }
+    assert parsed.set == ["font.family", "font.size", "font.weight", "appearance.mode"]
+}
+
+test "columns count characters, not bytes" {
+    assert problems_of("font = { family = \"Žluťoučký\", size = 1 }")? == ["1:39 font.size: Use a number from 8 to 48."]
+}
+
+test "numbers have to be of the right kind and in range" {
+    assert problems_of("font.size = 8\nfont.line_height = 2")? == []
+    assert problems_of("font.size = 7.99")?.len() == 1
+    assert problems_of("font.size = nan")?.len() == 1
+    assert problems_of("font.size = inf")?.len() == 1
+    assert problems_of("sidebar.width = 236.5")? == ["1:17 sidebar.width: Use a whole number from 200 to 360."]
+    assert problems_of("sidebar.width = -9223372036854775808")?.len() == 1
+    assert problems_of("sidebar.width = 9223372036854775807")?.len() == 1
+    assert problems_of("sidebar.width = 199")?.len() == 1
+    assert problems_of("sidebar.width = 360")? == []
+}
+
+test "a misspelt name gets the nearest one" {
+    assert problems_of("[font]\nsise = 12")? == ["2:1 font.sise: There is no such setting. Did you mean font.size?"]
+    assert problems_of("[fnt]\nsize = 12")? == ["1:2 fnt: There is no such table. Did you mean font?"]
+    assert problems_of("font_size = 12")? == ["1:1 font_size: There is no such setting. Did you mean font.size?"]
+    assert problems_of("pane_density = \"compact\"")? == ["1:1 pane_density: There is no such setting. Did you mean panes.density?"]
+    assert problems_of("something_else_entirely = 1")? == ["1:1 something_else_entirely: There is no such setting."]
+    assert problems_of("\"font.size\" = 12")?.len() == 1
+}
+
+test "a value where a table belongs, and the other way round" {
+    assert problems_of("font = 12")? == ["1:8 font: This is a table. Write [font] and its settings below it."]
+    assert problems_of("[[font]]\nsize = 12")?.len() == 1
+    assert problems_of("[font.size]\nx = 1")? == ["1:7 font.size: Use a number from 8 to 48."]
+    assert problems_of("[hosts]\nname = \"a\"")? == ["1:2 hosts: Use a list of tables, each under [[hosts]]."]
+}
+
+test "text that isn't TOML is refused with its place" {
+    let failure = try parse("[font]\nsize = \n")
+    assert failure is .Err(problem) && problem.line == 2 && problem.column == 8 && !problem.message.is_empty()
+}
+
+test "keys, args, when and mode of a shortcut" {
+    let parsed = parse("""
+[[shortcuts.bindings]]
+keys = "ctrl+b >  d"
+action = "pane.split"
+args = { direction = "down", amount = 5, exact = true, sizes = [1.5, 2] }
+
+[[shortcuts.bindings]]
+keys = ["ctrl+b", "shift+>"]
+action = "pane.zoom"
+mode = "resize"
+
+[[shortcuts.bindings]]
+keys = "alt+g"
+action = "client.find.next"
+when = "searching"
+[shortcuts.bindings.args]
+""")?
+    assert parsed.problems == []
+    let bindings = parsed.config.shortcuts.bindings
+    assert bindings.len() == 3
+    assert bindings[0] == Shortcut {
+        binding: rex.wire.Binding {
+            keys: ["ctrl+b", "d"],
+            action: "pane.split",
+            args: "{\"direction\":\"down\",\"amount\":5,\"exact\":true,\"sizes\":[1.5,2]}",
+            source: "config.toml:1",
+        },
+    }
+    assert bindings[1].binding.keys == ["ctrl+b", "shift+>"]
+    assert bindings[1].binding.mode == .Some("resize")
+    assert bindings[1].binding.args == "{}"
+    assert bindings[2].when == .Searching
+}
+
+test "Rex Rune's spelling of when is understood for Find" {
+    let parsed = parse("""
+shortcuts.bindings = [
+    { keys = "alt+g", action = "client.find.next", args = { when = "searching" } },
+    { keys = "alt+h", action = "my_action", args = { when = "searching" } },
+]
+""")?
+    assert parsed.problems == []
+    let bindings = parsed.config.shortcuts.bindings
+    assert bindings[0].when == .Searching && bindings[0].binding.args == "{}"
+    assert bindings[1].when == .Always && bindings[1].binding.args == "{\"when\":\"searching\"}"
+}
+
+test "a shortcut with a mistake is left out whole and the others stay" {
+    let text = """
+[[shortcuts.bindings]]
+keys = "alt+a"
+acton = "pane.zoom"
+[[shortcuts.bindings]]
+keys = "ctrl+b > "
+action = "pane.zoom"
+[[shortcuts.bindings]]
+keys = "alt+b"
+action = "pane.zoom"
+[[shortcuts.bindings]]
+keys = "alt+c"
+action = "pane.zoom"
+args = { at = 2026-01-01 }
+when = "later"
+[[shortcuts.removals]]
+action = "pane.zoom"
+"""
+    let parsed = parse(text)?
+    assert [spelled(problem) for problem in parsed.problems] == [
+        "1:1 shortcuts.bindings[0].action: Add action.",
+        "3:1 shortcuts.bindings[0].acton: There is no such setting. Did you mean action?",
+        "5:8 shortcuts.bindings[1].keys: Use a shortcut such as \"alt+t\" or \"ctrl+b > c\", or a list of its steps.",
+        "13:8 shortcuts.bindings[3].args: Use a table of text, numbers, true, false and lists, such as { index = 1 }.",
+        "14:8 shortcuts.bindings[3].when: Use \"searching\", or leave it out.",
+        "15:1 shortcuts.removals[0].keys: Add keys.",
+    ]
+    assert [shortcut.binding.keys[0].clone() for shortcut in parsed.config.shortcuts.bindings] == ["alt+b"]
+    assert parsed.config.shortcuts.removals == []
+}
+
+test "removals name keys and may name an action and a mode" {
+    let parsed = parse("shortcuts.removals = [{ keys = \"ctrl+k\" }, { keys = \"x\", action = \"a\", mode = \"resize\" }]")?
+    assert parsed.config.shortcuts.removals == [
+        rex.wire.Removal { keys: ["ctrl+k"] },
+        rex.wire.Removal { keys: ["x"], action: .Some("a"), mode: .Some("resize") },
+    ]
+}
+
+test "a host keeps its address as text" {
+    let parsed = parse("hosts = [{ name = \"A\", address = \"not an address\" }, { name = \" \", address = \"ws://b\" }]")?
+    assert parsed.config.hosts == [Host { name: "A", address: "not an address" }]
+    assert [spelled(problem) for problem in parsed.problems] == ["1:63 hosts[1].name: Use text in quotes that isn't empty."]
+}
+
+test "a setting is managed when the file gives it or something below it" {
+    let set = parse("font.size = 12\nhosts = []")?.set
+    assert is_managed(set, "font.size") && is_managed(set, "font") && is_managed(set, "hosts")
+    assert !is_managed(set, "font.family") && !is_managed(set, "fon") && !is_managed(set, "font.siz")
+}
+
+test "any text parses or is refused without trapping" (seed: u64) {
+    verify.property(seed: seed, trials: 150) { mut t =>
+        let words = ["font", "size", "hosts", "[", "]", "[[", "]]", "=", ".", "\"", "{", "}", ",", "\n", " ", "1", "true", "shortcuts", "bindings", "keys", "é", "#"]
+        let text = ""
+        for _ in 0..t.uint_span(0, 24) { text.push(words[t.pick(words.len())]) }
+        let read = read_state(text)
+        let parsed = try { parse(text)?.problems.len() } catch { SyntaxError { line, .. } => line }
+        parsed < 1000 && read.problems.len() < 1000
+    }
+}

@@ -1,0 +1,217 @@
+// The OKLab matrices and the contrast rules are adapted from Rex Rune's src/color.rs (MIT, shuv),
+// which took them from Reeper. NOTICE.md has the licence.
+namespace rex.look
+
+/// An opaque sRGB colour.
+@derive(Copy, Eq, Hash, Show)
+pub struct Rgb { pub r: u8, pub g: u8, pub b: u8 }
+
+/// A colour drawn over whatever is beneath it. Blend it in encoded sRGB, not linear light.
+@derive(Copy, Eq, Show)
+pub struct Wash { pub color: Rgb, pub alpha: f32 }
+
+pub const WHITE: Rgb = Rgb { r: 255, g: 255, b: 255 }
+pub const BLACK: Rgb = Rgb { r: 0, g: 0, b: 0 }
+
+/// The lowest contrast allowed for text, and for icons and outlines.
+pub const TEXT_CONTRAST: f64 = 4.5
+pub const ICON_CONTRAST: f64 = 3.0
+
+/// How finely a colour is moved when it has to change to be readable.
+priv const STEPS: u32 = 32
+
+/// From `0xrrggbb`.
+pub fn Rgb.from_packed(packed: u32) -> Rgb {
+    Rgb {
+        r: ((packed >> 16) & 0xff).to_u8(),
+        g: ((packed >> 8) & 0xff).to_u8(),
+        b: (packed & 0xff).to_u8(),
+    }
+}
+
+/// `#rrggbb` in lower case.
+pub fn hex(c: Rgb) -> str {
+    let text = "#"
+    std.enc.push_hex(mut text, [c.r, c.g, c.b], 3)
+    text
+}
+
+/// Reads `#rrggbb` or `rrggbb` in any case.
+pub fn parse_hex(text: str) -> Rgb fails { std.Malformed } {
+    let trimmed = text.trim()
+    let digits: view str = if trimmed.starts_with("#") { trimmed[1..trimmed.len()] } else { trimmed[0..trimmed.len()] }
+    if digits.len() != 6 {
+        fail std.Malformed { at: 0 }
+    }
+    let packed = 0u32
+    for i in 0..6 {
+        let .Some(nibble) = std.enc.hex_nibble(digits.byte(i)) else {
+            fail std.Malformed { at: i }
+        }
+        packed = (packed << 4) | nibble.to_u32()
+    }
+    Rgb.from_packed(packed)
+}
+
+/// WCAG 2 contrast, from 1 to 21.
+pub fn contrast(a: Rgb, b: Rgb) -> f64 {
+    let la = luminance(a)
+    let lb = luminance(b)
+    (std.f64.max(la, lb) + 0.05) / (std.f64.min(la, lb) + 0.05)
+}
+
+/// `top` over `base`, mixed as the window mixes them.
+pub fn over(top: Rgb, base: Rgb, alpha: f64) -> Rgb {
+    let t = std.f64.clamp(alpha, 0.0, 1.0)
+    Rgb {
+        r: to_byte(from_byte(top.r) * t + from_byte(base.r) * (1.0 - t)),
+        g: to_byte(from_byte(top.g) * t + from_byte(base.g) * (1.0 - t)),
+        b: to_byte(from_byte(top.b) * t + from_byte(base.b) * (1.0 - t)),
+    }
+}
+
+pub fn Wash.on(wash: Wash, base: Rgb) -> Rgb {
+    over(wash.color, base, wash.alpha.to_f64())
+}
+
+priv fn luminance(c: Rgb) -> f64 {
+    0.2126 * decode(from_byte(c.r)) + 0.7152 * decode(from_byte(c.g)) + 0.0722 * decode(from_byte(c.b))
+}
+
+priv fn is_light(c: Rgb) -> bool {
+    luminance(c) > decode(0.5)
+}
+
+/// Black or white, whichever is clearer on `fill`.
+priv fn ink_on(fill: Rgb) -> Rgb {
+    if contrast(WHITE, fill) >= contrast(BLACK, fill) { WHITE } else { BLACK }
+}
+
+priv fn from_byte(c: u8) -> f64 { c.to_f64() / 255.0 }
+
+priv fn to_byte(c: f64) -> u8 {
+    (std.f64.clamp(c, 0.0, 1.0) * 255.0 + 0.5).to_u32().to_u8()
+}
+
+priv fn decode(c: f64) -> f64 {
+    if c <= 0.04045 { c / 12.92 } else { std.f64.pow((c + 0.055) / 1.055, 2.4) }
+}
+
+priv fn encode(c: f64) -> f64 {
+    if c <= 0.0031308 { c * 12.92 } else { 1.055 * std.f64.pow(c, 1.0 / 2.4) - 0.055 }
+}
+
+@derive(Copy)
+priv struct Lab { l: f64, a: f64, b: f64 }
+
+/// Linear light, which can fall outside 0 to 1 when the colour has no sRGB equivalent.
+@derive(Copy)
+priv struct Linear { r: f64, g: f64, b: f64 }
+
+priv fn oklab(c: Rgb) -> Lab {
+    let r = decode(from_byte(c.r))
+    let g = decode(from_byte(c.g))
+    let b = decode(from_byte(c.b))
+    let l = std.f64.cbrt(0.41222147 * r + 0.53633255 * g + 0.051445995 * b)
+    let m = std.f64.cbrt(0.2119035 * r + 0.6806995 * g + 0.10739696 * b)
+    let s = std.f64.cbrt(0.08830246 * r + 0.28171885 * g + 0.6299787 * b)
+    Lab {
+        l: 0.21045426 * l + 0.7936178 * m - 0.004072047 * s,
+        a: 1.9779985 * l - 2.4285922 * m + 0.4505937 * s,
+        b: 0.025904037 * l + 0.78277177 * m - 0.80867577 * s,
+    }
+}
+
+priv fn Lab.to_linear(c: Lab) -> Linear {
+    let l = c.l + 0.39633778 * c.a + 0.21580376 * c.b
+    let m = c.l - 0.105561346 * c.a - 0.06385417 * c.b
+    let s = c.l - 0.08948418 * c.a - 1.2914855 * c.b
+    let l3 = l * l * l
+    let m3 = m * m * m
+    let s3 = s * s * s
+    Linear {
+        r: 4.0767417 * l3 - 3.3077116 * m3 + 0.23096994 * s3,
+        g: -1.268438 * l3 + 2.6097574 * m3 - 0.34131938 * s3,
+        b: -0.0041960863 * l3 - 0.7034186 * m3 + 1.7076147 * s3,
+    }
+}
+
+priv fn Linear.fits(c: Linear) -> bool {
+    std.f64.min(std.f64.min(c.r, c.g), c.b) >= -0.00001 && std.f64.max(std.f64.max(c.r, c.g), c.b) <= 1.00001
+}
+
+priv fn Linear.to_rgb(c: Linear) -> Rgb {
+    Rgb { r: to_byte(encode(c.r)), g: to_byte(encode(c.g)), b: to_byte(encode(c.b)) }
+}
+
+/// Part of the way from `from` to `to`, evenly to the eye.
+priv fn blend(from: Rgb, to: Rgb, t: f64) -> Rgb {
+    let a = oklab(from)
+    let b = oklab(to)
+    Lab {
+        l: a.l + (b.l - a.l) * t,
+        a: a.a + (b.a - a.a) * t,
+        b: a.b + (b.b - a.b) * t,
+    }.to_linear().to_rgb()
+}
+
+priv fn step(i: u32) -> f64 { i.to_f64() / STEPS.to_f64() }
+
+priv fn clears(c: Rgb, surfaces: [Rgb], floor: f64) -> bool {
+    for surface in surfaces {
+        if contrast(c, surface) < floor {
+            return false
+        }
+    }
+    true
+}
+
+/// `color`, moved no further towards `goal` than it takes to clear every surface. `.None` when
+/// even `goal` doesn't.
+priv fn nudge(color: Rgb, goal: Rgb, surfaces: [Rgb], floor: f64) -> Option<Rgb> {
+    for i in 0..=STEPS {
+        let moved = blend(color, goal, step(i))
+        if clears(moved, surfaces, floor) {
+            return .Some(moved)
+        }
+    }
+    .None
+}
+
+/// `color`, moved towards `ink` and then on to `limit` until it clears every surface.
+priv fn legible(color: Rgb, ink: Rgb, limit: Rgb, surfaces: [Rgb], floor: f64) -> Rgb {
+    nudge(color, ink, surfaces, floor) ?? nudge(ink, limit, surfaces, floor) ?? limit
+}
+
+/// A status colour made readable without losing its hue. Mixing amber with blue-grey ink would
+/// leave it nearly grey, so only its lightness moves, and its chroma just enough to stay in sRGB.
+priv fn legible_tone(tone: Rgb, limit: Rgb, surfaces: [Rgb], floor: f64) -> Rgb {
+    let start = oklab(tone)
+    let end = oklab(limit).l
+    let chroma = STEPS
+    for i in 0..=STEPS {
+        let l = start.l + (end - start.l) * step(i)
+        let linear = Lab { l, a: start.a * step(chroma), b: start.b * step(chroma) }.to_linear()
+        while chroma > 0 && !linear.fits() {
+            chroma -= 1
+            linear = Lab { l, a: start.a * step(chroma), b: start.b * step(chroma) }.to_linear()
+        }
+        let moved = linear.to_rgb()
+        if clears(moved, surfaces, floor) {
+            return moved
+        }
+    }
+    limit
+}
+
+/// `ink` faded towards the first surface by at most `amount`, and less where that would leave it
+/// below `floor` on any of them.
+priv fn soften(ink: Rgb, surfaces: [Rgb], amount: f64, floor: f64) -> Rgb {
+    for i in 0..=STEPS {
+        let faded = blend(ink, surfaces[0], amount * step(STEPS - i))
+        if clears(faded, surfaces, floor) {
+            return faded
+        }
+    }
+    ink
+}

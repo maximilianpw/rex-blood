@@ -1,0 +1,276 @@
+# Configuration
+
+rex-blood has two files.
+
+| File | Who writes it | What is in it |
+|---|---|---|
+| `$XDG_CONFIG_HOME/rex-blood/config.toml` (usually `~/.config/rex-blood/config.toml`) | You, or Nix | Your settings, hosts and shortcuts. rex-blood only reads it, so it can be read-only. |
+| `$XDG_STATE_HOME/rex-blood/state.toml` (usually `~/.local/state/rex-blood/state.toml`) | rex-blood | The window size, recent sessions, hosts you added in the app and settings you changed in the app. |
+
+A setting in `config.toml` always wins. A setting changed in the app applies only while `config.toml`
+doesn't have it. Hosts from both files are listed.
+
+Both files are optional. [`examples/config.toml`](examples/config.toml) has every setting in it.
+
+## When something is wrong
+
+A setting with a mistake keeps its default and the rest of the file applies. rex-blood says where the
+mistake is:
+
+```
+2:8 font.size: Use a number from 8 to 48.
+5:1 pane_density: There is no such setting. Did you mean panes.density?
+```
+
+A host or a shortcut with a mistake is left out whole. If the file isn't valid TOML, nothing in it can be
+used and you get one message with its place.
+
+## Settings
+
+### Font
+
+| Setting | Default | Use | What it does |
+|---|---|---|---|
+| `font.family` | `"Maple Mono NF"` | text in quotes that isn't empty | The terminal font. |
+| `font.size` | `14.5` | a number from 8 to 48 | In points. |
+| `font.weight` | `500` | a whole number from 1 to 1000 | 400 is regular, 500 medium, 700 bold. |
+| `font.bold_weight` | none | a whole number from 1 to 1000 | The weight of bold text. Left out, it is 300 more than `font.weight`, up to 900. |
+| `font.fallbacks` | `[]` | a list of text, such as ["one", "two"] | Fonts to try, in order, for characters the font lacks. |
+| `font.line_height` | `1.0` | a number from 0.8 to 2 | A multiple of the font's own row height. |
+
+### Appearance
+
+| Setting | Default | Use | What it does |
+|---|---|---|---|
+| `appearance.mode` | `"system"` | "system", "light" or "dark" | `system` follows the desktop's light or dark setting. |
+| `appearance.dark_theme` | `"catppuccin-mocha"` | text in quotes that isn't empty | The theme in dark mode. |
+| `appearance.light_theme` | `"merino-light"` | text in quotes that isn't empty | The theme in light mode. |
+| `appearance.terminal_theme` | `"follow_window"` | "follow_window", "follow_server" or a theme's name | Terminals look like the window, keep the server's colours, or have a theme of their own. |
+| `appearance.background_opacity` | `1.0` | a number from 0 to 1 | 1 is opaque. |
+
+### Sidebar
+
+| Setting | Default | Use | What it does |
+|---|---|---|---|
+| `sidebar.open` | `true` | true or false | Whether the sidebar is open. |
+| `sidebar.width` | `236` | a whole number from 200 to 360 | In points. |
+
+### Tabs
+
+| Setting | Default | Use | What it does |
+|---|---|---|---|
+| `tabs.position` | `"sidebar"` | "sidebar" or "top" | Tabs in the sidebar or along the top. |
+| `tabs.icon_count` | `1` | a whole number from 0 to 5 | How many program icons a tab shows. |
+| `tabs.icon_color` | `"never"` | "never" or "always" | `never` keeps the icons in one colour. |
+| `tabs.new_tab_directory` | `"inherit"` | "inherit" or "home" | A new tab starts in the focused pane's directory or in your home directory. |
+
+### Panes
+
+| Setting | Default | Use | What it does |
+|---|---|---|---|
+| `panes.density` | `"compact"` | "compact" or "comfortable" | Panes edge to edge, or with space around them. |
+| `panes.headers` | `"auto"` | "auto", "always" or "hidden" | `auto` shows a header on comfortable panes and none on compact ones. |
+| `panes.padding` | `8.0` | a number from 0 to 32 | Space around the terminal, in points. |
+| `panes.padding_vertical` | none | a number from 0 to 32 | Space above and below, when it differs from `panes.padding`. |
+| `panes.fade_inactive` | `true` | true or false | Dims the terminals that don't have the keyboard. |
+| `panes.fade_inactive_headers` | `true` | true or false | Dims their headers. |
+| `panes.fade_headers_in_inactive_window` | `true` | true or false | Dims every header while another window is in front. |
+| `panes.highlight_active` | `false` | true or false | Outlines the pane that has the keyboard. |
+| `panes.focus_follows_mouse` | `false` | true or false | Moving the pointer into a pane focuses it. |
+
+### Notifications
+
+| Setting | Default | Use | What it does |
+|---|---|---|---|
+| `notifications.show_in_tabs` | `false` | true or false | Shows on each tab what its agents and programs are doing. |
+| `notifications.show_working_in_tabs` | `false` | true or false | Also says when one is working. Needs `show_in_tabs`. |
+| `notifications.system_notifications` | `true` | true or false | Desktop notifications. Off turns off all of those below. |
+| `notifications.blocked` | `true` | true or false | Notifies when an agent needs you. |
+| `notifications.error` | `true` | true or false | Notifies when an agent or program fails. |
+| `notifications.done` | `true` | true or false | Notifies when one finishes. |
+| `notifications.working` | `false` | true or false | Notifies when one starts working. |
+| `notifications.program_messages` | `true` | true or false | Passes on notifications that programs send. |
+
+### Clipboard
+
+| Setting | Default | Use | What it does |
+|---|---|---|---|
+| `clipboard.copy_on_select` | `false` | true or false | Copies text as soon as you select it. |
+| `clipboard.write` | `"allow"` | "allow", "ask" or "deny" | Whether programs in a terminal may replace the clipboard. |
+
+### Terminal
+
+| Setting | Default | Use | What it does |
+|---|---|---|---|
+| `terminal.cursor_style` | `"block"` | "block", "bar" or "underline" | The cursor's shape, unless a program sets one. |
+| `terminal.cursor_blink` | `"off"` | "off", "slow", "normal" or "fast" | How fast the cursor blinks. |
+| `terminal.scroll_multiplier` | `1.0` | a number from 0.25 to 5 | 2 scrolls twice as far. |
+| `terminal.links_open_apps` | `"ask_first"` | "ask_first", "always_open" or "never_open" | What a link that opens another app does. Web links always open. |
+| `terminal.images` | `true` | true or false | Shows images that programs draw. |
+
+### Closing
+
+| Setting | Default | Use | What it does |
+|---|---|---|---|
+| `closing.confirm` | `"always"` | "always", "never" or "if_program" | Asks before closing. `if_program` asks only while a program runs. |
+| `closing.undo` | `"1m"` | "off", "30s", "1m", "2m" or "5m" | How long something closed can be brought back. |
+
+### This client
+
+| Setting | Default | Use | What it does |
+|---|---|---|---|
+| `client.label` | none | text in quotes that isn't empty | What servers call this client. Left out, it is the computer's name. |
+| `client.remote_control` | `false` | true or false | Lets other clients and `rex do` run actions in this one. |
+| `client.local_rex_config` | `true` | true or false | Uses this computer's Rex config in sessions on other hosts too. |
+
+### Hosts
+
+| Setting | Default | Use | What it does |
+|---|---|---|---|
+| `hosts` | none | a list of tables, each under [[hosts]] | Rex servers on other computers. Each has a `name` and an `address`. |
+
+### Shortcuts
+
+| Setting | Default | Use | What it does |
+|---|---|---|---|
+| `shortcuts.replace_defaults` | `false` | true or false | Starts without rex-blood's own shortcuts. |
+| `shortcuts.bindings` | none | a list of tables, each under [[shortcuts.bindings]] | Shortcuts to add. Each has `keys` and an `action`, and may have `args`, `when` and `mode`. |
+| `shortcuts.removals` | none | a list of tables, each under [[shortcuts.removals]] | Keys to free. Each has `keys`, and may have an `action` and a `mode`. |
+
+Every setting can be written under its table or in one line: `[font]` and then `size = 13` is the same as
+`font.size = 13`.
+
+## Shortcuts in detail
+
+```toml
+[[shortcuts.bindings]]
+keys = "ctrl+b > d"
+action = "pane.split"
+args = { direction = "down" }
+
+[[shortcuts.bindings]]
+keys = "alt+g"
+action = "client.find.next"
+when = "searching"
+
+[[shortcuts.removals]]
+keys = "ctrl+k"
+action = "session.switch"
+```
+
+- `keys` is one shortcut, or several with `>` between them to press one after the other. It can also be a
+  list, `["ctrl+b", "d"]`, which you need when one of the keys is `>` itself.
+- `action` is the name of an action of rex-blood, of Rex or of your own Rex config.
+- `args` is a table of the action's arguments.
+- `when = "searching"` makes a shortcut work only while Find is open. The same keys can do something else
+  the rest of the time.
+- `mode` puts a shortcut in one of Rex's key modes, such as `resize`.
+- A removal frees the keys from rex-blood's own shortcuts and from those of the Rex config. With an
+  `action` it frees them from that action only. It never touches your own `bindings`, so to replace a
+  shortcut, remove the keys and bind them again.
+- `replace_defaults = true` starts without any of rex-blood's own shortcuts.
+
+When two bindings have the same keys, the later one is tried first.
+
+## With Home Manager
+
+`nix/home-module.nix` adds `programs.rex-blood`. `settings` becomes `config.toml` as it is, so its names
+are the ones above. TOML has no `null`, so leave a setting out instead of setting it to `null`, and write a
+shortcut without an action as a removal.
+
+```nix
+let
+  bind = keys: action: {inherit keys action;};
+  free = keys: {inherit keys;};
+in {
+  programs.rex-blood = {
+    enable = true;
+
+    settings = {
+      font = {
+        family = "Invented Mono";
+        size = 13;
+        weight = 450;
+      };
+      appearance = {
+        mode = "system";
+        light_theme = "alpine-milk";
+        dark_theme = "midnight";
+        terminal_theme = "follow_window";
+        background_opacity = 0.95;
+      };
+      sidebar.open = true;
+      tabs = {
+        position = "sidebar";
+        icon_color = "never";
+      };
+      panes = {
+        density = "compact";
+        fade_inactive = true;
+      };
+      notifications.show_in_tabs = true;
+
+      hosts = [
+        {
+          name = "Build machine";
+          address = "ws://build.example:7000";
+        }
+      ];
+
+      shortcuts = {
+        bindings =
+          [
+            (bind "alt+n" "session.new")
+            (bind "alt+backspace" "pane.send_key" // {args.key = "ctrl+u";})
+            (bind "alt+g" "client.find.next" // {when = "searching";})
+            (bind "ctrl+b > d" "pane.split" // {args.direction = "down";})
+          ]
+          ++ builtins.genList (n:
+            bind "alt+[Digit${toString (n + 1)}]" "client.tab.goto" // {args.index = n + 1;})
+          3;
+        removals = [
+          (free "ctrl+shift+n")
+          (free "ctrl+k" // {action = "session.switch";})
+        ];
+      };
+    };
+  };
+}
+```
+
+### Coming from a Nix module for Rex Rune
+
+| Rex Rune | rex-blood |
+|---|---|
+| `font_family`, `font_size`, `font_fallbacks` | `font.family`, `font.size`, `font.fallbacks` |
+| `font_size_unit = "pt"` | Always points |
+| `terminal.font.weight`, `terminal.font.bold_weight` | `font.weight`, `font.bold_weight` |
+| `terminal.font.line_height = 10` (per cent added) | `font.line_height = 1.1` |
+| `match_system_appearance = true` | `appearance.mode = "system"` |
+| `dark_chrome_theme`, `light_chrome_theme` | `appearance.dark_theme`, `appearance.light_theme`, with `-` for `_` |
+| `terminal_theme = "follow_chrome"` | `appearance.terminal_theme = "follow_window"` |
+| `terminal_theme = "named:x"` | `appearance.terminal_theme = "x"` |
+| `interface.background_opacity` | `appearance.background_opacity` |
+| `sidebar_open`, `sidebar_width` | `sidebar.open`, `sidebar.width` |
+| `vertical_tabs = true` | `tabs.position = "sidebar"` |
+| `interface.tab_icon_count`, `interface.tab_icon_color` | `tabs.icon_count`, `tabs.icon_color` |
+| `terminal.new_tab_cwd` | `tabs.new_tab_directory` |
+| `pane_density`, `pane_header`, `pane_padding` | `panes.density`, `panes.headers`, `panes.padding` |
+| `interface.fade_inactive_panes` | `panes.fade_inactive` |
+| `interface.fade_inactive_pane_headers` | `panes.fade_inactive_headers` |
+| `interface.fade_pane_headers_in_inactive_window` | `panes.fade_headers_in_inactive_window` |
+| `interface.highlight_active_pane` | `panes.highlight_active` |
+| `interface.focus_follows_mouse` | `panes.focus_follows_mouse` |
+| `notifications.*` | The same names |
+| `terminal.copy_on_selection` | `clipboard.copy_on_select` |
+| `terminal.cursor_style`, `terminal.cursor_blink`, `terminal.scroll_multiplier`, `terminal.links_open_apps` | The same names |
+| `interface.close_confirm`, `interface.undo_close` | `closing.confirm`, `closing.undo` |
+| `client_label`, `local_rex_config` | `client.label`, `client.local_rex_config` |
+| `shortcuts = [ { keys; action; args; } ]` | `shortcuts.bindings`, the same entries |
+| `args.when = "searching"` | `when = "searching"`. The old form works too. |
+| `{ keys; action = null; }` | `{ keys; }` in `shortcuts.removals` |
+| `recorded_shortcuts = [ { keys; action; remove = true; } ]` | `{ keys; action; }` in `shortcuts.removals` |
+
+rex-blood can also read Rex Rune's own `workspace.json` and `shortcuts.json` once. Settings and shortcuts
+become a `config.toml`, hosts and recent sessions become a `state.toml`, and whatever has no counterpart is
+listed by name.

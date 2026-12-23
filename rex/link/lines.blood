@@ -1,0 +1,126 @@
+namespace rex.link
+
+fn Desked.line_of(h: Desked, socket: u64) -> Option<u64> {
+    for i in 0u64..h.lines.len() { if h.lines[i].socket == socket { return .Some(i) } }
+    .None
+}
+
+/// Starts connecting to the host's next address, of which there is at least one.
+fn Desked.dial(mut h: Desked, socket: u64, now: u64) needs { std.sys.Net } {
+    let address = h.addresses[h.next_address % h.addresses.len()]
+    let started: Result<std.os.TcpConnectStart, str> = try { .Ok(std.sys.Net.connect_start(address)?) } catch {
+        std.sys.IoError { .. } => .Err("The host can't be reached.")
+    }
+    match move started {
+        .Ok(.Connected { fd }) => h.connected(socket, move fd, now),
+        .Ok(.InProgress { fd }) => h.lines.push(Line { socket, fd: move fd, connected: false, watched: 0 }),
+        .Err(why) => {
+            h.next_address += 1
+            h.machine.on_closed(socket, why, now)
+        }
+    }
+}
+
+fn Desked.connected(mut h: Desked, socket: u64, move fd: std.os.Fd, now: u64) {
+    h.lines.push(Line { socket, fd: move fd, connected: true, watched: 0 })
+    h.machine.on_open(socket, now)
+}
+
+fn Desked.on_addresses(mut h: Desked, move addresses: Vec<std.sys.SocketAddr>, why: str, now: u64) needs { std.sys.Net } {
+    h.addresses = move addresses
+    h.next_address = 0
+    h.found_at = now
+    let waiting = std.mem.replace(mut h.looking, Vec.new())
+    for socket in waiting {
+        if h.addresses.is_empty() { h.machine.on_closed(socket, why, now) } else { h.dial(socket, now) }
+    }
+}
+
+fn Desked.on_ready(mut h: Desked, mut poller: std.sys.Poller, event: std.sys.PollEvent, mut buffer: std.bytes.Bytes, now: u64)
+    needs { rex.native.Snapshots, std.sys.Poll, std.sys.Net }
+{
+    let socket = event.token.raw & 0xFFFF_FFFF
+    let .Some(i) = h.line_of(socket) else { return }
+    if !h.lines[i].connected {
+        let done = try { std.sys.Net.connect_finish(h.lines[i].fd)?; true } catch { std.sys.IoError { .. } => false }
+        if done {
+            h.lines[i].connected = true
+            h.machine.on_open(socket, now)
+        } else {
+            h.next_address += 1
+            h.lose(mut poller, i, "The host can't be reached.", now)
+        }
+        return
+    }
+    if !event.readable && !event.hangup && !event.error { return }
+    let read = 0u64
+    while read < READ_TURN {
+        buffer.clear()
+        let got: Result<u64, std.sys.IoKind> = try { .Ok(std.sys.Net.recv_upto(h.lines[i].fd, mut buffer, READ_SIZE)?) } catch {
+            std.sys.IoError { kind, .. } => .Err(kind)
+        }
+        match got {
+            .Ok(0) => {
+                h.lose(mut poller, i, "", now)
+                return
+            }
+            .Ok(count) => {
+                read += count
+                h.machine.on_bytes(socket, buffer.view_of(), now)
+                if h.line_of(socket) is .None { return }
+            }
+            .Err(.WouldBlock) => return,
+            .Err(_) => {
+                h.lose(mut poller, i, "", now)
+                return
+            }
+        }
+    }
+}
+
+/// Writes what the machine has to say. A broken socket shows up when it is read.
+fn Desked.flush(mut h: Desked, i: u64) needs { std.sys.Net } {
+    let socket = h.lines[i].socket
+    while h.machine.unsent(socket).len() > 0 {
+        let took = try { std.sys.Net.send_vectored2(h.lines[i].fd, h.machine.unsent(socket), [])? } catch { std.sys.IoError { .. } => 0 }
+        if took == 0 { return }
+        h.machine.sent(socket, took)
+    }
+}
+
+fn Desked.lose(mut h: Desked, mut poller: std.sys.Poller, i: u64, why: str, now: u64) needs { std.sys.Poll, std.sys.Net } {
+    let socket = h.lines[i].socket
+    h.hang_up(mut poller, i)
+    h.machine.on_closed(socket, why, now)
+}
+
+fn Desked.hang_up(mut h: Desked, mut poller: std.sys.Poller, i: u64) needs { std.sys.Poll, std.sys.Net } {
+    h.watch(mut poller, i, 0)
+    let .Some(line) = h.lines.try_remove(i) else { return }
+    let Line { fd, .. } = move line
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Watches line `i` for reading (1), writing (2), both or neither.
+fn Desked.watch(mut h: Desked, mut poller: std.sys.Poller, i: u64, wants: u8) needs { std.sys.Poll } {
+    if h.lines[i].watched == wants { return }
+    let token = std.sys.Token { raw: (h.host.raw.to_u64() << 32) | h.lines[i].socket }
+    let interest = match wants {
+        1 => std.sys.Interest.of(.Readable),
+        2 => std.sys.Interest.of(.Writable),
+        _ => std.sys.Interest.of(.Readable).with(.Writable),
+    }
+    let done = try {
+        if wants == 0 { std.sys.Poll.deregister_fd(mut poller, h.lines[i].fd.borrow())? }
+        else if h.lines[i].watched == 0 { std.sys.Poll.register_fd(mut poller, h.lines[i].fd.borrow(), token, interest)? }
+        else { std.sys.Poll.modify_fd(mut poller, h.lines[i].fd.borrow(), token, interest)? }
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if done { h.lines[i].watched = wants }
+}
+
+priv fn unreachable(code: i32) -> str {
+    if code == std.os.ENOENT || code == std.os.ECONNREFUSED { "Rex isn't running there." }
+    else if code == std.os.EACCES { "This user may not open the Rex server's socket." }
+    else { "The Rex server's socket can't be opened." }
+}

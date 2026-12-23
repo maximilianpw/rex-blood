@@ -1,0 +1,142 @@
+namespace rex.keys
+
+fn typed(c: u32, mods: Mods) -> Press { Press { key: .Char(c), mods } }
+
+test "a shifted character matches its unshifted key" {
+    let ctrl_shift = Mods { ctrl: true, shift: true }
+    assert typed('%', ctrl_shift).chord().format() == "ctrl+shift+5"
+    assert typed('T', ctrl_shift).chord().format() == "ctrl+shift+t"
+    assert typed('t', ctrl_shift).chord().format() == "ctrl+shift+t"
+    assert typed('"', ctrl_shift).chord().format() == "ctrl+shift+'"
+    assert typed('+', ctrl_shift).chord().format() == "ctrl+shift+="
+    assert typed('5', ctrl_shift).chord().format() == "ctrl+shift+5"
+    // Without Shift the layout has the character on a key of its own.
+    assert typed('+', Mods { ctrl: true }).chord().format() == "ctrl++"
+}
+
+test "caps lock doesn't change which shortcut a letter is" {
+    let press = typed('K', Mods { ctrl: true })
+    assert press.chord().format() == "ctrl+k"
+    let wire = Press { key: .Char('K'), text: "K" }.to_wire()
+    assert wire.text == "K"
+    assert wire.consumed_mods == ""
+    assert wire.unshifted_codepoint == 'k'
+}
+
+test "control bytes become the key that made them" {
+    let ctrl = Mods { ctrl: true }
+    assert typed(3, ctrl).chord().format() == "ctrl+c"
+    assert typed(3, ctrl).to_wire().text == "c"
+    assert typed(27, Mods {}).chord().key == .Escape
+    assert typed(13, Mods {}).chord().key == .Enter
+    assert typed(127, Mods {}).chord().key == .Backspace
+    assert typed(' ', Mods {}).chord().key == .Space
+}
+
+test "a plain letter" {
+    assert Press { key: .Char('a'), text: "a" }.to_wire() == rex.wire.KeyPress {
+        key: "key_a",
+        text: "a",
+        unshifted_codepoint: 'a',
+    }
+}
+
+test "Shift is consumed when it made the text" {
+    assert Press { key: .Char('A'), mods: Mods { shift: true }, text: "A" }.to_wire() == rex.wire.KeyPress {
+        key: "key_a",
+        mods: "shift",
+        consumed_mods: "shift",
+        text: "A",
+        unshifted_codepoint: 'a',
+    }
+    assert Press { key: .Char('%'), mods: Mods { shift: true }, text: "%" }.to_wire() == rex.wire.KeyPress {
+        key: "digit_5",
+        mods: "shift",
+        consumed_mods: "shift",
+        text: "%",
+        unshifted_codepoint: '5',
+    }
+    let space = Press { key: .Space, mods: Mods { shift: true }, text: " " }.to_wire()
+    assert space.consumed_mods == ""
+    assert space.text == " "
+    assert space.unshifted_codepoint == 32
+}
+
+test "a Ctrl chord carries the plain character" {
+    assert Press { key: .Char('g'), mods: Mods { ctrl: true }, text: "\u{7}" }.to_wire() == rex.wire.KeyPress {
+        key: "key_g",
+        mods: "ctrl",
+        text: "g",
+        unshifted_codepoint: 'g',
+    }
+    let shifted = typed('c', Mods { ctrl: true, shift: true }).to_wire()
+    assert shifted.mods == "shift+ctrl"
+    assert shifted.consumed_mods == ""
+    assert shifted.text == "C"
+    assert Press { key: .Space, mods: Mods { ctrl: true }, text: "\u{0}" }.to_wire().text == ""
+}
+
+test "Enter, Tab and keys without text" {
+    assert Press { key: .Enter, text: "\r" }.to_wire().text == "\n"
+    assert Press { key: .Tab, text: "\t" }.to_wire().text == "\t"
+    assert Press { key: .Tab, mods: Mods { shift: true } }.to_wire().text == "\t"
+    assert Press { key: .Enter, mods: Mods { ctrl: true } }.to_wire().text == ""
+    assert Press { key: .Backspace, text: "\u{8}" }.to_wire().text == ""
+    assert Press { key: .Escape, text: "\u{1b}" }.to_wire().text == ""
+    assert Press { key: .Left, mods: Mods { alt: true }, repeat: true }.to_wire() == rex.wire.KeyPress {
+        key: "arrow_left",
+        mods: "alt",
+        motion: .Repeat,
+    }
+}
+
+test "modifiers are in the wire's order" {
+    let all = Mods { ctrl: true, alt: true, shift: true, cmd: true }
+    let wire = Press { key: .PageUp, mods: all }.to_wire()
+    assert wire.key == "page_up"
+    assert wire.mods == "shift+ctrl+alt+super"
+    assert typed('k', Mods { cmd: true }).to_wire().text == ""
+    assert Press { key: .Char('b'), mods: Mods { alt: true }, text: "b" }.to_wire().text == "b"
+}
+
+test "another layout keeps its own text" {
+    let wire = Press { key: .Char(1078), text: "ж" }.to_wire()
+    assert wire.key == "unidentified"
+    assert wire.text == "ж"
+    assert wire.unshifted_codepoint == 1078
+}
+
+test "a chord to send types what a US keyboard would" {
+    assert press_of("shift+5").to_wire().text == "%"
+    assert press_of("shift+5").to_wire().key == "digit_5"
+    assert press_of("ctrl+u").to_wire().text == "u"
+    assert press_of("shift+a").chord() == Chord.parse("shift+a")?
+}
+
+test "no press puts a control byte on the wire" {
+    verify.property(seed: 21, trials: 500) { mut t =>
+        let key = if t.bool() { Key.Char(t.draw<u32>()) } else if t.bool() { Key.Char(t.pick(300).to_u32()) } else { drawn_key(mut t) }
+        let press = Press { key, mods: drawn_mods(mut t), text: t.utf8(6), repeat: t.bool() }
+        let wire = press.to_wire()
+        let _ = press.chord().label()
+        for c in wire.text.chars() {
+            if is_control(c) && wire.text != "\n" && wire.text != "\t" { return false }
+        }
+        !wire.key.is_empty() && !is_control(wire.unshifted_codepoint) || wire.unshifted_codepoint == 0
+    }
+}
+
+test "any chord survives being pressed" {
+    verify.property(seed: 22, trials: 400) { mut t =>
+        let mods = drawn_mods(mut t)
+        // Without Shift, a character that needs it is one the layout types directly.
+        let key = NAMED_KEYS[t.pick(NAMED_KEYS.len)].key
+        let plain = US_KEYS[t.pick(US_KEYS.len)].plain
+        let letter: u32 = 'a' + t.pick(26).to_u32()
+        for k in [key, Key.Char(plain), Key.Char(letter)] {
+            let chord = Chord { mods, key: k }
+            if Press.from_chord(chord).chord() != chord { return false }
+        }
+        true
+    }
+}

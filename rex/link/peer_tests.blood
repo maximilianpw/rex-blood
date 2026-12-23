@@ -1,0 +1,340 @@
+namespace rex.link
+
+/// A Rex server and the network to it, in memory. Sockets are the machine's own numbers.
+pub struct Peer {
+    sockets: Vec<PeerSocket>,
+    blocks: Vec<PeerBlock>,
+    streams: Vec<PeerStream>,
+    /// Tickets given out and not used: the ticket's number and its block.
+    tickets: Vec<(u8, str)>,
+    next_secret: u8,
+    seq: u64,
+    /// Whether a client may go on after its connection dropped.
+    remembers: bool,
+    /// Snapshots carry a version the client can't read.
+    unreadable: bool,
+    attached: Vec<str>,
+    requests: Vec<str>,
+}
+
+pub struct PeerSocket {
+    id: u64,
+    from_client: Vec<u8>,
+    to_client: Vec<u8>,
+    upgraded: bool,
+    is_control: bool,
+    /// On a terminal's socket: which stream it carries, and how much of that went out.
+    stream: Option<u64>,
+    streamed: u64,
+}
+
+pub struct PeerBlock { session: str, id: str, text: str }
+pub struct PeerStream { token: u8, nonce: u64, block: str, bytes: Vec<u8>, kept: bool }
+
+pub fn peer(blocks: [str]) -> Peer {
+    let p = Peer {
+        sockets: Vec.new(), blocks: Vec.new(), streams: Vec.new(), tickets: Vec.new(), next_secret: 1, seq: 0,
+        remembers: false, unreadable: false, attached: Vec.new(), requests: Vec.new(),
+    }
+    for id in blocks { p.blocks.push(PeerBlock { session: "session:one", id: id.clone(), text: "" }) }
+    p
+}
+
+pub fn Peer.secret(mut p: Peer) -> u8 {
+    let n = p.next_secret
+    p.next_secret = if n == 255 { 1 } else { n + 1 }
+    n
+}
+
+/// A program on the server prints.
+pub fn Peer.print(mut p: Peer, block: str, text: str) {
+    for i in 0u64..p.blocks.len() { if p.blocks[i].id == block { p.blocks[i].text.push(text) } }
+    for i in 0u64..p.streams.len() { if p.streams[i].block == block { p.streams[i].bytes.push_str(text) } }
+}
+
+pub fn Peer.text_of(p: Peer, block: str) -> str {
+    for b in p.blocks { if b.id == block { return b.text.clone() } }
+    ""
+}
+
+pub fn Peer.at(p: Peer, socket: u64) -> Option<u64> {
+    for i in 0u64..p.sockets.len() { if p.sockets[i].id == socket { return .Some(i) } }
+    .None
+}
+
+pub fn Peer.frame(mut p: Peer, i: u64, opcode: u8, payload: [u8]) {
+    p.sockets[i].to_client.push_bytes(http.ws_encode_frame(true, opcode, payload, .None).view_of())
+}
+
+pub fn Peer.close_with(mut p: Peer, i: u64, code: u16, reason: str) {
+    let payload: Vec<u8> = [(code >> 8).to_u8(), (code & 0xFF).to_u8()]
+    payload.push_str(reason)
+    p.frame(i, 8, payload)
+}
+
+pub fn Peer.event(mut p: Peer, event: str) {
+    p.seq += 1
+    for i in 0u64..p.sockets.len() {
+        if p.sockets[i].is_control && p.sockets[i].upgraded {
+            p.frame(i, 1, std.bytes.of_str("{\"type\":\"event\",\"seq\":${p.seq},\"payload\":$event}"))
+        }
+    }
+}
+
+pub fn Peer.receive(mut p: Peer, socket: u64, bytes: [u8]) {
+    let .Some(i) = p.at(socket) else { return }
+    p.sockets[i].from_client.push_bytes(bytes)
+    if !p.sockets[i].upgraded {
+        let head = str.from_utf8_lossy(p.sockets[i].from_client)
+        let end = head.find("\r\n\r\n") ?? std.u64.MAX
+        if end == std.u64.MAX { return }
+        let key = field(head, "Sec-WebSocket-Key: ")
+        let protocol = field(head, "Sec-WebSocket-Protocol: ")
+        p.sockets[i].is_control = head.starts_with("GET /api/control ")
+        p.sockets[i].upgraded = true
+        p.sockets[i].from_client.consume(end + 4)
+        p.sockets[i].to_client.push_str("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nSec-Websocket-Accept: ${http.websocket_accept_key(key)}\r\nSec-Websocket-Protocol: $protocol\r\nUpgrade: websocket\r\n\r\n")
+    }
+    loop {
+        match http.ws_decode_frame(p.sockets[i].from_client, 1_000_000) {
+            .Frame { frame, consumed } => {
+                p.sockets[i].from_client.consume(consumed)
+                match frame.opcode {
+                    1 => p.on_text(i, str.from_utf8_lossy(frame.payload)),
+                    2 => p.on_binary(i, frame.payload),
+                    9 => p.frame(i, 10, frame.payload),
+                    _ => {}
+                }
+            }
+            _ => break,
+        }
+    }
+}
+
+priv fn field(head: str, name: str) -> str {
+    let at = head.find(name) ?? head.len()
+    if at == head.len() { return "" }
+    let rest = head[at + name.len()..head.len()]
+    rest[0..rest.find("\r") ?? 0].clone()
+}
+
+pub fn Peer.on_text(mut p: Peer, i: u64, text: str) {
+    let message = try { std.json.decode_value_bytes(text, 32)? } catch { std.json.Bad { .. } => { assert false; return } }
+    if text_at(message, "type") == "hello" {
+        p.seq = 0
+        let resumed = p.remembers && text_at(message, "reconnect_token") != ""
+        if !resumed { p.attached.clear() }
+        let secret = p.secret()
+        p.frame(i, 1, std.bytes.of_str("{\"type\":\"welcome\",\"protocol\":\"rex.control.v1\",\"limits\":{\"max_message_bytes\":1048576},\"client\":{\"id\":\"client:1\",\"reconnect_token\":\"secret-$secret\",\"resumed\":$resumed},\"api_revision\":31}"))
+        return
+    }
+    let id = text_at(message, "id")
+    let method = text_at(message, "method")
+    p.requests.push(method.clone())
+    let .Some(payload) = message.get_view("payload") else { assert false; return }
+    let session = text_at(payload, "session_id")
+    let block = text_at(payload, "block_id")
+    let answer = match method {
+        "session.bootstrap" => {
+            p.attached.push("session:one")
+            "\"payload\":{\"client_id\":\"client:1\",\"attach_all\":{\"sessions\":[{\"session_id\":\"session:one\",\"label\":\"one\"},{\"session_id\":\"session:two\",\"label\":\"two\"}]},\"selected_session\":{\"view\":$EMPTY_VIEW}}"
+        }
+        "session.attach" => {
+            p.attached.push(session.clone())
+            "\"payload\":{\"client_id\":\"client:1\",\"view\":$EMPTY_VIEW}"
+        }
+        "data.connect" => {
+            if !p.attached.contains(session) {
+                "\"error\":{\"code\":\"conflict\",\"message\":\"not attached\",\"status\":409}"
+            } else if !p.blocks.any({ b => b.id == block }) {
+                "\"error\":{\"code\":\"not_found\",\"message\":\"no such block\",\"status\":404}"
+            } else {
+                let secret = p.secret()
+                p.tickets.push((secret, block.clone()))
+                "\"payload\":{\"ticket\":\"${std.enc.base64_str(Vec.filled<u8>(16, secret), .UrlNoPad)}\",\"expires_in_ms\":60000}"
+            }
+        }
+        "com.superlogical.terminal.format" => {
+            let whole = p.text_of(block)
+            if whole.len() <= 5 { "\"payload\":{\"content\":${std.json.encode(whole)}}" } else {
+                "\"payload\":{\"content\":${std.json.encode(whole[0..5])},\"id\":9,\"total\":${whole.len()}}"
+            }
+        }
+        "com.superlogical.terminal.blob_read" => {
+            let whole = p.text_of(block)
+            let .Some(args) = payload.get_view("args") else { assert false; return }
+            let .Some(offset) = args.get_view("offset") else { assert false; return }
+            let from = offset.as_u64() ?? 0
+            let to = std.num.min(whole.len(), from + 5)
+            "\"payload\":{\"id\":9,\"data\":${std.json.encode(whole[from..to])},\"total\":${whole.len()},\"eof\":${to == whole.len()}}"
+        }
+        _ => "\"payload\":{\"echo\":\"$method\"}",
+    }
+    p.frame(i, 1, std.bytes.of_str("{\"type\":\"response\",\"id\":\"$id\",\"seq\":${p.seq},$answer}"))
+}
+
+priv const EMPTY_VIEW: str = "{\"session_id\":\"session:one\",\"revision\":1,\"label\":\"one\",\"windows\":[]}"
+
+priv fn text_at(v: std.json.Value, key: str) -> str {
+    match v.get_view(key) { .Some(field) => field.as_str() ?? "", .None => "" }
+}
+
+pub fn Peer.on_binary(mut p: Peer, i: u64, message: Vec<u8>) {
+    let secret = message[1]
+    if message[0] == 1 {
+        for t in 0u64..p.tickets.len() {
+            if p.tickets[t].0 != secret { continue }
+            let block = p.tickets[t].1.clone()
+            let _ = p.tickets.try_remove(t)
+            p.open_stream(i, block)
+            return
+        }
+        p.reject(i, 1)
+        return
+    }
+    let count = 0u64
+    for k in 0u64..8 { count = count | (message[17 + k].to_u64() << (k * 8)) }
+    for s in 0u64..p.streams.len() {
+        if p.streams[s].token != secret || !p.streams[s].kept { continue }
+        if count > p.streams[s].bytes.len() {
+            p.reject(i, 5)
+            return
+        }
+        p.streams[s].token = p.secret()
+        p.sockets[i].stream = .Some(s)
+        p.sockets[i].streamed = count
+        p.welcome(i, s)
+        return
+    }
+    p.reject(i, 1)
+}
+
+pub fn Peer.open_stream(mut p: Peer, i: u64, block: str) {
+    let nonce = p.next_secret.to_u64() + 1000
+    let bytes = rex.native.plain_snapshot(80, 24, std.bytes.of_str(p.text_of(block)))
+    if p.unreadable { bytes[8] = 9 }
+    bytes.push_str("\x1b_rex1;$nonce;{\"type\":\"resize\",\"cols\":80,\"rows\":24}\x1b\\")
+    p.streams.push(PeerStream { token: p.secret(), nonce, block: block.clone(), bytes: move bytes, kept: true })
+    p.sockets[i].stream = .Some(p.streams.len() - 1)
+    p.sockets[i].streamed = 0
+    p.welcome(i, p.streams.len() - 1)
+}
+
+pub fn Peer.welcome(mut p: Peer, i: u64, s: u64) {
+    let out: Vec<u8> = [0x81u8]
+    for _ in 0u64..16 { out.push(p.streams[s].token) }
+    out.push_bytes([0u8, 0, 0, 0x60, 0xea, 0, 0])
+    for k in 0u64..8 { out.push(((p.streams[s].nonce >> (k * 8)) & 0xFF).to_u8()) }
+    p.frame(i, 2, out)
+}
+
+pub fn Peer.reject(mut p: Peer, i: u64, reason: u8) {
+    p.frame(i, 2, [0x82u8, reason])
+    p.close_with(i, 1008, "data handshake rejected")
+}
+
+/// Puts up to `most` bytes of every stream on its way.
+pub fn Peer.stream_on(mut p: Peer, most: u64) {
+    for i in 0u64..p.sockets.len() {
+        let .Some(s) = p.sockets[i].stream else { continue }
+        let from = p.sockets[i].streamed
+        let to = std.num.min(p.streams[s].bytes.len(), from + most)
+        if from == to { continue }
+        let part = p.streams[s].bytes[from..to].to_vec()
+        p.frame(i, 2, part)
+        p.sockets[i].streamed = to
+    }
+}
+
+/// What a window would show of one pane.
+pub struct Shown { id: PaneId, block: str, text: Vec<u8>, state: str, restores: u64 }
+
+pub struct World { machine: Machine, peer: Peer, now: u64, shown: Vec<Shown>, log: Vec<Event> }
+
+pub fn world(move peer: Peer) -> World {
+    let identity = Identity { name: "rex-blood", version: "test", label: "" }
+    World { machine: Machine.new(HostId { raw: 1 }, "localhost", identity, .None, 7), peer: move peer, now: SECOND, shown: Vec.new(), log: Vec.new() }
+}
+
+pub fn World.attach(mut w: World, id: u64, session: str, block: str) {
+    w.shown.push(Shown { id: PaneId { raw: id }, block: block.clone(), text: Vec.new(), state: "", restores: 0 })
+    w.machine.command(.Attach { pane: PaneId { raw: id }, session: session.clone(), block: block.clone() }, w.now)
+}
+
+pub fn World.drop_socket(mut w: World, i: u64) {
+    let id = w.peer.sockets[i].id
+    let _ = w.peer.sockets.try_remove(i)
+    w.machine.on_closed(id, "", w.now)
+}
+
+/// Lets time pass and moves bytes both ways, at most `most` at a time.
+pub fn World.advance(mut w: World, elapsed: u64, most: u64) needs { rex.native.Snapshots } {
+    w.now += elapsed
+    w.machine.on_tick(w.now)
+    for id in std.mem.replace(mut w.machine.dials, Vec.new()) {
+        w.peer.sockets.push(PeerSocket { id, from_client: Vec.new(), to_client: Vec.new(), upgraded: false, is_control: false, stream: .None, streamed: 0 })
+        w.machine.on_open(id, w.now)
+    }
+    w.peer.stream_on(most)
+    let ids: Vec<u64> = Vec.new()
+    for s in w.peer.sockets { ids.push(s.id) }
+    for id in ids {
+        let unsent = w.machine.unsent(id)
+        let up = unsent[..std.num.min(unsent.len(), most)].to_vec()
+        w.machine.sent(id, up.len())
+        w.peer.receive(id, up)
+        let .Some(i) = w.peer.at(id) else { continue }
+        let count = std.num.min(w.peer.sockets[i].to_client.len(), most)
+        let down = w.peer.sockets[i].to_client[..count].to_vec()
+        w.peer.sockets[i].to_client.consume(count)
+        if count > 0 { w.machine.on_bytes(id, down, w.now) }
+    }
+    for id in std.mem.replace(mut w.machine.closes, Vec.new()) {
+        if w.peer.at(id) is .Some(i) { let _ = w.peer.sockets.try_remove(i) }
+    }
+    let events = std.mem.replace(mut w.machine.events, Vec.new())
+    for event in move events {
+        if event is .Pane { pane, event: pane_event } { w.show(pane, pane_event) }
+        w.log.push(move event)
+    }
+}
+
+pub fn World.show(mut w: World, id: PaneId, event: PaneEvent) {
+    for i in 0u64..w.shown.len() {
+        if w.shown[i].id != id { continue }
+        match event {
+            .Restored { vt, .. } => {
+                w.shown[i].text = vt.clone()
+                w.shown[i].state = "live"
+                w.shown[i].restores += 1
+            }
+            .Output(bytes) => w.shown[i].text.push_bytes(bytes),
+            .Attaching => w.shown[i].state = "attaching",
+            .Interrupted => w.shown[i].state = "interrupted",
+            .Resumed => w.shown[i].state = "live",
+            .Ended { why } => w.shown[i].state = "ended $why",
+            .Resized(_) | .Exited { .. } => {}
+        }
+    }
+}
+
+pub fn World.run(mut w: World, steps: u64) needs { rex.native.Snapshots } {
+    for _ in 0u64..steps { w.advance(SECOND / 10, 100_000) }
+}
+
+/// Whether every pane is live and lost nothing. Contents fetched as text can repeat what arrived meanwhile.
+pub fn World.is_complete(w: World) -> bool {
+    for s in w.shown {
+        let shown = str.from_utf8_lossy(s.text)
+        let whole = w.peer.text_of(s.block)
+        if s.state != "live" { return false }
+        for word in whole.split(" ") { if !shown.contains(word) { return false } }
+    }
+    true
+}
+
+/// Whether every pane shows exactly what its terminal holds.
+pub fn World.is_right(w: World) -> bool {
+    for s in w.shown { if s.state != "live" || str.from_utf8_lossy(s.text) != w.peer.text_of(s.block) { return false } }
+    true
+}

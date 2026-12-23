@@ -1,0 +1,174 @@
+namespace rex.link
+
+test "a pane shows its terminal and follows it" {
+    provide { rex.native.Snapshots.Plain } {
+        let w = world(peer(["block:a"]))
+        w.peer.print("block:a", "before ")
+        w.attach(1, "session:one", "block:a")
+        w.run(20)
+        w.peer.print("block:a", "after")
+        w.run(2)
+        assert w.is_right()
+        assert w.shown[0].text == std.bytes.of_str("before after")
+    }
+}
+
+test "a dropped terminal socket goes on where it stopped" {
+    provide { rex.native.Snapshots.Plain } {
+        let w = world(peer(["block:a"]))
+        w.attach(1, "session:one", "block:a")
+        w.run(20)
+        w.peer.print("block:a", "one ")
+        w.run(2)
+        w.drop_socket(1)
+        w.peer.print("block:a", "two ")
+        w.run(20)
+        assert w.is_right()
+        assert w.shown[0].restores == 1
+    }
+}
+
+test "a stream the server forgot starts over" {
+    provide { rex.native.Snapshots.Plain } {
+        let w = world(peer(["block:a"]))
+        w.attach(1, "session:one", "block:a")
+        w.run(20)
+        w.peer.print("block:a", "one ")
+        w.run(2)
+        w.peer.streams[0].kept = false
+        w.drop_socket(1)
+        w.peer.print("block:a", "two ")
+        w.run(30)
+        assert w.is_right()
+        assert w.shown[0].restores == 2
+    }
+}
+
+test "a terminal in another session is attached to first, and once" {
+    provide { rex.native.Snapshots.Plain } {
+        let w = world(peer(["block:a", "block:b"]))
+        w.attach(1, "session:two", "block:a")
+        w.attach(2, "session:two", "block:b")
+        w.run(20)
+        assert w.is_right()
+        assert w.peer.requests == ["session.bootstrap", "session.attach", "data.connect", "data.connect"]
+    }
+}
+
+test "a snapshot that can't be read is replaced by text" {
+    provide { rex.native.Snapshots.Plain } {
+        let w = world(peer(["block:a"]))
+        w.peer.unreadable = true
+        w.peer.print("block:a", "more than five bytes")
+        w.attach(1, "session:one", "block:a")
+        w.run(20)
+        w.peer.print("block:a", ", and more")
+        w.run(2)
+        assert w.is_right()
+        assert w.log.any({ e => e is .Pane { event: .Restored { exact: false, cols: 80, rows: 24, .. }, .. } })
+    }
+}
+
+test "a terminal that is gone ends" {
+    provide { rex.native.Snapshots.Plain } {
+        let w = world(peer([]))
+        w.attach(1, "session:one", "block:a")
+        w.run(20)
+        assert w.shown[0].state == "ended "
+    }
+}
+
+priv fn call(id: u64) -> Command { .Call { id, request: rex.wire.ask.list_sessions() } }
+
+test "every call is answered once, whatever happens to the connection" {
+    provide { rex.native.Snapshots.Plain } {
+        let w = world(peer([]))
+        w.machine.command(call(1), w.now)
+        w.run(20)
+        w.machine.command(call(2), w.now)
+        w.run(3)
+        w.machine.command(call(3), w.now)
+        w.drop_socket(0)
+        w.machine.command(call(4), w.now)
+        w.run(20)
+        let answers: Vec<str> = Vec.new()
+        for e in w.log {
+            if e is .Answered { id, result, .. } {
+                answers.push("$id ${match result { .Ok(_) => "ok", .Err(.NotSent) => "not sent", .Err(.Lost) => "lost", .Err(_) => "refused" }}")
+            }
+        }
+        assert answers == ["1 not sent", "2 ok", "3 lost", "4 not sent"]
+    }
+}
+
+test "events from before the bootstrap answer are left out" {
+    provide { rex.native.Snapshots.Plain } {
+        let w = world(peer([]))
+        // Up to the point where the hello is answered and the bootstrap is on its way.
+        while !(w.machine.control.phase is .Bootstrapping { .. }) { w.advance(SECOND / 100, 100_000) }
+        w.peer.event("{\"type\":\"session_destroyed\",\"payload\":{\"session_id\":\"session:old\"}}")
+        w.run(5)
+        w.peer.event("{\"type\":\"session_destroyed\",\"payload\":{\"session_id\":\"session:new\"}}")
+        w.run(5)
+        let gone: Vec<str> = Vec.new()
+        for e in w.log { if e is .Server { event: .SessionDestroyed { session_id }, .. } { gone.push(session_id.clone()) } }
+        assert gone == ["session:new"]
+    }
+}
+
+test "a host that goes silent is given up and found again" {
+    provide { rex.native.Snapshots.Plain } {
+        let w = world(peer(["block:a"]))
+        w.attach(1, "session:one", "block:a")
+        w.run(20)
+        // Nothing arrives, and no socket says so.
+        for i in 0u64..w.peer.sockets.len() { w.peer.sockets[i].id = 900 + i }
+        for _ in 0u64..60 { w.advance(SECOND, 100_000) }
+        w.peer.print("block:a", "back")
+        w.run(30)
+        assert w.log.any({ e => e is .Host { state: .Waiting { .. }, .. } })
+        assert w.is_right()
+    }
+}
+
+test "leaving closes every socket with a goodbye" {
+    provide { rex.native.Snapshots.Plain } {
+        let w = world(peer(["block:a"]))
+        w.attach(1, "session:one", "block:a")
+        w.run(20)
+        w.machine.leave(w.now)
+        assert !w.machine.has_left()
+        w.run(3)
+        assert w.machine.has_left()
+        assert w.peer.sockets.is_empty()
+        assert w.machine.deadline() is .None
+    }
+}
+
+test "whatever the network does, every pane ends up right" {
+    provide { rex.native.Snapshots.Plain } {
+        verify.property(seed: 31, trials: 150) { mut t =>
+            let w = world(peer(["block:a", "block:b"]))
+            w.peer.remembers = t.draw<bool>()
+            w.peer.unreadable = t.pick(4) == 0
+            w.attach(1, "session:one", "block:a")
+            w.attach(2, "session:two", "block:b")
+            for n in 0u64..t.uint_span(0, 60) {
+                match t.pick(8) {
+                    0 | 1 => w.peer.print("block:a", "a$n "),
+                    2 | 3 => w.peer.print("block:b", "b$n "),
+                    4 => if w.peer.sockets.len() > 0 { w.drop_socket(t.pick(w.peer.sockets.len())) },
+                    5 => if w.peer.streams.len() > 0 { w.peer.streams[t.pick(w.peer.streams.len())].kept = false },
+                    6 => {
+                        w.machine.command(.Detach { pane: PaneId { raw: 1 } }, w.now)
+                        w.machine.command(.Attach { pane: PaneId { raw: 1 }, session: "session:one", block: "block:a" }, w.now)
+                    }
+                    _ => {}
+                }
+                w.advance(t.uint_span(0, 2 * SECOND), t.uint_span(1, 200))
+            }
+            for _ in 0u64..400 { w.advance(SECOND / 5, 100_000) }
+            if w.peer.unreadable { w.is_complete() } else { w.is_right() }
+        }
+    }
+}

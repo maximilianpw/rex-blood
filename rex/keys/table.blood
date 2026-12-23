@@ -1,0 +1,358 @@
+namespace rex.keys
+
+priv enum Effect {
+    Perform { command: Command, while_searching: bool }
+    Forward
+    Invoke { kind: rex.wire.ActionKind }
+}
+
+/// A shortcut that can be pressed and does something here.
+priv struct Entry {
+    /// As the server spelled them, which is how it wants them back.
+    keys: Vec<str>
+    chords: Vec<Chord>
+    mode: Option<str>
+    action: str
+    args: str
+    repeats: bool
+    effect: Effect
+}
+
+priv struct ModeRules {
+    name: str
+    exclusive: bool
+    blocked: Vec<Vec<Chord>>
+}
+
+/// A keymap ready to match key presses against.
+pub struct Table {
+    /// In the order to try them.
+    priv entries: Vec<Entry>
+    priv modes: Vec<ModeRules>
+    /// Problems with shortcuts that the server didn't report.
+    pub diagnostics: Vec<rex.wire.Diagnostic>
+}
+
+priv fn read_chords(keys: [str]) -> Vec<Chord> fails { ChordError } {
+    if keys.is_empty() { fail .Empty }
+    let chords: Vec<Chord> = []
+    for key in keys {
+        chords.push(Chord.parse(key)?)
+    }
+    chords
+}
+
+priv fn starts_with(chords: [Chord], start: [Chord]) -> bool {
+    if chords.len() < start.len() { return false }
+    for i in 0..start.len() {
+        if chords[i] != start[i] { return false }
+    }
+    true
+}
+
+priv fn wants_search(args_json: str) -> bool {
+    let text = args_text(args_json)
+    let doc = std.json.Doc.parse(text) catch { std.json.Bad { .. } => return false }
+    doc.root().get("when") is .Some(when) && !when.is_null()
+}
+
+priv enum Reading {
+    Usable(Effect, bool)
+    BadArguments
+    /// Another client's action, or one that nobody has. The server warns about those.
+    Unknown
+}
+
+priv fn read_effect(binding: rex.wire.Binding, actions: [rex.wire.ActionInfo]) -> Reading {
+    if row_named(binding.action) is .Some(row) {
+        return match Command.parse(binding.action, binding.args) {
+            .Some(.ForwardKey) => .Usable(.Forward, row.repeats),
+            .Some(command) => .Usable(
+                .Perform { command, while_searching: wants_search(binding.args) },
+                row.repeats,
+            ),
+            .None => .BadArguments,
+        }
+    }
+    for action in actions {
+        if action.name == binding.action && action.kind != .Client {
+            return .Usable(.Invoke { kind: action.kind }, action.repeats)
+        }
+    }
+    .Unknown
+}
+
+/// Reads a resolved keymap. A shortcut that can't be read, or whose arguments don't fit its
+/// action, stays out and is reported in `diagnostics`.
+pub fn Table.build(keymap: rex.wire.Keymap) -> Table {
+    let table = Table { entries: [], modes: [], diagnostics: [] }
+    for mode in keymap.modes {
+        table.add_mode(mode)
+    }
+    for binding in keymap.bindings {
+        let key = std.text.join(binding.keys, " ")
+        let chords = read_chords(binding.keys) catch {
+            e => {
+                table.warn("This shortcut can't be used: ${e.message()}.", binding.source, key)
+                continue
+            }
+        }
+        if binding.mode is .Some(name) && mode_rules(table, name).is_none() {
+            table.modes.push(ModeRules { name: name.clone(), exclusive: false, blocked: [] })
+        }
+        match read_effect(binding, keymap.actions) {
+            .Usable(effect, repeats) => table.entries.push(Entry {
+                keys: binding.keys.clone(),
+                chords,
+                mode: binding.mode.clone(),
+                action: binding.action.clone(),
+                args: binding.args.clone(),
+                repeats,
+                effect,
+            }),
+            .BadArguments => table.warn(
+                "This shortcut can't be used: the arguments don't fit ${binding.action}.",
+                binding.source,
+                key,
+            ),
+            .Unknown => {},
+        }
+    }
+    table
+}
+
+priv fn Table.add_mode(mut table: Table, mode: rex.wire.KeyMode) {
+    if mode_rules(table, mode.name).is_some() { return }
+    let blocked: Vec<Vec<Chord>> = []
+    for keys in mode.blocked {
+        let chords = read_chords(keys) catch {
+            e => {
+                table.warn(
+                    "This key can't be blocked in the mode ${mode.name}: ${e.message()}.",
+                    "",
+                    std.text.join(keys, " "),
+                )
+                continue
+            }
+        }
+        blocked.push(chords)
+    }
+    table.modes.push(ModeRules { name: mode.name.clone(), exclusive: mode.exclusive, blocked })
+}
+
+priv fn Table.warn(mut table: Table, message: str, source: str, key: str) {
+    table.diagnostics.push(rex.wire.Diagnostic {
+        severity: .Warning,
+        message: message.clone(),
+        source: source.clone(),
+        key: key.clone(),
+    })
+}
+
+priv fn mode_rules(table: Table, name: str) -> Option<view ModeRules> from { table } {
+    for i in 0..table.modes.len() {
+        if table.modes[i].name == name { return table.modes.get_view(i) }
+    }
+    .None
+}
+
+/// Whether the keys that a mode doesn't bind do nothing while it is active.
+pub fn Table.is_exclusive(table: Table, mode: str) -> bool {
+    mode_rules(table, mode) is .Some(rules) && rules.exclusive
+}
+
+/// The first shortcut outside any mode that begins with these keys.
+priv fn Table.first_from(table: Table, typed: [Chord], searching: bool) -> Option<u64> {
+    for i in 0..table.entries.len() {
+        let entry = table.entries[i]
+        if entry.mode.is_some() || !starts_with(entry.chords, typed) { continue }
+        if entry.effect is .Perform { while_searching: true, .. } && !searching { continue }
+        return .Some(i)
+    }
+    .None
+}
+
+/// Whether pressing the shortcut's keys can run it, rather than another one above it.
+priv fn Table.can_fire(table: Table, index: u64) -> bool {
+    let entry = table.entries[index]
+    let searching = entry.effect is .Perform { while_searching: true, .. }
+    let count = entry.chords.len()
+    for pressed in 1..=count {
+        // Escape cancels a sequence that has begun.
+        if pressed > 1 && entry.chords[pressed - 1].key == .Escape { return false }
+        let .Some(first) = table.first_from(entry.chords.view_of()[0..pressed], searching) else { return false }
+        if pressed == count { return first == index }
+        if table.entries[first].chords.len() == pressed { return false }
+    }
+    false
+}
+
+priv fn same_json(a: str, b: str) -> bool {
+    let left = std.json.Value.parse(args_text(a)) catch { std.json.Bad { .. } => return false }
+    let right = std.json.Value.parse(args_text(b)) catch { std.json.Bad { .. } => return false }
+    left == right
+}
+
+/// The label of the shortcut that runs an action, when there is one that can fire. Without
+/// arguments, an action that needs some matches whatever arguments its shortcut has.
+pub fn Table.shortcut_for(table: Table, action: str, args_json: Option<str>) -> Option<str> {
+    let given = args_json ?? "{}"
+    let wanted = Command.parse(action, given)
+    for i in 0..table.entries.len() {
+        let entry = table.entries[i]
+        if entry.mode.is_some() { continue }
+        let same = match entry.effect {
+            .Perform { command, .. } => match wanted {
+                .Some(want) => command == want,
+                .None => args_json.is_none() && entry.action == action,
+            },
+            .Forward => wanted is .Some(.ForwardKey),
+            .Invoke { .. } => entry.action == action && (args_json.is_none() || same_json(entry.args, given)),
+        }
+        if same && table.can_fire(i) { return .Some(label_keys(entry.chords)) }
+    }
+    .None
+}
+
+/// A resolved keymap as a layer for another server, where it resolves to the same shortcuts. A
+/// layer can't say that a mode is exclusive.
+pub fn as_layer(keymap: rex.wire.Keymap, name: str) -> rex.wire.KeyLayer {
+    // A keymap lists the winner first. In a layer the last binding of a key wins.
+    let bindings = keymap.bindings.clone()
+    bindings.reverse()
+    let removals: Vec<rex.wire.Removal> = []
+    for mode in keymap.modes {
+        for keys in mode.blocked {
+            removals.push(rex.wire.Removal { keys: keys.clone(), mode: .Some(mode.name.clone()) })
+        }
+    }
+    rex.wire.KeyLayer { name: name.clone(), bindings, removals }
+}
+
+priv struct Resolver {
+    /// Lowest first.
+    bindings: Vec<rex.wire.Binding>
+    modes: Vec<rex.wire.KeyMode>
+    diagnostics: Vec<rex.wire.Diagnostic>
+}
+
+priv fn standard_keys(keys: [str]) -> Vec<str> { [standard_spelling(key) for key in keys] }
+
+priv fn Resolver.mode_index(mut r: Resolver, name: str) -> u64 {
+    let at = r.modes.find_index { mode => mode.name == name }
+    if at is .Some(found) { return found }
+    r.modes.push(rex.wire.KeyMode { name: name.clone(), exclusive: false, blocked: [] })
+    r.modes.len() - 1
+}
+
+priv fn Resolver.warn(mut r: Resolver, message: str, source: str, key: str) {
+    r.diagnostics.push(rex.wire.Diagnostic {
+        severity: .Warning,
+        message: message.clone(),
+        source: source.clone(),
+        key: key.clone(),
+    })
+}
+
+priv fn Resolver.remove(mut r: Resolver, removal: rex.wire.Removal, source: str, is_default: bool) {
+    let keys = standard_keys(removal.keys)
+    if keys.is_empty() {
+        if removal.mode is .Some(name) && removal.action.is_none() {
+            r.bindings.retain { binding => binding.mode != removal.mode }
+            r.modes.retain { mode => mode.name != name }
+        }
+        return
+    }
+    let before = r.bindings.len()
+    r.bindings.retain { binding =>
+        binding.keys != keys || binding.mode != removal.mode
+            || removal.action.is_some() && removal.action != Option.Some(binding.action.clone())
+    }
+    if removal.mode is .Some(name) && removal.action.is_none() {
+        let at = r.mode_index(name)
+        if !r.modes[at].blocked.contains(keys) { r.modes[at].blocked.push(keys) }
+        return
+    }
+    let readable = (try read_chords(keys)).is_ok()
+    if r.bindings.len() == before && !is_default && readable {
+        let key = std.text.join(keys, " ")
+        r.warn("nothing is bound to \"$key\"", source, key)
+    }
+}
+
+priv fn Resolver.add(mut r: Resolver, layer: rex.wire.KeyLayer, is_default: bool) {
+    for removal in layer.removals {
+        r.remove(removal, layer.name, is_default)
+    }
+    for binding in layer.bindings {
+        if binding.mode is .Some(name) { let _ = r.mode_index(name) }
+        r.bindings.push(rex.wire.Binding {
+            keys: standard_keys(binding.keys),
+            action: binding.action.clone(),
+            args: binding.args.clone(),
+            mode: binding.mode.clone(),
+            source: layer.name.clone(),
+        })
+    }
+}
+
+priv fn is_strict_prefix(short: [str], long: [str]) -> bool {
+    if short.len() >= long.len() { return false }
+    for i in 0..short.len() {
+        if short[i] != long[i] { return false }
+    }
+    true
+}
+
+/// Warns once for each key that both runs an action and starts a sequence. `bindings` are highest
+/// first by now.
+priv fn Resolver.warn_conflicts(mut r: Resolver) {
+    let seen: Vec<(Option<str>, str)> = []
+    let bindings = std.mem.take(mut r.bindings)
+    for i in 0..bindings.len() {
+        let low = bindings[i]
+        let key = std.text.join(low.keys, " ")
+        for j in 0..i {
+            let high = bindings[j]
+            if high.mode != low.mode { continue }
+            let above = std.text.join(high.keys, " ")
+            let message = if is_strict_prefix(high.keys, low.keys) {
+                "key sequence \"$key\" (${low.source}) cannot start, because \"$above\" is bound to \"${high.action}\" above it (${high.source})"
+            } else if is_strict_prefix(low.keys, high.keys) {
+                "\"$key\" (${low.source}) cannot fire, because key sequence \"$above\" is bound above it (${high.source})"
+            } else {
+                continue
+            }
+            let place = (low.mode.clone(), key.clone())
+            if !seen.contains(place) {
+                r.warn(message, low.source, key)
+                seen.push(place)
+            }
+            break
+        }
+    }
+    r.bindings = bindings
+}
+
+/// Resolves the client's own layers for when no server answers. Layers go from lowest to highest,
+/// and `overrides` are above `defaults`.
+pub fn resolve_locally(
+    defaults: [rex.wire.KeyLayer],
+    overrides: [rex.wire.KeyLayer],
+) -> rex.wire.Keymap {
+    let r = Resolver { bindings: [], modes: [], diagnostics: [] }
+    for layer in defaults { r.add(layer, true) }
+    for layer in overrides { r.add(layer, false) }
+    r.bindings.reverse()
+    r.warn_conflicts()
+    let Resolver { bindings, modes, diagnostics } = move r
+    rex.wire.Keymap {
+        bindings,
+        actions: [],
+        modes,
+        diagnostics,
+        config_path: "",
+        config_hash: "",
+        instance_id: "",
+    }
+}

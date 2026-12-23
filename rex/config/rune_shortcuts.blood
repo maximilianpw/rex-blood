@@ -1,0 +1,135 @@
+namespace rex.config
+
+/// `shortcuts.json`: later entries win, and a null action frees the keys.
+priv fn import_shortcuts(mut i: Import, text: str) {
+    if text.trim().is_empty() { return }
+    let root = try { std.json.Value.parse(text)? } catch {
+        std.json.Bad { .. } => {
+            note(mut i, "shortcuts.json isn't valid JSON, so no shortcuts in it were carried over.")
+            return
+        }
+    }
+    let list = json_at(root, "shortcuts") ?? root.clone()
+    let .List { items } = list else {
+        note(mut i, "shortcuts.json doesn't hold a list of shortcuts, so none were carried over.")
+        return
+    }
+    for at in 0..items.len() {
+        let entry = items.get(at)
+        let where_from = "shortcuts[$at]"
+        if !known_members(mut i, where_from, entry, ["keys", "action", "args"]) { continue }
+        let .Some(keys) = split_keys(text_at(entry, "keys") ?? "") else {
+            note(mut i, "$where_from has no usable keys, so it was left out.")
+            continue
+        }
+        let .Some(action) = entry.get_view("action") else {
+            note(mut i, "$where_from has no action, so it was left out.")
+            continue
+        }
+        if action.is_null() {
+            i.shortcuts.bindings.retain { shortcut => !same_keys(shortcut.binding.keys, keys) }
+            i.shortcuts.removals.push(rex.wire.Removal { keys })
+        } else {
+            add_binding(mut i, where_from, entry, keys, .None)
+        }
+    }
+}
+
+/// `recorded_shortcuts` in `workspace.json`: a layer above `shortcuts.json`.
+priv fn import_recorded(mut i: Import) {
+    let .Some(recorded) = json_at(i.root, "recorded_shortcuts") else { return }
+    let .List { items } = recorded else {
+        note(mut i, "recorded_shortcuts isn't a list, so it was left out.")
+        return
+    }
+    for at in 0..items.len() {
+        let entry = items.get(at)
+        let where_from = "recorded_shortcuts[$at]"
+        if !known_members(mut i, where_from, entry, ["keys", "action", "args", "mode", "remove"]) { continue }
+        let keys: Vec<str> = []
+        if json_at(entry, "keys") is .Some(list) && list is .List { items: chords } {
+            for chord in 0..chords.len() { keys.push(chords.get(chord).as_str() ?? "") }
+        }
+        if keys.is_empty() || keys.any({ chord => chord.trim().is_empty() }) {
+            note(mut i, "$where_from has no usable keys, so it was left out.")
+            continue
+        }
+        let mode = text_at(entry, "mode")
+        if flag_at(entry, "remove") ?? false {
+            let .Some(action) = filled(text_at(entry, "action") ?? "") else {
+                note(mut i, "$where_from has no action, so it was left out.")
+                continue
+            }
+            i.shortcuts.bindings.retain { shortcut =>
+                let binding = shortcut.binding
+                !(binding.action == action && binding.mode == mode && same_keys(binding.keys, keys))
+            }
+            i.shortcuts.removals.push(rex.wire.Removal { keys, action: .Some(action), mode })
+        } else {
+            add_binding(mut i, where_from, entry, keys, mode)
+        }
+    }
+}
+
+priv fn known_members(mut i: Import, where_from: str, entry: std.json.Value, known: Vec<str>) -> bool {
+    let .Object { keys, .. } = entry else {
+        note(mut i, "$where_from isn't a shortcut, so it was left out.")
+        return false
+    }
+    for at in 0..keys.len() {
+        if !known.contains(keys.get(at)) {
+            note(mut i, "$where_from has ${keys.get(at)}, which rex-blood doesn't know, so it was left out.")
+            return false
+        }
+    }
+    true
+}
+
+priv fn add_binding(mut i: Import, where_from: str, entry: std.json.Value, keys: Vec<str>, mode: Option<str>) {
+    let .Some(action) = filled(text_at(entry, "action") ?? "") else {
+        note(mut i, "$where_from has no action, so it was left out.")
+        return
+    }
+    let args: Vec<toml.Entry> = []
+    if json_at(entry, "args") is .Some(given) {
+        if toml_from_json(given) is .Some(table) && table is .Table(entries) {
+            args = entries.clone()
+        } else {
+            note(mut i, "$where_from ($action) has args that config.toml can't hold, so it was left out.")
+            return
+        }
+    }
+    let when = When.Always
+    if takes_when_as_argument(action, args) {
+        when = .Searching
+        args.retain { arg => arg.key != "when" }
+    }
+    i.shortcuts.bindings.push(Shortcut {
+        binding: rex.wire.Binding {
+            keys: keys.clone(),
+            action,
+            args: toml.encode_json(.Table(args), false),
+            mode: mode.clone(),
+        },
+        when,
+    })
+}
+
+priv fn same_keys(a: Vec<str>, b: Vec<str>) -> bool {
+    a.len() == b.len() && [chord_parts(chord) for chord in a] == [chord_parts(chord) for chord in b]
+}
+
+priv fn chord_parts(chord: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    for part in chord.split("+") {
+        let lower = std.text.ascii_lower_str(part.trim())
+        parts.push(match lower {
+            "control" => "ctrl",
+            "opt" | "option" => "alt",
+            "command" | "super" | "meta" | "win" => "cmd",
+            _ => lower.clone(),
+        })
+    }
+    parts.sort()
+    parts
+}

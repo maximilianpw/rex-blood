@@ -1,0 +1,272 @@
+namespace rex.keys
+
+/// What is going on in the window when a key is pressed.
+@derive(Copy, Eq, Show)
+pub struct Context {
+    /// A search is open in the focused pane.
+    pub searching: bool = false
+    pub copy_mode: bool = false
+    pub has_pane: bool = true
+}
+
+@derive(Eq, Show)
+pub enum Outcome {
+    /// Send the key with `client.key`. `prefix` holds the earlier keys of a sequence.
+    Forward { prefix: Vec<str> }
+    /// No shortcut took the key, and copy mode is on, so it is copy mode's.
+    CopyMode
+    /// The key began or continued a sequence.
+    Pending
+    /// The key does nothing.
+    Consumed
+    Perform { command: Command }
+    /// Run a server's action with `client.action`. `args` is JSON.
+    Invoke { action: str, args: str, kind: rex.wire.ActionKind }
+}
+
+@derive(Eq, Show)
+pub struct UnknownMode {
+    pub name: str
+}
+
+/// A key that can come next.
+@derive(Eq, Show)
+pub struct Hint {
+    pub key: str
+    pub next: HintNext
+}
+
+@derive(Eq, Show)
+pub enum HintNext {
+    Runs { action: str, args: str }
+    /// More keys have to follow.
+    Continues
+}
+
+priv struct ActiveMode { name: str, once: bool }
+
+@derive(Copy)
+priv struct TakenKey { key: Key, repeats: bool }
+
+/// The key modes and the unfinished sequence of one window.
+pub struct Matcher {
+    /// Newest last.
+    priv modes: Vec<ActiveMode>
+    priv pending: Vec<Chord>
+    /// The last key pressed, if it didn't go to the pane. Its repeats must not go there either.
+    priv taken: Option<TakenKey>
+}
+
+@derive(Copy)
+priv enum Found {
+    Shortcut { index: u64, level: Option<u64> }
+    Blocked
+    Leave { level: u64 }
+}
+
+pub fn Matcher.new() -> Matcher { Matcher { modes: [], pending: [], taken: .None } }
+
+/// Enters a mode, or moves it to the front when it is already active.
+pub fn Matcher.enter(mut m: Matcher, table: Table, name: str, once: bool) fails { UnknownMode } {
+    if mode_rules(table, name).is_none() { fail UnknownMode { name: name.clone() } }
+    m.pending.clear()
+    m.modes.retain { mode => mode.name != name }
+    m.modes.push(ActiveMode { name: name.clone(), once })
+}
+
+/// Leaves the mode entered last.
+pub fn Matcher.exit(mut m: Matcher) {
+    m.pending.clear()
+    let _ = m.modes.pop() catch { NotFound { .. } => return }
+}
+
+pub fn Matcher.exit_all(mut m: Matcher) {
+    m.pending.clear()
+    m.modes.clear()
+}
+
+/// Forgets an unfinished sequence and stays in the modes, for when another pane gets the focus.
+pub fn Matcher.cancel_sequence(mut m: Matcher) { m.pending.clear() }
+
+/// Forgets everything entered so far, for when the host, the session or the keymap changes.
+pub fn Matcher.reset(mut m: Matcher) { m.exit_all() }
+
+pub fn Matcher.active_mode(m: Matcher) -> Option<str> {
+    if m.modes.is_empty() { return .None }
+    .Some(m.modes[m.modes.len() - 1].name.clone())
+}
+
+/// The keys of an unfinished sequence, as people read them.
+pub fn Matcher.pending_keys(m: Matcher) -> Vec<str> { [chord.label() for chord in m.pending] }
+
+/// The active modes to look in, newest first, down to the first exclusive one.
+priv fn Matcher.levels(m: Matcher, table: Table) -> Vec<u64> {
+    let levels: Vec<u64> = []
+    let level = m.modes.len()
+    while level > 0 {
+        level = level - 1
+        levels.push(level)
+        if table.is_exclusive(m.modes[level].name) { break }
+    }
+    levels
+}
+
+/// Whether an active mode swallows the keys it doesn't bind.
+pub fn Matcher.is_exclusive(m: Matcher, table: Table) -> bool {
+    m.modes.any { mode => table.is_exclusive(mode.name) }
+}
+
+priv fn is_available(entry: Entry, context: Context, can: |Command| -> bool) -> bool {
+    match entry.effect {
+        .Perform { command, while_searching } => (context.searching || !while_searching) && can(command),
+        .Forward => !context.copy_mode,
+        .Invoke { kind } => !context.copy_mode && (context.has_pane || kind != .Block),
+    }
+}
+
+priv fn Matcher.find(m: Matcher, table: Table, context: Context, can: |Command| -> bool) -> Option<Found> {
+    for level in m.levels(table) {
+        let name = m.modes[level].name
+        for i in 0..table.entries.len() {
+            let entry = table.entries[i]
+            if entry.mode is .Some(mode) && mode == name && starts_with(entry.chords, m.pending)
+                && is_available(entry, context, { command => can(command) }) {
+                return .Some(.Shortcut { index: i, level: .Some(level) })
+            }
+        }
+        // A blocked sequence blocks only its last key. The keys before it may lead elsewhere.
+        if mode_rules(table, name) is .Some(rules) && rules.blocked.contains(m.pending) {
+            return .Some(.Blocked)
+        }
+        if m.pending.len() == 1 && m.pending[0] == (Chord { key: .Escape }) {
+            return .Some(.Leave { level })
+        }
+    }
+    if m.is_exclusive(table) { return .None }
+    for i in 0..table.entries.len() {
+        let entry = table.entries[i]
+        if entry.mode.is_none() && starts_with(entry.chords, m.pending)
+            && is_available(entry, context, { command => can(command) }) {
+            return .Some(.Shortcut { index: i, level: .None })
+        }
+    }
+    .None
+}
+
+/// Decides what a key press does. `can` says whether a command can run now; a shortcut that can't
+/// gives way to the next one with the same keys. It can't read the struct that holds the matcher, so
+/// gather what it needs into a local first. The caller runs the command, including the ones that
+/// enter and leave modes.
+pub fn Matcher.press(
+    mut m: Matcher,
+    table: Table,
+    press: Press,
+    context: Context,
+    can: |Command| -> bool,
+) -> Outcome {
+    let chord = press.chord()
+    if press.repeat {
+        if !m.pending.is_empty() { return .Consumed }
+        if m.taken is .Some(taken) && taken.key == chord.key && !taken.repeats { return .Consumed }
+    } else {
+        m.taken = .Some(TakenKey { key: chord.key, repeats: false })
+    }
+    if !m.pending.is_empty() && chord.key == .Escape {
+        m.pending.clear()
+        return .Consumed
+    }
+    m.pending.push(chord)
+    let found = m.find(table, context, { command => can(command) })
+    let depth = m.pending.len()
+    match found {
+        .None => {
+            m.pending.clear()
+            let was_taken = press.repeat && m.taken is .Some(taken) && taken.key == chord.key
+            if was_taken || m.is_exclusive(table) { return .Consumed }
+            m.taken = .None
+            if context.copy_mode { .CopyMode } else { .Forward { prefix: [] } }
+        },
+        .Some(.Blocked) => {
+            m.pending.clear()
+            .Consumed
+        },
+        .Some(.Leave { level }) => {
+            m.pending.clear()
+            let _ = m.modes.remove(level) catch { NotFound { .. } => return .Consumed }
+            .Consumed
+        },
+        .Some(.Shortcut { index, level }) => {
+            let entry = table.entries[index]
+            if entry.chords.len() > depth {
+                if !press.repeat { return .Pending }
+                m.pending.clear()
+                return .Consumed
+            }
+            m.pending.clear()
+            if press.repeat && !entry.repeats { return .Consumed }
+            let is_last = m.leave_once(level, entry.effect)
+            m.taken = .Some(TakenKey {
+                key: chord.key,
+                repeats: entry.repeats && depth == 1 && !is_last,
+            })
+            match entry.effect {
+                .Perform { command, .. } => .Perform { command: command.clone() },
+                .Forward => .Forward { prefix: entry.keys.slice(0, depth - 1) },
+                .Invoke { kind } => .Invoke {
+                    action: entry.action.clone(),
+                    args: entry.args.clone(),
+                    kind,
+                },
+            }
+        },
+    }
+}
+
+/// Leaves a mode that was entered for one key, now that one of its keys runs. A shortcut that
+/// itself leaves a mode does that when it runs.
+priv fn Matcher.leave_once(mut m: Matcher, level: Option<u64>, effect: Effect) -> bool {
+    let .Some(at) = level else { return false }
+    if !m.modes[at].once || effect is .Perform { command: .ExitMode | .ExitAllModes, .. } { return false }
+    let _ = m.modes.remove(at) catch { NotFound { .. } => return false }
+    true
+}
+
+/// What can follow the unfinished sequence, or else the keys of the mode entered last.
+pub fn Matcher.hints(m: Matcher, table: Table) -> Vec<Hint> {
+    let hints: Vec<Hint> = []
+    let seen: Vec<Chord> = []
+    let depth = m.pending.len()
+    let levels = m.levels(table)
+    if depth == 0 { levels.truncate(1) }
+    for level in levels {
+        let name = m.modes[level].name
+        for entry in table.entries {
+            if entry.mode is .Some(mode) && mode == name { add_hint(entry, m.pending, mut seen, mut hints) }
+        }
+        if mode_rules(table, name) is .Some(rules) {
+            for keys in rules.blocked {
+                if keys.len() == depth + 1 && starts_with(keys, m.pending) { seen.push(keys[depth]) }
+            }
+        }
+    }
+    if depth == 0 || m.is_exclusive(table) { return hints }
+    for entry in table.entries {
+        if entry.mode.is_none() { add_hint(entry, m.pending, mut seen, mut hints) }
+    }
+    hints
+}
+
+priv fn add_hint(entry: Entry, pressed: [Chord], mut seen: Vec<Chord>, mut hints: Vec<Hint>) {
+    let depth = pressed.len()
+    if entry.chords.len() <= depth || !starts_with(entry.chords, pressed) { return }
+    if entry.effect is .Perform { while_searching: true, .. } { return }
+    let chord = entry.chords[depth]
+    if seen.contains(chord) { return }
+    seen.push(chord)
+    let next = if entry.chords.len() > depth + 1 {
+        HintNext.Continues
+    } else {
+        HintNext.Runs { action: entry.action.clone(), args: entry.args.clone() }
+    }
+    hints.push(Hint { key: chord.label(), next })
+}

@@ -1,0 +1,234 @@
+namespace rex.config
+
+@derive(Copy)
+priv enum Limits { Any, Between { least: f64, most: f64 } }
+
+priv trait Held {
+    /// Completes the sentence "Use ...".
+    fn accepts(limits: Limits) -> str
+    fn read(value: toml.Value, limits: Limits) -> Option<Self>
+    /// `.None` leaves the setting out of a file.
+    fn written(value: Self) -> Option<toml.Value>
+}
+
+impl Held for bool {
+    fn accepts(_limits: Limits) -> str { "true or false" }
+    fn read(value: toml.Value, _limits: Limits) -> Option<bool> {
+        if value is .Bool(on) { .Some(on) } else { .None }
+    }
+    fn written(value: bool) -> Option<toml.Value> { .Some(.Bool(value)) }
+}
+
+impl Held for str {
+    fn accepts(_limits: Limits) -> str { "text in quotes that isn't empty" }
+    fn read(value: toml.Value, _limits: Limits) -> Option<str> {
+        if value is .Str(text) { filled(text) } else { .None }
+    }
+    fn written(value: str) -> Option<toml.Value> { .Some(.Str(value.clone())) }
+}
+
+priv fn filled(text: str) -> Option<str> {
+    if text.trim().is_empty() { .None } else { .Some(text.clone()) }
+}
+
+impl Held for f64 {
+    fn accepts(limits: Limits) -> str { "a number${range(limits)}" }
+    fn read(value: toml.Value, limits: Limits) -> Option<f64> {
+        let number = match value {
+            .Int(whole) => whole.to_f64(),
+            .Float(number) => number,
+            .Str(_) | .Bool(_) | .DateTime { .. } | .Array(_) | .Table(_) => return .None,
+        }
+        if limits.allow(number) { .Some(number) } else { .None }
+    }
+    fn written(value: f64) -> Option<toml.Value> { .Some(.Float(value)) }
+}
+
+impl Held for u32 {
+    fn accepts(limits: Limits) -> str { "a whole number${range(limits)}" }
+    fn read(value: toml.Value, limits: Limits) -> Option<u32> {
+        let .Int(whole) = value else { return .None }
+        if whole < 0 || whole > std.u32.MAX_U64.to_i64() || !limits.allow(whole.to_f64()) { return .None }
+        .Some(whole.to_u32())
+    }
+    fn written(value: u32) -> Option<toml.Value> { .Some(.Int(value.to_i64())) }
+}
+
+priv fn Limits.allow(limits: Limits, number: f64) -> bool {
+    match limits {
+        .Any => true,
+        .Between { least, most } => number >= least && number <= most,
+    }
+}
+
+priv fn range(limits: Limits) -> str {
+    match limits {
+        .Any => "",
+        .Between { least, most } => " from ${short_number(least)} to ${short_number(most)}",
+    }
+}
+
+priv fn short_number(number: f64) -> str {
+    let text = number_text(number)
+    if text.ends_with(".0") { text[0..text.len() - 2].clone() } else { text }
+}
+
+impl Held for Vec<str> {
+    fn accepts(_limits: Limits) -> str { "a list of text, such as [\"one\", \"two\"]" }
+    fn read(value: toml.Value, limits: Limits) -> Option<Vec<str>> {
+        let .Array(items) = value else { return .None }
+        let texts: Vec<str> = []
+        for item in items {
+            let .Some(text) = Held.read<str>(item, limits) else { return .None }
+            texts.push(text)
+        }
+        .Some(texts)
+    }
+    fn written(value: Vec<str>) -> Option<toml.Value> {
+        .Some(.Array([.Str(text.clone()) for text in value]))
+    }
+}
+
+impl<T: Held> Held for Option<T> {
+    fn accepts(limits: Limits) -> str { Held.accepts<T>(limits) }
+    fn read(value: toml.Value, limits: Limits) -> Option<Option<T>> {
+        match Held.read<T>(value, limits) {
+            .Some(held) => .Some(.Some(held)),
+            .None => .None,
+        }
+    }
+    fn written(value: Option<T>) -> Option<toml.Value> {
+        if value is .Some(held) { Held.written(held) } else { .None }
+    }
+}
+
+impl Held for TerminalTheme {
+    fn accepts(_limits: Limits) -> str { "\"follow_window\", \"follow_server\" or a theme's name" }
+    fn read(value: toml.Value, limits: Limits) -> Option<TerminalTheme> {
+        let .Some(name) = Held.read<str>(value, limits) else { return .None }
+        match name {
+            "follow_window" => .Some(.FollowWindow),
+            "follow_server" => .Some(.FollowServer),
+            _ => .Some(.Named(name.clone())),
+        }
+    }
+    fn written(value: TerminalTheme) -> Option<toml.Value> {
+        .Some(.Str(match value {
+            .FollowWindow => "follow_window",
+            .FollowServer => "follow_server",
+            .Named(name) => name.clone(),
+        }))
+    }
+}
+
+priv trait Word {
+    fn all() -> Vec<Self>
+    fn word(value: Self) -> str
+}
+
+priv fn read_word<T: Word>(value: toml.Value) -> Option<T> {
+    let .Str(text) = value else { return .None }
+    for choice in move Word.all<T>() {
+        if Word.word(choice) == text { return .Some(choice) }
+    }
+    .None
+}
+
+priv fn either(words: Vec<str>) -> str {
+    let out = ""
+    for i in 0..words.len() {
+        if i > 0 { out.push(if i + 1 == words.len() { " or " } else { ", " }) }
+        out.push("\"${words[i]}\"")
+    }
+    out
+}
+
+impl Word for Mode {
+    fn all() -> Vec<Mode> { [.System, .Light, .Dark] }
+    fn word(value: Mode) -> str {
+        match value { .System => "system", .Light => "light", .Dark => "dark" }
+    }
+}
+
+impl Word for TabPosition {
+    fn all() -> Vec<TabPosition> { [.Sidebar, .Top] }
+    fn word(value: TabPosition) -> str {
+        match value { .Sidebar => "sidebar", .Top => "top" }
+    }
+}
+
+impl Word for IconColor {
+    fn all() -> Vec<IconColor> { [.Never, .Always] }
+    fn word(value: IconColor) -> str {
+        match value { .Never => "never", .Always => "always" }
+    }
+}
+
+impl Word for NewTabDirectory {
+    fn all() -> Vec<NewTabDirectory> { [.Inherit, .Home] }
+    fn word(value: NewTabDirectory) -> str {
+        match value { .Inherit => "inherit", .Home => "home" }
+    }
+}
+
+impl Word for Density {
+    fn all() -> Vec<Density> { [.Compact, .Comfortable] }
+    fn word(value: Density) -> str {
+        match value { .Compact => "compact", .Comfortable => "comfortable" }
+    }
+}
+
+impl Word for Headers {
+    fn all() -> Vec<Headers> { [.Auto, .Always, .Hidden] }
+    fn word(value: Headers) -> str {
+        match value { .Auto => "auto", .Always => "always", .Hidden => "hidden" }
+    }
+}
+
+impl Word for ClipboardWrite {
+    fn all() -> Vec<ClipboardWrite> { [.Allow, .Ask, .Deny] }
+    fn word(value: ClipboardWrite) -> str {
+        match value { .Allow => "allow", .Ask => "ask", .Deny => "deny" }
+    }
+}
+
+impl Word for CursorStyle {
+    fn all() -> Vec<CursorStyle> { [.Block, .Bar, .Underline] }
+    fn word(value: CursorStyle) -> str {
+        match value { .Block => "block", .Bar => "bar", .Underline => "underline" }
+    }
+}
+
+impl Word for CursorBlink {
+    fn all() -> Vec<CursorBlink> { [.Off, .Slow, .Normal, .Fast] }
+    fn word(value: CursorBlink) -> str {
+        match value { .Off => "off", .Slow => "slow", .Normal => "normal", .Fast => "fast" }
+    }
+}
+
+impl Word for AppLinks {
+    fn all() -> Vec<AppLinks> { [.AskFirst, .AlwaysOpen, .NeverOpen] }
+    fn word(value: AppLinks) -> str {
+        match value { .AskFirst => "ask_first", .AlwaysOpen => "always_open", .NeverOpen => "never_open" }
+    }
+}
+
+impl Word for ConfirmClose {
+    fn all() -> Vec<ConfirmClose> { [.Always, .Never, .IfProgram] }
+    fn word(value: ConfirmClose) -> str {
+        match value { .Always => "always", .Never => "never", .IfProgram => "if_program" }
+    }
+}
+
+impl Word for UndoClose {
+    fn all() -> Vec<UndoClose> { [.Off, .HalfMinute, .Minute, .TwoMinutes, .FiveMinutes] }
+    fn word(value: UndoClose) -> str {
+        match value {
+            .Off => "off",
+            .HalfMinute => "30s",
+            .Minute => "1m",
+            .TwoMinutes => "2m",
+            .FiveMinutes => "5m",
+        }
+    }
+}

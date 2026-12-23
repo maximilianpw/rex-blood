@@ -1,0 +1,365 @@
+namespace rex.link
+
+/// One host's connections, as a state machine that never touches a socket.
+///
+/// The caller opens the sockets in `dials`, closes the ones in `closes`, passes in what happens to
+/// them and writes out what `unsent` holds.
+pub struct Machine {
+    priv host: HostId,
+    priv address: str,
+    priv identity: Identity,
+    priv preferred: Option<str>,
+    priv rng: std.rand.Rng,
+    priv next_socket: u64,
+    priv next_request: u64,
+    priv control: Control,
+    priv panes: Vec<Pane>,
+    priv calls: Vec<InFlight>,
+    /// Sessions this client has attached to, which it needs before it may stream their terminals.
+    priv attached: Vec<str>,
+    /// Events that came before the answer to `session.bootstrap`.
+    priv early: Vec<(u64, rex.wire.Event)>,
+    priv leaving: Vec<Leaving>,
+    pub dials: Vec<u64>,
+    pub closes: Vec<u64>,
+    pub events: Vec<Event>,
+}
+
+priv struct Control {
+    phase: ControlPhase,
+    socket: u64,
+    ws: http.WsClient,
+    /// Secret. Lets a new connection go on as the same client.
+    token: Option<str>,
+    failures: u32,
+    max_message: u64,
+    heard_at: u64,
+    pinged: bool,
+}
+
+@derive(Copy, Eq, Show)
+priv enum ControlPhase {
+    Waiting { retry_at: u64 },
+    Dialing { until: u64 },
+    Greeting { until: u64 },
+    Bootstrapping { until: u64 },
+    Online,
+    Stopped,
+}
+
+priv struct Pane {
+    id: PaneId,
+    session: str,
+    block: str,
+    phase: PanePhase,
+    socket: u64,
+    ws: http.WsClient,
+    ticket: Option<rex.wire.Ticket>,
+    mark: Option<rex.wire.StreamMark>,
+    /// Bytes of the stream taken so far, its own messages included.
+    received: u64,
+    stream: rex.wire.TerminalStream,
+    /// How long the server keeps the stream for `RetryResume`.
+    resume_until: u64,
+    failures: u32,
+    rebuild: Option<Rebuild>,
+}
+
+@derive(Copy, Eq, Show)
+priv enum PanePhase {
+    /// Until the control connection can ask for a ticket.
+    Idle,
+    AwaitingTicket,
+    RetryTicket { at: u64 },
+    /// `resuming` when the socket goes on with the stream in `mark`.
+    Dialing { until: u64, resuming: bool },
+    Greeting { until: u64, resuming: bool },
+    Live,
+    RetryResume { at: u64 },
+    Ended,
+}
+
+/// Contents asked for as text, because the snapshot couldn't be read.
+priv struct Rebuild {
+    vt: Vec<u8>,
+    size: Option<rex.wire.GridSize>,
+    /// What the stream brought meanwhile.
+    later: Vec<PaneEvent>,
+}
+
+priv struct InFlight { id: u64, purpose: Purpose }
+
+@derive(Eq, Show)
+priv enum Purpose {
+    Caller { id: u64 },
+    Bootstrap,
+    AttachSession { session: str },
+    Ticket { pane: PaneId },
+    Contents { pane: PaneId },
+}
+
+/// The last words for a socket nobody needs any more.
+priv struct Leaving { socket: u64, bytes: Vec<u8>, sent: u64, until: u64 }
+
+priv const SECOND: u64 = 1_000_000_000
+priv const DIAL_TIMEOUT: u64 = 10 * SECOND
+priv const REPLY_TIMEOUT: u64 = 8 * SECOND
+priv const LEAVE_TIMEOUT: u64 = SECOND
+priv const PING_AFTER: u64 = 15 * SECOND
+priv const DEAD_AFTER: u64 = 40 * SECOND
+priv const RESUME_EVERY: u64 = SECOND / 2
+/// How often in a row a server may fail to stream a terminal.
+priv const MAX_FAILURES: u32 = 6
+priv const CONTENTS_PART: u64 = 262_144
+priv const MAX_CONTENTS: u64 = 67_108_864
+priv const MAX_UNSENT: u64 = 8_388_608
+priv const MAX_FRAME: u64 = 16_777_216
+priv const CONTROL_PROTOCOL: str = "rex.control.v1"
+
+/// `address` is what goes into the HTTP `Host` header.
+pub fn Machine.new(host: HostId, address: str, identity: Identity, preferred: Option<str>, seed: u64) -> Machine {
+    Machine {
+        host
+        address: address.clone()
+        identity: identity.clone()
+        preferred: preferred.clone()
+        rng: std.rand.seeded(seed)
+        next_socket: 1
+        next_request: 1
+        control: Control {
+            phase: .Waiting { retry_at: 0 }
+            socket: 0
+            ws: http.WsClient.closed()
+            token: .None
+            failures: 0
+            max_message: 65536
+            heard_at: 0
+            pinged: false
+        }
+        panes: Vec.new()
+        calls: Vec.new()
+        attached: Vec.new()
+        early: Vec.new()
+        leaving: Vec.new()
+        dials: Vec.new()
+        closes: Vec.new()
+        events: Vec.new()
+    }
+}
+
+pub fn Machine.command(mut m: Machine, move command: Command, now: u64) {
+    match move command {
+        .Call { id, request } => m.call(id, request),
+        .Attach { pane, session, block } => m.attach(pane, session, block, now),
+        .Detach { pane } => m.detach(pane, now),
+        .Reconnect => if m.control.phase is .Waiting { .. } | .Stopped { m.dial_control(now) },
+    }
+}
+
+/// Says goodbye on every socket. The machine is of no use after this but for `unsent`.
+pub fn Machine.leave(mut m: Machine, now: u64) {
+    while m.panes.len() > 0 { m.detach(m.panes[0].id, now) }
+    if m.control.ws.phase() is .Open {
+        let _ = said_goodbye(mut m.control.ws, m.mask())
+        m.leaving.push(Leaving { socket: m.control.socket, bytes: m.control.ws.tx_view().to_vec(), sent: 0, until: now + LEAVE_TIMEOUT })
+    } else { m.close_socket(m.control.socket) }
+    m.fail_calls()
+    m.control.phase = .Stopped
+    m.control.socket = 0
+}
+
+/// Whether every goodbye is out.
+pub fn Machine.has_left(m: Machine) -> bool { m.leaving.is_empty() }
+
+pub fn Machine.unsent(m: Machine, socket: u64) -> [u8] from { m } {
+    if socket == m.control.socket { return m.control.ws.tx_view() }
+    for i in 0u64..m.panes.len() {
+        if m.panes[i].socket == socket { return m.panes[i].ws.tx_view() }
+    }
+    for i in 0u64..m.leaving.len() {
+        if m.leaving[i].socket == socket { return m.leaving[i].bytes[m.leaving[i].sent..] }
+    }
+    []
+}
+
+pub fn Machine.sent(mut m: Machine, socket: u64, count: u64) {
+    if socket == m.control.socket {
+        m.control.ws.consume_tx(count)
+        return
+    }
+    if m.pane_on(socket) is .Some(i) {
+        m.panes[i].ws.consume_tx(count)
+        return
+    }
+    for i in 0u64..m.leaving.len() {
+        if m.leaving[i].socket != socket { continue }
+        m.leaving[i].sent += count
+        if m.leaving[i].sent == m.leaving[i].bytes.len() {
+            m.closes.push(socket)
+            let _ = m.leaving.try_remove(i)
+        }
+        return
+    }
+}
+
+/// The pane whose terminal `socket` carries.
+pub fn Machine.pane_of(m: Machine, socket: u64) -> Option<PaneId> {
+    match m.pane_on(socket) { .Some(i) => .Some(m.panes[i].id), .None => .None }
+}
+
+pub fn Machine.on_open(mut m: Machine, socket: u64, now: u64) {
+    if socket == m.control.socket {
+        m.control.ws = m.websocket("/api/control", CONTROL_PROTOCOL)
+        m.control.phase = .Greeting { until: now + REPLY_TIMEOUT }
+        m.control.heard_at = now
+        return
+    }
+    let .Some(i) = m.pane_on(socket) else { return }
+    let .Dialing { resuming, .. } = m.panes[i].phase else { return }
+    m.panes[i].ws = m.websocket("/api/data", rex.wire.TERMINAL_PROTOCOL)
+    m.panes[i].phase = .Greeting { until: now + REPLY_TIMEOUT, resuming }
+}
+
+pub fn Machine.on_bytes(mut m: Machine, socket: u64, bytes: [u8], now: u64) needs { rex.native.Snapshots } {
+    let seen: Vec<http.WsEvent> = Vec.new()
+    if socket == m.control.socket {
+        m.control.heard_at = now
+        m.control.pinged = false
+        let broken: Option<http.WsError> = try { m.control.ws.receive(bytes, mut seen)?; .None } catch { e => .Some(e) }
+        while m.control.ws.has_pending_reply() { let _ = m.control.ws.encode_next_reply(m.mask()) }
+        for event in move seen {
+            if m.control.socket != socket { return }
+            m.on_control(move event, now)
+        }
+        if broken is .Some(e) && m.control.socket == socket { m.lose_control(broken_socket(e), now) }
+        return
+    }
+    let .Some(i) = m.pane_on(socket) else { return }
+    let broken: Option<http.WsError> = try { m.panes[i].ws.receive(bytes, mut seen)?; .None } catch { e => .Some(e) }
+    while m.panes[i].ws.has_pending_reply() { let _ = m.panes[i].ws.encode_next_reply(m.mask()) }
+    for event in move seen {
+        let .Some(at) = m.pane_on(socket) else { return }
+        m.on_data(at, move event, now)
+    }
+    if broken is .Some(_) && m.pane_on(socket) is .Some(at) { m.restart(at, "", now) }
+}
+
+/// The socket is gone, or never opened. `why` is a sentence to show, or empty.
+pub fn Machine.on_closed(mut m: Machine, socket: u64, why: str, now: u64) {
+    if socket == m.control.socket {
+        m.lose_control(if why.is_empty() { "The connection was lost." } else { why }, now)
+    } else if m.pane_on(socket) is .Some(i) {
+        m.interrupt(i, now)
+    } else {
+        m.leaving.retain({ l => l.socket != socket })
+    }
+}
+
+/// When `on_tick` next has something to do.
+pub fn Machine.deadline(m: Machine) -> Option<u64> {
+    let next = match m.control.phase {
+        .Waiting { retry_at } => retry_at,
+        .Dialing { until } | .Greeting { until } | .Bootstrapping { until } => until,
+        .Online => m.control.heard_at + if m.control.pinged { DEAD_AFTER } else { PING_AFTER },
+        .Stopped => std.u64.MAX,
+    }
+    for pane in m.panes {
+        let at = match pane.phase {
+            .RetryTicket { at } | .RetryResume { at } => at,
+            .Dialing { until, .. } | .Greeting { until, .. } => until,
+            .Idle | .AwaitingTicket | .Live | .Ended => std.u64.MAX,
+        }
+        next = std.num.min(next, at)
+    }
+    for l in m.leaving { next = std.num.min(next, l.until) }
+    if next == std.u64.MAX { .None } else { .Some(next) }
+}
+
+pub fn Machine.on_tick(mut m: Machine, now: u64) {
+    match m.control.phase {
+        .Waiting { retry_at } => if now >= retry_at { m.dial_control(now) },
+        .Dialing { until } => if now >= until { m.lose_control("The host didn't answer.", now) },
+        .Greeting { until } | .Bootstrapping { until } => {
+            if now >= until { m.lose_control("The Rex server didn't answer.", now) }
+        }
+        .Online => {
+            let silent = now - std.num.min(now, m.control.heard_at)
+            if silent >= DEAD_AFTER {
+                m.lose_control("The host stopped answering.", now)
+                // The terminals' sockets go the same way, and would only say so much later.
+                for i in 0u64..m.panes.len() { if m.panes[i].phase is .Live { m.interrupt(i, now) } }
+            } else if silent >= PING_AFTER && !m.control.pinged {
+                m.control.pinged = true
+                try { m.control.ws.send_ping([], m.mask())? } catch { e => m.lose_control(broken_socket(e), now) }
+            }
+        }
+        .Stopped => {}
+    }
+    for i in 0u64..m.panes.len() {
+        match m.panes[i].phase {
+            .RetryTicket { at } => if now >= at { m.ask_ticket(i) },
+            .RetryResume { at } => if now >= at { m.dial_pane(i, true, now) },
+            .Dialing { until, .. } | .Greeting { until, .. } => if now >= until { m.interrupt(i, now) },
+            .Idle | .AwaitingTicket | .Live | .Ended => {}
+        }
+    }
+    for l in m.leaving { if now >= l.until { m.closes.push(l.socket) } }
+    m.leaving.retain({ l => now < l.until })
+}
+
+fn Machine.pane_on(m: Machine, socket: u64) -> Option<u64> {
+    if socket == 0 { return .None }
+    for i in 0u64..m.panes.len() { if m.panes[i].socket == socket { return .Some(i) } }
+    .None
+}
+
+fn Machine.pane_at(m: Machine, id: PaneId) -> Option<u64> {
+    for i in 0u64..m.panes.len() { if m.panes[i].id == id { return .Some(i) } }
+    .None
+}
+
+fn Machine.mask(mut m: Machine) -> [u8; 4] {
+    let n = m.rng.next()
+    [(n & 0xFF).to_u8(), ((n >> 8) & 0xFF).to_u8(), ((n >> 16) & 0xFF).to_u8(), ((n >> 24) & 0xFF).to_u8()]
+}
+
+fn Machine.websocket(mut m: Machine, target: str, protocol: str) -> http.WsClient {
+    let nonce: [u8; 16] = [0u8; 16]
+    for i in 0u64..16 { nonce[i] = (m.rng.next() & 0xFF).to_u8() }
+    let config = http.WsClientConfig { max_frame_bytes: MAX_FRAME, max_message_bytes: MAX_FRAME }
+    let ws: Result<http.WsClient, http.WsError> = try { .Ok(http.WsClient.connect(m.address, target, nonce, [], .Some(protocol.clone()), config)?) } catch { e => .Err(e) }
+    // It fails only for a host name with a control character in it, which `Endpoint.parse` refuses.
+    match move ws { .Ok(ws) => move ws, .Err(_) => http.WsClient.closed() }
+}
+
+/// A close frame is all the server needs to drop this client at once.
+priv fn said_goodbye(mut ws: http.WsClient, mask: [u8; 4]) -> Result<(), http.WsError> {
+    try { .Ok(ws.close(http.WsClose.normal(), mask)?) } catch { e => .Err(e) }
+}
+
+fn Machine.open_socket(mut m: Machine) -> u64 {
+    let socket = m.next_socket
+    m.next_socket += 1
+    m.dials.push(socket)
+    socket
+}
+
+fn Machine.close_socket(mut m: Machine, socket: u64) {
+    if socket == 0 { return }
+    // One that was never opened needs no closing.
+    let waiting = m.dials.len()
+    m.dials.retain({ s => s != socket })
+    if m.dials.len() == waiting { m.closes.push(socket) }
+}
+
+fn Machine.emit(mut m: Machine, state: HostState) { m.events.push(.Host { host: m.host, state: state.clone() }) }
+
+priv fn broken_socket(e: http.WsError) -> str {
+    match e {
+        .BadUpgrade { status, .. } => if status == 403 {
+            "The Rex server doesn't let this user in."
+        } else { "There is no Rex server at this address." },
+        .BadAcceptKey | .BadHeader { .. } | .HeaderTooLarge { .. } => "There is no Rex server at this address.",
+        _ => "The Rex server sent something rex-blood can't read.",
+    }
+}

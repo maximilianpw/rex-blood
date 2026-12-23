@@ -1,0 +1,470 @@
+namespace rex.model
+
+/// As many records of one terminal as the status protocol allows.
+priv const MAX_RECORDS: u64 = 256
+priv const MAX_MESSAGE: u64 = 300
+
+@derive(Copy, Eq, Show)
+pub enum Urgency { Attention, Danger, Calm }
+
+@derive(Copy, Eq, Show)
+pub enum Word { NeedsApproval, Question, NeedsSignIn, NeedsInput, Error, Bell, Paused { percent: Option<u8> }, Done, Working }
+
+pub fn Word.text(word: Word) -> str {
+    match word {
+        .NeedsApproval => "Needs approval"
+        .Question => "Question"
+        .NeedsSignIn => "Needs sign-in"
+        .NeedsInput => "Needs input"
+        .Error => "Error"
+        .Bell => "Bell"
+        .Paused { percent: .Some(n) } => "Paused ${n}%"
+        .Paused { percent: .None } => "Paused"
+        .Done => "Done"
+        .Working => "Working"
+    }
+}
+
+pub fn Word.urgency(word: Word) -> Urgency {
+    match word {
+        .NeedsApproval | .Question | .NeedsSignIn | .NeedsInput | .Bell | .Paused { .. } => .Attention
+        .Error => .Danger
+        .Done | .Working => .Calm
+    }
+}
+
+/// Most pressing first.
+priv fn Word.rank(word: Word) -> u64 {
+    match word {
+        .NeedsApproval | .Question | .NeedsSignIn | .NeedsInput => 0
+        .Error => 1
+        .Bell | .Paused { .. } => 2
+        .Done => 3
+        .Working => 4
+    }
+}
+
+@derive(Copy, Eq, Ord, Show)
+pub enum Stage { Running, Paused, Failed }
+
+/// How far along a program is. `percent` is absent when the program didn't say.
+@derive(Copy, Eq, Show)
+pub struct Progress {
+    pub stage: Stage
+    pub percent: Option<u8> = .None
+}
+
+pub fn Progress.urgency(progress: Progress) -> Urgency {
+    match progress.stage { .Running => .Calm, .Paused => .Attention, .Failed => .Danger }
+}
+
+/// A record as it is shown. Its text is already clean.
+@derive(Eq, Show)
+priv struct Held {
+    priv id: str
+    priv state: rex.wire.ProgramState
+    priv kind: rex.wire.BlockedKind
+    priv percent: Option<u8>
+    priv app: str
+    priv message: str
+    /// When the state began, in the pane's `clock`.
+    priv since: u64
+    priv live: bool
+}
+
+priv fn Held.outranks(a: Held, b: Held) -> bool {
+    if a.state != b.state { return a.state > b.state }
+    if a.percent.is_some() != b.percent.is_some() { return a.percent.is_some() }
+    a.since > b.since
+}
+
+/// What one terminal's programs have said, and what of it the person hasn't seen.
+@derive(Eq, Show)
+pub struct PaneStatus {
+    /// Least recently updated first.
+    priv records: Vec<Held> = []
+    priv progress: Option<Progress> = .None
+    priv program: str = ""
+    priv bell: bool = false
+    priv unseen_done: bool = false
+    /// Whether an event, not a read, last changed the state.
+    priv changed_live: bool = false
+    priv clock: u64 = 0
+}
+
+pub fn PaneStatus.new() -> PaneStatus { PaneStatus {} }
+
+priv fn PaneStatus.deciding(status: PaneStatus) -> Option<view Held> {
+    let best: Option<u64> = .None
+    for i in 0..status.records.len() {
+        if best is .Some(b) && !status.records[i].outranks(status.records[b]) { continue }
+        best = .Some(i)
+    }
+    let .Some(i) = best else { return .None }
+    .Some(status.records[i])
+}
+
+pub fn PaneStatus.state(status: PaneStatus) -> rex.wire.ProgramState {
+    match status.deciding() { .Some(held) => held.state, .None => .Idle }
+}
+
+/// Takes in an event. `live` is false for one that only repeats what was true before this client
+/// was listening: it never leaves anything unseen and never notifies.
+pub fn PaneStatus.apply(mut status: PaneStatus, event: rex.wire.BlockEvent, live: bool) {
+    match event {
+        .StatusChanged(record) => {
+            let before = status.state()
+            status.hold(record, live)
+            status.settle(before, live)
+        }
+        .StatusRemoved { ids } => {
+            let before = status.state()
+            status.records.retain { held => !ids.contains(held.id) }
+            status.settle(before, live)
+        }
+        .Progress { state, percent } => { status.progress = progress_of(state, percent) }
+        .ProgramChanged { name } => {
+            let program = clean_text(name, MAX_NAME)
+            if program != status.program {
+                status.program = program
+                status.progress = .None
+            }
+        }
+        .Bell => { if live { status.bell = true } }
+        .TitleChanged { .. } | .PwdChanged { .. } | .Notification { .. } | .ClipboardWritten(_) | .SelectionCopied(_)
+            | .UrlClicked { .. } | .ChildExited { .. } | .Other { .. } => {}
+    }
+}
+
+/// Takes in a full read of the terminal's records.
+pub fn PaneStatus.replace(mut status: PaneStatus, records: Vec<rex.wire.StatusRecord>) {
+    let before = status.state()
+    status.records.retain { held => records.any { record => record.id == held.id } }
+    for record in records { status.hold(record, false) }
+    status.settle(before, false)
+}
+
+/// The person has looked at the pane.
+pub fn PaneStatus.seen(mut status: PaneStatus) {
+    status.bell = false
+    status.unseen_done = false
+}
+
+priv fn PaneStatus.hold(mut status: PaneStatus, record: rex.wire.StatusRecord, live: bool) {
+    let since = status.clock
+    let known = status.records.find_index { held => held.id == record.id }
+    if known is .Some(i) {
+        if status.records[i].state == record.state { since = status.records[i].since }
+        let _ = status.records.try_remove(i)
+    } else if status.records.len() >= MAX_RECORDS {
+        let _ = status.records.try_remove(0)
+    }
+    status.clock += 1
+    let message = clean_text(record.message, MAX_MESSAGE)
+    status.records.push(Held {
+        id: record.id.clone()
+        state: record.state
+        kind: record.kind
+        percent: match record.state {
+            .Working | .Blocked => capped(record.progress)
+            .Idle | .Done | .Error => .None
+        }
+        app: clean_text(record.app, MAX_NAME)
+        message: if message.is_empty() { clean_text(record.title, MAX_MESSAGE) } else { message }
+        since
+        live
+    })
+}
+
+priv fn PaneStatus.settle(mut status: PaneStatus, before: rex.wire.ProgramState, live: bool) {
+    let now = status.state()
+    if now == before { return }
+    status.changed_live = live
+    if now is .Working | .Blocked {
+        status.unseen_done = false
+    } else if news(before, status) is .Some(.Done) {
+        status.unseen_done = true
+    }
+}
+
+priv fn capped(percent: Option<u8>) -> Option<u8> {
+    match percent { .Some(n) => .Some(if n > 100 { 100 } else { n }), .None => .None }
+}
+
+priv fn progress_of(state: rex.wire.ProgressState, percent: Option<u8>) -> Option<Progress> {
+    let stage: Stage = match state {
+        .Set | .Indeterminate => .Running
+        .Paused => .Paused
+        .Failed => .Failed
+        .Removed => return .None
+    }
+    .Some(Progress { stage, percent: if state == .Indeterminate { .None } else { capped(percent) } })
+}
+
+/// Programs often take their record away instead of reporting that they are done.
+priv fn finished(before: rex.wire.ProgramState, now: rex.wire.ProgramState) -> bool {
+    before is .Working | .Blocked && now is .Done | .Idle
+}
+
+/// What the change to `after` tells the person. Nothing when the change, or the state it
+/// uncovered, came from a read.
+priv fn news(before: rex.wire.ProgramState, after: PaneStatus) -> Option<rex.wire.ProgramState> {
+    let now = after.state()
+    if before == now || !after.changed_live { return .None }
+    if finished(before, now) { return .Some(.Done) }
+    if now != .Idle && after.deciding() is .Some(held) && held.live { .Some(now) } else { .None }
+}
+
+/// What the programs of a tab, or of one pane, amount to.
+@derive(Eq, Show)
+pub struct Activity {
+    pub state: rex.wire.ProgramState = .Idle
+    /// Only meaningful while `state` is `Blocked`.
+    pub kind: rex.wire.BlockedKind = .Unstated
+    /// What the program that decides the state says about it, or empty.
+    pub message: str = ""
+    /// That program's name, or else what the focused pane runs. Empty when unknown.
+    pub program: str = ""
+    pub progress: Option<Progress> = .None
+    pub bell: bool = false
+    pub unseen_done: bool = false
+    /// The person asked not to hear about this tab.
+    pub muted: bool = false
+}
+
+/// Every terminal's status by block, whatever tab it is in.
+@derive(Eq, Show)
+pub struct StatusBook {
+    priv panes: Map<str, PaneStatus>
+    /// Runs through all panes, so the newest state of a tab is known.
+    priv clock: u64
+}
+
+pub fn StatusBook.new() -> StatusBook { StatusBook { panes: Map.new(), clock: 0 } }
+
+/// A copy of one pane's status, to compare with `notice` after the next event.
+pub fn StatusBook.pane(book: StatusBook, block_id: str) -> PaneStatus {
+    book.panes.get_cloned(block_id) ?? PaneStatus.new()
+}
+
+pub fn StatusBook.apply(mut book: StatusBook, block_id: str, event: rex.wire.BlockEvent, live: bool) {
+    let clock = book.clock
+    let i = book.panes.ensure_str(block_id, PaneStatus.new())
+    book.panes.with_value_mut(i) { mut status =>
+        status.clock = clock
+        status.apply(event, live)
+        clock = status.clock
+    }
+    book.clock = clock
+}
+
+pub fn StatusBook.replace(mut book: StatusBook, block_id: str, records: Vec<rex.wire.StatusRecord>) {
+    let clock = book.clock
+    let i = book.panes.ensure_str(block_id, PaneStatus.new())
+    book.panes.with_value_mut(i) { mut status =>
+        status.clock = clock
+        status.replace(records)
+        clock = status.clock
+    }
+    book.clock = clock
+}
+
+/// Forgets a block that closed.
+pub fn StatusBook.forget(mut book: StatusBook, block_id: str) { let _ = book.panes.remove(block_id) }
+
+/// The person sees the tab. While it is on screen this follows every event of its blocks.
+pub fn StatusBook.seen(mut book: StatusBook, tab: rex.wire.Tab) {
+    for block_id in blocks_of(tab) {
+        let _ = book.panes.modify(block_id) { mut status => status.seen() }
+    }
+}
+
+pub fn StatusBook.tab(book: StatusBook, tab: rex.wire.Tab, muted: bool) -> Activity {
+    let blocks = blocks_of(tab)
+    let focused = match tab.focused_block_id {
+        .Some(id) if blocks.contains(id) => id.clone()
+        .Some(_) | .None => blocks.get_cloned(0) ?? ""
+    }
+    fold(book, blocks, focused, muted)
+}
+
+pub fn StatusBook.block(book: StatusBook, block_id: str) -> Activity { fold(book, [block_id.clone()], block_id, false) }
+
+priv fn fold(book: StatusBook, blocks: Vec<str>, focused: str, muted: bool) -> Activity {
+    let out = Activity { muted }
+    let top: Option<view Held> = .None
+    for block_id in blocks {
+        let .Some(status) = book.panes.get_view(block_id) else { continue }
+        if status.deciding() is .Some(held) && (top is .None || top is .Some(best) && held.outranks(best)) { top = .Some(held) }
+        if status.progress is .Some(progress) && (out.progress is .None || out.progress is .Some(worst) && progress.stage > worst.stage) {
+            out.progress = .Some(progress)
+        }
+        out.bell = out.bell || status.bell
+        out.unseen_done = out.unseen_done || status.unseen_done
+        if block_id == focused { out.program = status.program.clone() }
+    }
+    if top is .Some(held) {
+        out.state = held.state
+        out.kind = held.kind
+        out.message = held.message.clone()
+        if !held.app.is_empty() { out.program = held.app.clone() }
+        if out.progress is .None && held.state == .Working && held.percent.is_some() {
+            out.progress = .Some(Progress { stage: .Running, percent: held.percent })
+        }
+    }
+    out
+}
+
+priv fn blocked_word(kind: rex.wire.BlockedKind) -> Word {
+    match kind {
+        .Permission => .NeedsApproval
+        .Question => .Question
+        .Auth => .NeedsSignIn
+        .Unstated => .NeedsInput
+    }
+}
+
+/// The word beside a tab's name. A working program is one only with `show_working`, and not when
+/// its progress is already a bar.
+pub fn tab_word(tab: Activity, show_working: bool) -> Option<Word> {
+    if tab.muted { return .None }
+    if tab.state == .Blocked { return .Some(blocked_word(tab.kind)) }
+    if tab.state == .Error { return .Some(.Error) }
+    if tab.bell { return .Some(.Bell) }
+    if tab.progress is .Some(progress) {
+        if progress.stage == .Failed { return .Some(.Error) }
+        if progress.stage == .Paused { return .Some(.Paused { percent: progress.percent }) }
+    }
+    if tab.unseen_done { return .Some(.Done) }
+    if show_working && tab.state == .Working && tab.progress is .None { .Some(.Working) } else { .None }
+}
+
+/// The bar under a tab's name. Nothing while a word about trouble has the attention.
+pub fn tab_progress(tab: Activity) -> Option<Progress> {
+    if tab.muted || tab.state is .Blocked | .Error { .None } else { tab.progress }
+}
+
+/// The most pressing word among a session's tabs. A session has no bar, so a working tab with
+/// progress says so here.
+pub fn session_word(tabs: Vec<Activity>, show_working: bool) -> Option<Word> {
+    let best: Option<Word> = .None
+    for tab in tabs {
+        let word = tab_word(tab, show_working)
+        if word is .None && show_working && !tab.muted && tab.state == .Working { word = .Some(.Working) }
+        let .Some(found) = word else { continue }
+        if best is .None || best is .Some(held) && found.rank() < held.rank() { best = .Some(found) }
+    }
+    best
+}
+
+@derive(Copy, Eq, Ord)
+priv enum Need { Answer, Repair, Look }
+
+priv fn need_of(tab: Activity) -> Option<Need> {
+    if tab.muted { return .None }
+    if tab.state == .Blocked { return .Some(.Answer) }
+    if tab.state == .Error || tab.progress is .Some(progress) && progress.stage == .Failed { return .Some(.Repair) }
+    if tab.unseen_done { .Some(.Look) } else { .None }
+}
+
+/// How many tabs wait for the person.
+pub fn needs_you(tabs: Vec<Activity>) -> u64 { tabs.count { tab => need_of(tab) == .Some(.Answer) } }
+
+/// How many tabs have failed and don't also wait for the person.
+pub fn errors(tabs: Vec<Activity>) -> u64 { tabs.count { tab => need_of(tab) == .Some(.Repair) } }
+
+/// The tab to go to next, looking onward from `current` and round again: first those that wait for
+/// the person, then failed ones, then finished ones nobody has seen. Never `current` itself.
+pub fn next_needing(tabs: Vec<Activity>, current: Option<u64>) -> Option<u64> {
+    let count = tabs.len()
+    let start = match current { .Some(i) if i < count => i + 1, .Some(_) | .None => 0 }
+    let best: Option<(Need, u64)> = .None
+    for step in 0..count {
+        let i = (start + step) % count
+        if current == .Some(i) { continue }
+        let .Some(need) = need_of(tabs[i]) else { continue }
+        if best is .None || best is .Some((most, _)) && need < most { best = .Some((need, i)) }
+    }
+    let .Some((_, i)) = best else { return .None }
+    .Some(i)
+}
+
+/// Which changes of state send a desktop notification.
+@derive(Copy, Eq, Show)
+pub struct Switches {
+    pub blocked: bool = true
+    pub error: bool = true
+    pub done: bool = true
+    pub working: bool = false
+    /// Messages a program sends itself, with OSC 9 or OSC 777.
+    pub messages: bool = true
+}
+
+/// Whether a notification about a tab would reach anyone it should.
+@derive(Copy, Eq, Show)
+pub enum Audience {
+    Away,
+    /// The tab is on screen in the focused window.
+    Looking,
+    /// The person asked not to hear about the tab.
+    Muted,
+}
+
+/// Where a notification comes from, in words. `host` is empty on this computer.
+@derive(Eq, Show)
+pub struct Origin {
+    pub tab: str
+    pub session: str
+    pub host: str = ""
+}
+
+/// Plain text, safe to show but not escaped for markup.
+@derive(Eq, Show)
+pub struct Notice {
+    /// `.None` for a program's own message.
+    pub word: Option<Word>
+    pub summary: str
+    pub body: str
+}
+
+/// The notification for one pane's change, if there should be one. Compare panes, not tabs: then a
+/// second program that blocks in a blocked tab is still announced.
+pub fn notice(before: PaneStatus, after: PaneStatus, origin: Origin, audience: Audience, switches: Switches) -> Option<Notice> {
+    if audience != .Away { return .None }
+    let .Some(state) = news(before.state(), after) else { return .None }
+    let (wanted, word): (bool, Word) = match state {
+        .Blocked => (switches.blocked, match after.deciding() { .Some(held) => blocked_word(held.kind), .None => .NeedsInput })
+        .Error => (switches.error, .Error)
+        .Done => (switches.done, .Done)
+        .Working => (switches.working, .Working)
+        .Idle => return .None
+    }
+    if !wanted { return .None }
+    let message = match after.deciding() { .Some(held) => held.message.clone(), .None => "" }
+    let who = teller(before, after)
+    let name = if who.is_empty() { clean_text(origin.tab, MAX_TITLE) } else { who }
+    .Some(Notice { word: .Some(word), summary: "${name} · ${word.text()}", body: with_place(message, origin) })
+}
+
+/// The program a change is about. One that took its record away is known only from before.
+priv fn teller(before: PaneStatus, after: PaneStatus) -> str {
+    if after.deciding() is .Some(held) && !held.app.is_empty() { return held.app.clone() }
+    if after.records.is_empty() && before.deciding() is .Some(held) && !held.app.is_empty() { return held.app.clone() }
+    after.program.clone()
+}
+
+/// The notification for a message a program sent itself.
+pub fn message_notice(title: str, body: str, origin: Origin, audience: Audience, switches: Switches) -> Option<Notice> {
+    if audience != .Away || !switches.messages { return .None }
+    let heading = clean_text(title, MAX_TITLE)
+    let text = clean_text(body, MAX_MESSAGE)
+    if heading.is_empty() && text.is_empty() { return .None }
+    let summary = if heading.is_empty() { clean_text(origin.tab, MAX_TITLE) } else { heading }
+    .Some(Notice { word: .None, summary, body: with_place(text, origin) })
+}
+
+priv fn with_place(message: str, origin: Origin) -> str {
+    let session = clean_text(origin.session, MAX_TITLE)
+    let host = clean_text(origin.host, MAX_TITLE)
+    joined([message.clone(), joined([session, host], " · ")], "\n")
+}

@@ -1,0 +1,136 @@
+namespace rex.config
+
+priv fn any_text(mut t: std.Tape) -> str {
+    let text = t.utf8(12)
+    if text.trim().is_empty() { "x" } else { text }
+}
+
+priv fn maybe<T>(mut t: std.Tape, draw: (mut std.Tape) -> T from {}) -> Option<T> {
+    if t.bool() { .Some(draw(mut t)) } else { .None }
+}
+
+priv fn number(mut t: std.Tape, least: u64, most: u64) -> f64 { t.uint_span(least * 4, most * 4).to_f64() / 4.0 }
+
+priv fn any_state(mut t: std.Tape) -> State {
+    State {
+        window: maybe(mut t) { mut t => WindowSize { width: t.uint_span(1, 65535).to_u32(), height: t.uint_span(1, 65535).to_u32() } },
+        hosts: t.vec(3) { mut t => Host { name: any_text(mut t), address: any_text(mut t) } },
+        recent: t.vec(4) { mut t => Visit { host: any_text(mut t), session_id: any_text(mut t) } },
+        font_family: maybe(mut t) { mut t => any_text(mut t) },
+        font_size: maybe(mut t) { mut t => number(mut t, 8, 48) },
+        font_weight: maybe(mut t) { mut t => t.uint_span(1, 1000).to_u32() },
+        line_height: maybe(mut t) { mut t => number(mut t, 1, 2) },
+        mode: t.draw<Option<Mode>>(),
+        dark_theme: maybe(mut t) { mut t => any_text(mut t) },
+        light_theme: maybe(mut t) { mut t => any_text(mut t) },
+        terminal_theme: maybe(mut t) { mut t => match t.pick(3) { 0 => .FollowWindow, 1 => .FollowServer, _ => .Named(any_text(mut t)) } },
+        background_opacity: maybe(mut t) { mut t => number(mut t, 0, 1) },
+        sidebar_open: t.draw<Option<bool>>(),
+        sidebar_width: maybe(mut t) { mut t => t.uint_span(200, 360).to_u32() },
+        tab_position: t.draw<Option<TabPosition>>(),
+        tab_icon_count: maybe(mut t) { mut t => t.uint_span(0, 5).to_u32() },
+        tab_icon_color: t.draw<Option<IconColor>>(),
+        new_tab_directory: t.draw<Option<NewTabDirectory>>(),
+        pane_density: t.draw<Option<Density>>(),
+        pane_headers: t.draw<Option<Headers>>(),
+        pane_padding: maybe(mut t) { mut t => number(mut t, 0, 32) },
+        fade_inactive_panes: t.draw<Option<bool>>(),
+        highlight_active_pane: t.draw<Option<bool>>(),
+        focus_follows_mouse: t.draw<Option<bool>>(),
+        show_in_tabs: t.draw<Option<bool>>(),
+        show_working_in_tabs: t.draw<Option<bool>>(),
+        system_notifications: t.draw<Option<bool>>(),
+        copy_on_select: t.draw<Option<bool>>(),
+        clipboard_write: t.draw<Option<ClipboardWrite>>(),
+        cursor_style: t.draw<Option<CursorStyle>>(),
+        cursor_blink: t.draw<Option<CursorBlink>>(),
+        scroll_multiplier: maybe(mut t) { mut t => number(mut t, 1, 5) },
+        links_open_apps: t.draw<Option<AppLinks>>(),
+        images: t.draw<Option<bool>>(),
+        confirm_close: t.draw<Option<ConfirmClose>>(),
+        undo_close: t.draw<Option<UndoClose>>(),
+        remote_control: t.draw<Option<bool>>(),
+    }
+}
+
+test "any state is the same after writing and reading" (seed: u64) {
+    verify.property(seed: seed, trials: 150) { mut t =>
+        let state = any_state(mut t)
+        read_state(write_state(state)) == StateRead { state, problems: [] }
+    }
+}
+
+test "changes made in the app apply unless the file has the setting" (seed: u64) {
+    verify.property(seed: seed, trials: 60) { mut t =>
+        let state = any_state(mut t)
+        let every = [setting.path.clone() for setting in settings()]
+        let hosts = state.hosts.clone()
+        let untouched = apply(Config {}, every, state)
+        untouched.hosts = []
+        let applied = apply(Config {}, [], state)
+        untouched == Config {}
+            && applied.hosts.len() <= hosts.len()
+            && applied.font.size == (state.font_size ?? 14.5)
+            && applied.appearance.mode == (state.mode ?? .System)
+            && applied.panes.density == (state.pane_density ?? .Compact)
+            && applied.closing.undo == (state.undo_close ?? .Minute)
+            && applied.terminal.images == (state.images ?? true)
+    }
+}
+
+test "every setting in the state is one of config.toml's" {
+    let w = idle_walk()
+    let state = State {}
+    walk_state(mut w, mut state)
+    let known = [setting.path.clone() for setting in settings()]
+    let unknown = [setting.path.clone() for setting in w.settings if !known.contains(setting.path)]
+    assert unknown == ["window", "recent"]
+}
+
+test "the file wins, setting by setting" {
+    let parsed = parse("font.size = 12\n[sidebar]\nopen = true\n")?
+    let state = State { font_size: .Some(20.0), font_family: .Some("Invented Mono"), sidebar_open: .Some(false), sidebar_width: .Some(300) }
+    let config = apply(parsed.config, parsed.set, state)
+    assert config.font == Font { family: "Invented Mono", size: 12.0 }
+    assert config.sidebar == Sidebar { open: true, width: 300 }
+}
+
+test "a setting with a problem in the file stays at its default" {
+    let parsed = parse("font.size = 1")?
+    assert apply(parsed.config, parsed.set, State { font_size: .Some(20.0) }).font.size == 14.5
+}
+
+test "hosts of both files are kept and the file's comes first" {
+    let parsed = parse("hosts = [{ name = \"A\", address = \"ws://a\" }]")?
+    let state = State { hosts: [Host { name: "Other", address: "ws://a" }, Host { name: "B", address: "ws://b" }] }
+    assert apply(parsed.config, parsed.set, state).hosts == [
+        Host { name: "A", address: "ws://a" },
+        Host { name: "B", address: "ws://b" },
+    ]
+}
+
+test "a broken state file gives the defaults and says so" {
+    let read = read_state("window = {")
+    assert read.state == State {}
+    assert read.problems.len() == 1 && read.problems[0].line == 1
+}
+
+test "a state file with one bad value keeps the rest" {
+    let read = read_state("window = { width = 0, height = 700 }\nsidebar.width = 5\nfont.size = 15\n[[recent]]\nhost = \"ws://a\"\n[[recent]]\nhost = \"ws://a\"\nsession_id = \"s1\"\n")
+    assert read.state == State { font_size: .Some(15.0), recent: [Visit { host: "ws://a", session_id: "s1" }] }
+    assert [problem.path.clone() for problem in read.problems] == ["window", "sidebar.width", "recent[0].session_id"]
+}
+
+test "recent sessions are newest first, once each and at most 64" {
+    let state = State {}
+    for i in 0..80 { state.remember(Visit { host: "ws://a", session_id: "s$i" }) }
+    state.remember(Visit { host: "ws://a", session_id: "s40" })
+    assert state.recent.len() == MAX_RECENT
+    assert state.last_shown() == .Some(Visit { host: "ws://a", session_id: "s40" })
+    assert state.recent[1].session_id == "s79"
+    assert state.recent[63].session_id == "s16"
+    assert State {}.last_shown() == .None
+
+    let long = State { recent: [Visit { host: "h", session_id: "s$i" } for i in 0..70] }
+    assert read_state(write_state(long)).state.recent == [Visit { host: "h", session_id: "s$i" } for i in 0..64]
+}

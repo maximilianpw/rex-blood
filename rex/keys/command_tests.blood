@@ -1,0 +1,132 @@
+namespace rex.keys
+
+fn sample_args(name: str) -> str {
+    match name {
+        "session.select" => "{\"session_id\":\"session:1\"}",
+        "client.tab.goto" => "{\"index\":3}",
+        "client.tab.move" => "{\"direction\":\"forward\"}",
+        "pane.split" | "pane.focus" | "pane.move" | "pane.resize" => "{\"direction\":\"left\"}",
+        "pane.send_key" => "{\"key\":\"ctrl+u\"}",
+        "client.scroll.lines" | "client.scroll.pages" => "{\"count\":-2}",
+        "pane.scroll" => "{\"lines\":-2}",
+        "client.mode.enter" => "{\"name\":\"resize\"}",
+        "client.url.open" => "{\"url\":\"https://example.com/\"}",
+        _ => "{}",
+    }
+}
+
+test "every declared action parses, and needs arguments only when it says so" {
+    let seen: Vec<str> = []
+    let categories: Vec<str> = ["Session", "Tab", "Pane", "Host", "View", "App"]
+    for action in catalogue() {
+        assert !seen.contains(action.name)
+        seen.push(action.name.clone())
+        assert Command.parse(action.name, sample_args(action.name)).is_some()
+        assert Command.parse(action.name, "{}").is_none() == action.needs_args
+        assert Command.parse(action.name, "{\"surprise\":1}").is_none()
+        assert action.kind == .Client
+        assert !action.title.is_empty()
+        assert categories.contains(action.category)
+        if !action.args_schema.is_empty() {
+            let _ = std.json.Value.parse(action.args_schema)?.get("properties")?
+        }
+    }
+    assert seen.len() > 100
+}
+
+test "an unknown action isn't a command" {
+    assert Command.parse("client.quick_look", "{}").is_none()
+    assert Command.parse("tidy_up", "{}").is_none()
+    assert Command.parse("", "").is_none()
+    assert !is_alias("client.quick_look")
+}
+
+test "no arguments can be written several ways" {
+    for args in ["", "{}", "null", " { } "] {
+        assert Command.parse("pane.zoom", args) == .Some(.ZoomPane)
+    }
+    for args in ["[]", "3", "{", "\"x\""] {
+        assert Command.parse("pane.zoom", args).is_none()
+    }
+}
+
+test "arguments" {
+    assert Command.parse("client.tab.goto", "{\"index\":-1}") == .Some(.GoToTab { spot: .Last })
+    assert Command.parse("client.tab.goto", "{\"index\":4.0}") == .Some(.GoToTab { spot: .Nth { number: 4 } })
+    assert Command.parse("pane.split", "{\"direction\":\"auto\"}") == .Some(.SplitPane { side: .Auto })
+    assert Command.parse("pane.focus", "{\"direction\":\"up\",\"wrap\":false}") == .Some(.FocusPane { to: .Up, wrap: false })
+    assert Command.parse("pane.focus", "{\"direction\":\"up\",\"wrap\":null}") == .Some(.FocusPane { to: .Up, wrap: true })
+    assert Command.parse("pane.resize", "{\"direction\":\"left\"}") == .Some(.ResizePane { to: .Left, percent: 5.0 })
+    assert Command.parse("pane.resize", "{\"direction\":\"left\",\"amount\":2.5}") == .Some(.ResizePane { to: .Left, percent: 2.5 })
+    assert Command.parse("client.mode.enter", "{\"name\":\"resize\",\"once\":true}") == .Some(.EnterMode { name: "resize", once: true })
+    assert Command.parse("client.scroll.pages", "{\"count\":-0.5}") == .Some(.ScrollPages { count: -0.5 })
+    assert Command.parse("client.theme.change", "{}") == .Some(.ChooseTheme { name: .None })
+    assert Command.parse("client.theme.change", "{\"name\":\"Dusk\"}") == .Some(.ChooseTheme { name: .Some("Dusk") })
+    assert Command.parse("session.select", "{\"session_id\":\"a\",\"window_id\":\"b\"}")
+        == .Some(.SelectSession { session_id: "a", window_id: .Some("b") })
+}
+
+test "arguments that don't fit" {
+    let wrong = [
+        ("client.tab.goto", "{}"),
+        ("client.tab.goto", "{\"index\":0}"),
+        ("client.tab.goto", "{\"index\":-2}"),
+        ("client.tab.goto", "{\"index\":1.5}"),
+        ("client.tab.goto", "{\"index\":\"1\"}"),
+        ("client.tab.goto", "{\"index\":1e300}"),
+        ("client.tab.goto", "{\"index\":99999999999999999999999}"),
+        ("client.tab.move", "{\"direction\":\"left\"}"),
+        ("pane.split", "{\"direction\":\"sideways\"}"),
+        ("pane.split", "{\"direction\":null}"),
+        ("pane.focus", "{\"direction\":\"up\",\"wrap\":\"yes\"}"),
+        ("pane.resize", "{\"direction\":\"left\",\"amount\":0}"),
+        ("pane.resize", "{\"direction\":\"left\",\"amount\":-5}"),
+        ("pane.resize", "{\"direction\":\"left\",\"amount\":\"5\"}"),
+        ("pane.send_key", "{\"key\":\"ctrl+nope\"}"),
+        ("pane.send_key", "{\"key\":\"ctrl+b>c\"}"),
+        ("client.scroll.lines", "{\"count\":0.5}"),
+        ("client.scroll.pages", "{\"count\":1e999}"),
+        ("client.mode.enter", "{\"name\":\"\"}"),
+        ("client.mode.enter", "{\"name\":[]}"),
+        ("client.find.next", "{\"when\":\"later\"}"),
+        ("client.url.open", "{\"url\":\"\"}"),
+    ]
+    for case in wrong {
+        assert Command.parse(case.0, case.1).is_none()
+    }
+}
+
+test "aliases do what the action they stand for does" {
+    let pairs = [
+        ("client.undo_close", "session.undo_close"),
+        ("client.full_screen.toggle", "client.window.fullscreen.toggle"),
+        ("client.history.back", "client.navigate.back"),
+        ("client.history.forward", "client.navigate.forward"),
+        ("client.activity", "client.sidebar.activity.toggle"),
+        ("pane.minimize_layer", "pane.minimize_floating"),
+        ("pane.copy_mode", "pane.copy_mode.enter"),
+    ]
+    for pair in pairs {
+        assert is_alias(pair.0)
+        assert !is_alias(pair.1)
+        assert Command.parse(pair.0, "{}") == Command.parse(pair.1, "{}")
+    }
+    assert is_alias("pane.scroll")
+    assert Command.parse("pane.scroll", "{\"lines\":-2147483647}") == .Some(.ScrollLines { count: -2147483647 })
+    let aliases = catalogue().filter { action => is_alias(action.name) }
+    assert aliases.len() == pairs.len() + 1
+}
+
+test "any arguments at all parse or are refused" {
+    let actions = catalogue()
+    verify.property(seed: 31, trials: 600) { mut t =>
+        let action = actions[t.pick(actions.len())]
+        let keys = ["direction", "index", "count", "lines", "amount", "name", "once", "key", "when", "url", "wrap", "session_id"]
+        let values = ["1", "-1", "0", "1e400", "-1e18", "9223372036854775807", "null", "true", "[]", "{}", "\"left\"", "\"\"", "\"+\"", "0.1"]
+        let key = keys[t.pick(keys.len())]
+        let value = values[t.pick(values.len())]
+        let _ = Command.parse(action.name, "{\"$key\":$value}")
+        let _ = Command.parse(action.name, t.utf8(20))
+        true
+    }
+}

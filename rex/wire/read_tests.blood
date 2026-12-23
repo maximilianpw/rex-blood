@@ -1,0 +1,498 @@
+namespace rex.wire
+
+priv fn value(text: str) -> std.json.Value fails { std.json.Bad } { std.json.decode_value_bytes(text, 256)? }
+
+/// What went wrong, or nothing.
+priv fn broken(text: str) -> str {
+    try { let _ = read_frame(text)?; "" } catch { Malformed { why } => why }
+}
+
+priv fn event(payload: str) -> Event fails { Malformed } {
+    match move read_frame("{\"type\":\"event\",\"seq\":3,\"payload\":$payload}")? {
+        .Event { seq: _, event } => event,
+        _ => fail Malformed { why: "not an event" },
+    }
+}
+
+priv fn block_event(name: str, payload: str) -> BlockEvent fails { Malformed } {
+    let text = "{\"type\":\"session_event\",\"payload\":{\"session_id\":\"s\",\"event\":{\"type\":\"block_event\",\"payload\":{\"block_id\":\"b\",\"creator_name\":\"com.superlogical.terminal\",\"name\":\"$name\",\"payload\":$payload}}}}"
+    match move event(text)? {
+        .Session { session_id: _, event: .Block { block_id: _, event } } => event,
+        _ => fail Malformed { why: "not a block event" },
+    }
+}
+
+priv fn session_event(event_text: str) -> Event fails { Malformed } {
+    event("{\"type\":\"session_event\",\"payload\":{\"session_id\":\"s\",\"event\":$event_text}}")?
+}
+
+priv const WELCOME: str = "{\"type\":\"welcome\",\"protocol\":\"rex.control.v1\",\"limits\":{\"max_message_bytes\":1048576},\"client\":{\"id\":\"client:1\",\"reconnect_token\":\"token-1\"},\"api_revision\":31,\"api_server_revision\":31}"
+
+priv fn welcomed(text: str) -> Welcome fails { Malformed } {
+    match move read_frame(text)? {
+        .Welcome(welcome) => welcome,
+        _ => fail Malformed { why: "not a welcome" },
+    }
+}
+
+test "a welcome" {
+    assert welcomed(WELCOME)? == Welcome { client_id: "client:1", reconnect_token: "token-1", resumed: false, api_revision: 31, max_message_bytes: 1048576 }
+    let resumed = welcomed("{\"type\":\"welcome\",\"protocol\":\"rex.control.v1\",\"client\":{\"id\":\"client:1\",\"reconnect_token\":\"token-1\",\"resumed\":true},\"api_server_revision\":31,\"features\":[\"x\"]}")?
+    assert resumed.resumed
+    assert resumed.max_message_bytes == 65536
+    assert resumed.api_revision == 0
+    assert broken("{\"type\":\"welcome\",\"protocol\":\"rex.control.v2\",\"limits\":{\"max_message_bytes\":1048576},\"client\":{\"id\":\"client:1\",\"reconnect_token\":\"token-1\"},\"api_revision\":31,\"api_server_revision\":31}").contains("protocol")
+}
+
+priv fn answered(text: str) -> str {
+    try {
+        match read_frame(text)? {
+            .Answer { id, seq, result } => match result {
+                .Ok(payload) => "$id/$seq ok ${payload.encode()}",
+                .Err(error) => "$id/$seq ${error.code} ${error.status} ${error.message}",
+            },
+            _ => "not an answer",
+        }
+    } catch { Malformed { why } => "malformed: $why" }
+}
+
+test "answers" {
+    assert answered("{\"type\":\"response\",\"id\":\"1\",\"seq\":4,\"payload\":{\"a\":[1,2]}}") == "1/4 ok {\"a\":[1,2]}"
+    assert answered("{\"type\":\"response\",\"id\":\"2\",\"seq\":0,\"error\":{\"code\":\"method_not_found\",\"message\":\"no handler\",\"status\":404}}") == "2/0 method_not_found 404 no handler"
+    assert answered("{\"type\":\"response\",\"id\":\"3\"}") == "3/0 ok null"
+    assert answered("{\"type\":\"response\",\"id\":\"4\",\"payload\":{},\"error\":{}}") == "4/0 internal 0 "
+    assert answered("{\"type\":\"response\",\"id\":\"5\",\"error\":null,\"payload\":{}}") == "5/0 ok {}"
+}
+
+test "an answer to an id this client never sent is malformed" {
+    for id in ["\"\"", "\"x\"", "7", "\"-1\"", "\"18446744073709551616\"", "null"] {
+        assert answered("{\"type\":\"response\",\"id\":$id,\"payload\":{}}").starts_with("malformed")
+    }
+}
+
+test "what isn't a frame is malformed, and an unknown type is not" {
+    for text in ["", "null", "[]", "1", "\"x\"", "{}", "{\"type\":5}", "{\"type\":null}", "{\"type\":\"event\"}", "{\"type\":\"event\",\"seq\":1}", "{\"type\":\"event\",\"payload\":{\"type\":\"bell\"}}", "{\"type\":\"event\",\"seq\":-1,\"payload\":{\"type\":\"x\"}}", "{\"type\":\"welcome\"} x", "{\"type\":\"welcome\",\"protocol\":\"rex.control.v1\"}"] {
+        assert !broken(text).is_empty()
+    }
+    assert try { read_frame("{\"type\":\"greeting\",\"x\":[null]}")? is .Unknown } catch { Malformed { .. } => false }
+}
+
+test "server events" {
+    assert event("{\"type\":\"session_created\",\"payload\":{\"session\":{\"session_id\":\"s\",\"label\":\"work\"}}}")? == .SessionCreated(SessionName { session_id: "s", label: "work" })
+    assert event("{\"type\":\"session_destroyed\",\"payload\":{\"session_id\":\"s\"}}")? == .SessionDestroyed { session_id: "s" }
+    assert event("{\"type\":\"session_moved\",\"payload\":{\"session_id\":\"s\",\"before_session_id\":\"t\"}}")? == .SessionMoved { session_id: "s", before_session_id: .Some("t") }
+    assert event("{\"type\":\"session_moved\",\"payload\":{\"session_id\":\"s\"}}")? == .SessionMoved { session_id: "s", before_session_id: .None }
+    assert event("{\"type\":\"keymap_changed\",\"payload\":{\"generation\":2,\"hash\":\"ab\"}}")? == .KeymapChanged { hash: "ab" }
+    assert event("{\"type\":\"keymap_changed\",\"payload\":{\"generation\":2,\"hash\":\"\"}}")? == .KeymapChanged { hash: "" }
+    assert event("{\"type\":\"client_prompt_ended\",\"payload\":{\"call_id\":\"c\",\"reason\":\"new reason\"}}")? == .PromptEnded { call_id: "c" }
+    assert event("{\"type\":\"event_dropped\",\"payload\":{\"event_type\":\"block_event\",\"session_id\":\"s\",\"size\":9000000}}")? == .Dropped { event_type: "block_event", session_id: .Some("s") }
+    assert event("{\"type\":\"event_dropped\",\"payload\":{\"event_type\":\"keymap_changed\",\"session_id\":null}}")? == .Dropped { event_type: "keymap_changed", session_id: .None }
+    assert event("{\"type\":\"client_call_requested\",\"payload\":{\"call_id\":\"c\",\"server\":\"h\",\"method\":\"session.set_label\",\"args\":{\"label\":\"x\"}}}")? == .CallRequested(ForeignCall { call_id: "c", server: "h", method: "session.set_label", args: "{\"label\":\"x\"}" })
+    assert event("{\"type\":\"client_call_requested\",\"payload\":{\"call_id\":\"c\",\"server\":\"h\",\"method\":\"server.version\"}}")? == .CallRequested(ForeignCall { call_id: "c", server: "h", method: "server.version", args: "{}" })
+    assert event("{\"type\":\"hosts_changed\",\"payload\":{\"hash\":\"x\"}}")? == .Other { name: "hosts_changed" }
+    assert event("{\"type\":\"tailscale_status_changed\"}")? == .Other { name: "tailscale_status_changed" }
+}
+
+test "session events" {
+    assert session_event("{\"type\":\"session_view_changed\",\"payload\":{\"revision\":8}}")? == .Session { session_id: "s", event: .ViewChanged { revision: 8 } }
+    assert session_event("{\"type\":\"block_owner_changed\",\"payload\":{\"block_id\":\"b\",\"owner\":\"client:1\",\"previous\":\"client:2\",\"reason\":\"take\"}}")? == .Session { session_id: "s", event: .OwnerChanged { block_id: "b", owner: .Some("client:1") } }
+    assert session_event("{\"type\":\"block_owner_changed\",\"payload\":{\"block_id\":\"b\",\"previous\":\"client:2\",\"reason\":\"lost\"}}")? == .Session { session_id: "s", event: .OwnerChanged { block_id: "b", owner: .None } }
+    assert session_event("{\"type\":\"block_closed\",\"payload\":{\"block_id\":\"b\"}}")? == .Session { session_id: "s", event: .BlockClosed { block_id: "b" } }
+    assert session_event("{\"type\":\"session_label_changed\",\"payload\":{\"label\":\"notes\"}}")? == .SessionRenamed { session_id: "s", label: "notes" }
+    assert session_event("{\"type\":\"window_created\",\"payload\":{\"window_id\":\"w\",\"label\":\"x\"}}")? == .Session { session_id: "s", event: .Other { name: "window_created" } }
+    assert session_event("{\"type\":\"block_event\",\"payload\":{\"block_id\":\"b\",\"creator_name\":\"com.example.other\",\"name\":\"title_changed\",\"payload\":{\"title\":\"x\"}}}")? == .Session { session_id: "s", event: .Block { block_id: "b", event: .Other { name: "title_changed" } } }
+    assert session_event("{\"type\":\"block_event\",\"payload\":{\"block_id\":\"b\",\"name\":\"bell\"}}")? == .Session { session_id: "s", event: .Block { block_id: "b", event: .Other { name: "bell" } } }
+    assert session_event("{\"type\":\"block_event\",\"payload\":{\"block_id\":\"b\",\"creator_name\":\"com.superlogical.terminal\",\"name\":\"bell\"}}")? == .Session { session_id: "s", event: .Block { block_id: "b", event: .Bell } }
+}
+
+test "terminal events" {
+    assert block_event("title_changed", "{\"title\":\"example\",\"owner\":null}")? == .TitleChanged { title: "example" }
+    assert block_event("title_changed", "{\"title\":\"\"}")? == .TitleChanged { title: "" }
+    assert block_event("pwd_changed", "{\"pwd\":\"file:///tmp\"}")? == .PwdChanged { pwd: "file:///tmp" }
+    assert block_event("bell", "{}")? == .Bell
+    assert block_event("bell", "null")? == .Bell
+    assert block_event("desktop_notification", "{\"title\":\"\",\"body\":\"hello there\"}")? == .Notification { title: "", body: "hello there" }
+    assert block_event("desktop_notification", "{\"body\":\"x\"}")? == .Notification { title: "", body: "x" }
+    assert block_event("program_status_changed", "{\"id\":\"\",\"record\":{\"state\":\"working\",\"progress\":45,\"app\":\"cargo\",\"effective_app\":\"cargo\",\"updated_at\":\"2026-01-01T00:00:00Z\",\"owner\":{\"pid\":2,\"name\":\"sh\"}},\"reason\":\"report\"}")? == .StatusChanged(StatusRecord { id: "", state: .Working, progress: .Some(45), app: "cargo" })
+    assert block_event("program_status_changed", "{\"id\":\"build\",\"record\":{\"id\":\"build\",\"state\":\"blocked\",\"kind\":\"permission\",\"effective_app\":\"cargo\",\"title\":\"t\",\"msg\":\"m\"},\"reason\":\"report\"}")? == .StatusChanged(StatusRecord { id: "build", state: .Blocked, kind: .Permission, app: "cargo", title: "t", message: "m" })
+    assert block_event("program_status_changed", "{\"id\":\"x\",\"record\":{\"state\":\"napping\",\"kind\":\"boredom\",\"progress\":255,\"app\":\"a\"}}")? == .StatusChanged(StatusRecord { id: "x", state: .Idle, progress: .Some(100), app: "a" })
+    assert block_event("program_status_changed", "{\"id\":\"x\",\"record\":{\"state\":\"done\",\"progress\":-5}}")? == .StatusChanged(StatusRecord { id: "x", state: .Done, progress: .Some(0) })
+    assert block_event("program_status_removed", "{\"ids\":[\"\",\"build\"],\"reason\":\"clear\"}")? == .StatusRemoved { ids: ["", "build"] }
+    assert block_event("progress_report", "{\"state\":\"set\",\"progress\":40}")? == .Progress { state: .Set, percent: .Some(40) }
+    assert block_event("progress_report", "{\"state\":\"indeterminate\"}")? == .Progress { state: .Indeterminate, percent: .None }
+    assert block_event("progress_report", "{\"state\":\"pause\"}")? == .Progress { state: .Paused, percent: .None }
+    assert block_event("progress_report", "{\"state\":\"error\"}")? == .Progress { state: .Failed, percent: .None }
+    assert block_event("progress_report", "{\"state\":\"remove\"}")? == .Progress { state: .Removed, percent: .None }
+    assert block_event("clipboard_written", "{\"text\":\"copied\",\"id\":3,\"bytes\":6}")? == .ClipboardWritten(Copied { text: .Some("copied"), id: .Some(3), bytes: 6 })
+    assert block_event("clipboard_written", "{\"id\":4,\"bytes\":2000000}")? == .ClipboardWritten(Copied { text: .None, id: .Some(4), bytes: 2000000 })
+    assert block_event("selection_copied", "{\"text\":\"é\"}")? == .SelectionCopied(Copied { text: .Some("é"), id: .None, bytes: 2 })
+    assert block_event("selection_copied", "{\"id\":0}")? == .SelectionCopied(Copied { text: .None, id: .None, bytes: 0 })
+    assert block_event("url_clicked", "{\"url\":\"https://example.com/\"}")? == .UrlClicked { url: "https://example.com/" }
+    assert block_event("child_exited", "{\"exit_code\":-1,\"error\":\"signal\"}")? == .ChildExited { exit_code: -1 }
+    assert block_event("size_changed", "{\"columns\":80,\"rows\":24}")? == .Other { name: "size_changed" }
+}
+
+test "the name of the program in the foreground" {
+    assert block_event("process_changed", "{\"generation\":7,\"foreground\":{\"pid\":3,\"name\":\"node\",\"argv0\":\"/usr/bin/node\",\"script\":\"/home/someone/bin/tool.js\"}}")? == .ProgramChanged { name: "tool.js" }
+    assert block_event("process_changed", "{\"generation\":7,\"foreground\":{\"pid\":3,\"name\":\"zsh\",\"argv0\":\"-zsh\"}}")? == .ProgramChanged { name: "zsh" }
+    assert block_event("process_changed", "{\"generation\":7,\"foreground\":{\"pid\":3,\"name\":\"bash\",\"argv0\":\"/usr/bin/bash\"}}")? == .ProgramChanged { name: "bash" }
+    assert block_event("process_changed", "{\"generation\":7,\"foreground\":{\"pid\":3,\"name\":\"sleep\"}}")? == .ProgramChanged { name: "sleep" }
+    assert block_event("process_changed", "{\"generation\":7,\"foreground\":{\"pid\":3,\"name\":\"sleep\",\"argv0\":\"\",\"script\":null}}")? == .ProgramChanged { name: "sleep" }
+    assert block_event("process_changed", "{\"generation\":7,\"foreground\":{\"pid\":3}}")? == .ProgramChanged { name: "" }
+    assert block_event("process_changed", "{\"generation\":7,\"foreground\":null}")? == .ProgramChanged { name: "" }
+    assert block_event("process_changed", "{\"generation\":7,\"foreground\":{\"name\":\"/\"}}")? == .ProgramChanged { name: "/" }
+    assert block_event("process_changed", "{\"generation\":7,\"foreground\":{\"name\":\"-\"}}")? == .ProgramChanged { name: "" }
+}
+
+test "a request to perform an action" {
+    assert event("{\"type\":\"client_perform_requested\",\"payload\":{\"call_id\":\"c\",\"action\":\"client.url.open\",\"args\":{\"url\":\"https://example.com/\"},\"session_id\":\"s\",\"block_id\":\"b\",\"origin\":\"cli\",\"requester\":{\"client_id\":\"client:2\",\"info\":{\"kind\":\"cli\",\"name\":\"rex\"},\"principal\":{\"display\":\"uid 1000\"}}}}")? == .PerformRequested(Perform { call_id: "c", action: "client.url.open", args: "{\"url\":\"https://example.com/\"}", session_id: .Some("s"), block_id: .Some("b"), requester: "rex" })
+    assert event("{\"type\":\"client_perform_requested\",\"payload\":{\"call_id\":\"c\",\"action\":\"pane.zoom\",\"requester\":{\"client_id\":\"client:2\",\"info\":{\"name\":\"rex\",\"label\":\"desk\"}}}}")? == .PerformRequested(Perform { call_id: "c", action: "pane.zoom", args: "{}", session_id: .None, block_id: .None, requester: "desk" })
+    assert event("{\"type\":\"client_perform_requested\",\"payload\":{\"call_id\":\"c\",\"action\":\"pane.zoom\",\"requester\":{\"client_id\":\"client:2\",\"principal\":{\"display\":\"uid 1000\"}}}}")? == .PerformRequested(Perform { call_id: "c", action: "pane.zoom", args: "{}", session_id: .None, block_id: .None, requester: "uid 1000" })
+    assert event("{\"type\":\"client_perform_requested\",\"payload\":{\"call_id\":\"c\",\"action\":\"pane.zoom\",\"requester\":{\"client_id\":\"client:2\"}}}")? == .PerformRequested(Perform { call_id: "c", action: "pane.zoom", args: "{}", session_id: .None, block_id: .None, requester: "client:2" })
+    assert event("{\"type\":\"client_perform_requested\",\"payload\":{\"call_id\":\"c\",\"action\":\"pane.zoom\",\"requester\":null}}")? == .PerformRequested(Perform { call_id: "c", action: "pane.zoom", args: "{}", session_id: .None, block_id: .None, requester: "" })
+}
+
+test "prompts" {
+    assert event("{\"type\":\"client_prompt_requested\",\"payload\":{\"call_id\":\"c\",\"action\":\"stage\",\"timeout_ms\":300000,\"prompt\":{\"kind\":\"input\",\"title\":\"New branch\",\"placeholder\":\"name\",\"value\":\"fix-\",\"confirm\":\"Create\"}}}")? == .PromptRequested(Prompt { call_id: "c", title: "New branch", placeholder: "name", confirm: "Create", kind: .Input { value: "fix-" } })
+    assert event("{\"type\":\"client_prompt_requested\",\"payload\":{\"call_id\":\"c\",\"prompt\":{\"kind\":\"pick\",\"title\":\"Stage files\",\"placeholder\":\"Filter\",\"confirm\":\"Stage\",\"multiple\":true,\"items\":[{\"id\":\"README.md\",\"title\":\"README.md\",\"icon\":\"document\",\"detail\":\"??\",\"selected\":true},{\"id\":\"docs/notes.md\",\"title\":\"notes.md\",\"subtitle\":\"docs\"}]}}}")? == .PromptRequested(Prompt { call_id: "c", title: "Stage files", placeholder: "Filter", confirm: "Stage", kind: .Pick { items: [PromptItem { id: "README.md", title: "README.md", detail: "??", selected: true }, PromptItem { id: "docs/notes.md", title: "notes.md", subtitle: "docs" }], multiple: true, allow_other: false } })
+    assert event("{\"type\":\"client_prompt_requested\",\"payload\":{\"call_id\":\"c\",\"prompt\":{\"kind\":\"pick\",\"title\":\"T\",\"items\":null,\"allow_other\":true}}}")? == .PromptRequested(Prompt { call_id: "c", title: "T", placeholder: "", confirm: "", kind: .Pick { items: [], multiple: false, allow_other: true } })
+    assert event("{\"type\":\"client_prompt_requested\",\"payload\":{\"call_id\":\"c\",\"prompt\":{\"kind\":\"slider\",\"title\":\"T\"}}}")? == .PromptUnknown { call_id: "c" }
+    assert event("{\"type\":\"client_prompt_requested\",\"payload\":{\"call_id\":\"c\",\"prompt\":{\"kind\":\"input\"}}}")? == .PromptUnknown { call_id: "c" }
+    assert event("{\"type\":\"client_prompt_requested\",\"payload\":{\"call_id\":\"c\",\"prompt\":null}}")? == .PromptUnknown { call_id: "c" }
+    assert event("{\"type\":\"client_prompt_requested\",\"payload\":{\"call_id\":\"c\",\"prompt\":{\"kind\":\"pick\",\"title\":\"T\",\"items\":[{\"id\":\"a\",\"title\":\"1\"},{\"id\":\"a\",\"title\":\"2\"}]}}}")? == .PromptUnknown { call_id: "c" }
+    assert event("{\"type\":\"client_prompt_requested\",\"payload\":{\"call_id\":\"c\",\"prompt\":{\"kind\":\"pick\",\"title\":\"T\",\"items\":[{\"id\":\"\",\"title\":\"1\"}]}}}")? == .PromptUnknown { call_id: "c" }
+    assert event("{\"type\":\"client_prompt_requested\",\"payload\":{\"call_id\":\"c\",\"prompt\":{\"kind\":\"pick\",\"title\":\"T\",\"items\":{}}}}")? == .PromptUnknown { call_id: "c" }
+    assert event("{\"type\":\"client_prompt_requested\",\"payload\":{\"prompt\":{\"kind\":\"pick\",\"title\":\"Stage files\",\"placeholder\":\"Filter\",\"confirm\":\"Stage\",\"multiple\":true,\"items\":[{\"id\":\"README.md\",\"title\":\"README.md\",\"icon\":\"document\",\"detail\":\"??\",\"selected\":true},{\"id\":\"docs/notes.md\",\"title\":\"notes.md\",\"subtitle\":\"docs\"}]}}}")? == .Other { name: "client_prompt_requested" }
+}
+
+test "a known event with a broken payload keeps the connection" {
+    for name in ["session_created", "session_destroyed", "session_moved", "session_event", "keymap_changed", "client_perform_requested", "client_prompt_requested", "client_prompt_ended", "client_call_requested", "event_dropped"] {
+        for payload in ["null", "{}", "[]", "5", "\"x\"", "{\"session_id\":5,\"call_id\":[],\"hash\":{},\"event_type\":1,\"session\":\"s\"}"] {
+            assert event("{\"type\":\"$name\",\"payload\":$payload}")? == .Other { name: name.clone() }
+        }
+        assert event("{\"type\":\"$name\"}")? == .Other { name: name.clone() }
+    }
+    for name in ["session_view_changed", "block_owner_changed", "block_closed", "block_event", "session_label_changed"] {
+        for payload in ["null", "{}", "{\"revision\":-1,\"block_id\":7,\"label\":null}"] {
+            assert session_event("{\"type\":\"$name\",\"payload\":$payload}")? == .Session { session_id: "s", event: .Other { name: name.clone() } }
+        }
+    }
+    for name in ["title_changed", "pwd_changed", "program_status_changed", "program_status_removed", "progress_report", "url_clicked", "child_exited", "clipboard_written", "process_changed", "desktop_notification"] {
+        for payload in ["null", "[1]", "{\"title\":1,\"pwd\":1,\"record\":{},\"ids\":[1],\"state\":\"odd\",\"url\":1,\"exit_code\":\"1\",\"bytes\":\"1\",\"foreground\":{\"name\":1}}"] {
+            assert block_event(name, payload)? == .Other { name: name.clone() }
+        }
+    }
+}
+
+priv const VIEW: str = "{\"revision\":7,\"session_id\":\"s\",\"label\":\"work\",\"active_window_id\":\"w1\",\"windows\":[{\"window_id\":\"w1\",\"label\":\"editor\",\"focused_block_id\":\"block:A\",\"layers\":[{\"layer_id\":\"l1\",\"kind\":\"tiled\",\"bounds\":[0,0,1,1],\"layout\":{\"rect\":[0,0,1,1],\"split\":{\"split_id\":\"p1\",\"direction\":\"horizontal\",\"ratio\":0.5,\"before\":{\"rect\":[0,0,0.5,1],\"block_id\":\"block:A\"},\"after\":{\"rect\":[0.5,0,0.5,1],\"block_id\":\"block:B\"}}},\"blocks\":[{\"block_id\":\"block:A\",\"label\":\"shell\",\"creator_name\":\"com.superlogical.terminal\",\"flavor\":\"com.superlogical.terminal.shell\",\"host_id\":\"h\",\"owner\":\"client:1\"},{\"block_id\":\"block:B\",\"label\":\"logs\",\"creator_name\":\"com.superlogical.terminal\"}]}]}]}"
+
+priv fn expected_view() -> View {
+    View {
+        revision: 7,
+        session_id: "s",
+        label: "work",
+        active_window_id: .Some("w1"),
+        tabs: [Tab {
+            window_id: "w1",
+            label: "editor",
+            focused_block_id: .Some("block:A"),
+            zoomed_block_id: .None,
+            tiled_zoomed_block_id: .None,
+            layers: [Layer {
+                layer_id: "l1",
+                kind: .Tiled,
+                bounds: Frac { },
+                minimized: false,
+                layout: .Some(.Split {
+                    split_id: "p1",
+                    direction: .Horizontal,
+                    ratio: 0.5,
+                    before: Box.new(Node.Leaf { block_id: "block:A" }),
+                    after: Box.new(Node.Leaf { block_id: "block:B" }),
+                }),
+                blocks: [
+                    Block { block_id: "block:A", label: "shell", creator_name: "com.superlogical.terminal", owner: .Some("client:1") },
+                    Block { block_id: "block:B", label: "logs", creator_name: "com.superlogical.terminal" },
+                ],
+            }],
+        }],
+    }
+}
+
+priv fn view_fault(text: str) -> str {
+    try { let _ = read_view(value(text)?)?; "" } catch {
+        Malformed { why } => why,
+        std.json.Bad { .. } => "not JSON",
+    }
+}
+
+test "a view" { assert read_view(value(VIEW)?)? == expected_view() }
+
+test "a view may have null lists and missing fields" {
+    let empty = View { revision: 1, session_id: "s", label: "", active_window_id: .None, tabs: [] }
+    assert read_view(value("{\"revision\":1,\"session_id\":\"s\",\"windows\":null}")?)? == empty
+    assert read_view(value("{\"revision\":1,\"session_id\":\"s\",\"label\":null,\"active_window_id\":null}")?)? == empty
+    let bare = read_view(value("{\"revision\":1,\"session_id\":\"s\",\"windows\":[{\"window_id\":\"a\",\"layers\":null},{\"window_id\":\"b\",\"layers\":[{\"layer_id\":\"l\",\"kind\":\"tiled\",\"bounds\":[0,0,1,1],\"layout\":null,\"blocks\":null}]}]}")?)?
+    assert bare.tabs.len() == 2
+    assert bare.tabs[0].layers.is_empty()
+    assert bare.tabs[1].layers[0].layout.is_none()
+    assert bare.tabs[1].layers[0].blocks.is_empty()
+}
+
+test "ids that aren't in the view become none" {
+    let view = read_view(value("{\"revision\":7,\"session_id\":\"s\",\"label\":\"work\",\"active_window_id\":\"gone\",\"windows\":[{\"window_id\":\"w1\",\"label\":\"editor\",\"focused_block_id\":\"gone\",\"layers\":[{\"layer_id\":\"l1\",\"kind\":\"tiled\",\"bounds\":[0,0,1,1],\"layout\":{\"rect\":[0,0,1,1],\"split\":{\"split_id\":\"p1\",\"direction\":\"horizontal\",\"ratio\":0.5,\"before\":{\"rect\":[0,0,0.5,1],\"block_id\":\"block:A\"},\"after\":{\"rect\":[0.5,0,0.5,1],\"block_id\":\"block:B\"}}},\"blocks\":[{\"block_id\":\"block:A\",\"label\":\"shell\",\"creator_name\":\"com.superlogical.terminal\",\"flavor\":\"com.superlogical.terminal.shell\",\"host_id\":\"h\",\"owner\":\"client:1\"},{\"block_id\":\"block:B\",\"label\":\"logs\",\"creator_name\":\"com.superlogical.terminal\"}]},{\"layer_id\":\"l2\",\"kind\":\"hologram\",\"bounds\":[0.1,-0.2,0.5,0.25],\"state\":\"minimized\",\"layout\":{\"rect\":[0,0,1,1],\"block_id\":\"block:C\",\"split\":null},\"blocks\":[{\"block_id\":\"block:C\"}]}],\"zoomed_block_id\":\"gone\",\"tiled_zoomed_block_id\":\"block:C\"}]}")?)?
+    assert view.active_window_id == .None
+    assert view.tabs[0].focused_block_id == .None
+    assert view.tabs[0].zoomed_block_id == .None
+    assert view.tabs[0].tiled_zoomed_block_id == .None
+    let floating = view.tabs[0].layers[1].clone()
+    assert floating.kind == .Floating
+    assert floating.minimized
+    assert floating.bounds == Frac { x: 0.1, y: -0.2, w: 0.5, h: 0.25 }
+}
+
+test "zoomed blocks and words from a newer server" {
+    let view = read_view(value("{\"revision\":7,\"session_id\":\"s\",\"label\":\"work\",\"active_window_id\":\"gone\",\"windows\":[{\"window_id\":\"w1\",\"label\":\"editor\",\"focused_block_id\":\"block:C\",\"layers\":[{\"layer_id\":\"l1\",\"kind\":\"tiled\",\"bounds\":[0,0,1,1],\"layout\":{\"rect\":[0,0,1,1],\"split\":{\"split_id\":\"p1\",\"direction\":\"diagonal\",\"ratio\":0.5,\"before\":{\"rect\":[0,0,0.5,1],\"block_id\":\"block:A\"},\"after\":{\"rect\":[0.5,0,0.5,1],\"block_id\":\"block:B\"}}},\"blocks\":[{\"block_id\":\"block:A\",\"label\":\"shell\",\"creator_name\":\"com.superlogical.terminal\",\"flavor\":\"com.superlogical.terminal.shell\",\"host_id\":\"h\",\"owner\":\"client:1\"},{\"block_id\":\"block:B\",\"label\":\"logs\",\"creator_name\":\"com.superlogical.terminal\"}]},{\"layer_id\":\"l2\",\"kind\":\"hologram\",\"bounds\":[0.1,-0.2,0.5,0.25],\"state\":\"sideways\",\"layout\":{\"rect\":[0,0,1,1],\"block_id\":\"block:C\",\"split\":null},\"blocks\":[{\"block_id\":\"block:C\"}]}],\"zoomed_block_id\":\"block:C\",\"tiled_zoomed_block_id\":\"block:B\"}]}")?)?
+    assert view.tabs[0].focused_block_id == .Some("block:C")
+    assert view.tabs[0].zoomed_block_id == .Some("block:C")
+    assert view.tabs[0].tiled_zoomed_block_id == .Some("block:B")
+    assert !view.tabs[0].layers[1].minimized
+    let sideways = match view.tabs[0].layers[0].layout { .Some(.Split { direction, .. }) => direction, _ => Direction.Vertical }
+    assert sideways == .Horizontal
+}
+
+test "a view that can't be drawn is malformed" {
+    assert view_fault("{\"revision\":1,\"session_id\":\"s\",\"windows\":[{\"window_id\":\"w\",\"layers\":[{\"layer_id\":\"l\",\"kind\":\"tiled\",\"bounds\":[0,0,1,1],\"layout\":{\"split\":{\"split_id\":\"p\",\"direction\":\"vertical\",\"ratio\":0,\"before\":{\"rect\":[0,0,1,1],\"block_id\":\"a\"},\"after\":{\"rect\":[0,0,1,1],\"block_id\":\"b\"}}},\"blocks\":[]}]}]}").contains("ratio")
+    assert view_fault("{\"revision\":1,\"session_id\":\"s\",\"windows\":[{\"window_id\":\"w\",\"layers\":[{\"layer_id\":\"l\",\"kind\":\"tiled\",\"bounds\":[0,0,1,1],\"layout\":{\"split\":{\"split_id\":\"p\",\"direction\":\"vertical\",\"ratio\":1,\"before\":{\"rect\":[0,0,1,1],\"block_id\":\"a\"},\"after\":{\"rect\":[0,0,1,1],\"block_id\":\"b\"}}},\"blocks\":[]}]}]}").contains("ratio")
+    assert view_fault("{\"revision\":1,\"session_id\":\"s\",\"windows\":[{\"window_id\":\"w\",\"layers\":[{\"layer_id\":\"l\",\"kind\":\"tiled\",\"bounds\":[0,0,1,1],\"layout\":{\"split\":{\"split_id\":\"p\",\"direction\":\"vertical\",\"ratio\":1.5,\"before\":{\"rect\":[0,0,1,1],\"block_id\":\"a\"},\"after\":{\"rect\":[0,0,1,1],\"block_id\":\"b\"}}},\"blocks\":[]}]}]}").contains("ratio")
+    assert view_fault("{\"revision\":1,\"session_id\":\"s\",\"windows\":[{\"window_id\":\"w\",\"layers\":[{\"layer_id\":\"l\",\"kind\":\"tiled\",\"bounds\":[0,0,1,1],\"layout\":{\"split\":{\"split_id\":\"p\",\"direction\":\"vertical\",\"ratio\":-0.5,\"before\":{\"rect\":[0,0,1,1],\"block_id\":\"a\"},\"after\":{\"rect\":[0,0,1,1],\"block_id\":\"b\"}}},\"blocks\":[]}]}]}").contains("ratio")
+    assert view_fault("{\"revision\":1,\"session_id\":\"s\",\"windows\":[{\"window_id\":\"w\",\"layers\":[{\"layer_id\":\"l\",\"kind\":\"tiled\",\"bounds\":[0,0,1,1],\"layout\":{\"split\":{\"split_id\":\"p\",\"direction\":\"vertical\",\"ratio\":null,\"before\":{\"rect\":[0,0,1,1],\"block_id\":\"a\"},\"after\":{\"rect\":[0,0,1,1],\"block_id\":\"b\"}}},\"blocks\":[]}]}]}").contains("ratio")
+    assert view_fault("{\"revision\":1,\"session_id\":\"s\",\"windows\":[{\"window_id\":\"w\",\"layers\":[{\"layer_id\":\"l\",\"kind\":\"tiled\",\"bounds\":[0,0,1,1],\"layout\":{\"split\":{\"split_id\":\"p\",\"direction\":\"vertical\",\"ratio\":\"0.5\",\"before\":{\"rect\":[0,0,1,1],\"block_id\":\"a\"},\"after\":{\"rect\":[0,0,1,1],\"block_id\":\"b\"}}},\"blocks\":[]}]}]}").contains("ratio")
+    assert view_fault("{\"revision\":1,\"session_id\":\"s\",\"windows\":[{\"window_id\":\"w\",\"layers\":[{\"layer_id\":\"l\",\"kind\":\"tiled\",\"bounds\":[0,0,1,1],\"layout\":{\"rect\":[0,0,1,1]},\"blocks\":[]}]}]}").contains("neither")
+    assert view_fault("{\"revision\":1,\"session_id\":\"s\",\"windows\":[{\"window_id\":\"w\",\"layers\":[{\"layer_id\":\"l\",\"kind\":\"tiled\",\"bounds\":[0,0,1,1],\"layout\":{\"block_id\":\"a\",\"split\":{\"split_id\":\"p\",\"direction\":\"vertical\",\"ratio\":0.5,\"before\":{\"rect\":[0,0,1,1],\"block_id\":\"a\"},\"after\":{\"rect\":[0,0,1,1],\"block_id\":\"b\"}}},\"blocks\":[]}]}]}").contains("both")
+    assert view_fault("{\"revision\":1,\"session_id\":\"s\",\"windows\":[{\"window_id\":\"w\",\"layers\":[{\"layer_id\":\"l\",\"kind\":\"tiled\",\"bounds\":[0,0,1,1],\"layout\":[],\"blocks\":[]}]}]}").contains("neither")
+    assert view_fault("{\"revision\":1,\"session_id\":\"s\",\"windows\":[{\"window_id\":\"w\",\"layers\":[{\"layer_id\":\"l\",\"kind\":\"tiled\",\"bounds\":[0,0,1,1],\"layout\":{\"split\":{\"split_id\":\"p\",\"direction\":\"vertical\",\"ratio\":0.5,\"before\":{\"rect\":[0,0,1,1],\"block_id\":\"a\"},\"after\":{\"rect\":[0,0,1,1],\"block_id\":\"a\"}}},\"blocks\":[]}]}]}").contains("twice")
+    assert view_fault("{\"revision\":1,\"session_id\":\"s\",\"windows\":[{\"window_id\":\"w\",\"layers\":[{\"layer_id\":\"l\",\"kind\":\"tiled\",\"bounds\":[0,0,1,1],\"layout\":{\"rect\":[0,0,1,1],\"block_id\":\"a\"},\"blocks\":[{\"block_id\":\"a\"},{\"block_id\":\"a\"}]}]}]}").contains("twice")
+    assert view_fault("{\"revision\":1,\"session_id\":\"s\",\"windows\":[{\"window_id\":\"w\",\"layers\":[{\"layer_id\":\"l\",\"kind\":\"tiled\",\"bounds\":[0,0,1,1],\"layout\":{\"rect\":[0,0,1,1],\"block_id\":\"a\"},\"blocks\":[{\"block_id\":\"a\"}]}]},{\"window_id\":\"w\",\"layers\":[{\"layer_id\":\"l\",\"kind\":\"tiled\",\"bounds\":[0,0,1,1],\"layout\":{\"rect\":[0,0,1,1],\"block_id\":\"a\"},\"blocks\":[{\"block_id\":\"a\"}]}]}]}").contains("twice")
+    assert view_fault("{\"revision\":1,\"session_id\":\"s\",\"windows\":[{\"window_id\":\"w\",\"layers\":[{\"layer_id\":\"l\",\"kind\":\"tiled\",\"bounds\":null,\"layout\":null,\"blocks\":[]}]}]}").contains("bounds")
+    assert view_fault("{\"revision\":1,\"session_id\":\"s\",\"windows\":[{\"window_id\":\"w\",\"layers\":[{\"layer_id\":\"l\",\"kind\":\"tiled\",\"bounds\":[0,0,1],\"layout\":null,\"blocks\":[]}]}]}").contains("bounds")
+    assert view_fault("{\"revision\":1,\"session_id\":\"s\",\"windows\":[{\"window_id\":\"w\",\"layers\":[{\"layer_id\":\"l\",\"kind\":\"tiled\",\"bounds\":[0,0,1,1,1],\"layout\":null,\"blocks\":[]}]}]}").contains("bounds")
+    assert view_fault("{\"revision\":1,\"session_id\":\"s\",\"windows\":[{\"window_id\":\"w\",\"layers\":[{\"layer_id\":\"l\",\"kind\":\"tiled\",\"bounds\":[0,0,1,\"1\"],\"layout\":null,\"blocks\":[]}]}]}").contains("bounds")
+    assert view_fault("{\"revision\":1,\"session_id\":\"s\",\"windows\":[{\"window_id\":\"w\",\"layers\":[{\"layer_id\":\"l\",\"kind\":\"tiled\",\"bounds\":[0,0,-1,1],\"layout\":null,\"blocks\":[]}]}]}").contains("bounds")
+    assert view_fault("{\"revision\":1,\"session_id\":\"s\",\"windows\":[{\"window_id\":\"w\",\"layers\":[{\"layer_id\":\"l\",\"kind\":\"tiled\",\"bounds\":[0,0,1e+300,1],\"layout\":null,\"blocks\":[]}]}]}").contains("bounds")
+    assert view_fault("{\"revision\":1,\"session_id\":\"s\",\"windows\":[{\"window_id\":\"w\",\"layers\":[{\"layer_id\":\"l\",\"kind\":\"tiled\",\"bounds\":\"x\",\"layout\":null,\"blocks\":[]}]}]}").contains("bounds")
+    assert view_fault("{\"session_id\":\"s\"}").contains("revision")
+    assert view_fault("{\"revision\":1}").contains("session_id")
+    assert view_fault("{\"revision\":1,\"session_id\":\"s\",\"windows\":{}}").contains("windows")
+    assert view_fault("{\"revision\":1,\"session_id\":\"s\",\"windows\":[null]}").contains("window_id")
+    assert view_fault("{\"revision\":1,\"session_id\":\"s\",\"windows\":[{\"layers\":[]}]}").contains("window_id")
+    assert view_fault("[]").contains("revision")
+    assert view_fault("{\"revision\":1.5,\"session_id\":\"s\"}").contains("revision")
+}
+
+priv fn nested(depth: u64) -> str {
+    let open = ""
+    let close = ""
+    for i in 0..depth {
+        open.push("{\"split\":{\"split_id\":\"p\",\"direction\":\"vertical\",\"ratio\":0.5,\"before\":{\"block_id\":\"b$i\"},\"after\":")
+        close.push("}}")
+    }
+    "{\"revision\":1,\"session_id\":\"s\",\"windows\":[{\"window_id\":\"w\",\"layers\":[{\"layer_id\":\"l\",\"kind\":\"tiled\",\"bounds\":[0,0,1,1],\"blocks\":[],\"layout\":$open{\"block_id\":\"last\"}$close}]}]}"
+}
+
+test "arguments as deep as a message may be are kept" {
+    let args = "{\"a\":${"[".repeat(140)}${"]".repeat(140)}}"
+    let perform = event("{\"type\":\"client_perform_requested\",\"payload\":{\"call_id\":\"c\",\"action\":\"a\",\"args\":$args}}")?
+    assert perform == .PerformRequested(Perform { call_id: "c", action: "a", args, session_id: .None, block_id: .None, requester: "" })
+}
+
+test "64 splits deep is the limit, in a frame too" {
+    assert view_fault(nested(64)) == ""
+    assert view_fault(nested(65)).contains("deep")
+    assert broken("{\"type\":\"response\",\"id\":\"1\",\"payload\":{\"client_id\":\"c\",\"selected_session\":{\"view\":${nested(64)}}}}") == ""
+    let deep = "[".repeat(100000)
+    assert broken("{\"type\":\"response\",\"id\":\"1\",\"payload\":$deep").contains("JSON")
+}
+
+test "bootstrap" {
+    let full = read_bootstrap(value("{\"client_id\":\"client:1\",\"server_status\":{\"pid\":4242},\"attach_all\":{\"sessions\":[{\"session_id\":\"s\",\"label\":\"work\"},{\"session_id\":\"t\",\"label\":\"notes\"}]},\"selected_session\":{\"session\":{\"session_id\":\"s\",\"label\":\"work\"},\"view\":{\"revision\":7,\"session_id\":\"s\",\"label\":\"work\",\"active_window_id\":\"w1\",\"windows\":[{\"window_id\":\"w1\",\"label\":\"editor\",\"focused_block_id\":\"block:A\",\"layers\":[{\"layer_id\":\"l1\",\"kind\":\"tiled\",\"bounds\":[0,0,1,1],\"layout\":{\"rect\":[0,0,1,1],\"split\":{\"split_id\":\"p1\",\"direction\":\"horizontal\",\"ratio\":0.5,\"before\":{\"rect\":[0,0,0.5,1],\"block_id\":\"block:A\"},\"after\":{\"rect\":[0.5,0,0.5,1],\"block_id\":\"block:B\"}}},\"blocks\":[{\"block_id\":\"block:A\",\"label\":\"shell\",\"creator_name\":\"com.superlogical.terminal\",\"flavor\":\"com.superlogical.terminal.shell\",\"host_id\":\"h\",\"owner\":\"client:1\"},{\"block_id\":\"block:B\",\"label\":\"logs\",\"creator_name\":\"com.superlogical.terminal\"}]}]}]}},\"attached_sessions\":[],\"data_tickets\":null}")?)?
+    assert full.client_id == "client:1"
+    assert full.sessions == [SessionName { session_id: "s", label: "work" }, SessionName { session_id: "t", label: "notes" }]
+    assert full.selected == .Some(expected_view())
+    assert full.attached.is_empty()
+    let none = read_bootstrap(value("{\"client_id\":\"c\",\"attach_all\":{\"sessions\":null},\"selected_session\":null,\"attached_sessions\":null}")?)?
+    assert none == Bootstrap { client_id: "c", sessions: [], selected: .None, attached: [] }
+    let named = read_bootstrap(value("{\"client_id\":\"c\",\"attach_all\":{\"sessions\":[]},\"attached_sessions\":[{\"session\":{},\"view\":$VIEW}]}")?)?
+    assert named.attached == [expected_view()]
+    assert (try read_bootstrap(value("{\"client_id\":\"c\"}")?)).is_err()
+    assert (try read_bootstrap(value("{\"client_id\":\"c\",\"attach_all\":{\"sessions\":null},\"selected_session\":{}}")?)).is_err()
+}
+
+test "attaching and listing sessions" {
+    assert read_attached(value("{\"client_id\":\"c\",\"view\":$VIEW}")?)? == expected_view()
+    assert (try read_attached(value("{\"client_id\":\"c\"}")?)).is_err()
+    assert read_sessions(value("{\"sessions\":null}")?)?.is_empty()
+    assert read_sessions(value("{\"sessions\":[{\"session_id\":\"s\",\"label\":\"work\"}]}")?)? == [SessionName { session_id: "s", label: "work" }]
+    assert (try read_sessions(value("{\"sessions\":[{\"label\":\"work\"}]}")?)).is_err()
+}
+
+test "tickets" {
+    assert read_ticket(value("{\"ticket\":\"AAECAwQFBgcICQoLDA0ODw\",\"expires_in_ms\":60000}")?)? == "AAECAwQFBgcICQoLDA0ODw"
+    assert read_ticket(value("{\"ticket\":\"-_ECAwQFBgcICQoLDA0ODw\"}")?)? == "-_ECAwQFBgcICQoLDA0ODw"
+    for ticket in ["\"\"", "\"AAECAwQFBgcICQoLDA0OD\"", "\"AAECAwQFBgcICQoLDA0ODw=\"", "\"AAECAwQFBgcICQoLDA0O+w\"", "\"AAECAwQFBgcICQoLDA0Oé\"", "null", "7"] {
+        let why = try { read_ticket(value("{\"ticket\":$ticket}")?)? } catch { Malformed { why } => why, _ => ? }
+        assert why.starts_with("ticket ")
+        assert !why.contains("AAEC")
+    }
+}
+
+test "what a new session holds" {
+    assert read_created(value("{\"session_id\":\"s\",\"initial_windows\":[{\"window_id\":\"w\",\"block_ids\":[\"b\",\"b2\"],\"revision\":1}]}")?)? == Created { session_id: "s", window_id: .Some("w"), block_id: .Some("b") }
+    assert read_created(value("{\"session_id\":\"s\"}")?)? == Created { session_id: "s", window_id: .None, block_id: .None }
+    assert read_created(value("{\"session_id\":\"s\",\"initial_windows\":[{\"window_id\":\"w\",\"block_ids\":null}]}")?)? == Created { session_id: "s", window_id: .Some("w"), block_id: .None }
+    assert (try read_created(value("{}")?)).is_err()
+}
+
+test "statuses" {
+    let records = read_status(value("{\"records\":[{\"state\":\"error\",\"effective_app\":\"cargo\"},{\"id\":\"build/test\",\"state\":\"blocked\",\"kind\":\"question\",\"progress\":45,\"effective_app\":\"cargo\",\"title\":\"t\",\"msg\":\"m\"},{\"id\":\"auth\",\"state\":\"blocked\",\"kind\":\"auth\",\"app\":\"ssh\"}]}")?)?
+    assert records == [
+        StatusRecord { id: "", state: .Error, app: "cargo" },
+        StatusRecord { id: "build/test", state: .Blocked, kind: .Question, progress: .Some(45), app: "cargo", title: "t", message: "m" },
+        StatusRecord { id: "auth", state: .Blocked, kind: .Auth, app: "ssh" },
+    ]
+    assert read_status(value("{\"records\":null}")?)?.is_empty()
+    assert (try read_status(value("{\"records\":[{}]}")?)).is_err()
+}
+
+test "long texts" {
+    assert read_blob(value("{\"id\":7,\"data\":\"abc\",\"total\":9,\"eof\":false}")?)? == Blob { id: 7, data: "abc", total: 9, eof: false }
+    assert read_blob(value("{\"id\":7,\"data\":\"\",\"total\":0,\"eof\":true}")?)?.eof
+    for text in ["{\"id\":0,\"data\":\"a\",\"total\":1,\"eof\":true}", "{\"id\":7,\"data\":\"\",\"total\":9,\"eof\":false}", "{\"id\":7,\"total\":9,\"eof\":true}", "null"] {
+        assert (try read_blob(value(text)?)).is_err()
+    }
+    assert read_text(value("{\"content\":\"abc\"}")?)? == Text { content: "abc", id: .None, total: .None, eof: true }
+    assert read_text(value("{\"content\":\"abc\",\"id\":7,\"total\":900000,\"eof\":false}")?)? == Text { content: "abc", id: .Some(7), total: .Some(900000), eof: false }
+    assert (try read_text(value("{}")?)).is_err()
+}
+
+test "title, program and size" {
+    assert read_title(value("{\"title\":\"~/src\"}")?)? == "~/src"
+    assert (try read_title(value("{}")?)).is_err()
+    assert read_program(value("{\"last_exit\":null,\"foreground\":{\"pid\":3,\"name\":\"nvim\"}}")?)? == "nvim"
+    assert read_program(value("{\"foreground\":null}")?)? == ""
+    assert (try read_program(value("null")?)).is_err()
+    assert read_grid(value("{\"columns\":120,\"rows\":40,\"owner\":null}")?)? == Grid { cols: 120, rows: 40 }
+    for columns in ["0", "65536", "-1", "1.5", "null", "\"80\"", "99999999999999999999999"] {
+        assert (try read_grid(value("{\"columns\":$columns,\"rows\":40}")?)).is_err()
+    }
+}
+
+test "queued actions" {
+    assert read_client_actions(value("{\"client_actions\":[{\"action\":\"pane.zoom\"},{\"action\":\"pane.split\",\"args\":{\"direction\":\"right\"}}],\"result\":{}}")?)? == [QueuedAction { action: "pane.zoom", args: "{}" }, QueuedAction { action: "pane.split", args: "{\"direction\":\"right\"}" }]
+    assert read_client_actions(value("{\"client_actions\":null}")?)?.is_empty()
+    assert (try read_client_actions(value("{\"client_actions\":[{\"args\":{}}]}")?)).is_err()
+}
+
+test "a keymap" {
+    assert read_keymap(value("{\"bindings\":[{\"keys\":[\"cmd+e\"],\"action\":\"pane.split\",\"source\":\"settings\"},{\"keys\":[\"ctrl+b\",\"d\"],\"action\":\"pane.split\",\"args\":{\"direction\":\"right\"},\"mode\":\"resize\",\"source\":\"init.lua:14\"},{\"keys\":null,\"action\":\"pane.close\"}],\"diagnostics\":[{\"severity\":\"error\",\"message\":\"m\",\"source\":\"init.lua:1\",\"key\":\"ctrl+b z\"},{\"severity\":\"hint\",\"message\":\"n\"}],\"actions\":[{\"name\":\"dev_layout\",\"kind\":\"lua\",\"title\":\"Open Dev Layout\",\"category\":\"Actions\",\"args\":{\"type\":\"object\",\"required\":[\"file\"]},\"repeats\":true},{\"name\":\"com.superlogical.terminal.reset\",\"kind\":\"block\",\"title\":\"Reset Terminal\",\"description\":\"d\",\"keywords\":\"k\"},{\"name\":\"x\",\"kind\":\"wasm\"}],\"modes\":[{\"name\":\"resize\",\"exclusive\":true,\"blocked\":[[\"h\"],[\"ctrl+b\",\"x\"],null]},{\"name\":\"move\",\"exclusive\":false,\"blocked\":null}],\"config\":{\"path\":\"/etc/rex/init.lua\",\"exists\":true,\"generation\":1,\"instance_id\":\"i\",\"hash\":\"h\"}}")?)? == Keymap {
+        bindings: [
+            Binding { keys: ["cmd+e"], action: "pane.split", source: "settings" },
+            Binding { keys: ["ctrl+b", "d"], action: "pane.split", args: "{\"direction\":\"right\"}", mode: .Some("resize"), source: "init.lua:14" },
+        ],
+        actions: [
+            ActionInfo { name: "dev_layout", title: "Open Dev Layout", kind: .Lua, category: "Actions", repeats: true, args_schema: "{\"type\":\"object\",\"required\":[\"file\"]}", needs_args: true },
+            ActionInfo { name: "com.superlogical.terminal.reset", title: "Reset Terminal", kind: .Block, description: "d", keywords: "k" },
+        ],
+        modes: [KeyMode { name: "resize", exclusive: true, blocked: [["h"], ["ctrl+b", "x"], []] }, KeyMode { name: "move", exclusive: false, blocked: [] }],
+        diagnostics: [Diagnostic { severity: .Error, message: "m", source: "init.lua:1", key: "ctrl+b z" }, Diagnostic { severity: .Warning, message: "n" }],
+        config_path: "/etc/rex/init.lua",
+        config_hash: "h",
+        instance_id: "i",
+    }
+    let empty = read_keymap(value("{\"bindings\":null,\"diagnostics\":null,\"config\":{\"path\":\"/x\",\"hash\":\"\",\"instance_id\":\"i\"}}")?)?
+    assert empty.bindings.is_empty() && empty.actions.is_empty() && empty.modes.is_empty() && empty.config_hash == ""
+    assert (try read_keymap(value("{\"bindings\":null}")?)).is_err()
+}
+
+priv fn samples() -> Vec<str> {
+    [
+        "{\"type\":\"welcome\",\"protocol\":\"rex.control.v1\",\"limits\":{\"max_message_bytes\":1048576},\"client\":{\"id\":\"client:1\",\"reconnect_token\":\"token-1\"},\"api_revision\":31,\"api_server_revision\":31}",
+        "{\"type\":\"response\",\"id\":\"1\",\"seq\":4,\"payload\":{\"view\":{\"revision\":7,\"session_id\":\"s\",\"label\":\"work\",\"active_window_id\":\"w1\",\"windows\":[{\"window_id\":\"w1\",\"label\":\"editor\",\"focused_block_id\":\"block:A\",\"layers\":[{\"layer_id\":\"l1\",\"kind\":\"tiled\",\"bounds\":[0,0,1,1],\"layout\":{\"rect\":[0,0,1,1],\"split\":{\"split_id\":\"p1\",\"direction\":\"horizontal\",\"ratio\":0.5,\"before\":{\"rect\":[0,0,0.5,1],\"block_id\":\"block:A\"},\"after\":{\"rect\":[0.5,0,0.5,1],\"block_id\":\"block:B\"}}},\"blocks\":[{\"block_id\":\"block:A\",\"label\":\"shell\",\"creator_name\":\"com.superlogical.terminal\",\"flavor\":\"com.superlogical.terminal.shell\",\"host_id\":\"h\",\"owner\":\"client:1\"},{\"block_id\":\"block:B\",\"label\":\"logs\",\"creator_name\":\"com.superlogical.terminal\"}]}]}]}}}",
+        "{\"type\":\"event\",\"seq\":9,\"payload\":{\"type\":\"client_prompt_requested\",\"payload\":{\"call_id\":\"c\",\"prompt\":{\"kind\":\"pick\",\"title\":\"Stage files\",\"placeholder\":\"Filter\",\"confirm\":\"Stage\",\"multiple\":true,\"items\":[{\"id\":\"README.md\",\"title\":\"README.md\",\"icon\":\"document\",\"detail\":\"??\",\"selected\":true},{\"id\":\"docs/notes.md\",\"title\":\"notes.md\",\"subtitle\":\"docs\"}]}}}}",
+        "{\"type\":\"event\",\"seq\":9,\"payload\":{\"type\":\"session_event\",\"payload\":{\"session_id\":\"s\",\"event\":{\"type\":\"block_event\",\"payload\":{\"block_id\":\"b\",\"creator_name\":\"com.superlogical.terminal\",\"name\":\"title_changed\",\"payload\":{\"title\":\"café \\\"x\\\"\"}}}}}}"
+    ]
+}
+
+test "a message cut short at any byte is malformed" {
+    for text in samples() {
+        assert broken(text) == ""
+        for end in 0..text.len() {
+            if text.is_char_boundary(end) { assert !broken(text[0..end]).is_empty() }
+        }
+    }
+}
+
+/// Every reader, on a value it wasn't meant for.
+priv fn read_everything(v: std.json.Value) {
+    let _ = try read_view(v)
+    let _ = try read_bootstrap(v)
+    let _ = try read_attached(v)
+    let _ = try read_sessions(v)
+    let _ = try read_created(v)
+    let _ = try read_ticket(v)
+    let _ = try read_status(v)
+    let _ = try read_blob(v)
+    let _ = try read_title(v)
+    let _ = try read_program(v)
+    let _ = try read_grid(v)
+    let _ = try read_text(v)
+    let _ = try read_keymap(v)
+    let _ = try read_client_actions(v)
+}
+
+priv const KEYMAP: str = "{\"bindings\":[{\"keys\":[\"cmd+e\"],\"action\":\"pane.split\",\"source\":\"settings\"},{\"keys\":[\"ctrl+b\",\"d\"],\"action\":\"pane.split\",\"args\":{\"direction\":\"right\"},\"mode\":\"resize\",\"source\":\"init.lua:14\"},{\"keys\":null,\"action\":\"pane.close\"}],\"diagnostics\":[{\"severity\":\"error\",\"message\":\"m\",\"source\":\"init.lua:1\",\"key\":\"ctrl+b z\"},{\"severity\":\"hint\",\"message\":\"n\"}],\"actions\":[{\"name\":\"dev_layout\",\"kind\":\"lua\",\"title\":\"Open Dev Layout\",\"category\":\"Actions\",\"args\":{\"type\":\"object\",\"required\":[\"file\"]},\"repeats\":true},{\"name\":\"com.superlogical.terminal.reset\",\"kind\":\"block\",\"title\":\"Reset Terminal\",\"description\":\"d\",\"keywords\":\"k\"},{\"name\":\"x\",\"kind\":\"wasm\"}],\"modes\":[{\"name\":\"resize\",\"exclusive\":true,\"blocked\":[[\"h\"],[\"ctrl+b\",\"x\"],null]},{\"name\":\"move\",\"exclusive\":false,\"blocked\":null}],\"config\":{\"path\":\"/etc/rex/init.lua\",\"exists\":true,\"generation\":1,\"instance_id\":\"i\",\"hash\":\"h\"}}"
+priv const BOOTSTRAP: str = "{\"client_id\":\"client:1\",\"server_status\":{\"pid\":4242},\"attach_all\":{\"sessions\":[{\"session_id\":\"s\",\"label\":\"work\"},{\"session_id\":\"t\",\"label\":\"notes\"}]},\"selected_session\":{\"session\":{\"session_id\":\"s\",\"label\":\"work\"},\"view\":{\"revision\":7,\"session_id\":\"s\",\"label\":\"work\",\"active_window_id\":\"w1\",\"windows\":[{\"window_id\":\"w1\",\"label\":\"editor\",\"focused_block_id\":\"block:A\",\"layers\":[{\"layer_id\":\"l1\",\"kind\":\"tiled\",\"bounds\":[0,0,1,1],\"layout\":{\"rect\":[0,0,1,1],\"split\":{\"split_id\":\"p1\",\"direction\":\"horizontal\",\"ratio\":0.5,\"before\":{\"rect\":[0,0,0.5,1],\"block_id\":\"block:A\"},\"after\":{\"rect\":[0.5,0,0.5,1],\"block_id\":\"block:B\"}}},\"blocks\":[{\"block_id\":\"block:A\",\"label\":\"shell\",\"creator_name\":\"com.superlogical.terminal\",\"flavor\":\"com.superlogical.terminal.shell\",\"host_id\":\"h\",\"owner\":\"client:1\"},{\"block_id\":\"block:B\",\"label\":\"logs\",\"creator_name\":\"com.superlogical.terminal\"}]}]}]}},\"attached_sessions\":[],\"data_tickets\":null}"
+
+test "readers never trap on JSON of another shape" {
+    let odd = ["null", "true", "-1", "1e999", "0.5", "18446744073709551616", "\"\"", "\"x\"", "[]", "[null]", "[[],{}]", "{}", "{\"split\":{}}"]
+    let shapes = [VIEW, KEYMAP, BOOTSTRAP, "{\"records\":[{\"state\":\"working\",\"progress\":45,\"app\":\"a\"}]}", "{\"session_id\":\"s\",\"initial_windows\":[{\"window_id\":\"w\",\"block_ids\":[\"b\"]}]}", "{\"client_actions\":[{\"action\":\"a\",\"args\":{}}]}", "{\"id\":7,\"data\":\"a\",\"content\":\"a\",\"total\":1,\"eof\":true,\"ticket\":\"x\",\"columns\":1,\"rows\":1}"]
+    let tried: u64 = 0
+    for shape in shapes {
+        let text = shape.clone()
+        let at: u64 = 0
+        // Puts each odd value in the place of each member's value in turn.
+        while std.text.find_sub_in(text, at, text.len(), "\":") is .Some(colon) {
+            let start = colon + 2
+            let end = start
+            let cursor = std.json.Cursor.new(text[start..text.len()])
+            try { cursor.skip_value()?; end = start + cursor.offset() } catch {
+                std.json.Bad { .. } => end = std.text.skip_bytes(text, start, { b => b != ',' && b != '}' && b != ']' })
+            }
+            for other in odd {
+                let changed = "${text[0..start]}$other${text[end..text.len()]}"
+                read_everything(value(changed)?)
+                tried += 1
+            }
+            at = start
+        }
+    }
+    assert tried > 1000
+}
+
+test "frames never trap on noise" {
+    let pieces = samples()
+    verify.property(seed: 5, trials: 3000) { mut t =>
+        let text = pieces[t.pick(pieces.len())].clone()
+        for _ in 0..t.pick(4) + 1 {
+            let at = text.floor_char_boundary(t.pick(text.len() + 1))
+            let end = text.floor_char_boundary(std.num.min(at + t.pick(6), text.len()))
+            let noise = ["", "\"", "{", "}", "[", "]", ",", ":", "null", "-", "9", "\\", "\\ud800", "\u{0}", "é"]
+            let piece = noise[t.pick(noise.len())].clone()
+            text = "${text[0..at]}$piece${text[std.num.max(end, at)..text.len()]}"
+        }
+        try {
+            if read_frame(text)? is .Answer { id: _, seq: _, result: .Ok(payload) } { read_everything(payload) }
+            true
+        } catch { Malformed { why } => !why.is_empty() }
+    }
+}

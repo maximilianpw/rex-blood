@@ -1,0 +1,524 @@
+namespace rex.keys
+
+fn resize_table() -> Table {
+    let modes: Vec<rex.wire.KeyMode> = [mode_of("resize", true, ["left"]), mode_of("window", false, ["ctrl+j", "g>g"])]
+    Table.build(map_with([
+        bound("ctrl+s", "session.switch"),
+        bound("ctrl+j", "pane.zoom"),
+        bound("g>g", "client.scroll.top"),
+        in_mode("resize", "right", "pane.resize", "{\"direction\":\"right\"}"),
+        in_mode("resize", "=", "pane.balance", "{}"),
+        in_mode("resize", "enter", "client.mode.exit", "{}"),
+        in_mode("resize", "w", "client.mode.enter", "{\"name\":\"window\"}"),
+        in_mode("window", "n", "client.tab.new", "{}"),
+        in_mode("window", "g>t", "client.tab.next", "{}"),
+        in_mode("window", "ctrl+j", "tidy_up", "{}"),
+        in_mode("window", "r", "client.mode.enter", "{\"name\":\"resize\",\"once\":true}"),
+        in_mode("vim", "escape", "pane.balance", "{}"),
+    ], modes))
+}
+
+test "typing goes to the server" {
+    let table = Table.build(keymap_of([]))
+    let m = Matcher.new()
+    for keys in ["a", "shift+a", "ctrl+c", "enter", "escape", "cmd+x", "f5"] {
+        assert tap(mut m, table, keys) == .Forward { prefix: [] }
+        assert hold(mut m, table, keys) == .Forward { prefix: [] }
+    }
+}
+
+test "keys bound to a Lua function are forwarded" {
+    let table = Table.build(keymap_of([
+        bound("ctrl+h", "client.key.forward"),
+        bound("ctrl+j", "client.key.forward"),
+        bound("ctrl+k", "client.key.forward"),
+        bound("ctrl+l", "client.key.forward"),
+        bound("ctrl+k", "session.switch"),
+        bound("ctrl+x>ctrl+k>s", "client.key.forward"),
+    ]))
+    let m = Matcher.new()
+    for keys in ["ctrl+h", "ctrl+j", "ctrl+k", "ctrl+l"] {
+        assert tap(mut m, table, keys) == .Forward { prefix: [] }
+        assert hold(mut m, table, keys) == .Forward { prefix: [] }
+    }
+    assert tap(mut m, table, "ctrl+x") == .Pending
+    assert tap(mut m, table, "ctrl+k") == .Pending
+    assert tap(mut m, table, "s") == .Forward { prefix: ["ctrl+x", "ctrl+k"] }
+    // Holding the last key of a sequence doesn't type it.
+    assert hold(mut m, table, "s") == .Consumed
+}
+
+test "the prefix keeps the server's spelling" {
+    let table = Table.build(keymap_of([bound("ctrl+[KeyX]>s", "client.key.forward")]))
+    let m = Matcher.new()
+    assert tap(mut m, table, "ctrl+x") == .Pending
+    assert tap(mut m, table, "s") == .Forward { prefix: ["ctrl+[KeyX]"] }
+}
+
+test "a server's actions are invoked" {
+    let table = Table.build(keymap_of([
+        bound_with("ctrl+y", "tidy_up", "{\"deep\":true}"),
+        bound("ctrl+f", "com.example.board.flip"),
+    ]))
+    let m = Matcher.new()
+    assert tap(mut m, table, "ctrl+y") == .Invoke { action: "tidy_up", args: "{\"deep\":true}", kind: .Lua }
+    assert hold(mut m, table, "ctrl+y") == .Consumed
+    assert tap(mut m, table, "ctrl+f") == .Invoke { action: "com.example.board.flip", args: "{}", kind: .Block }
+    assert tap_in(mut m, table, "ctrl+f", Context { has_pane: false }) == .Forward { prefix: [] }
+}
+
+test "a shortcut that can't run gives way to the next" {
+    let table = Table.build(keymap_of([
+        bound("ctrl+t", "client.tab.next"),
+        bound("ctrl+t", "client.mac.only"),
+        bound_with("ctrl+t", "pane.split", "{\"direction\":\"in\"}"),
+        bound("ctrl+t", "pane.zoom"),
+        bound("ctrl+e", "client.tab.next"),
+    ]))
+    let m = Matcher.new()
+    let press = press_of("ctrl+t")
+    let next = m.press(table, press, Context {}) { command => command != .NextTab }
+    assert next == .Perform { command: .ZoomPane }
+    assert tap(mut m, table, "ctrl+t") == .Perform { command: .NextTab }
+    let none = m.press(table, press_of("ctrl+e"), Context {}) { _ => false }
+    assert none == .Forward { prefix: [] }
+}
+
+test "a shortcut for searching applies only while searching" {
+    let table = Table.build(keymap_of([
+        bound_with("alt+g", "client.find.next", "{\"when\":\"searching\"}"),
+        bound("alt+g", "tidy_up"),
+    ]))
+    let m = Matcher.new()
+    assert tap(mut m, table, "alt+g") == .Invoke { action: "tidy_up", args: "{}", kind: .Lua }
+    assert tap_in(mut m, table, "alt+g", Context { searching: true }) == .Perform { command: .NextMatch }
+}
+
+test "copy mode keeps keys and Lua away from the pane" {
+    let table = Table.build(keymap_of([
+        bound("ctrl+h", "client.key.forward"),
+        bound("ctrl+y", "tidy_up"),
+        bound("ctrl+t", "client.tab.new"),
+    ]))
+    let m = Matcher.new()
+    let copying = Context { copy_mode: true }
+    assert tap_in(mut m, table, "h", copying) == .CopyMode
+    assert tap_in(mut m, table, "ctrl+h", copying) == .CopyMode
+    assert tap_in(mut m, table, "ctrl+y", copying) == .CopyMode
+    assert tap_in(mut m, table, "ctrl+t", copying) == .Perform { command: .NewTab }
+}
+
+test "held keys repeat only actions that repeat" {
+    let table = Table.build(keymap_of([bound("ctrl+=", "client.font.increase"), bound("ctrl+t", "client.tab.new")]))
+    let m = Matcher.new()
+    assert tap(mut m, table, "ctrl+=") == .Perform { command: .IncreaseFont }
+    assert hold(mut m, table, "ctrl+=") == .Perform { command: .IncreaseFont }
+    // Ctrl was let go first.
+    assert hold(mut m, table, "=") == .Consumed
+    assert tap(mut m, table, "ctrl+t") == .Perform { command: .NewTab }
+    assert hold(mut m, table, "ctrl+t") == .Consumed
+    assert hold(mut m, table, "t") == .Consumed
+    assert tap(mut m, table, "t") == .Forward { prefix: [] }
+    assert hold(mut m, table, "t") == .Forward { prefix: [] }
+}
+
+test "a sequence runs its action at the last key" {
+    let table = Table.build(keymap_of([
+        bound_with("ctrl+b>ctrl+b", "pane.send_key", "{\"key\":\"ctrl+b\"}"),
+        bound_with("ctrl+b>shift+5", "pane.split", "{\"direction\":\"right\"}"),
+        bound("ctrl+b>z", "pane.zoom"),
+        bound("ctrl+x>ctrl+k>s", "session.switch"),
+    ]))
+    let m = Matcher.new()
+    assert tap(mut m, table, "ctrl+b") == .Pending
+    assert m.pending_keys() == ["Ctrl+B"]
+    assert hold(mut m, table, "ctrl+b") == .Consumed
+    assert hold(mut m, table, "b") == .Consumed
+    assert m.pending_keys() == ["Ctrl+B"]
+    let percent = m.press(table, Press { key: .Char('%'), mods: Mods { shift: true }, text: "%" }, Context {}) { _ => true }
+    assert percent == .Perform { command: .SplitPane { side: .Right } }
+    assert m.pending_keys().is_empty()
+    assert tap(mut m, table, "ctrl+b") == .Pending
+    assert tap(mut m, table, "ctrl+b") == .Perform { command: .SendKey { chord: Chord.parse("ctrl+b")? } }
+    assert tap(mut m, table, "ctrl+x") == .Pending
+    assert tap(mut m, table, "ctrl+k") == .Pending
+    assert m.pending_keys() == ["Ctrl+X", "Ctrl+K"]
+    assert tap(mut m, table, "s") == .Perform { command: .SwitchSession }
+}
+
+test "Escape and wrong keys end a sequence" {
+    let table = Table.build(keymap_of([bound("ctrl+b>z", "pane.zoom"), bound("ctrl+t", "client.tab.new")]))
+    let m = Matcher.new()
+    assert tap(mut m, table, "ctrl+b") == .Pending
+    assert tap(mut m, table, "escape") == .Consumed
+    assert hold(mut m, table, "escape") == .Consumed
+    assert tap(mut m, table, "z") == .Forward { prefix: [] }
+    assert tap(mut m, table, "ctrl+b") == .Pending
+    assert tap(mut m, table, "q") == .Forward { prefix: [] }
+    assert m.pending_keys().is_empty()
+    // The failed key isn't tried again as a shortcut of its own.
+    assert tap(mut m, table, "ctrl+b") == .Pending
+    assert tap(mut m, table, "ctrl+t") == .Forward { prefix: [] }
+    assert tap(mut m, table, "escape") == .Forward { prefix: [] }
+}
+
+test "the higher of a shortcut and a sequence on one key wins" {
+    let sequence_first = Table.build(keymap_of([bound("cmd+k>s", "session.switch"), bound("cmd+k", "pane.zoom")]))
+    let m = Matcher.new()
+    assert tap(mut m, sequence_first, "cmd+k") == .Pending
+    assert tap(mut m, sequence_first, "s") == .Perform { command: .SwitchSession }
+    let shortcut_first = Table.build(keymap_of([bound("cmd+k", "pane.zoom"), bound("cmd+k>s", "session.switch")]))
+    assert tap(mut m, shortcut_first, "cmd+k") == .Perform { command: .ZoomPane }
+    assert tap(mut m, shortcut_first, "s") == .Forward { prefix: [] }
+}
+
+test "a mode's keys do nothing special outside it" {
+    let table = resize_table()
+    let m = Matcher.new()
+    assert tap(mut m, table, "right") == .Forward { prefix: [] }
+    assert tap(mut m, table, "=") == .Forward { prefix: [] }
+    assert m.active_mode() == .None
+}
+
+test "an exclusive mode swallows typing until Escape" {
+    let table = resize_table()
+    let m = Matcher.new()
+    m.enter(table, "resize", false)?
+    assert m.active_mode() == .Some("resize")
+    assert m.is_exclusive(table)
+    let right = Outcome.Perform { command: .ResizePane { to: .Right, percent: 5.0 } }
+    assert tap(mut m, table, "right") == right
+    assert hold(mut m, table, "right") == right
+    for keys in ["a", "shift+a", "space", "ctrl+c", "ctrl+s", "ctrl+j", "shift+right", "left", "g"] {
+        assert tap(mut m, table, keys) == .Consumed
+    }
+    assert tap(mut m, table, "escape") == .Consumed
+    assert m.active_mode() == .None
+    // Escape is still held, and it isn't the program's.
+    assert hold(mut m, table, "escape") == .Consumed
+    assert tap(mut m, table, "a") == .Forward { prefix: [] }
+}
+
+test "a mode that isn't exclusive lets other keys through, but not blocked ones" {
+    let table = resize_table()
+    let m = Matcher.new()
+    m.enter(table, "window", false)?
+    assert tap(mut m, table, "n") == .Perform { command: .NewTab }
+    assert tap(mut m, table, "a") == .Forward { prefix: [] }
+    assert tap(mut m, table, "ctrl+s") == .Perform { command: .SwitchSession }
+    // The mode's own shortcut comes before its block on the same key.
+    assert tap(mut m, table, "ctrl+j") == .Invoke { action: "tidy_up", args: "{}", kind: .Lua }
+    assert tap_in(mut m, table, "ctrl+j", Context { copy_mode: true }) == .Consumed
+    assert tap(mut m, table, "g") == .Pending
+    assert tap(mut m, table, "g") == .Consumed
+    assert tap(mut m, table, "g") == .Pending
+    assert tap(mut m, table, "t") == .Perform { command: .NextTab }
+}
+
+test "a blocked sequence doesn't take the first key from typing" {
+    let table = Table.build(map_with([], [mode_of("window", false, ["g>g"])]))
+    let m = Matcher.new()
+    m.enter(table, "window", false)?
+    assert tap(mut m, table, "g") == .Forward { prefix: [] }
+}
+
+test "a mode can use Escape for something else" {
+    let table = resize_table()
+    let m = Matcher.new()
+    m.enter(table, "vim", false)?
+    assert tap(mut m, table, "escape") == .Perform { command: .BalancePanes }
+    assert m.active_mode() == .Some("vim")
+    // When that can't run, Escape still leaves.
+    let left = m.press(table, press_of("escape"), Context {}) { _ => false }
+    assert left == .Consumed
+    assert m.active_mode() == .None
+}
+
+test "modes stack, newest first" {
+    let table = resize_table()
+    let m = Matcher.new()
+    m.enter(table, "resize", false)?
+    follow(mut m, table, tap(mut m, table, "w"))?
+    assert m.active_mode() == .Some("window")
+    assert tap(mut m, table, "n") == .Perform { command: .NewTab }
+    // The exclusive mode beneath still answers and still stops the rest.
+    assert tap(mut m, table, "=") == .Perform { command: .BalancePanes }
+    assert tap(mut m, table, "a") == .Consumed
+    assert tap(mut m, table, "ctrl+s") == .Consumed
+    assert tap(mut m, table, "escape") == .Consumed
+    assert m.active_mode() == .Some("resize")
+    follow(mut m, table, tap(mut m, table, "enter"))?
+    assert m.active_mode() == .None
+}
+
+test "exit leaves one mode and exit_all leaves them all" {
+    let table = resize_table()
+    let m = Matcher.new()
+    m.exit()
+    m.enter(table, "window", false)?
+    m.enter(table, "resize", false)?
+    m.exit()
+    assert m.active_mode() == .Some("window")
+    m.enter(table, "resize", false)?
+    m.exit_all()
+    assert m.active_mode() == .None
+}
+
+test "entering an active mode again brings it to the front" {
+    let table = resize_table()
+    let m = Matcher.new()
+    m.enter(table, "resize", false)?
+    m.enter(table, "window", false)?
+    m.enter(table, "resize", false)?
+    assert m.active_mode() == .Some("resize")
+    m.exit()
+    assert m.active_mode() == .Some("window")
+    m.exit()
+    assert m.active_mode() == .None
+}
+
+test "a mode nobody defined can't be entered" {
+    let m = Matcher.new()
+    let refused = ""
+    m.enter(resize_table(), "reszie", false) catch { UnknownMode { name } => refused = name }
+    assert refused == "reszie"
+    assert m.active_mode() == .None
+}
+
+test "a mode entered once ends after one of its own keys" {
+    let table = resize_table()
+    let m = Matcher.new()
+    m.enter(table, "window", true)?
+    // These keys are the ordinary keymap's.
+    assert tap(mut m, table, "a") == .Forward { prefix: [] }
+    assert tap(mut m, table, "ctrl+s") == .Perform { command: .SwitchSession }
+    assert m.active_mode() == .Some("window")
+    assert tap(mut m, table, "n") == .Perform { command: .NewTab }
+    assert m.active_mode() == .None
+    assert hold(mut m, table, "n") == .Consumed
+
+    m.enter(table, "resize", true)?
+    assert tap(mut m, table, "x") == .Consumed
+    assert m.active_mode() == .Some("resize")
+    assert tap(mut m, table, "right") == .Perform { command: .ResizePane { to: .Right, percent: 5.0 } }
+    assert hold(mut m, table, "right") == .Consumed
+    assert tap(mut m, table, "x") == .Forward { prefix: [] }
+}
+
+test "leaving a mode entered once leaves only that one" {
+    let table = resize_table()
+    let m = Matcher.new()
+    m.enter(table, "window", false)?
+    follow(mut m, table, tap(mut m, table, "r"))?
+    assert m.active_mode() == .Some("resize")
+    follow(mut m, table, tap(mut m, table, "enter"))?
+    assert m.active_mode() == .Some("window")
+    // Entering another mode from one entered once replaces it.
+    m.enter(table, "resize", true)?
+    follow(mut m, table, tap(mut m, table, "w"))?
+    assert m.active_mode() == .Some("window")
+    m.exit()
+    assert m.active_mode() == .None
+}
+
+test "a sequence in a mode ends when the mode or the focus changes" {
+    let table = resize_table()
+    let m = Matcher.new()
+    m.enter(table, "window", false)?
+    assert tap(mut m, table, "g") == .Pending
+    assert tap(mut m, table, "escape") == .Consumed
+    assert m.active_mode() == .Some("window")
+    assert tap(mut m, table, "g") == .Pending
+    m.cancel_sequence()
+    assert m.active_mode() == .Some("window")
+    assert tap(mut m, table, "t") == .Forward { prefix: [] }
+    assert tap(mut m, table, "g") == .Pending
+    m.reset()
+    assert m.active_mode() == .None
+    assert m.pending_keys().is_empty()
+}
+
+test "a key that closed a pane isn't typed into the next one" {
+    let table = Table.build(keymap_of([bound("ctrl+b>x", "pane.close")]))
+    let m = Matcher.new()
+    assert tap(mut m, table, "ctrl+b") == .Pending
+    assert tap(mut m, table, "x") == .Perform { command: .ClosePane }
+    m.reset()
+    assert hold(mut m, table, "x") == .Consumed
+}
+
+test "a mode may send a key to the pane when it says so" {
+    let table = Table.build(map_with(
+        [in_mode("resize", "ctrl+c", "client.key.forward", "{}")],
+        [mode_of("resize", true, [])],
+    ))
+    let m = Matcher.new()
+    m.enter(table, "resize", false)?
+    assert tap(mut m, table, "ctrl+c") == .Forward { prefix: [] }
+    assert tap(mut m, table, "ctrl+d") == .Consumed
+}
+
+test "hints say what can follow" {
+    let table = Table.build(map_with(
+        [
+            bound("ctrl+b>c", "client.tab.new"),
+            bound("ctrl+b>c", "pane.zoom"),
+            bound("ctrl+b>w>n", "session.new"),
+            bound("ctrl+b>w>c", "session.close"),
+            bound("ctrl+t", "client.tab.new"),
+            in_mode("resize", "=", "pane.balance", "{}"),
+            in_mode("resize", "ctrl+b>q", "pane.zoom", "{}"),
+        ],
+        [mode_of("resize", false, ["ctrl+b>w"])],
+    ))
+    let m = Matcher.new()
+    assert m.hints(table).is_empty()
+    assert tap(mut m, table, "ctrl+b") == .Pending
+    assert m.hints(table) == [
+        Hint { key: "C", next: .Runs { action: "client.tab.new", args: "{}" } },
+        Hint { key: "W", next: .Continues },
+    ]
+    m.enter(table, "resize", false)?
+    assert m.hints(table) == [
+        Hint { key: "=", next: .Runs { action: "pane.balance", args: "{}" } },
+        Hint { key: "Ctrl+B", next: .Continues },
+    ]
+    assert tap(mut m, table, "ctrl+b") == .Pending
+    assert m.hints(table) == [
+        Hint { key: "Q", next: .Runs { action: "pane.zoom", args: "{}" } },
+        Hint { key: "C", next: .Runs { action: "client.tab.new", args: "{}" } },
+    ]
+}
+
+fn drawn_keys(mut t: std.Tape) -> str {
+    let keys = ["a", "b", "g", "left", "escape", "enter", "ctrl+b", "ctrl+b>c", "g>g", "g>b", "ctrl+b>ctrl+b", "ctrl+b>g>a",
+        "ctrl+escape", "g>escape", "=", "shift+a", "ctrl+Nope", "", "escape>a", "alt+cmd+shift+f3"]
+    keys[t.pick(keys.len())].clone()
+}
+
+fn drawn_mode(mut t: std.Tape) -> str { ["one", "two", "three"][t.pick(3)].clone() }
+
+fn drawn_map(mut t: std.Tape) -> rex.wire.Keymap {
+    let actions = ["pane.zoom", "client.tab.new", "client.font.increase", "tidy_up", "com.example.board.flip", "client.mac.only",
+        "client.mode.exit", "client.mode.exit_all", "client.key.forward", "pane.split", "client.find.next"]
+    let bindings = t.vec(14) { mut t =>
+        let inside = t.bool()
+        let action = actions[t.pick(actions.len())]
+        let args = if action == "client.find.next" { "{\"when\":\"searching\"}" } else { "{}" }
+        // A mode that names client.key.forward asks for its key to be sent, so leave that out.
+        if inside && action != "client.key.forward" {
+            let mode = drawn_mode(mut t)
+            in_mode(mode, drawn_keys(mut t), action, args)
+        } else {
+            bound_with(drawn_keys(mut t), action, args)
+        }
+    }
+    let modes = t.vec(4) { mut t =>
+        let name = drawn_mode(mut t)
+        let exclusive = t.bool()
+        mode_of(name, exclusive, t.vec(3) { mut t => drawn_keys(mut t) })
+    }
+    map_with(bindings, modes)
+}
+
+fn drawn_press(mut t: std.Tape) -> Press {
+    let repeat = t.pick(4) == 0
+    if t.pick(4) == 0 {
+        return Press { key: .Char(t.draw<u32>()), mods: drawn_mods(mut t), text: t.utf8(3), repeat }
+    }
+    let written = drawn_keys(mut t)
+    let .Some(chords) = chords_of(written) else { return Press { key: drawn_key(mut t), repeat } }
+    Press { repeat, ..Press.from_chord(chords[t.pick(chords.len())]) }
+}
+
+test "no sequence of presses traps, and an exclusive mode never forwards" {
+    verify.property(seed: 41, trials: 1500) { mut t =>
+        let table = Table.build(drawn_map(mut t))
+        let m = Matcher.new()
+        for _ in 0..40u64 {
+            match t.pick(12) {
+                0 => {
+                    let once = t.bool()
+                    let _ = try m.enter(table, drawn_mode(mut t), once)
+                },
+                1 => match t.pick(4) {
+                    0 => m.exit(),
+                    1 => m.reset(),
+                    2 => m.cancel_sequence(),
+                    // The keymap changes under a sequence that nobody cancelled.
+                    _ => table = Table.build(drawn_map(mut t)),
+                },
+                _ => {
+                    let exclusive = m.is_exclusive(table)
+                    let context = Context { searching: t.bool(), copy_mode: t.pick(4) == 0, has_pane: t.bool() }
+                    let can = t.pick(5) != 0
+                    let press = drawn_press(mut t)
+                    let outcome = m.press(table, press, context) { _ => can }
+                    let _ = m.hints(table)
+                    if exclusive && (outcome is .Forward { .. } || outcome is .CopyMode) { return false }
+                    if context.copy_mode && outcome is .Forward { .. } { return false }
+                    if !press.repeat && (outcome == .Pending) == m.pending_keys().is_empty() { return false }
+                    let _ = try follow(mut m, table, outcome)
+                },
+            }
+        }
+        true
+    }
+}
+
+test "Escape always leaves a mode that doesn't bind or block it" {
+    verify.property(seed: 42, trials: 300) { mut t =>
+        let table = resize_table()
+        let m = Matcher.new()
+        for _ in 0..12u64 {
+            let once = t.bool()
+            let _ = try m.enter(table, ["resize", "window"][t.pick(2)], once)
+            let _ = tap(mut m, table, ["a", "g", "right", "n", "w"][t.pick(5)])
+        }
+        for _ in 0..4u64 { let _ = tap(mut m, table, "escape") }
+        m.active_mode().is_none()
+    }
+}
+
+test "an action has a label exactly when its keys can run it" {
+    verify.property(seed: 43, trials: 800) { mut t =>
+        let keymap = drawn_map(mut t)
+        let table = Table.build(keymap)
+        for binding in keymap.bindings {
+            if binding.mode.is_some() || binding.action == "client.find.next" { continue }
+            let label = table.shortcut_for(binding.action, .None)
+            let .Some(chords) = chords_of(std.text.join(binding.keys, ">")) else { continue }
+            if ran(table, chords) == .Some(binding.action.clone()) {
+                if label.is_none() { return false }
+            } else if label == .Some(label_keys(chords)) {
+                return false
+            }
+        }
+        true
+    }
+}
+
+/// The action that pressing these keys runs.
+fn ran(table: Table, chords: [Chord]) -> Option<str> {
+    let m = Matcher.new()
+    for i in 0..chords.len() {
+        let outcome = m.press(table, Press.from_chord(chords[i]), Context {}) { _ => true }
+        match move outcome {
+            .Pending => {},
+            .Perform { command } => {
+                for name in ["pane.zoom", "client.tab.new", "client.font.increase", "client.mode.exit", "client.mode.exit_all"] {
+                    if i + 1 == chords.len() && Command.parse(name, "{}") == Option.Some(command.clone()) { return .Some(name.clone()) }
+                }
+                return .None
+            },
+            .Invoke { action, .. } => return if i + 1 == chords.len() { .Some(action) } else { .None },
+            .Forward { prefix } => {
+                // An unbound key is forwarded too, but the keys before it are lost.
+                let bound = prefix.len() == i && table.shortcut_for("client.key.forward", .None).is_some()
+                return if bound && i + 1 == chords.len() { .Some("client.key.forward") } else { .None }
+            },
+            .Consumed | .CopyMode => return .None,
+        }
+    }
+    .None
+}

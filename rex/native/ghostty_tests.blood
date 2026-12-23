@@ -1,0 +1,140 @@
+namespace rex.native
+
+priv extern service EncoderSys {
+    fn terminal_new(allocator: u64, mut out: u64, cols: u16, rows: u16) -> i32 = "ghostty_terminal_new";
+    fn terminal_set_u64(terminal: u64, option: i32, mut value: u64) -> i32 = "ghostty_terminal_set";
+    fn encode(terminal: u64, mut into: [u8], mut written: u64) -> i32 = "ghostty_snapshot_encode_buf";
+}
+
+priv const SCROLLBACK_MAX_BYTES: i32 = 28
+priv const CONTINUATION_MAX_BYTES: i32 = 32
+
+/// A snapshot of an 40x6 terminal that was sent `parts`.
+priv fn snapshot_of(parts: [Vec<u8>]) -> Vec<u8> needs { GhosttySys, EncoderSys } {
+    let terminal = 0u64
+    assert EncoderSys.terminal_new(0, mut terminal, 40, 6) == 0
+    defer GhosttySys.terminal_free(terminal)
+    let limit = 1_000_000u64
+    assert EncoderSys.terminal_set_u64(terminal, SCROLLBACK_MAX_BYTES, mut limit) == 0
+    assert EncoderSys.terminal_set_u64(terminal, CONTINUATION_MAX_BYTES, mut limit) == 0
+    for part in parts { GhosttySys.terminal_vt_write(terminal, part) }
+    let out: Vec<u8> = Vec.new()
+    let size = 0u64
+    assert EncoderSys.encode(terminal, mut out[..], mut size) == OUT_OF_SPACE
+    out.resize_u8(size, 0)
+    assert EncoderSys.encode(terminal, mut out[..], mut size) == 0
+    out
+}
+
+priv fn restored(input: str) -> Restored needs { GhosttySys, EncoderSys, Snapshots } fails { Rejected } {
+    Snapshots.decode(snapshot_of([std.bytes.of_str(input)]))?
+}
+
+/// Ghostty tells an explicit ASCII charset from its initial one, though both draw alike.
+priv fn without_ascii(vt: Vec<u8>) -> str {
+    str.from_utf8_lossy(vt).replace("\x1b(B", "").replace("\x1b)B", "")
+}
+
+/// Whether a terminal that is sent the restored VT ends up in the same state as the first one.
+priv fn settles(move input: Vec<u8>) -> bool needs { GhosttySys, EncoderSys, Snapshots } fails { Rejected } {
+    let first = Snapshots.decode(snapshot_of([input]))?
+    let second = Snapshots.decode(snapshot_of([first.vt.clone(), first.unfinished.clone()]))?
+    let same_vt = without_ascii(first.vt) == without_ascii(second.vt)
+    same_vt && first.unfinished == second.unfinished
+}
+
+test "a snapshot becomes VT with its size, text and scrollback" {
+    provide { GhosttySys, EncoderSys, Snapshots.Ghostty } {
+        let r = restored("first\r\n2\r\n3\r\n4\r\n5\r\n6\r\n7\r\n\x1b[1;31mlast\x1b[0m")?
+        let vt = str.from_utf8_lossy(r.vt)
+        assert (r.cols, r.rows) == (40, 6)
+        assert vt.contains("first")
+        assert vt.contains("last")
+        assert r.unfinished.is_empty()
+    }
+}
+
+test "the alternate screen keeps the primary one underneath" {
+    provide { GhosttySys, EncoderSys, Snapshots.Ghostty } {
+        let r = restored("shell prompt\x1b[?1049h\x1b[Heditor")?
+        let vt = str.from_utf8_lossy(r.vt)
+        let (shell, switch, editor) = (vt.find("shell prompt")?, vt.find("\x1b[?1049h")?, vt.find("editor")?)
+        assert shell < switch
+        assert switch < editor
+    }
+}
+
+test "a sequence cut in half is kept for the live stream to finish" {
+    provide { GhosttySys, EncoderSys, Snapshots.Ghostty } {
+        let r = restored("text\x1b[38;5")?
+        assert r.unfinished == std.bytes.of_str("\x1b[38;5")
+    }
+}
+
+test "an open synchronized update does not freeze the receiver" {
+    provide { GhosttySys, EncoderSys, Snapshots.Ghostty } {
+        assert !str.from_utf8_lossy(restored("\x1b[?2026hbusy")?.vt).contains("?2026h")
+    }
+}
+
+test "only colours a program set are written" {
+    provide { GhosttySys, EncoderSys, Snapshots.Ghostty } {
+        assert !str.from_utf8_lossy(restored("plain")?.vt).contains("\x1b]")
+        let vt = str.from_utf8_lossy(restored("\x1b]4;5;rgb:01/02/03\x1b\\\x1b]11;rgb:0a/0b/0c\x1b\\")?.vt)
+        assert vt.contains("\x1b]4;5;rgb:01/02/03\x1b\\")
+        assert vt.contains("\x1b]11;rgb:0a/0b/0c\x1b\\")
+        assert !vt.contains("\x1b]10;")
+    }
+}
+
+test "the cursor shape survives" {
+    provide { GhosttySys, EncoderSys, Snapshots.Ghostty } {
+        for shape in 1u64..7 {
+            let vt = str.from_utf8_lossy(restored("\x1b[$shape q")?.vt)
+            assert vt.contains("\x1b[$shape q")
+        }
+    }
+}
+
+test "restoring twice changes nothing" {
+    provide { GhosttySys, EncoderSys, Snapshots.Ghostty } {
+        let pieces = [
+            "hello ", "\r\n", "\x1b[3;7H", "\x1b[1;4;38;5;200m", "\x1b[0m", "\x1b[?1049h", "\x1b[?1049l", "\x1b[?1047h", "\x1b[?1047l", "\x1b[?47h", "\x1b(0", "\x1b(B", "\x1b7", "\x1b8",
+            "\x1b[2J", "wide 漢字 é ", "\x1b[?2004h", "\x1b[?25l", "\x1b[2;5r", "\x1b[r", "\x1b[>1u",
+            "\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\", "\x1b[5 q", "\x1b]4;3;#112233\x1b\\",
+            "a line that is longer than the forty columns this terminal has, so it wraps", "\t",
+        ]
+        verify.property(seed: 21, trials: 200) { mut t =>
+            let input: Vec<u8> = Vec.new()
+            for _ in 0u64..t.uint_span(0, 24) { input.push_str(pieces[t.pick(pieces.len())]) }
+            let shown = str.from_utf8_lossy(input)
+            let same = try { settles(move input)? } catch { Rejected.Damaged | Rejected.NotASnapshot | Rejected.OutOfMemory | Rejected.Version { .. } => false }
+            if !same { let _ = dbg(shown) }
+            same
+        }
+    }
+}
+
+test "damaged and foreign bytes are refused" {
+    provide { GhosttySys, EncoderSys, Snapshots.Ghostty } {
+        assert try { Snapshots.decode(std.bytes.of_str("not a snapshot"))?; false } catch { e => e == .NotASnapshot }
+        let good = snapshot_of([std.bytes.of_str("hi")])
+        let newer = good.clone()
+        newer[8] = 2
+        assert try { Snapshots.decode(newer)?; false } catch { e => e == .Version { found: 2 } }
+        for cut in [10u64, 11, 60, good.len() - 1] {
+            assert try { Snapshots.decode(good[..cut])?; false } catch { e => e == .Damaged }
+        }
+        let flipped = good.clone()
+        flipped[40] = flipped[40] ^ 0xFF
+        assert try { Snapshots.decode(flipped)?; false } catch { e => e == .Damaged }
+    }
+}
+
+test "the plain layer reads what plain_snapshot writes" {
+    provide { Snapshots.Plain } {
+        let r = Snapshots.decode(plain_snapshot(80, 24, std.bytes.of_str("hi")))?
+        assert (r.cols, r.rows) == (80, 24)
+        assert r.vt == std.bytes.of_str("hi")
+    }
+}

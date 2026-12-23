@@ -1,0 +1,256 @@
+namespace rex.wire
+
+/// Subprotocol of the socket that carries one terminal.
+pub const TERMINAL_PROTOCOL: str = "rex.data.terminal.v1"
+
+/// How long the server waits for the first message on that socket.
+pub const GREETING_TIMEOUT_MS: u64 = 5000
+
+/// Proof that a socket may carry one terminal. Secret, and good for one use.
+@derive(Copy)
+pub struct Ticket { bytes: [u8; 16] }
+
+/// Where a stream stopped, so another socket can go on from there.
+@derive(Copy, Eq)
+pub struct StreamMark {
+    /// Secret. Each welcome brings a new one.
+    token: [u8; 16]
+    /// How long the server keeps the stream once its socket is gone.
+    keep_ms: u32
+    nonce: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum Rejection {
+    /// The ticket or the stream is no longer known. A new ticket helps.
+    Expired,
+    /// This client already has a socket for the terminal.
+    AlreadyConnected,
+    /// The terminal has closed, or output was lost while away.
+    Unavailable,
+    /// The server is busy or failing. Trying again later helps.
+    Busy,
+    /// The server says we broke the protocol.
+    Refused { reason: u8 },
+}
+
+@derive(Copy)
+pub enum Greeting {
+    Welcome(StreamMark),
+    Rejected(Rejection),
+}
+
+pub fn Ticket.parse(text: str) -> Ticket fails { Malformed } {
+    let decoded = try { std.enc.base64_decode_vec(text, .UrlNoPad)? } catch {
+        std.Malformed { .. } => fail Malformed { why: "the ticket isn't base64" }
+    }
+    if decoded.len() != 16 { fail Malformed { why: "the ticket isn't 16 bytes long" } }
+    Ticket { bytes: sixteen(decoded, 0) }
+}
+
+/// The first message on a new stream's socket.
+pub fn Ticket.hello(ticket: Ticket) -> Vec<u8> {
+    let out: Vec<u8> = [1u8]
+    out.push_bytes(ticket.bytes[..])
+    out
+}
+
+/// The first message on a socket that goes on with a stream after `received` of its bytes.
+pub fn StreamMark.resume(mark: StreamMark, received: u64) -> Vec<u8> {
+    let out: Vec<u8> = [2u8]
+    out.push_bytes(mark.token[..])
+    for i in 0u64..8 { out.push(((received >> (i * 8)) & 0xFF).to_u8()) }
+    out
+}
+
+pub fn Greeting.read(message: [u8]) -> Greeting fails { Malformed } {
+    if message.len() == 2 && message[0] == 0x82 {
+        return .Rejected(match message[1] {
+            1 => .Expired,
+            2 => .AlreadyConnected,
+            3 => .Unavailable,
+            4 | 6 => .Busy,
+            reason => .Refused { reason },
+        })
+    }
+    if message.len() != 32 || message[0] != 0x81 { fail Malformed { why: "the terminal socket opened with an unknown message" } }
+    let nonce = number_le(message, 24, 8)
+    if nonce == 0 { fail Malformed { why: "the terminal socket opened without a nonce" } }
+    .Welcome(StreamMark { token: sixteen(message, 1), keep_ms: number_le(message, 20, 4).to_u32(), nonce })
+}
+
+priv fn sixteen(from: [u8], at: u64) -> [u8; 16] {
+    let out: [u8; 16] = [0u8; 16]
+    for i in 0u64..16 { out[i] = from[at + i] }
+    out
+}
+
+priv fn number_le(bytes: [u8], at: u64, len: u64) -> u64 {
+    let n = 0u64
+    for i in 0u64..len { n = n | (bytes[at + i].to_u64() << (i * 8)) }
+    n
+}
+
+@derive(Eq, Show)
+pub enum StreamPart {
+    /// The whole Ghostty snapshot that every new stream starts with.
+    Snapshot(Vec<u8>),
+    /// Terminal output, which can stop anywhere, even inside a character.
+    Output(Vec<u8>),
+    /// The grid changes size here. Output after this is meant for the new size.
+    Resized(GridSize),
+    /// The program ended. The terminal stays open.
+    Exited { code: i64 },
+}
+
+@derive(Copy, Eq, Show)
+pub struct GridSize {
+    cols: u16
+    rows: u16
+    /// In pixels, 0 when the server doesn't know.
+    cell_width: u32
+    cell_height: u32
+}
+
+@derive(Copy)
+priv enum Reading {
+    /// `next` is where the next record starts.
+    Snapshot { next: u64 },
+    Output,
+    /// Inside `marker`, with this many of its bytes seen.
+    Marker { seen: u64 },
+    Message,
+}
+
+/// Splits the bytes of a terminal's socket. It doesn't matter how the socket cut them up.
+pub struct TerminalStream {
+    priv reading: Reading,
+    /// The unfinished snapshot or message.
+    priv held: Vec<u8>,
+    /// How Rex's own messages start. Only Rex knows the nonce, so a program can't forge one.
+    priv marker: Vec<u8>,
+}
+
+priv const MAGIC: str = "GHOSTSNP"
+priv const SNAPSHOT_HEADER: u64 = 10
+priv const RECORD_HEADER: u64 = 10
+priv const FINISH: u64 = 6
+priv const MAX_SNAPSHOT: u64 = 268_435_456
+priv const MAX_MESSAGE: u64 = 1_048_576
+priv const ESC: u8 = 0x1b
+
+pub fn TerminalStream.new(nonce: u64) -> TerminalStream {
+    TerminalStream {
+        reading: .Snapshot { next: SNAPSHOT_HEADER }
+        held: Vec.new()
+        marker: std.bytes.of_str("\x1b_rex1;$nonce;")
+    }
+}
+
+/// Adds what `bytes` completes to `parts`, in order.
+pub fn TerminalStream.push(mut stream: TerminalStream, bytes: [u8], mut parts: Vec<StreamPart>) fails { Malformed } {
+    let at = 0u64
+    if stream.reading is .Snapshot { next } {
+        let before = stream.held.len()
+        stream.held.push_bytes(bytes)
+        let shared = std.num.min(stream.held.len(), MAGIC.len())
+        if stream.held[..shared] != std.bytes.of_str(MAGIC)[..shared] {
+            fail Malformed { why: "the terminal stream doesn't start with a Ghostty snapshot" }
+        }
+        match find_finish(stream.held, next)? {
+            .Beyond { next } => {
+                stream.reading = .Snapshot { next }
+                return
+            }
+            .At { end } => {
+                stream.held.truncate(end)
+                at = end - before
+                parts.push(.Snapshot(std.mem.replace(mut stream.held, Vec.new())))
+                stream.reading = .Output
+            }
+        }
+    }
+    let output: Vec<u8> = Vec.with_capacity(bytes.len() - at)
+    while at < bytes.len() {
+        match stream.reading {
+            .Snapshot { .. } => break,
+            .Output => {
+                let esc = std.bytes.find_byte(bytes, at, bytes.len(), ESC)
+                output.push_bytes(bytes[at..esc])
+                at = esc
+                if esc < bytes.len() {
+                    stream.reading = .Marker { seen: 1 }
+                    at += 1
+                }
+            }
+            .Marker { seen } => {
+                if bytes[at] != stream.marker[seen] {
+                    output.push_bytes(stream.marker[..seen])
+                    stream.reading = .Output
+                    continue
+                }
+                at += 1
+                stream.reading = if seen + 1 == stream.marker.len() { .Message } else { .Marker { seen: seen + 1 } }
+            }
+            .Message => {
+                stream.held.push(bytes[at])
+                at += 1
+                let len = stream.held.len()
+                if len > MAX_MESSAGE { fail Malformed { why: "a message inside the terminal stream is too long" } }
+                if len < 2 || stream.held[len - 2] != ESC || stream.held[len - 1] != 0x5c { continue }
+                let part = read_message(stream.held[..len - 2])
+                stream.held.clear()
+                stream.reading = .Output
+                let .Some(message) = part else { continue }
+                push_output(mut output, mut parts)
+                parts.push(message)
+            }
+        }
+    }
+    push_output(mut output, mut parts)
+}
+
+priv fn push_output(mut output: Vec<u8>, mut parts: Vec<StreamPart>) {
+    if !output.is_empty() { parts.push(.Output(std.mem.replace(mut output, Vec.new()))) }
+}
+
+@derive(Copy)
+priv enum Finish {
+    At { end: u64 },
+    /// Not here yet. The search goes on from `next`.
+    Beyond { next: u64 },
+}
+
+priv fn find_finish(held: Vec<u8>, from: u64) -> Finish fails { Malformed } {
+    let next = from
+    while next + RECORD_HEADER <= held.len() {
+        let end = next + RECORD_HEADER + number_le(held, next + 2, 4)
+        if end > MAX_SNAPSHOT { fail Malformed { why: "the terminal's snapshot is too large" } }
+        if number_le(held, next, 2) == FINISH { return if end <= held.len() { .At { end } } else { .Beyond { next } } }
+        next = end
+    }
+    .Beyond { next }
+}
+
+/// Nothing for a message this version doesn't know.
+priv fn read_message(body: [u8]) -> Option<StreamPart> {
+    try {
+        let message = std.json.decode_value_bytes(body, 8)?
+        match need_str(message, "type")? {
+            "resize" => .Some(.Resized(GridSize {
+                cols: grid_side(message, "cols")?
+                rows: grid_side(message, "rows")?
+                cell_width: opt_u32(message, "cell_width_px")?
+                cell_height: opt_u32(message, "cell_height_px")?
+            })),
+            "child_exited" => .Some(.Exited { code: need_i64(message, "exit_code")? }),
+            _ => .None,
+        }
+    } catch { std.json.Bad { .. } | Malformed { .. } => .None }
+}
+
+priv fn grid_side(message: std.json.Value, key: str) -> u16 fails { Malformed } {
+    let n = need_u64(message, key)?
+    if n == 0 || n > 65535 { fail wrong(key) }
+    n.to_u16()
+}
