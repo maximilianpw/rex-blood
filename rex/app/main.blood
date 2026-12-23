@@ -1,0 +1,139 @@
+namespace rex.app
+
+pub const VERSION: str = "0.1.0"
+
+@derive(cli.Command)
+@cli.Command(name: "rex-blood", about: "An unofficial desktop client for the Rex terminal multiplexer")
+priv enum Words {
+    @cli.Command(help: "Show one terminal of a session in this terminal. Ctrl+] leaves")
+    Attach {
+        @cli.Command(value_name: "ADDRESS", help: "A server, such as unix:///run/rex.sock or http://desk:7297 (default: this computer's)")
+        server: Option<str>,
+        @cli.Command(value_name: "FILE", help: "Read this file instead of ~/.config/rex-blood/config.toml")
+        config: Option<str>,
+        @cli.Command(positional: true, value_name: "SESSION", help: "The label or ID of a session (default: the server's choice)")
+        session: Option<str>,
+    },
+    @cli.Command(help: "Check the config file and show where its mistakes are")
+    CheckConfig {
+        @cli.Command(positional: true, value_name: "FILE", help: "The file to check (default: ~/.config/rex-blood/config.toml)")
+        file: Option<str>,
+    },
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemProcess, std.sys.Tty.Live, std.sys.Clock.Live
+        std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Random.Live, std.os.Libc, rex.native.GhosttySys
+        std.tasks.Tasks = std.tasks.PoolTasks
+    } {
+        provide { rex.native.Snapshots.Ghostty } {
+            std.sys.Process.ignore_sigpipe()
+            cli.run_as("rex-blood", VERSION) { words => run(words) }
+        }
+    }
+}
+
+priv fn run(words: Words) -> u8
+    needs {
+        rex.native.Snapshots, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Poll, std.sys.Net, std.sys.Dns
+        std.sys.Clock, std.sys.Random, std.sys.Tty, std.os.Libc, std.tasks.Tasks
+    }
+{
+    match words {
+        .CheckConfig { file } => check_config(file ?? Paths.find().config),
+        .Attach { server, config, session } => run_attach(server, config ?? Paths.find().config, session),
+    }
+}
+
+/// 0 when the file is good or there is none, 1 when it has mistakes.
+priv fn check_config(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    match read_config(path) {
+        .Missing => {
+            std.sys.Stdio.eprintln("$path doesn't exist, so every setting has its default.")
+            0
+        }
+        .Unusable { why } => {
+            std.sys.Stdio.eprintln(why)
+            1
+        }
+        .Read(parsed) => {
+            for line in problem_lines(path, parsed) { std.sys.Stdio.eprintln(line) }
+            if parsed.problems.is_empty() { 0 } else { 1 }
+        }
+    }
+}
+
+priv fn run_attach(server: Option<str>, config_path: str, session: Option<str>) -> u8
+    needs {
+        rex.native.Snapshots, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Poll, std.sys.Net, std.sys.Dns
+        std.sys.Clock, std.sys.Random, std.sys.Tty, std.os.Libc, std.tasks.Tasks
+    }
+{
+    if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) {
+        std.sys.Stdio.eprintln("rex-blood attach needs a terminal.")
+        return 2
+    }
+    let config = match read_config(config_path) {
+        .Missing => rex.config.Config {},
+        .Unusable { why } => {
+            std.sys.Stdio.eprintln(why)
+            rex.config.Config {}
+        }
+        .Read(parsed) => {
+            for line in problem_lines(config_path, parsed) { std.sys.Stdio.eprintln(line) }
+            parsed.config
+        }
+    }
+    let endpoint = try { find_server(server, config)? } catch {
+        rex.wire.BadEndpoint { why } => {
+            std.sys.Stdio.eprintln(why)
+            return 2
+        }
+    }
+    let identity = rex.link.Identity { name: "rex-blood", version: VERSION, label: config.client.label.clone() ?? "terminal" }
+    let options = AttachOptions { server: endpoint, session: session.clone(), theme: terminal_colors(config) }
+    match (try attach(move options, identity)) {
+        .Ok(.Detached) => 0,
+        .Ok(.Ended { why }) => {
+            std.sys.Stdio.eprintln(why)
+            0
+        }
+        .Ok(.Failed { why }) => {
+            std.sys.Stdio.eprintln(why)
+            1
+        }
+        .Err(error) => {
+            std.sys.Stdio.eprintln("This terminal can't be used: ${error.path}")
+            1
+        }
+    }
+}
+
+/// An address, the name of a host in the config, or this computer's own server.
+priv fn find_server(server: Option<str>, config: rex.config.Config) -> rex.wire.Endpoint needs { std.sys.Env } fails { rex.wire.BadEndpoint } {
+    let .Some(wanted) = server else { return local_server()? }
+    for host in config.hosts { if host.name == wanted { return rex.wire.Endpoint.parse(host.address)? } }
+    rex.wire.Endpoint.parse(wanted)?
+}
+
+/// `.None` keeps the server's. There is no window here to follow, so a theme that follows it is the
+/// dark one unless the config asks for light.
+priv fn terminal_colors(config: rex.config.Config) -> Option<rex.wire.ask.Theme> {
+    let id = match config.appearance.terminal_theme {
+        .FollowServer => return .None,
+        .Named(name) => name.clone(),
+        .FollowWindow => match config.appearance.mode {
+            .Light => config.appearance.light_theme.clone(),
+            .Dark | .System => config.appearance.dark_theme.clone(),
+        },
+    }
+    let theme = rex.look.find(id)?
+    .Some(rex.wire.ask.Theme {
+        foreground: rex.look.hex(theme.terminal.fg)
+        background: rex.look.hex(theme.terminal.bg)
+        cursor: rex.look.hex(theme.terminal.cursor)
+        palette: rex.look.wire_palette(theme)
+        dark: theme.dark
+    })
+}

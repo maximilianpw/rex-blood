@@ -1,0 +1,161 @@
+namespace rex.app
+
+priv fn options(move session: Option<str>) -> AttachOptions {
+    AttachOptions { server: .Unix { path: "/run/rex.sock" }, session, theme: .None }
+}
+
+priv fn bytes(text: str) -> Vec<u8> {
+    let v: Vec<u8> = Vec.new()
+    v.push_str(text)
+    v
+}
+
+priv const SMALL: ScreenSize = ScreenSize { cols: 80, rows: 24, cell_width: 9, cell_height: 18 }
+
+priv fn view(session: str, label: str, creator: str) -> rex.wire.View {
+    let block = rex.wire.Block { block_id: "block:$label", creator_name: creator.clone() }
+    let layer = rex.wire.Layer {
+        layer_id: "layer:1", kind: .Tiled, bounds: rex.wire.Frac {}, minimized: false
+        layout: .Some(.Leaf { block_id: "block:$label" }), blocks: [block]
+    }
+    let tab = rex.wire.Tab {
+        window_id: "window:1", label: "", focused_block_id: .Some("block:$label"), zoomed_block_id: .None
+        tiled_zoomed_block_id: .None, layers: [layer]
+    }
+    rex.wire.View { revision: 1, session_id: session.clone(), label: label.clone(), active_window_id: .Some("window:1"), tabs: [tab] }
+}
+
+priv fn known() -> rex.wire.Bootstrap {
+    rex.wire.Bootstrap {
+        client_id: "client:me"
+        sessions: [
+            rex.wire.SessionName { session_id: "session:1", label: "web" },
+            rex.wire.SessionName { session_id: "session:2", label: "logs" },
+            rex.wire.SessionName { session_id: "session:3", label: "notes" },
+        ]
+        selected: .Some(view("session:1", "web", rex.wire.TERMINAL_CREATOR))
+        attached: [view("session:3", "notes", "com.example.browser")]
+    }
+}
+
+test "attach takes the selected session, one by its label, or looks up a view it lacks" {
+    assert choose(known(), .None) == .Attach(Target { session: "session:1", block: "block:web" })
+    assert choose(known(), .Some("session:1")) == .Attach(Target { session: "session:1", block: "block:web" })
+    assert choose(known(), .Some("logs")) == .Look("session:2")
+    assert choose(known(), .Some("gone")) == .Nothing("There is no session called gone.")
+    assert choose(known(), .Some("notes")) == .Nothing("The focused pane of notes isn't a terminal.")
+}
+
+/// The methods called since the last look, and what else was asked.
+priv fn methods() -> Vec<str> needs { rex.link.RexControl } {
+    let names: Vec<str> = Vec.new()
+    for asked in rex.link.RexControl.asked() {
+        names.push(match asked {
+            .Command { command: .Call { request, .. }, .. } => request.method.clone(),
+            .Command { command: .Attach { .. }, .. } => "attach",
+            .Command { command: .Detach { .. } | .Reconnect, .. } => "other",
+            .Open { .. } => "open",
+            .Close { .. } => "close",
+        })
+    }
+    names
+}
+
+priv fn hear(mut a: Attach, move event: rex.link.Event) needs { rex.link.Rex, rex.link.RexControl } {
+    rex.link.RexControl.happen(move event)
+    let events: Vec<rex.link.Event> = Vec.new()
+    rex.link.Rex.drain(mut events)
+    for heard in move events { a.on_event(move heard) }
+}
+
+priv fn pane(mut a: Attach, move event: rex.link.PaneEvent) needs { rex.link.Rex, rex.link.RexControl } {
+    hear(mut a, .Pane { pane: PANE, event: move event })
+}
+
+priv fn answered(mut a: Attach, id: u64) needs { rex.link.Rex, rex.link.RexControl } {
+    hear(mut a, .Answered { host: HOST, id, result: .Ok(.Null) })
+}
+
+/// Attached, owning the terminal, with its contents on screen.
+priv fn attached() -> Attach needs { rex.link.Rex, rex.link.RexControl } {
+    let a = Attach.new(options(.None), SMALL)
+    hear(mut a, .Host { host: HOST, state: .Online(known()) })
+    answered(mut a, 1)
+    pane(mut a, .Restored { cols: 80, rows: 24, vt: bytes("hello"), exact: true })
+    let _ = rex.link.RexControl.asked()
+    a
+}
+
+test "attach claims the terminal before it asks for a size, and gives it back at the end" {
+    provide { rex.link.Rex.Memory() } {
+        let a = Attach.new(options(.None), SMALL)
+        assert methods() == ["open"]
+        hear(mut a, .Host { host: HOST, state: .Online(known()) })
+        assert methods() == ["attach", "session.own_block"]
+        a.on_size(ScreenSize { cols: 90, ..SMALL })
+        assert methods().is_empty()
+        answered(mut a, 1)
+        assert methods() == ["com.superlogical.terminal.resize"]
+        a.on_size(ScreenSize { cols: 90, ..SMALL })
+        assert methods().is_empty()
+        a.leave()
+        assert methods() == ["session.disown_block"]
+    }
+}
+
+test "attach shows what the terminal prints and stops at the detach key" {
+    provide { rex.link.Rex.Memory() } {
+        let a = attached()
+        pane(mut a, .Output(bytes(" there")))
+        assert a.draw().contains("hello there")
+        a.on_input(std.bytes.of_str("ls\r\x1dnot this"))
+        assert a.outcome == .Some(.Detached)
+        let sent = rex.link.RexControl.asked()
+        assert sent.len() == 1
+        let .Command { command: .Call { request, .. }, .. } = sent[0] else {
+            assert false
+            return
+        }
+        assert request.payload.contains("ls\\r")
+        assert !request.payload.contains("not this")
+    }
+}
+
+test "attach drops input while the terminal isn't live, and never sends it later" {
+    provide { rex.link.Rex.Memory() } {
+        let a = attached()
+        pane(mut a, .Interrupted)
+        hear(mut a, .Host { host: HOST, state: .Waiting { retry_at: 1, why: "The connection dropped." } })
+        a.on_input(std.bytes.of_str("rm -rf"))
+        assert methods().is_empty()
+        assert a.draw().contains("Input is off")
+        hear(mut a, .Host { host: HOST, state: .Online(known()) })
+        pane(mut a, .Resumed)
+        assert methods() == ["session.own_block"]
+        a.on_input(std.bytes.of_str("x"))
+        assert methods() == ["client.action"]
+    }
+}
+
+test "attach asks for no size once another client owns the terminal, until something is typed" {
+    provide { rex.link.Rex.Memory() } {
+        let a = attached()
+        let owner_changed: rex.wire.SessionEvent = .OwnerChanged { block_id: "block:web", owner: .Some("client:other") }
+        hear(mut a, .Server { host: HOST, event: .Session { session_id: "session:1", event: owner_changed } })
+        a.on_size(ScreenSize { cols: 100, ..SMALL })
+        assert methods().is_empty()
+        a.on_input(std.bytes.of_str("x"))
+        assert methods() == ["session.own_block", "client.action"]
+    }
+}
+
+test "a character cut in half waits for its other half" {
+    let whole = std.bytes.of_str("aé日🎉")
+    for cut in 0u64..whole.len() + 1 {
+        let kept = complete_len(whole[0..cut])
+        assert kept <= cut && cut - kept < 4
+        assert !str.from_utf8_lossy(whole[0..kept]).contains("\u{FFFD}")
+    }
+    assert complete_len([0xFF, 0x80, 0x80, 0x80]) == 4
+    assert complete_len([]) == 0
+}

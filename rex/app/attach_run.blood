@@ -1,0 +1,86 @@
+namespace rex.app
+
+/// Rings by waking a poller.
+pub layer Bell(waker: std.sys.Waker): rex.link.Doorbell {
+    fn ring() { waker.wake() }
+}
+
+priv const BELL: std.sys.Token = std.sys.Token { raw: 0 }
+priv const KEYS: std.sys.Token = std.sys.Token { raw: 1 }
+/// How often to look whether the terminal's size changed. Blood can't watch SIGWINCH.
+priv const SIZE_CHECK: u64 = 200_000_000
+/// How long the goodbyes may take.
+priv const GOODBYE: u64 = 1_500_000_000
+
+/// Runs until the terminal ends or the person leaves. The connection's threads are ready before and
+/// stopped after.
+pub fn attach(move options: AttachOptions, identity: rex.link.Identity) -> Outcome
+    needs {
+        rex.native.Snapshots, std.sys.Poll, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Tty,
+        std.sys.Stdio, std.os.Libc, std.tasks.Tasks
+    }
+    fails { std.sys.IoError }
+{
+    let poller = std.sys.Poll.open()?
+    defer { let _ = (try std.sys.Poll.close(mut poller)).is_ok() }
+    let waker = poller.waker(BELL)?
+    defer waker.release()
+    let bridge = rex.link.Bridge.open()?
+    defer bridge.release()
+    let caller = std.perf.thread_id()
+    let outcome: Result<Outcome, std.sys.IoError> = .Ok(.Detached)
+    provide { Bell(waker) } {
+        scope {
+            let worker = fork { rex.link.work(bridge.share(), identity, caller) }
+            let names = fork { rex.link.look_up(bridge.share(), caller) }
+            provide { rex.link.Rex.Live(bridge) } { outcome = try on_terminal(mut poller, move options) }
+            bridge.close()
+            let _ = worker.join()
+            names.join()
+        }
+    }
+    outcome?
+}
+
+/// Has the terminal in raw mode and on its alternate screen for as long as it runs.
+priv fn on_terminal(mut poller: std.sys.Poller, move options: AttachOptions) -> Outcome
+    needs { rex.link.Rex, std.sys.Poll, std.sys.Tty, std.sys.Stdio }
+    fails { std.sys.IoError }
+{
+    let keyboard = std.os.from_raw(0)
+    defer { let _ = std.os.into_raw(move keyboard) }
+    let mode = std.sys.Tty.raw_mode(keyboard)?
+    defer { let _ = (try std.sys.Tty.restore(keyboard, mode)).is_ok() }
+    std.sys.Stdio.write_out(std.bytes.of_str(ENTER))?
+    defer { let _ = (try std.sys.Stdio.write_out(std.bytes.of_str(LEAVE))).is_ok() }
+    std.sys.Poll.register_fd(mut poller, keyboard.borrow(), KEYS, std.sys.Interest.of(.Readable))?
+    defer { let _ = (try std.sys.Poll.deregister_fd(mut poller, keyboard.borrow())).is_ok() }
+
+    let a = Attach.new(move options, measure(keyboard)?)
+    let ready: Vec<std.sys.PollEvent> = Vec.new()
+    let events: Vec<rex.link.Event> = Vec.new()
+    let typed = std.bytes.Bytes.new()
+    while a.outcome is .None {
+        let _ = std.sys.Poll.wait(mut poller, mut ready, .Some(SIZE_CHECK))?
+        for event in ready {
+            if event.token != KEYS { continue }
+            typed.clear()
+            if std.sys.Stdio.read_in(mut typed)? == 0 { a.outcome = .Some(.Detached) }
+            a.on_input(typed.view_of())
+        }
+        rex.link.Rex.drain(mut events)
+        let fresh = std.mem.replace(mut events, Vec.new())
+        for event in move fresh { a.on_event(move event) }
+        a.on_size(measure(keyboard)?)
+        if std.mem.replace(mut a.dirty, false) { std.sys.Stdio.write_out(std.bytes.of_str(a.draw()))? }
+    }
+    a.leave()
+    a.outcome ?? .Detached
+}
+
+priv fn measure(terminal: std.os.Fd) -> ScreenSize needs { std.sys.Tty } fails { std.sys.IoError } {
+    let std.sys.Winsize { rows, cols, x_pixels, y_pixels } = std.sys.Tty.winsize(terminal)?
+    let cols = std.num.max(cols, 1)
+    let rows = std.num.max(rows, 1)
+    ScreenSize { cols, rows, cell_width: x_pixels / cols, cell_height: y_pixels / rows }
+}
