@@ -39,7 +39,7 @@ priv enum Words {
 
 pub fn main() -> u8 {
     provide {
-        std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemProcess, std.sys.Tty.Live, std.sys.Clock.Live
+        std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemProcess, std.sys.Signals.Live, std.sys.Tty.Live, std.sys.Clock.Live
         std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Random.Live, std.os.Libc, rex.native.GhosttySys, rex.native.WindowWakeSys, ui.WindowHost, ui.LinuxHost
         std.tasks.Tasks = std.tasks.PoolTasks
     } {
@@ -53,14 +53,14 @@ pub fn main() -> u8 {
 priv fn run(words: Words) -> u8
     needs {
         rex.native.Snapshots, rex.native.WindowWakeSys, ui.WindowHost, ui.LinuxHost, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Poll, std.sys.Net, std.sys.Dns
-        std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Tty, std.os.Libc, std.tasks.Tasks
+        std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Signals, std.sys.Tty, std.os.Libc, std.tasks.Tasks
     }
 {
     match words {
         .Open { server, config, app_id } => run_open(server, config, app_id),
         .CheckConfig { file } => check_config(file ?? Paths.find().config),
         .ImportRune { to, from } => run_import(from ?? rune_directory(), if to is .Some(directory) { Paths.in_directory(directory) } else { Paths.find() }),
-        .Attach { server, config, session } => run_attach(server, config ?? Paths.find().config, session),
+        .Attach { server, config, session } => run_attach(server, config, session),
     }
 }
 
@@ -83,11 +83,11 @@ priv fn run_import(from: str, to: Paths) -> u8 needs { std.sys.Env, std.sys.Fs, 
     if report.done { 0 } else { 1 }
 }
 
-/// The config at `path`. Mistakes go to standard error, and what has one keeps its default.
-priv fn load_config(path: str, themes: rex.look.Themes) -> rex.config.Config needs { std.sys.Fs, std.sys.Stdio } {
-    let parsed = read_config(rex.config.Parsed {}, contents(path), .None, themes)
-    for line in problem_lines(path, parsed) { std.sys.Stdio.eprintln(line) }
-    parsed.config
+/// The settings that the window would have, and a line for each thing in the config and theme files that can't be used.
+fn settled_config(files: Files) -> (rex.config.Config, Vec<str>) {
+    let lines = problem_lines(files.paths.config, files.parsed)
+    for problem in files.theme_files.problems { lines.push(problem.text()) }
+    (rex.config.apply(files.parsed.config, files.parsed.set, files.state), lines)
 }
 
 priv fn run_open(server: Option<str>, config: Option<str>, app_id: Option<str>) -> u8
@@ -121,18 +121,21 @@ priv fn run_open(server: Option<str>, config: Option<str>, app_id: Option<str>) 
     }
 }
 
-priv fn run_attach(server: Option<str>, config_path: str, session: Option<str>) -> u8
+priv fn run_attach(server: Option<str>, config_path: Option<str>, session: Option<str>) -> u8
     needs {
         rex.native.Snapshots, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Poll, std.sys.Net, std.sys.Dns
-        std.sys.Clock, std.sys.Random, std.sys.Tty, std.os.Libc, std.tasks.Tasks
+        std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Tty, std.os.Libc, std.tasks.Tasks
     }
 {
     if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) {
         std.sys.Stdio.eprintln("rex-blood attach needs a terminal.")
         return 2
     }
-    let themes = ThemeFiles.open(Paths { config: config_path.clone(), ..Paths.find() }).themes
-    let config = load_config(config_path, themes)
+    let paths = Paths.find()
+    if config_path is .Some(path) { paths.config = path.clone() }
+    let files = Files.open(paths)
+    let (config, problems) = settled_config(files)
+    for line in problems { std.sys.Stdio.eprintln(line) }
     let endpoint = try { find_server(server, config)? } catch {
         rex.wire.BadEndpoint { why } => {
             std.sys.Stdio.eprintln(why)
@@ -140,7 +143,7 @@ priv fn run_attach(server: Option<str>, config_path: str, session: Option<str>) 
         }
     }
     let identity = rex.link.Identity { name: "rex-blood", version: VERSION, label: client_name(config) }
-    let options = AttachOptions { server: endpoint, session: session.clone(), theme: terminal_colors(config, themes) }
+    let options = AttachOptions { server: endpoint, session: session.clone(), theme: terminal_colors(config, files.theme_files.themes) }
     match (try attach(move options, identity)) {
         .Ok(.Detached) => 0,
         .Ok(.Ended { why }) => {
@@ -159,7 +162,7 @@ priv fn run_attach(server: Option<str>, config_path: str, session: Option<str>) 
 }
 
 /// An address, the name of a host in the config, or this computer's own server.
-priv fn find_server(server: Option<str>, config: rex.config.Config) -> rex.wire.Endpoint needs { std.sys.Env } fails { rex.wire.BadEndpoint } {
+fn find_server(server: Option<str>, config: rex.config.Config) -> rex.wire.Endpoint needs { std.sys.Env } fails { rex.wire.BadEndpoint } {
     let .Some(wanted) = server else { return local_server()? }
     for host in config.hosts { if host.name == wanted { return rex.wire.Endpoint.parse(host.address)? } }
     rex.wire.Endpoint.parse(wanted)?

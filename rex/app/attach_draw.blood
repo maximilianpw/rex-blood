@@ -1,42 +1,172 @@
 namespace rex.app
 
 /// Saves the title and shows the alternate screen.
-priv const ENTER: str = "\x1b[22;0t\x1b[?1049h\x1b[2J"
-/// Undoes every mode `draw` can set.
-priv const LEAVE: str = "\x1b[?2026l\x1b[0m\x1b[r\x1b[?1l\x1b>\x1b[?2004l\x1b[?1004l\x1b[?1000;1002;1003;1006l\x1b[0 q\x1b[?25h\x1b[?1049l\x1b[23;0t"
+const ENTER: str = "\x1b[22;0t\x1b[?1049h\x1b[2J"
+/// Undoes whatever `draw` can set, also when only a part of it arrived.
+const LEAVE: str = "\x1b\\\x1b[?2026l\x1b]8;;\x1b\\\x1b[0m\x1b[r\x1b[?7h\x1b[?1l\x1b>\x1b[?2004l\x1b[?1004l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[0 q\x1b[?25h\x1b[?1049l\x1b[23;0t"
 
 /// The whole screen as text for the terminal around it. It is drawn in one go where that terminal
 /// supports synchronized output.
-pub fn Attach.draw(a: Attach) -> str {
-    let out = "\x1b[?2026h\x1b[?25l\x1b[0m\x1b[r\x1b[H\x1b[2J"
-    let shows_cursor = false
+///
+/// Every row is written cell by cell to its own place. `vt.Terminal.format_vt` replays the terminal instead, with
+/// its margins, its wrapping and its character sets, which would stay on here.
+pub fn Attach.draw(mut a: Attach) -> str {
+    let out = "\x1b[?2026h\x1b[?25l\x1b[?7l\x1b[0m\x1b[r\x1b[H\x1b[2J"
+    let cursor: Option<(u64, u64)> = .None
     if a.screen is .Some(screen) {
-        out.push(screen.format_vt(0))
-        out.push("\x1b[0m")
-        push_modes(mut out, screen.modes())
-        let cursor = screen.cursor()
-        out.push("\x1b[${cursor.row + 1};${cursor.col + 1}H")
-        shows_cursor = screen.modes().cursor_visible
+        let top = top_row(screen, a.size)
+        let cols = std.num.min(screen.cols(), a.size.cols.to_u64())
+        for row in top..std.num.min(screen.rows(), top + a.size.rows.to_u64()) {
+            push_row(mut out, screen, row, row - top + 1, cols)
+        }
+        let at = screen.cursor()
+        if screen.modes().cursor_visible && a.takes_input() && at.col < cols { cursor = .Some((at.row - top + 1, at.col + 1)) }
+        let modes = mode_switches(screen.modes(), at)
+        if modes != a.modes {
+            out.push(modes)
+            a.modes = modes
+        }
     }
-    if a.note is .Some(note) {
+    if a.note() is .Some(note) {
         let text = rex.model.clean_text(note, a.size.cols.to_u64())
-        out.push("\x1b7\x1b[${a.size.rows};1H\x1b[0;7m\x1b[2K$text\x1b[0m\x1b8")
+        out.push("\x1b[${a.size.rows};1H\x1b[7m\x1b[2K$text\x1b[0m")
     }
-    out.push(if shows_cursor && a.stream == .Live { "\x1b[?25h" } else { "\x1b[?25l" })
+    out.push("\x1b[?7h")
+    if cursor is .Some((row, col)) { out.push("\x1b[$row;${col}H\x1b[?25h") }
     out.push("\x1b[?2026l")
     out
 }
 
-/// What decides the bytes a key, paste or click turns into. They go to the program unchanged.
-priv fn push_modes(mut out: str, modes: vt.Modes) {
+/// The first row of the terminal that is shown. When it has more than fit here, the cursor's row is among them.
+fn top_row(screen: vt.Terminal, size: ScreenSize) -> u64 {
+    let below = screen.cursor().row + 1
+    let rows = size.rows.to_u64()
+    if below > rows { below - rows } else { 0 }
+}
+
+priv fn push_row(mut out: str, screen: vt.Terminal, row: u64, y: u64, cols: u64) {
+    let style = vt.Style.default()
+    let link: Option<vt.Hyperlink> = .None
+    // Where the terminal's cursor is, as long as that is certain.
+    let x: Option<u64> = .None
+    for col in 0u64..cols {
+        let cell = screen.cell(row, col)
+        let width = cell.width()
+        if width == .WideTail { continue }
+        // Half of a wide character can't be shown.
+        let text = if width == .Wide && col + 1 == cols { " " } else { text_of(screen, cell, row, col) }
+        let its_style = screen.style_at(row, col)
+        let its_link: Option<vt.Hyperlink> = if cell.has_hyperlink() { screen.hyperlink_at(row, col) } else { .None }
+        // The screen is blank already.
+        if text == " " && its_style.is_default() && its_link is .None { continue }
+        if x != .Some(col) { out.push("\x1b[$y;${col + 1}H") }
+        if its_link != link {
+            push_link(mut out, its_link)
+            link = move its_link
+        }
+        if its_style != style {
+            push_style(mut out, its_style)
+            style = its_style
+        }
+        out.push(text)
+        // Terminals don't agree on how wide other characters are.
+        x = if text.len() == 1 { .Some(col + 1) } else { .None }
+    }
+    if link is .Some(_) { push_link(mut out, .None) }
+    if !style.is_default() { out.push("\x1b[0m") }
+}
+
+priv fn text_of(screen: vt.Terminal, cell: vt.Cell, row: u64, col: u64) -> str {
+    match cell.content() {
+        .Scalar(scalar) => {
+            let text = ""
+            if scalar >= 0x20 && !(scalar >= 0x7F && scalar < 0xA0) { text.push_scalar(scalar) } else { text.push(" ") }
+            text
+        }
+        .Grapheme(_) => screen.grapheme_at(row, col),
+        .Empty | .BgPalette(_) | .BgRgb { .. } => " ",
+    }
+}
+
+priv fn push_link(mut out: str, link: Option<vt.Hyperlink>) {
+    out.push("\x1b]8;")
+    if link is .Some(target) {
+        if !target.id.is_empty() {
+            let id = without_controls(target.id)
+            out.push("id=$id")
+        }
+        out.push(";")
+        out.push(without_controls(target.uri))
+    } else { out.push(";") }
+    out.push("\x1b\\")
+}
+
+priv fn without_controls(text: str) -> str {
+    let clean = ""
+    for scalar in text.chars() { if scalar >= 0x20 && !(scalar >= 0x7F && scalar < 0xA0) { clean.push_scalar(scalar) } }
+    clean
+}
+
+priv const ATTRIBUTES: [(u16, str); 8] = [
+    (vt.ATTR_BOLD, ";1"),
+    (vt.ATTR_DIM, ";2"),
+    (vt.ATTR_ITALIC, ";3"),
+    (vt.ATTR_BLINK, ";5"),
+    (vt.ATTR_REVERSE, ";7"),
+    (vt.ATTR_HIDDEN, ";8"),
+    (vt.ATTR_STRIKE, ";9"),
+    (vt.ATTR_OVERLINE, ";53"),
+]
+
+priv fn push_style(mut out: str, style: vt.Style) {
+    out.push("\x1b[0")
+    for (bit, code) in ATTRIBUTES { if style.has_attr(bit) { out.push(code) } }
+    match style.underline() {
+        .None => {}
+        .Single => out.push(";4"),
+        .Double => out.push(";4:2"),
+        .Curly => out.push(";4:3"),
+        .Dotted => out.push(";4:4"),
+        .Dashed => out.push(";4:5"),
+    }
+    push_color(mut out, "38", style.fg())
+    push_color(mut out, "48", style.bg())
+    push_color(mut out, "58", style.underline_color())
+    out.push("m")
+}
+
+priv fn push_color(mut out: str, code: str, color: vt.Color) {
+    match color {
+        .Default => {}
+        // Terminals that know no more than 16 colours know them by these codes.
+        .Indexed(index) => if index < 8 && code == "38" { out.push(";${30 + index}") }
+            else if index < 8 && code == "48" { out.push(";${40 + index}") }
+            else if index < 16 && code == "38" { out.push(";${82 + index}") }
+            else if index < 16 && code == "48" { out.push(";${92 + index}") }
+            else { out.push(";$code;5;$index") },
+        .Rgb { r, g, b } => out.push(";$code;2;$r;$g;$b"),
+    }
+}
+
+/// The cursor's shape, and what decides the bytes that a key, paste or click turns into. They go to the program
+/// unchanged.
+priv fn mode_switches(modes: vt.Modes, cursor: vt.Cursor) -> str {
+    let shape: u64 = match cursor.shape { .Block => 2, .Underline => 4, .Bar => 6 }
+    let out = "\x1b[${if cursor.blink { shape - 1 } else { shape }} q"
     push_mode(mut out, "1", modes.app_cursor)
     out.push(if modes.app_keypad { "\x1b=" } else { "\x1b>" })
     push_mode(mut out, "2004", modes.bracketed_paste)
     push_mode(mut out, "1004", modes.focus_events)
-    push_mode(mut out, "1000", modes.mouse_tracking == .Normal)
-    push_mode(mut out, "1002", modes.mouse_tracking == .Button)
-    push_mode(mut out, "1003", modes.mouse_tracking == .Any)
+    // In xterm these three are one, and turning any of them off turns off the one that is on.
+    out.push("\x1b[?1000l\x1b[?1002l\x1b[?1003l")
+    match modes.mouse_tracking {
+        .Normal => out.push("\x1b[?1000h"),
+        .Button => out.push("\x1b[?1002h"),
+        .Any => out.push("\x1b[?1003h"),
+        .None | .X10 => {}
+    }
     push_mode(mut out, "1006", modes.mouse_encoding == .Sgr)
+    out
 }
 
 priv fn push_mode(mut out: str, number: str, on: bool) {
