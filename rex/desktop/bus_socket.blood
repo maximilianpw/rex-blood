@@ -1,0 +1,114 @@
+namespace rex.desktop
+
+priv const READ_SIZE: u64 = 65536
+/// How much is read before what is waiting gets its turn.
+priv const READ_TURN: u64 = 262_144
+
+/// The socket to the bus, if there is one.
+struct BusSocket {
+    number: u64,
+    fd: Option<std.os.Fd>,
+    watched: bool,
+    /// Whether the poller also says when it can be written to.
+    is_full: bool,
+}
+
+/// Closes a socket the machine is done with, opens the one it wants and writes what it has to say.
+fn BusSocket.follow(mut socket: BusSocket, mut bus: BusConnection, mut poller: std.sys.Poller, addresses: Vec<BusAddress>, now: u64)
+    needs { std.sys.Poll, std.sys.Net, std.os.Libc }
+{
+    if bus.socket() != .Some(socket.number) { socket.hang_up(mut poller) }
+    if socket.fd is .None && bus.socket() is .Some(number) {
+        socket.number = number
+        let opened = connect_any(addresses)
+        if opened is .Some(_) { bus.on_open(now) } else { bus.on_closed(now) }
+        if std.mem.replace(mut socket.fd, move opened) is .Some(old) { std.sys.Net.close_quiet(move old) }
+    }
+    let is_full = false
+    while !is_full && !bus.unsent().is_empty() && socket.fd is .Some(fd) {
+        let took = try { std.sys.Net.send_vectored2(fd, bus.unsent(), [])? } catch { std.sys.IoError { .. } => 0 }
+        bus.sent(took)
+        is_full = took == 0
+    }
+    if socket.fd is .Some(_) && !socket.watch(mut poller, is_full) {
+        socket.hang_up(mut poller)
+        bus.on_closed(now)
+    }
+}
+
+priv fn BusSocket.watch(mut socket: BusSocket, mut poller: std.sys.Poller, is_full: bool) -> bool needs { std.sys.Poll } {
+    let .Some(fd) = socket.fd else { return false }
+    if socket.watched && socket.is_full == is_full { return true }
+    let interest = std.sys.Interest.of(.Readable)
+    if is_full { interest = interest.with(.Writable) }
+    let token = std.sys.Token { raw: socket.number }
+    let done = try {
+        if socket.watched { std.sys.Poll.modify_fd(mut poller, fd.borrow(), token, interest)? }
+        else { std.sys.Poll.register_fd(mut poller, fd.borrow(), token, interest)? }
+        true
+    } catch { std.sys.IoError { .. } => false }
+    socket.watched = done
+    socket.is_full = is_full
+    done
+}
+
+/// Passes on what the bus says. That the socket ended is for `follow` to act on.
+fn BusSocket.read(socket: BusSocket, mut bus: BusConnection, mut buffer: std.bytes.Bytes) needs { std.sys.Net, std.sys.Clock } {
+    let .Some(fd) = socket.fd else { return }
+    let now = std.sys.Clock.now()
+    let read: u64 = 0
+    while read < READ_TURN && bus.socket() == .Some(socket.number) {
+        buffer.clear()
+        let got: Result<u64, std.sys.IoKind> = try { .Ok(std.sys.Net.recv_upto(fd, mut buffer, READ_SIZE)?) } catch {
+            std.sys.IoError { kind, .. } => .Err(kind)
+        }
+        match got {
+            .Ok(count) if count > 0 => {
+                read += count
+                bus.on_bytes(buffer.view_of(), now)
+            }
+            .Err(.WouldBlock) => return,
+            .Ok(_) | .Err(_) => bus.on_closed(now),
+        }
+    }
+}
+
+fn BusSocket.hang_up(mut socket: BusSocket, mut poller: std.sys.Poller) needs { std.sys.Poll, std.sys.Net } {
+    let .Some(fd) = std.mem.replace(mut socket.fd, .None) else { return }
+    if std.mem.replace(mut socket.watched, false) {
+        let _ = (try std.sys.Poll.deregister_fd(mut poller, fd.borrow())).is_ok()
+    }
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// A connected socket that doesn't block, from the first address that answers.
+fn connect_any(addresses: [BusAddress]) -> Option<std.os.Fd> needs { std.os.Libc } {
+    for address in addresses {
+        let opened: Option<std.os.Fd> = try {
+            .Some(match address { .File(path) => std.os.unix_connect_nonblocking(path)?, .Abstract(name) => connect_abstract(name)? })
+        } catch { std.os.Errno { .. } => .None }
+        if move opened is .Some(fd) { return .Some(move fd) }
+    }
+    .None
+}
+
+priv const MAX_NAME: u64 = 107
+
+/// `std.os.unix_connect` refuses such names, because they start with a zero.
+priv fn connect_abstract(name: str) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
+    if name.len() > MAX_NAME { fail std.os.Errno { code: std.os.ENAMETOOLONG } }
+    // struct sockaddr_un: the family in two bytes, a zero, then the name without one at its end.
+    let bytes: Vec<u8> = [std.os.AF_UNIX.to_u8(), 0, 0]
+    bytes.push_str(name)
+    let length = bytes.len()
+    bytes.resize_u8(128, 0)
+    let r = std.bytes.Reader.new(bytes)
+    let address = std.os.SockAddrIn {
+        len: r.u8() ?? 0, family: r.u8() ?? 0, port: r.u16_le() ?? 0, addr: r.u32_le() ?? 0, zero: [0u8; 120]
+    }
+    for i in 0u64..120 { address.zero[i] = bytes[8 + i] }
+    let fd = std.os.from_raw(std.os.Libc.socket(std.os.AF_UNIX, std.os.SOCK_STREAM | std.os.SOCK_CLOEXEC | std.os.SOCK_NONBLOCK, 0)?)
+    errdefer std.os.close_quiet(move fd)
+    let _ = std.os.Libc.connect(fd.borrow().raw_fd(), address, length.to_u32())?
+    fd
+}

@@ -1,0 +1,339 @@
+namespace rex.desktop
+
+/// The connection to the session's message bus, and what is asked over it, as a state machine that
+/// never touches a socket.
+///
+/// The caller opens the socket that `socket` names and closes any other, passes in what happens to it
+/// and writes out what `unsent` holds.
+struct BusConnection {
+    uid: u32,
+    phase: Phase,
+    socket: u64,
+    failures: u32,
+    /// What came before the end of the bus's first line.
+    greeting: Vec<u8>,
+    frames: Frames,
+    out: Vec<u8>,
+    next_serial: u32,
+    calls: Vec<InFlight>,
+    notifications: Vec<Notification>,
+    /// The serials of what was asked in vain. A notification that comes of it after all is taken back.
+    given_up: Vec<u32>,
+    clicks: Vec<Click>,
+    /// The bus's own name for the program that shows notifications, once that program has answered.
+    notifier: Option<str>,
+    abilities: Option<Abilities>,
+    /// The same for the program that knows the colour scheme.
+    portal: Option<str>,
+    /// The person knows that notifications don't work.
+    complained: bool,
+    leave_by: Option<u64>,
+    scheme: Option<Scheme>,
+    reduced_motion: bool = false,
+    dialog: Option<FileDialog> = .None,
+    /// The bus passes on what the portal's dialogs say.
+    watches_dialogs: bool = false,
+    events: Vec<Event>,
+}
+
+@derive(Copy, Eq, Show)
+enum Phase {
+    Waiting { retry_at: u64 },
+    Dialing,
+    Greeting { until: u64 },
+    /// Until the bus has given this connection a name.
+    Naming { until: u64 },
+    Online,
+    /// There is no bus, or nothing more is wanted from it.
+    Stopped,
+}
+
+priv struct InFlight {
+    serial: u32,
+    purpose: Purpose,
+    /// When it is given up, for a call that something waits for.
+    until: Option<u64>,
+}
+
+@derive(Eq, Show)
+priv enum Purpose {
+    Hello,
+    Abilities,
+    Show { key: str },
+    Withdraw,
+    Scheme { method: SchemeMethod },
+    Motion,
+    Choose,
+}
+
+/// An object to call, and who has it.
+struct Target { name: str, path: str, interface: str }
+
+priv const BUS: Target = Target { name: "org.freedesktop.DBus", path: "/org/freedesktop/DBus", interface: "org.freedesktop.DBus" }
+
+const SECOND: u64 = 1_000_000_000
+priv const GREETING_TIMEOUT: u64 = 10 * SECOND
+const ANSWER_TIMEOUT: u64 = 5 * SECOND
+priv const LEAVE_TIMEOUT: u64 = SECOND
+priv const MAX_GREETING: u64 = 4096
+/// A bus that doesn't read gets nothing more to read.
+priv const MAX_UNSENT: u64 = 262_144
+
+/// `has_bus` is false in a session without one, where nothing is ever dialed.
+fn BusConnection.new(uid: u32, has_bus: bool) -> BusConnection {
+    BusConnection {
+        uid
+        phase: if has_bus { .Waiting { retry_at: 0 } } else { .Stopped }
+        socket: 0
+        failures: 0
+        greeting: Vec.new()
+        frames: Frames.new()
+        out: Vec.new()
+        next_serial: 1
+        calls: Vec.new()
+        notifications: Vec.new()
+        given_up: Vec.new()
+        clicks: Vec.new()
+        notifier: .None
+        abilities: .None
+        portal: .None
+        complained: false
+        leave_by: .None
+        scheme: .None
+        events: Vec.new()
+    }
+}
+
+/// The number of the socket that should be open. Every connection has its own.
+fn BusConnection.socket(bus: BusConnection) -> Option<u64> {
+    match bus.phase {
+        .Waiting { .. } | .Stopped => .None,
+        .Dialing | .Greeting { .. } | .Naming { .. } | .Online => .Some(bus.socket),
+    }
+}
+
+fn BusConnection.unsent(bus: BusConnection) -> [u8] { bus.out.view_of() }
+
+fn BusConnection.sent(mut bus: BusConnection, count: u64) { bus.out.consume(count) }
+
+fn BusConnection.on_open(mut bus: BusConnection, now: u64) {
+    // A zero comes first, which carries the user's identity on systems other than Linux.
+    bus.out.push(0)
+    bus.out.push_str("AUTH EXTERNAL ${std.enc.hex_str(std.bytes.of_str("${bus.uid}"))}\r\n")
+    bus.phase = .Greeting { until: now + GREETING_TIMEOUT }
+}
+
+/// The socket is gone, or never opened.
+fn BusConnection.on_closed(mut bus: BusConnection, now: u64) {
+    let wait = match bus.failures {
+        0 => SECOND,
+        1 => 2 * SECOND,
+        _ => 5 * SECOND,
+    }
+    bus.failures = std.num.min(bus.failures + 1, 2)
+    bus.phase = if bus.leave_by is .Some(_) { .Stopped } else { .Waiting { retry_at: now + wait } }
+    bus.greeting.clear()
+    bus.frames = Frames.new()
+    bus.out.clear()
+    bus.calls.clear()
+    bus.forget_shown()
+    bus.notifier = .None
+    bus.portal = .None
+    bus.lose_dialog()
+    bus.watches_dialogs = false
+}
+
+fn BusConnection.on_bytes(mut bus: BusConnection, bytes: [u8], now: u64) {
+    if !(bus.phase is .Greeting { .. }) {
+        bus.receive(bytes, now)
+        return
+    }
+    bus.greeting.push_bytes(bytes)
+    let end = std.bytes.find(bus.greeting, 0, bus.greeting.len(), b"\r\n")
+    if end == bus.greeting.len() {
+        if end > MAX_GREETING { bus.on_closed(now) }
+        return
+    }
+    if !str.from_utf8_lossy(bus.greeting[..end]).starts_with("OK ") {
+        bus.on_closed(now)
+        return
+    }
+    let rest = bus.greeting[end + 2..].to_vec()
+    bus.greeting.clear()
+    bus.out.push_str("BEGIN\r\n")
+    bus.phase = .Naming { until: now + GREETING_TIMEOUT }
+    bus.call(BUS, "Hello", Vec.new(), .Hello, .None)
+    bus.receive(rest, now)
+}
+
+/// When `on_tick` next has something to do.
+fn BusConnection.deadline(bus: BusConnection) -> Option<u64> {
+    let next = match bus.phase {
+        .Waiting { retry_at } => retry_at,
+        .Greeting { until } | .Naming { until } => until,
+        .Dialing | .Online => std.u64.MAX,
+        .Stopped => return .None,
+    }
+    for call in bus.calls { next = std.num.min(next, call.until ?? next) }
+    for click in bus.clicks { next = std.num.min(next, click.until) }
+    for notification in bus.notifications { if notification.waits_until() is .Some(until) { next = std.num.min(next, until) } }
+    next = std.num.min(next, bus.leave_by ?? next)
+    if next == std.u64.MAX { .None } else { .Some(next) }
+}
+
+fn BusConnection.on_tick(mut bus: BusConnection, now: u64) {
+    match bus.phase {
+        .Waiting { retry_at } => if now >= retry_at {
+            bus.socket += 1
+            bus.phase = .Dialing
+        },
+        .Greeting { until } | .Naming { until } => if now >= until { bus.on_closed(now) },
+        .Dialing | .Online | .Stopped => {}
+    }
+    bus.give_up_clicks(now)
+    bus.give_up_calls(now)
+    bus.give_up_notes(now)
+    bus.send_notifications(now)
+    if bus.leave_by is .Some(until) && now >= until { bus.phase = .Stopped }
+}
+
+/// Takes back every notification, because nobody is left to answer a click. The machine is of no use after this
+/// but for what is still unsent.
+fn BusConnection.leave(mut bus: BusConnection, now: u64) {
+    bus.leave_by = .Some(now + LEAVE_TIMEOUT)
+    if !(bus.phase is .Online) { bus.phase = .Stopped }
+    for notification in mut bus.notifications { notification.next = .Withdraw }
+    bus.send_notifications(now)
+}
+
+/// Whether the notifications are gone, or it took too long.
+fn BusConnection.has_left(bus: BusConnection) -> bool {
+    let is_busy = bus.calls.any({ call => call.purpose is .Show { .. } | .Withdraw })
+    bus.leave_by is .Some(_) && (!(bus.phase is .Online) || !is_busy)
+}
+
+fn BusConnection.receive(mut bus: BusConnection, bytes: [u8], now: u64) {
+    let messages: Vec<Message> = Vec.new()
+    let is_sound = (try bus.frames.receive(bytes, mut messages)).is_ok()
+    for message in messages {
+        if !(bus.phase is .Naming { .. } | .Online) { return }
+        match message.kind {
+            .Answer | .Error => bus.on_answer(message, now),
+            .Signal => bus.on_signal(message, now),
+            .Call => bus.refuse(message),
+        }
+    }
+    if !is_sound && bus.phase is .Naming { .. } | .Online { bus.on_closed(now) }
+    bus.send_notifications(now)
+}
+
+fn BusConnection.on_answer(mut bus: BusConnection, message: Message, now: u64) {
+    let index = bus.calls.find_index({ call => message.answers == .Some(call.serial) })
+    let .Some(call) = bus.calls.try_remove(index ?? bus.calls.len()) else {
+        bus.on_late_answer(message)
+        return
+    }
+    match call.purpose {
+        .Hello => if message.kind is .Answer { bus.on_named() } else { bus.on_closed(now) },
+        .Abilities => bus.on_abilities(message),
+        .Show { key } => bus.on_shown(key, message),
+        .Withdraw => {}
+        .Scheme { method } => bus.on_scheme(method, message),
+        .Motion => bus.on_motion(message),
+        .Choose => bus.on_dialog_opened(message),
+    }
+}
+
+fn BusConnection.on_named(mut bus: BusConnection) {
+    bus.phase = .Online
+    bus.failures = 0
+    for target in [NOTIFICATIONS, SETTINGS] {
+        bus.watch(BUS, ",member='NameOwnerChanged',arg0='${target.name}'")
+    }
+    bus.watch(NOTIFICATIONS, "")
+    bus.watch(SETTINGS, ",member='SettingChanged',arg0='$APPEARANCE'")
+    bus.ask_scheme(.ReadOne)
+    bus.ask_motion()
+}
+
+/// Asks the bus to pass on what `source` signals.
+fn BusConnection.watch(mut bus: BusConnection, source: Target, more: str) {
+    bus.call_without_answer(BUS, "AddMatch", [.Text("type='signal',sender='${source.name}',interface='${source.interface}'$more")])
+}
+
+/// Only the bus fills in a sender, so a signal can't pretend to come from another program.
+fn BusConnection.on_signal(mut bus: BusConnection, message: Message, now: u64) {
+    if message.sender is .None { return }
+    let member = message.member ?? ""
+    if message.sender == .Some(BUS.name) && member == "NameOwnerChanged" { bus.on_owner(message) }
+    if message.sender == bus.notifier && message.interface == .Some(NOTIFICATIONS.interface) { bus.on_notification_signal(member, message, now) }
+    if message.interface == .Some(REQUEST.interface) && member == "Response" { bus.on_dialog_closed(message) }
+    if message.sender == bus.portal && member == "SettingChanged" { bus.on_setting(message) }
+}
+
+/// A program took a name on the bus, gave it up or lost it to another.
+priv fn BusConnection.on_owner(mut bus: BusConnection, message: Message) {
+    let .Some(.Text(name)) = message.body.get_view(0) else { return }
+    let .Some(.Text(before)) = message.body.get_view(1) else { return }
+    let .Some(.Text(after)) = message.body.get_view(2) else { return }
+    let owner: Option<str> = if after.is_empty() { .None } else { .Some(after.clone()) }
+    // Whoever takes a free name gets the calls that wait for it.
+    let is_first = before.is_empty()
+    if name == NOTIFICATIONS.name {
+        bus.notifier = owner
+        if !is_first { bus.forget_shown() }
+    } else if name == SETTINGS.name {
+        bus.portal = owner
+        if !is_first { bus.lose_dialog() }
+        if !is_first { bus.calls.retain({ call => !(call.purpose is .Scheme { .. } | .Motion) }) }
+        if bus.portal is .Some(_) && !bus.calls.any({ call => call.purpose is .Scheme { .. } }) {
+            bus.ask_scheme(.ReadOne)
+            bus.ask_motion()
+        }
+    }
+}
+
+/// A program calls this one, which has nothing to call.
+priv fn BusConnection.refuse(mut bus: BusConnection, call: Message) {
+    if call.quiet || bus.out.len() > MAX_UNSENT { return }
+    let serial = bus.serial()
+    bus.out.push_bytes(Message {
+        kind: .Error
+        serial
+        answers: .Some(call.serial)
+        error: .Some("org.freedesktop.DBus.Error.UnknownMethod")
+        destination: call.sender.clone()
+        body: [.Text("rex-blood has no methods.")]
+    }.encode())
+}
+
+fn BusConnection.call(mut bus: BusConnection, target: Target, member: str, move body: Vec<Value>, move purpose: Purpose, until: Option<u64>) {
+    let serial = bus.send(target, member, move body, false)
+    bus.calls.push(InFlight { serial, purpose: move purpose, until })
+}
+
+/// A call whose answer doesn't matter.
+fn BusConnection.call_without_answer(mut bus: BusConnection, target: Target, member: str, move body: Vec<Value>) {
+    let _ = bus.send(target, member, move body, true)
+}
+
+priv fn BusConnection.send(mut bus: BusConnection, target: Target, member: str, move body: Vec<Value>, quiet: bool) -> u32 {
+    let serial = bus.serial()
+    bus.out.push_bytes(Message {
+        kind: .Call
+        quiet
+        serial
+        path: .Some(target.path.clone())
+        interface: .Some(target.interface.clone())
+        member: .Some(member.clone())
+        destination: .Some(target.name.clone())
+        body: move body
+    }.encode())
+    serial
+}
+
+priv fn BusConnection.serial(mut bus: BusConnection) -> u32 {
+    let serial = bus.next_serial
+    bus.next_serial = if serial == std.u32.MAX { 1 } else { serial + 1 }
+    serial
+}

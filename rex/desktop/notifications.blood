@@ -1,0 +1,257 @@
+namespace rex.desktop
+
+/// A notification, by the caller's key for it.
+struct Notification {
+    key: str,
+    /// The server's number for what it shows.
+    id: Option<u32>,
+    /// What the server was given and hasn't answered yet. Until it does, nothing more is asked about
+    /// this one, because its number is what replaces or withdraws it.
+    unanswered: Option<PendingNote>,
+    next: NextStep,
+    /// Lets a window come to the front. It comes just before the click it is for.
+    token: Option<str>,
+}
+
+/// A click whose token hasn't come yet. Some programs send it only after the click.
+struct Click { id: u32, key: str, until: u64 }
+
+enum NextStep { Nothing, Show(PendingNote), Withdraw }
+
+/// A note that is of no use any more after `until`.
+struct PendingNote { note: Note, until: u64 }
+
+/// What the program that shows notifications can do.
+@derive(Copy, Eq, Show)
+struct Abilities {
+    markup: bool,
+    actions: bool,
+}
+
+priv const NOTIFICATIONS: Target = Target {
+    name: "org.freedesktop.Notifications"
+    path: "/org/freedesktop/Notifications"
+    interface: "org.freedesktop.Notifications"
+}
+
+/// How long a note may wait to be shown. The person has long seen what an older one is about.
+priv const NOTE_LIFE: u64 = 10 * SECOND
+priv const TOKEN_WAIT: u64 = SECOND / 10
+/// Past this the oldest is forgotten, so that a click on it does nothing.
+priv const MAX_NOTIFICATIONS: u64 = 200
+priv const MAX_GIVEN_UP: u64 = 200
+priv const MAX_SUMMARY: u64 = 200
+priv const MAX_BODY: u64 = 2000
+priv const MAX_TOKEN: u64 = 1024
+
+fn BusConnection.notify(mut bus: BusConnection, note: Note, now: u64) {
+    if bus.leave_by is .Some(_) { return }
+    if bus.phase is .Stopped {
+        bus.complain("Notifications can't be shown, because this session has no D-Bus.")
+        return
+    }
+    let next = NextStep.Show(PendingNote {
+        note: Note {
+            key: note.key.clone()
+            summary: clean_text(note.summary, MAX_SUMMARY, false)
+            body: clean_text(note.body, MAX_BODY, true)
+            urgent: note.urgent
+        }
+        until: now + NOTE_LIFE
+    })
+    if bus.notification_of(note.key) is .Some(i) { bus.notifications[i].next = move next } else {
+        if bus.notifications.len() >= MAX_NOTIFICATIONS {
+            let .Some(oldest) = bus.notifications.find_index({ n => n.unanswered is .None }) else {
+                bus.complain("Too many notifications wait for an answer from the desktop.")
+                return
+            }
+            let _ = bus.notifications.try_remove(oldest)
+        }
+        bus.notifications.push(Notification { key: note.key.clone(), id: .None, unanswered: .None, next: move next, token: .None })
+    }
+    bus.send_notifications(now)
+}
+
+fn BusConnection.withdraw(mut bus: BusConnection, key: str, now: u64) {
+    let .Some(i) = bus.notification_of(key) else { return }
+    bus.notifications[i].next = .Withdraw
+    bus.send_notifications(now)
+}
+
+/// Asks the server for everything it can be asked now.
+fn BusConnection.send_notifications(mut bus: BusConnection, now: u64) {
+    if bus.phase is .Online {
+        for i in 0..bus.notifications.len() {
+            if bus.notifications[i].unanswered is .None && bus.out.len() < MAX_UNSENT { bus.send_notification(i, now) }
+        }
+    }
+    bus.notifications.retain({ n => n.is_needed() })
+}
+
+priv fn BusConnection.send_notification(mut bus: BusConnection, i: u64, now: u64) {
+    match std.mem.replace(mut bus.notifications[i].next, .Nothing) {
+        .Nothing => {}
+        .Withdraw => if std.mem.replace(mut bus.notifications[i].id, .None) is .Some(id) {
+            bus.call(NOTIFICATIONS, "CloseNotification", [.Uint32(id)], .Withdraw, .Some(now + ANSWER_TIMEOUT))
+        },
+        .Show(wanted) => {
+            let .Some(abilities) = bus.abilities else {
+                bus.notifications[i].next = .Show(wanted)
+                if !bus.calls.any({ call => call.purpose is .Abilities }) {
+                    bus.call(NOTIFICATIONS, "GetCapabilities", Vec.new(), .Abilities, .Some(now + ANSWER_TIMEOUT))
+                }
+                return
+            }
+            let body = notify_body(wanted.note, bus.notifications[i].id ?? 0, abilities)
+            bus.call(NOTIFICATIONS, "Notify", move body, .Show { key: wanted.note.key.clone() }, .Some(now + ANSWER_TIMEOUT))
+            bus.notifications[i].unanswered = .Some(wanted)
+        }
+    }
+}
+
+/// The arguments of `Notify`. `replaces` is zero for a new notification.
+fn notify_body(note: Note, replaces: u32, abilities: Abilities) -> Vec<Value> {
+    [
+        .Text("rex-blood"), .Uint32(replaces), .Text(""), .Text(note.summary.clone())
+        .Text(if abilities.markup { escape_markup(note.body) } else { note.body.clone() })
+        .Array { of: "s", items: if abilities.actions { [.Text("default"), .Text("Show")] } else { Vec.new() } }
+        .Array {
+            of: "{sv}"
+            items: [
+                .Entry(.Text("urgency"), .Variant(.Byte(if note.urgent { 2 } else { 1 })))
+                .Entry(.Text("desktop-entry"), .Variant(.Text("rex-blood")))
+            ]
+        }
+        .Int32(-1)
+    ]
+}
+
+fn BusConnection.on_abilities(mut bus: BusConnection, message: Message) {
+    if message.kind is .Error {
+        for notification in mut bus.notifications { if notification.next is .Show(_) { notification.next = .Nothing } }
+        bus.complain("Notifications can't be shown, because no program on this desktop shows them.")
+        return
+    }
+    if bus.notifier is .None { bus.notifier = message.sender.clone() }
+    let words: Vec<Value> = match message.body.get_view(0) { .Some(.Array { items, .. }) => items.clone(), _ => Vec.new() }
+    bus.abilities = .Some(Abilities { markup: words.contains(.Text("body-markup")), actions: words.contains(.Text("actions")) })
+}
+
+fn BusConnection.on_shown(mut bus: BusConnection, key: str, message: Message) {
+    let .Some(i) = bus.notification_of(key) else { return }
+    bus.notifications[i].unanswered = .None
+    let id: u32 = match message.body.get_view(0) { .Some(.Uint32(id)) if message.kind is .Answer => id, _ => 0 }
+    if id == 0 {
+        bus.complain("The desktop refused to show a notification.")
+        return
+    }
+    bus.complained = false
+    for notification in mut bus.notifications { if notification.id == .Some(id) { notification.id = .None } }
+    bus.notifications[i].id = .Some(id)
+}
+
+/// The answer to a call that was given up. Nobody could click or withdraw what it showed.
+fn BusConnection.on_late_answer(mut bus: BusConnection, message: Message) {
+    let .Some(i) = bus.given_up.find_index({ serial => message.answers == .Some(serial) }) else { return }
+    let _ = bus.given_up.try_remove(i)
+    let .Some(.Uint32(id)) = message.body.get_view(0) else { return }
+    if message.kind is .Answer && !bus.notifications.any({ n => n.id == .Some(id) }) { bus.call_without_answer(NOTIFICATIONS, "CloseNotification", [.Uint32(id)]) }
+}
+
+/// The server says what happened to a notification, which can be another program's.
+fn BusConnection.on_notification_signal(mut bus: BusConnection, member: str, message: Message, now: u64) {
+    let .Some(.Uint32(id)) = message.body.get_view(0) else { return }
+    if member == "ActivationToken" && bus.clicks.find_index({ c => c.id == id }) is .Some(at) {
+        if message.body.get_view(1) is .Some(.Text(token)) && is_token(token) && bus.clicks.try_remove(at) is .Some(click) {
+            bus.events.push(.Clicked { key: click.key, token: .Some(token.clone()) })
+        }
+        return
+    }
+    let .Some(i) = bus.notifications.find_index({ n => n.id == .Some(id) }) else { return }
+    match (member, message.body.get_view(1)) {
+        ("ActivationToken", .Some(.Text(token))) => if is_token(token) { bus.notifications[i].token = .Some(token.clone()) },
+        ("ActionInvoked", .Some(.Text("default"))) => {
+            let key = bus.notifications[i].key.clone()
+            match std.mem.replace(mut bus.notifications[i].token, .None) {
+                .Some(token) => bus.events.push(.Clicked { key, token: .Some(token) }),
+                .None => bus.clicks.push(Click { id, key, until: now + TOKEN_WAIT }),
+            }
+        }
+        // One that only timed out can still be in a list where the person finds and clicks it.
+        ("NotificationClosed", .Some(.Uint32(reason))) => if reason != TIMED_OUT { bus.notifications[i].id = .None },
+        _ => {}
+    }
+}
+
+priv const TIMED_OUT: u32 = 1
+
+priv fn is_token(text: str) -> bool {
+    if text.is_empty() || text.len() > MAX_TOKEN { return false }
+    for i in 0..text.len() { if text.byte(i) <= ' ' || text.byte(i) > '~' { return false } }
+    true
+}
+
+/// The program that showed the notifications is gone, and they with it. A note it didn't answer for is
+/// kept for the next one.
+fn BusConnection.forget_shown(mut bus: BusConnection) {
+    bus.abilities = .None
+    bus.given_up.clear()
+    bus.calls.retain({ call => !(call.purpose is .Abilities | .Show { .. } | .Withdraw) })
+    for notification in mut bus.notifications {
+        notification.id = .None
+        notification.token = .None
+        if std.mem.replace(mut notification.unanswered, .None) is .Some(wanted) && notification.next is .Nothing { notification.next = .Show(wanted) }
+    }
+    bus.notifications.retain({ n => n.next is .Show(_) })
+}
+
+/// Forgets what the server hasn't answered in time, so that the next note is a new start.
+fn BusConnection.give_up_calls(mut bus: BusConnection, now: u64) {
+    let at: u64 = 0
+    while at < bus.calls.len() {
+        if now < (bus.calls[at].until ?? std.u64.MAX) {
+            at += 1
+            continue
+        }
+        let .Some(InFlight { serial, purpose, .. }) = bus.calls.try_remove(at) else { return }
+        if purpose is .Choose { bus.give_up_dialog() }
+        let .Show { key } = purpose else { continue }
+        if bus.notification_of(key) is .Some(i) { bus.notifications[i].unanswered = .None }
+        if bus.given_up.len() >= MAX_GIVEN_UP { let _ = bus.given_up.try_remove(0) }
+        bus.given_up.push(serial)
+        bus.complain("Notifications don't work at the moment: the program that shows them doesn't answer.")
+    }
+}
+
+fn BusConnection.give_up_clicks(mut bus: BusConnection, now: u64) {
+    for click in bus.clicks { if now >= click.until { bus.events.push(.Clicked { key: click.key.clone(), token: .None }) } }
+    bus.clicks.retain({ click => now < click.until })
+}
+
+fn BusConnection.give_up_notes(mut bus: BusConnection, now: u64) {
+    let is_late = false
+    for notification in mut bus.notifications {
+        if notification.waits_until() is .Some(until) && now >= until {
+            notification.next = .Nothing
+            is_late = true
+        }
+    }
+    if !is_late { return }
+    bus.notifications.retain({ n => n.is_needed() })
+    bus.complain("Notifications can't be shown at the moment, because the desktop doesn't answer.")
+}
+
+fn Notification.is_needed(n: Notification) -> bool { n.id is .Some(_) || n.unanswered is .Some(_) || n.next is .Show(_) }
+
+/// When a note that no server has been given is dropped.
+fn Notification.waits_until(n: Notification) -> Option<u64> {
+    match n.next { .Show(wanted) if n.unanswered is .None => .Some(wanted.until), _ => .None }
+}
+
+/// Says so once, until notifications work again.
+fn BusConnection.complain(mut bus: BusConnection, why: str) {
+    if bus.leave_by is .Some(_) || std.mem.replace(mut bus.complained, true) { return }
+    bus.events.push(.Failed { why: why.clone() })
+}
+
+priv fn BusConnection.notification_of(bus: BusConnection, key: str) -> Option<u64> { bus.notifications.find_index({ n => n.key == key }) }

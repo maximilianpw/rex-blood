@@ -1,0 +1,74 @@
+namespace rex.desktop
+
+/// The dialog of the desktop's portal in which the person chooses files.
+@derive(Eq, Show)
+struct FileDialog {
+    /// The end of the path of the request that the portal makes for it.
+    token: str
+    /// The portal that has the dialog, once it has answered. Only its word counts.
+    portal: Option<str> = .None
+}
+
+priv const FILE_CHOOSER: Target = Target {
+    name: "org.freedesktop.portal.Desktop"
+    path: "/org/freedesktop/portal/desktop"
+    interface: "org.freedesktop.portal.FileChooser"
+}
+const REQUEST: Target = Target { name: "org.freedesktop.portal.Desktop", path: "", interface: "org.freedesktop.portal.Request" }
+
+/// The portal may have to be started first.
+priv const FILE_CHOOSER_TIMEOUT: u64 = 20 * SECOND
+
+fn BusConnection.choose_files(mut bus: BusConnection, title: str, now: u64) {
+    if bus.dialog is .Some(_) { return }
+    if !(bus.phase is .Online) {
+        bus.events.push(.NoChooser)
+        return
+    }
+    if !bus.watches_dialogs {
+        bus.watch(REQUEST, ",member='Response'")
+        bus.watches_dialogs = true
+    }
+    let token = "rex_blood_${bus.next_serial}"
+    let options: Vec<Value> = [
+        .Entry(.Text("handle_token"), .Variant(.Text(token.clone()))), .Entry(.Text("multiple"), .Variant(.Bool(true)))
+    ]
+    // The dialog has no parent, because the host doesn't export its window to other programs.
+    bus.call(FILE_CHOOSER, "OpenFile", [.Text(""), .Text(title.clone()), .Array { of: "{sv}", items: options }], .Choose, .Some(now + FILE_CHOOSER_TIMEOUT))
+    bus.dialog = .Some(FileDialog { token })
+}
+
+fn BusConnection.on_dialog_opened(mut bus: BusConnection, message: Message) {
+    let .Some(dialog) = bus.dialog else { return }
+    if message.kind is .Error { bus.give_up_dialog() } else {
+        let token = dialog.token.clone()
+        bus.dialog = .Some(FileDialog { token, portal: message.sender.clone() })
+    }
+}
+
+fn BusConnection.give_up_dialog(mut bus: BusConnection) {
+    if bus.dialog is .None { return }
+    bus.dialog = .None
+    bus.events.push(.NoChooser)
+}
+
+/// The dialog went with the connection or with the portal.
+fn BusConnection.lose_dialog(mut bus: BusConnection) {
+    if bus.dialog is .Some(_) { bus.events.push(.Chosen { addresses: [] }) }
+    bus.dialog = .None
+}
+
+fn BusConnection.on_dialog_closed(mut bus: BusConnection, message: Message) {
+    let .Some(dialog) = bus.dialog else { return }
+    if message.sender != dialog.portal || !(message.path ?? "").ends_with("/${dialog.token}") { return }
+    bus.dialog = .None
+    let addresses: Vec<str> = []
+    if message.body.get_view(0) is .Some(.Uint32(0)) && message.body.get_view(1) is .Some(.Array { items, .. }) {
+        for item in items {
+            let .Entry(.Text(key), .Variant(.Array { items: found, .. })) = item else { continue }
+            if key != "uris" { continue }
+            for uri in found { if uri is .Text(address) { addresses.push(address.clone()) } }
+        }
+    }
+    bus.events.push(.Chosen { addresses })
+}

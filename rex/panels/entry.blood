@@ -1,0 +1,182 @@
+namespace rex.panels
+
+@derive(Eq, Show)
+enum EntryPurpose {
+    Rename { what: rex.client.Named, before: str }
+    NewHostAddress
+    NewHostName { address: str }
+    RenameHost { address: str }
+    ChangeHostAddress { address: str }
+    ThemeFile
+    Setting(TextSetting)
+    Answer { host: rex.link.HostId, call_id: str, asker: str, title: str, placeholder: str, accept: str }
+}
+
+@derive(Copy, Eq, Show)
+enum TextSetting { FontFamily, FontFallbacks, ClientLabel, NewTabFolder, StartupCommand }
+
+struct EntryPanel {
+    purpose: EntryPurpose
+    field: rex.chrome.Field
+    /// Someone tried to accept it, so what is wrong with it shows from now on.
+    tried: bool = false
+}
+
+/// With `text` selected, so that typing replaces it.
+fn EntryPanel.new(move purpose: EntryPurpose, text: str) -> EntryPanel {
+    EntryPanel { purpose, field: rex.chrome.Field.new(text) }
+}
+
+fn EntryPanel.rename(what: rex.client.Named, current: str) -> EntryPanel {
+    EntryPanel.new(.Rename { what: what.clone(), before: current.clone() }, current)
+}
+
+fn EntryPanel.overlay(entry: EntryPanel, facts: Facts) -> rex.chrome.Overlay {
+    let (title, label, placeholder, accept) = entry.purpose.words()
+    .Entry(rex.chrome.Entry {
+        title,
+        label,
+        field: entry.field.clone(),
+        placeholder,
+        accept,
+        problem: if entry.tried { entry.problem(facts) } else { "" },
+        asker: if entry.purpose is .Answer { asker, .. } { asker.clone() } else { "" },
+    })
+}
+
+priv fn EntryPurpose.words(purpose: EntryPurpose) -> (str, str, str, str) {
+    match purpose {
+        .Rename { what: .Session { .. }, .. } => ("Rename Session", "Name", "", "Rename"),
+        .Rename { what: .Tab { .. }, .. } => ("Rename Tab", "Name", "Named after its program", "Rename"),
+        .Rename { what: .Pane(_), .. } => ("Rename Pane", "Name", "Named after its program", "Rename"),
+        .NewHostAddress => ("Add Host", "Address", "http://server.example:${rex.wire.DEFAULT_PORT}", "Next"),
+        .NewHostName { .. } => ("Add Host", "Name", "", "Add Host"),
+        .RenameHost { .. } => ("Rename Host", "Name", "", "Rename"),
+        .ChangeHostAddress { .. } => ("Change Address", "Address", "http://server.example:${rex.wire.DEFAULT_PORT}", "Use Address"),
+        .ThemeFile => ("Import Theme File", "Path of a Ghostty theme or an iTerm colour file", "~/Downloads/Garden.itermcolors", "Import"),
+        .Setting(.FontFamily) => ("Terminal Font", "Font family", "", "Use Font"),
+        .Setting(.FontFallbacks) => ("Fallback Fonts", "Font families, separated by commas", "None", "Use Fonts"),
+        .Setting(.ClientLabel) => ("Name of This Client", "Name", "This computer's name", "Use Name"),
+        .Setting(.NewTabFolder) => ("Folder for New Tabs", "Path of the folder", "~/src", "Use Folder"),
+        .Setting(.StartupCommand) => ("Startup Command", "Program and arguments", "Your shell", "Use Command"),
+        .Answer { title, placeholder, accept, .. } => (title.clone(), "", placeholder.clone(), accept.clone()),
+    }
+}
+
+/// What is wrong with the text, or nothing. A full sentence.
+priv fn EntryPanel.problem(entry: EntryPanel, facts: Facts) -> str {
+    let text = entry.field.text.trim()
+    match entry.purpose {
+        .Rename { what, .. } => match what {
+            .Session { .. } if name_of(facts, what).is_none() => "This session is closed now.",
+            .Session { .. } if text.is_empty() => "A session needs a name.",
+            .Tab { .. } if name_of(facts, what).is_none() => "This tab is closed now.",
+            _ => "",
+        },
+        .NewHostAddress => address_problem(text, "", facts),
+        .ChangeHostAddress { address } => address_problem(text, address, facts),
+        .NewHostName { .. } => host_name_problem(text, "", facts),
+        .RenameHost { address } => host_name_problem(text, address, facts),
+        .ThemeFile => if text.is_empty() {
+            "Type the path of a file."
+        } else if !text.starts_with("/") && !text.starts_with("~/") {
+            "Type the whole path, which begins with / or ~/."
+        } else {
+            ""
+        },
+        .Setting(.FontFamily) => if text.is_empty() { "Type the name of a font." } else { "" },
+        .Setting(.NewTabFolder) => rex.config.folder_problem(text),
+        .Setting(.StartupCommand) => if text.is_empty() || rex.config.StartupCommand.parse(text) is .Some(_) { "" } else { "This has no program, or a quote or a backslash with nothing after it." },
+        .Setting(.FontFallbacks | .ClientLabel) | .Answer { .. } => "",
+    }
+}
+
+/// `own` is the address that the host has now, or empty for a new one.
+priv fn address_problem(text: str, own: str, facts: Facts) -> str {
+    let endpoint = rex.wire.Endpoint.parse(text) catch { rex.wire.BadEndpoint { why } => return why }
+    let address = endpoint.format()
+    if address == own { return "" }
+    for host in facts.config.hosts {
+        if host.address == address { return "${host.name} already has this address." }
+    }
+    if facts.hosts.any({ row => row.local && row.address == address }) { return "This is this computer's own Rex server, whose sessions are in the list already." }
+    ""
+}
+
+priv fn host_name_problem(text: str, own: str, facts: Facts) -> str {
+    if text.is_empty() { return "The host needs a name." }
+    let is_own = facts.config.hosts.any { host => host.name == text && host.address == own }
+    if !is_own && facts.hosts.any({ host => host.name == text }) { "There is already a host called $text." } else { "" }
+}
+
+fn EntryPanel.handle(mut entry: EntryPanel, input: Input, facts: Facts, mut does: Vec<Does>) -> Next {
+    match input {
+        .Stroke(.Accept) => {
+            entry.tried = true
+            if entry.problem(facts).is_empty() { entry.accept(facts, mut does) } else { .Stay }
+        },
+        .Stroke(stroke) => {
+            let _ = edit(mut entry.field, stroke, mut does)
+            .Stay
+        },
+        .Paste(text) => {
+            insert(mut entry.field, text)
+            .Stay
+        },
+        .Row { .. } | .Hover { .. } | .Page { .. } | .Change { .. } | .SearchSettings => .Stay,
+    }
+}
+
+priv fn EntryPanel.accept(entry: EntryPanel, facts: Facts, mut does: Vec<Does>) -> Next {
+    let text = entry.field.text.trim()
+    match entry.purpose {
+        .Rename { what, before } => if text != before { does.push(.Rename { what: what.clone(), label: text }) },
+        .NewHostAddress => {
+            let endpoint = rex.wire.Endpoint.parse(text) catch { rex.wire.BadEndpoint { .. } => return .Stay }
+            let suggested = match endpoint {
+                .Tcp { host, .. } => host.clone(),
+                .Unix { .. } => "",
+            }
+            return .Replace(.Entry(EntryPanel.new(.NewHostName { address: endpoint.format() }, suggested)))
+        },
+        .NewHostName { address } => does.push(.AddHost { name: text, address: address.clone() }),
+        .RenameHost { address } => {
+            let state = facts.state.clone()
+            state.rename_host(address, text)
+            if state != facts.state { does.push(.Save(state)) }
+        },
+        .ChangeHostAddress { address } => {
+            let endpoint = rex.wire.Endpoint.parse(text) catch { rex.wire.BadEndpoint { .. } => return .Stay }
+            let state = facts.state.clone()
+            state.move_host_to(address, endpoint.format())
+            if state != facts.state { does.push(.Save(state)) }
+        },
+        .ThemeFile => does.push(.Run(.ImportTheme { path: .Some(text) })),
+        .Setting(setting) => does.push(.Save(setting.put(facts.state, text))),
+        // Rex gets it exactly as typed, spaces included.
+        .Answer { host, call_id, .. } => does.push(.Answer { host, call_id: call_id.clone(), answer: .Text(entry.field.text.clone()) }),
+    }
+    .Close
+}
+
+fn TextSetting.text(setting: TextSetting, config: rex.config.Config) -> str {
+    match setting {
+        .FontFamily => config.font.family.clone(),
+        .FontFallbacks => std.text.join(config.font.fallbacks, ", "),
+        .ClientLabel => config.client.label.clone() ?? "",
+        .NewTabFolder => if config.tabs.new_tab_directory is .Folder(path) { path.clone() } else { "" },
+        .StartupCommand => if config.terminal.startup_command is .Some(command) { command.text() } else { "" },
+    }
+}
+
+fn TextSetting.put(setting: TextSetting, state: rex.config.State, text: str) -> rex.config.State {
+    let next = state.clone()
+    match setting {
+        .FontFamily => next.font_family = .Some(text.clone()),
+        .FontFallbacks => next.font_fallbacks = .Some([font.trim() for font in text.split(",") if !font.trim().is_empty()]),
+        .ClientLabel => next.client_label = if text.is_empty() { .None } else { .Some(text.clone()) },
+        .NewTabFolder => next.new_tab_directory = .Some(.Folder(text.clone())),
+        .StartupCommand => next.startup_command = rex.config.StartupCommand.parse(text),
+    }
+    next
+}

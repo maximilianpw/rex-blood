@@ -1,0 +1,140 @@
+namespace rex.panels
+
+test "the shortcuts page lists every shortcut and where it comes from" {
+    let facts = sample_facts()
+    facts.bindings = [
+        rex.wire.Binding { keys: ["ctrl+,"], action: "client.settings", args: "{}", mode: .None, source: "linux" },
+        rex.wire.Binding { keys: ["ctrl+b", "v"], action: "pane.split.right", args: "{}", mode: .None, source: "config.lua" },
+        rex.wire.Binding { keys: ["h"], action: "pane.resize", args: "{\"direction\":\"left\"}", mode: .Some("resize"), source: "config.lua" },
+        rex.wire.Binding { keys: ["alt+d"], action: "deploy", args: "{\"to\":\"staging\"}", mode: .None, source: "Workshop" },
+        rex.wire.Binding { keys: ["ctrl+g"], action: "client.find.next", args: "{\"when\":\"searching\"}", mode: .None, source: "linux" },
+    ]
+    let settings = page_of(6, facts)
+    let rows = rows_of(settings)
+    assert settings_label(rows, "Settings…") == .Some((.Keys(["Ctrl+,"]), ""))
+    assert settings_label(rows, "Split Pane Right") == .Some((.Keys(["Ctrl+B", "V"]), "config.lua"))
+    assert settings_label(rows, "Resize Left") == .Some((.Keys(["H"]), "config.lua"))
+    assert settings_label(rows, "Find Next") == .Some((.Keys(["Ctrl+G"]), ""))
+    assert settings_label(rows, "Deploy to Staging") == .Some((.Keys(["Alt+D"]), "Workshop"))
+}
+
+priv fn settings_label(rows: Vec<rex.chrome.Setting>, label: str) -> Option<(rex.chrome.Control, str)> {
+    for row in rows { if row.label == label { return .Some((row.control.clone(), row.help.clone())) } }
+    .None
+}
+
+test "typing on the shortcuts page searches it" {
+    let facts = sample_facts()
+    let p = opened(.OpenSettings, facts)
+    let _ = p.send_intent(.Page { index: 6 }, facts)
+    let _ = p.type_text("split ctrl", facts)
+    let rows = rows_of(settings_of(p, facts))
+    assert [row.label.clone() for row in rows] == ["Search", "Search by pressing keys", "Split Pane Right"]
+    assert rows[0].control == .Text("split ctrl")
+    let _ = p.type_text("q", facts)
+    let sections = settings_of(p, facts).sections
+    assert sections[sections.len() - 1].note == "No shortcut matches “split ctrlq”."
+}
+
+/// Each section with its rows, as `Section: Title Keys (place)`.
+priv fn listed(p: Panels, facts: Facts) -> Vec<str> {
+    let lines: Vec<str> = []
+    for section in settings_of(p, facts).sections {
+        for row in section.rows {
+            if row.control is .Keys(keys) && !row.label.starts_with("Press a") { lines.push("${section.title}: ${row.label} ${std.text.join(keys, " ")}${if row.help.is_empty() { "" } else { " (${row.help})" }}") }
+        }
+    }
+    lines
+}
+
+priv fn on_shortcuts(facts: Facts) -> Panels {
+    let p = opened(.OpenSettings, facts)
+    let _ = p.send_intent(.Page { index: 6 }, facts)
+    p
+}
+
+fn facts_with_shortcuts() -> Facts {
+    let facts = sample_facts()
+    facts.bindings = [
+        binding("h", "pane.resize.left", "/home/sam/.config/rex/init.lua:9", .Some("resize")),
+        binding("alt+shift+g", "client.find.previous", "linux", .None, "{\"when\":\"searching\"}"),
+        binding("ctrl+b v", "pane.split.right", rex.keys.OWN_LAYER),
+        binding("ctrl+b s", "pane.split.down", rex.keys.OWN_LAYER),
+        binding("alt+w", "client.close", "linux"),
+        binding("alt+t", "client.tab.new", "host"),
+        binding("alt+x", "client.tab.new", "host"),
+    ]
+    facts.config.shortcuts.bindings = [
+        rex.config.Shortcut { binding: binding("Ctrl+B v", "pane.split.right", "rex-blood/config.toml:12") },
+        rex.config.Shortcut { binding: binding("ctrl+b s", "pane.split.down", "rex-blood/config.toml:13") },
+    ]
+    facts
+}
+
+test "the shortcuts that work everywhere come first, then those of Find and of each mode, with where they are from" {
+    let facts = facts_with_shortcuts()
+    let lines = listed(on_shortcuts(facts), facts)
+    assert lines.contains("Pane: Split Pane Right Ctrl+B V (rex-blood/config.toml:12)")
+    let bare = lines.find_index { line => line.ends_with("Alt+W") }
+    assert bare is .Some(_)
+    let own = [line.clone() for line in lines if line.contains("Alt+T")]
+    let theirs = [line.clone() for line in lines if line.contains("Alt+X")]
+    assert own.len() == 1 && !own[0].contains("(") && theirs[0].ends_with("(The Rex config of Workshop)")
+    assert lines[lines.len() - 2].starts_with("While Find Is Open: ") && lines[lines.len() - 2].ends_with(" Alt+Shift+G")
+    assert lines[lines.len() - 1].starts_with("Resize Mode: ") && lines[lines.len() - 1].ends_with(" H (/home/sam/.config/rex/init.lua:9)")
+}
+
+test "a shortcut of the config for while Find is open is listed as one, with its own place" {
+    let facts = sample_facts_in_lua()
+    facts.bindings = [binding("alt+g", "client.find.next", rex.keys.SEARCH_LAYER), binding("alt+g", "client.find.next", rex.keys.OWN_LAYER)]
+    facts.config.shortcuts.bindings = [
+        rex.config.Shortcut { binding: binding("alt+g", "client.find.next", "rex-blood/keys.lua:3"), when: .Searching },
+        rex.config.Shortcut { binding: binding("alt+g", "client.find.next", "rex-blood/init.lua:9") },
+    ]
+    let lines = listed(on_shortcuts(facts), facts)
+    assert lines.contains("While Find Is Open: Find Next Alt+G (rex-blood/keys.lua:3)")
+    assert lines.contains("Pane: Find Next Alt+G (rex-blood/init.lua:9)")
+    // The server still goes by the config before this one.
+    facts.config.shortcuts.bindings.clear()
+    assert listed(on_shortcuts(facts), facts).contains("While Find Is Open: Find Next Alt+G (rex-blood's config)")
+}
+
+test "a server can't pass its shortcut off as one of rex-blood's config" {
+    let facts = sample_facts()
+    facts.bindings = [binding("alt+g", "client.tab.new", "rex-blood/init.lua:3")]
+    let rows = rows_of(settings_of(on_shortcuts(facts), facts))
+    assert !rows.any({ row => row.managed })
+    assert listed(on_shortcuts(facts), facts) == ["Tab: New Tab Alt+G (Rex's rex-blood/init.lua:3)"]
+}
+
+test "a shortcut is found by pressing it, key by key" {
+    let facts = facts_with_shortcuts()
+    let p = on_shortcuts(facts)
+    let _ = p.tap("enter", facts)?
+    assert listed(p, facts).len() == 7
+    let _ = p.tap("ctrl+b", facts)?
+    assert listed(p, facts) == ["Pane: Split Pane Right Ctrl+B V (rex-blood/config.toml:12)", "Pane: Split Pane Down Ctrl+B S (rex-blood/config.toml:13)"]
+    let _ = p.tap("v", facts)?
+    assert listed(p, facts) == ["Pane: Split Pane Right Ctrl+B V (rex-blood/config.toml:12)"]
+    assert p.tap("alt+w", facts)?.is_empty() && p.is_open()
+    assert listed(p, facts).len() == 1
+    let _ = p.tap("tab", facts)?
+    assert listed(p, facts) == []
+    let sections = settings_of(p, facts).sections
+    assert sections[sections.len() - 1].note == "Nothing uses Tab. It goes to the program in the terminal."
+    let _ = p.tap("escape", facts)?
+    assert p.is_open() && listed(p, facts).len() == 7
+    let _ = p.tap("escape", facts)?
+    assert !p.is_open()
+}
+
+test "problems with shortcuts are at the top of their page" {
+    let facts = sample_facts()
+    facts.problems = [
+        Problem { what: "font.size must be a number.", place: "config.toml:3" },
+        Problem { what: "No command is called fly.", place: "config.toml:8", key: "ctrl+b f" },
+    ]
+    let first = page_of(6, facts).sections[0]
+    assert first.title == "Problems" && first.rows.len() == 1
+    assert first.rows[0].label == "Ctrl+B then F · config.toml:8" && first.rows[0].help == "No command is called fly."
+}

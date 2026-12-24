@@ -1,0 +1,82 @@
+namespace rex.desktop
+
+/// Portals older than version 2 have only `Read`, which wraps its answer once more.
+@derive(Copy, Eq, Show)
+priv enum SchemeMethod { ReadOne, Read }
+
+priv const SETTINGS: Target = Target {
+    name: "org.freedesktop.portal.Desktop"
+    path: "/org/freedesktop/portal/desktop"
+    interface: "org.freedesktop.portal.Settings"
+}
+priv const APPEARANCE: str = "org.freedesktop.appearance"
+priv const SCHEME_KEY: str = "color-scheme"
+priv const MOTION_KEY: str = "reduced-motion"
+
+fn BusConnection.ask_scheme(mut bus: BusConnection, method: SchemeMethod) {
+    let member = match method { .ReadOne => "ReadOne", .Read => "Read" }
+    bus.call(SETTINGS, member, [.Text(APPEARANCE), .Text(SCHEME_KEY)], .Scheme { method }, .None)
+}
+
+/// Portals that don't know it answer with an error, and then nothing changes.
+fn BusConnection.ask_motion(mut bus: BusConnection) { bus.call(SETTINGS, "ReadOne", [.Text(APPEARANCE), .Text(MOTION_KEY)], .Motion, .None) }
+
+fn BusConnection.on_scheme(mut bus: BusConnection, method: SchemeMethod, message: Message) {
+    if message.kind is .Error {
+        if method is .ReadOne && message.error == .Some("org.freedesktop.DBus.Error.UnknownMethod") {
+            bus.ask_scheme(.Read)
+        } else { bus.set_scheme(.None) }
+        return
+    }
+    if bus.portal is .None { bus.portal = message.sender.clone() }
+    bus.set_scheme(match message.body.get_view(0) { .Some(value) => scheme_of(value), .None => .None })
+}
+
+fn BusConnection.on_setting(mut bus: BusConnection, message: Message) {
+    if message.body.len() != 3 || message.body[0] != .Text(APPEARANCE) { return }
+    if message.body[1] == .Text(SCHEME_KEY) { bus.set_scheme(scheme_of(message.body[2])) }
+    if message.body[1] == .Text(MOTION_KEY) { bus.set_reduced_motion(wants_less_motion(message.body[2])) }
+}
+
+fn BusConnection.on_motion(mut bus: BusConnection, message: Message) {
+    if message.kind is .Error { return }
+    if bus.portal is .None { bus.portal = message.sender.clone() }
+    if message.body.get_view(0) is .Some(value) { bus.set_reduced_motion(wants_less_motion(value)) }
+}
+
+fn to_preference(scheme: Option<Scheme>) -> Preference { match scheme { .Some(said) => .Said(said), .None => .Unsaid } }
+
+/// `.Awaited` only while the first answer can still come soon: not without a bus or after a failure.
+fn BusConnection.preference(bus: BusConnection) -> Preference {
+    let asks = match bus.phase {
+        .Online => bus.calls.any({ call => call.purpose is .Scheme { .. } }),
+        .Stopped => false,
+        .Waiting { .. } | .Dialing | .Greeting { .. } | .Naming { .. } => bus.failures == 0,
+    }
+    if bus.scheme is .None && asks { .Awaited } else { to_preference(bus.scheme) }
+}
+
+priv fn BusConnection.set_reduced_motion(mut bus: BusConnection, reduced_motion: bool) {
+    if bus.reduced_motion == reduced_motion { return }
+    bus.reduced_motion = reduced_motion
+    bus.events.push(.MotionChanged { reduced: reduced_motion })
+}
+
+priv fn wants_less_motion(value: Value) -> bool {
+    match value { .Variant(inner) => wants_less_motion(inner), other => other == .Uint32(1) }
+}
+
+priv fn BusConnection.set_scheme(mut bus: BusConnection, scheme: Option<Scheme>) {
+    if bus.scheme == scheme { return }
+    bus.scheme = scheme
+    bus.events.push(.SchemeChanged(scheme))
+}
+
+priv fn scheme_of(value: Value) -> Option<Scheme> {
+    match value {
+        .Variant(inner) => scheme_of(inner),
+        .Uint32(1) => .Some(.Dark),
+        .Uint32(2) => .Some(.Light),
+        _ => .None,
+    }
+}

@@ -1,0 +1,164 @@
+namespace rex.panels
+
+struct QuestionPanel {
+    host: rex.link.HostId
+    call_id: str
+    /// The name of another computer that asks, or empty.
+    asker: str
+    title: str
+    placeholder: str
+    accept: str
+    items: Vec<Item>
+    multiple: bool
+    allow_other: bool
+    picker: Picker
+    ticked: Vec<str>
+    /// Someone ticked or unticked an item, or some came ticked. Before that, Enter takes the selected
+    /// one.
+    touched: bool
+}
+
+priv const MAX_TITLE: u64 = 160
+priv const MAX_DETAIL: u64 = 80
+priv const MAX_BUTTON: u64 = 32
+
+/// `asker` is the name of another computer that asks.
+fn question_panel(host: rex.link.HostId, prompt: rex.wire.Prompt, asker: str) -> Panel {
+    let call_id = prompt.call_id.clone()
+    let title = rex.model.clean_text(prompt.title, MAX_TITLE)
+    let placeholder = rex.model.clean_text(prompt.placeholder, MAX_TITLE)
+    let accept = rex.model.clean_text(prompt.confirm, MAX_BUTTON)
+    match prompt.kind {
+        .Input { value } => {
+            // The text is a start to go on from, so none of it is selected.
+            let field = rex.chrome.Field.empty()
+            insert(mut field, value)
+            let purpose: EntryPurpose = .Answer {
+                host,
+                call_id,
+                asker: asker.clone(),
+                title,
+                placeholder,
+                accept: if accept.is_empty() { "Continue" } else { accept },
+            }
+            .Entry(EntryPanel { purpose, field })
+        },
+        .Pick { items, multiple, allow_other } => {
+            let picker = Picker.new()
+            insert(mut picker.query, prompt.filter)
+            let ticked = [item.id.clone() for item in items if multiple && item.selected]
+            .Question(QuestionPanel {
+                host,
+                call_id,
+                asker: asker.clone(),
+                title,
+                placeholder,
+                accept: if accept.is_empty() { "Continue" } else { accept },
+                items: [prompt_item(item) for item in items],
+                multiple,
+                // Rex has no such answer to a question that takes several.
+                allow_other: allow_other && !multiple,
+                picker,
+                touched: !ticked.is_empty(),
+                ticked,
+            })
+        },
+    }
+}
+
+priv fn prompt_item(item: rex.wire.PromptItem) -> Item {
+    let subtitle = rex.model.clean_text(item.subtitle, MAX_DETAIL)
+    let ending = rex.model.clean_text(item.detail, MAX_DETAIL)
+    let label = rex.model.clean_text(item.title, MAX_TITLE)
+    Item {
+        key: "item:${item.id}",
+        label: if label.is_empty() { rex.model.clean_text(item.id, MAX_TITLE) } else { label },
+        keywords: "$subtitle $ending",
+        subtitle,
+        ending,
+        icon: rex.chrome.Icon.named(item.icon) ?? .None,
+        choice: .Item(item.id.clone()),
+    }
+}
+
+priv fn QuestionPanel.rows(question: QuestionPanel) -> Vec<Item> {
+    let rows = question.items.clone()
+    if question.multiple {
+        for row in mut rows { row.checked = .Some(row.choice is .Item(id) && question.ticked.contains(id)) }
+    }
+    let typed = question.picker.query.text.trim()
+    if question.allow_other && !typed.is_empty() {
+        rows.push(Item { key: "typed", label: "Use “$typed”", icon: .Pencil, on_query: true, choice: .Typed })
+    }
+    rows
+}
+
+fn QuestionPanel.overlay(question: QuestionPanel) -> rex.chrome.Overlay {
+    let count = question.ticked.len()
+    let hint = if !question.multiple {
+        ""
+    } else if question.touched {
+        "Tab selects, Enter confirms: ${question.accept} ($count selected)"
+    } else {
+        "Tab selects several, Enter confirms: ${question.accept}"
+    }
+    .List(question.picker.list(question.rows(), Frame { asker: question.asker.clone(), title: question.title.clone(), heading: true, placeholder: question.placeholder.clone(), hint, empty: "There is nothing to choose from.", several: question.multiple }))
+}
+
+fn QuestionPanel.handle(mut question: QuestionPanel, input: Input, mut does: Vec<Does>) -> Next {
+    let rows = question.rows()
+    match question.picker.handle(input, rows, mut does) {
+        .Entered(selected) => if question.multiple {
+            question.answer(.Chosen(question.confirmed(selected)), mut does)
+        } else if selected is .Some(item) {
+            question.choose(item, mut does)
+        } else {
+            .Stay
+        },
+        .Clicked(item) => if question.multiple {
+            question.tick(item)
+            .Stay
+        } else {
+            question.choose(item, mut does)
+        },
+        .Tabbed(item) => {
+            if question.multiple { question.tick(item) }
+            .Stay
+        },
+        .Nothing => .Stay,
+    }
+}
+
+priv fn QuestionPanel.tick(mut question: QuestionPanel, item: Item) {
+    let .Item(id) = item.choice else { return }
+    question.touched = true
+    if question.ticked.contains(id) {
+        question.ticked.retain { other => other != id }
+    } else {
+        question.ticked.push(id.clone())
+    }
+}
+
+/// The IDs to answer with, in the order of the items.
+priv fn QuestionPanel.confirmed(question: QuestionPanel, selected: Option<Item>) -> Vec<str> {
+    let ids: Vec<str> = []
+    for item in question.items {
+        let .Item(id) = item.choice else { continue }
+        let wanted = if question.touched { question.ticked.contains(id) } else { selected is .Some(chosen) && chosen.key == item.key }
+        if wanted { ids.push(id.clone()) }
+    }
+    ids
+}
+
+priv fn QuestionPanel.choose(question: QuestionPanel, item: Item, mut does: Vec<Does>) -> Next {
+    match item.choice {
+        .Item(id) => question.answer(.Chosen([id.clone()]), mut does),
+        .Typed => question.answer(.Text(question.picker.query.text.clone()), mut does),
+        .Do(_) | .Ask { .. } | .Pick(_) | .Enter { .. } | .Arguments { .. } | .Theme(_) | .Folder(_) | .Path(_) | .Port { .. } => .Stay,
+    }
+}
+
+priv fn QuestionPanel.answer(question: QuestionPanel, move answer: rex.client.Answer, mut does: Vec<Does>) -> Next {
+    does.push(.Answer { host: question.host, call_id: question.call_id.clone(), answer })
+    .Close
+}

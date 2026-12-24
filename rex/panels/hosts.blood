@@ -1,0 +1,96 @@
+namespace rex.panels
+
+fn host_items(facts: Facts) -> Vec<Item> {
+    let shown = shown_host(facts)
+    let items = [host_item(row, shown == .Some(row.host)) for row in facts.hosts]
+    items.sort_by { a, b => a.checked.is_some().cmp(b.checked.is_some()) }
+    items
+}
+
+priv fn host_item(row: rex.client.HostRow, shown: bool) -> Item {
+    let status = phase_text(row.phase)
+    let (detail, choice) = if row.sessions.is_empty() {
+        if row.phase is .Online {
+            ("No sessions. Enter starts one.", Choice.Do(.NewSession { host: row.host }))
+        } else {
+            (if row.phase is .Parted { "$status. Enter connects it." } else { "$status. Enter tries again." }, Choice.Do(.Reconnect { host: row.host }))
+        }
+    } else {
+        let at = row.sessions.find_index({ session => session.current }) ?? 0
+        let there: Does = .Show { host: row.host, session: row.sessions[at].session.clone(), window: .None }
+        ("${counted(row.sessions.len(), "session")} · $status", Choice.Do(move there))
+    }
+    Item {
+        key: "host:${row.host.raw}",
+        label: row.name.clone(),
+        detail,
+        icon: .Host,
+        checked: if shown { .Some(true) } else { .None },
+        choice,
+    }
+}
+
+fn phase_text(phase: rex.client.Phase) -> str {
+    match phase {
+        .Online => "Online",
+        .Connecting => "Connecting",
+        .Waiting { .. } => "Offline",
+        .Unsupported { .. } => "Not supported",
+        .Parted => "Disconnected",
+    }
+}
+
+fn removable_items(facts: Facts) -> Vec<Item> {
+    [
+        Item {
+            key: "host:${row.host.raw}",
+            label: row.name.clone(),
+            detail: if added_here(facts, row) { phase_text(row.phase) } else if in_file(facts, row) { "Set in ${rex.config.spoken_file(facts.config_path)}" } else { "From this computer's Rex server" },
+            icon: .Host,
+            enabled: added_here(facts, row),
+            choice: removal(row),
+        }
+        for row in facts.hosts if !row.local
+    ]
+}
+
+fn removal(row: rex.client.HostRow) -> Choice {
+    .Ask {
+        confirm: rex.client.Confirm {
+            title: "Remove ${row.name}?",
+            body: "rex-blood forgets this host. Its sessions and programs keep running, and you can add it again.",
+            accept: "Remove Host",
+            destructive: true,
+        },
+        then: .RemoveHost { host: row.host },
+    }
+}
+
+fn reconnect_items(facts: Facts) -> Vec<Item> {
+    [
+        Item {
+            key: "host:${row.host.raw}",
+            label: row.name.clone(),
+            detail: phase_text(row.phase),
+            icon: .Host,
+            choice: .Do(.Reconnect { host: row.host }),
+        }
+        for row in facts.hosts if !(row.phase is .Online)
+    ]
+}
+
+/// What can be changed about a host that was added in the app. The last removes it.
+fn host_changes(facts: Facts, row: rex.client.HostRow) -> Vec<Item> {
+    let address = row.address.clone()
+    let count = facts.hosts.len()
+    let place = facts.hosts.find_index({ other => other.host == row.host }) ?? count
+    let mine = added_here(facts, row)
+    let detail = if in_file(facts, row) { "Set in ${rex.config.spoken_file(facts.config_path)}" } else { "" }
+    [
+        Item { key: "Rename Host…", label: "Rename Host…", detail: detail.clone(), icon: .Pencil, enabled: mine, choice: .Enter { purpose: .RenameHost { address: address.clone() }, text: row.name.clone() } },
+        Item { key: "Change Address…", label: "Change Address…", detail: detail.clone(), icon: .Link, enabled: mine, choice: .Enter { purpose: .ChangeHostAddress { address: address.clone() }, text: address.clone() } },
+        does_item("Move Up", .MoveUp, mine && place > 0, .MoveHost { host: row.host, before: if place > 0 { .Some(facts.hosts[place - 1].host) } else { .None } }),
+        does_item("Move Down", .MoveDown, mine && place + 1 < count, .MoveHost { host: row.host, before: if place + 2 < count { .Some(facts.hosts[place + 2].host) } else { .None } }),
+        Item { key: "Remove Host…", label: "Remove Host…", detail: detail.clone(), icon: .Close, destructive: true, enabled: mine, choice: removal(row) },
+    ]
+}

@@ -1,5 +1,16 @@
 namespace rex.panels
 
+/// What was clicked with the right button.
+@derive(Eq, Show)
+pub enum About {
+    Host(rex.link.HostId)
+    Session { host: rex.link.HostId, session: str }
+    Tab { host: rex.link.HostId, session: str, window: str }
+    /// The focused pane. `link` is the address under the pointer.
+    Pane { selection: bool, link: Option<str> }
+    Sidebar
+}
+
 struct MenuPanel {
     about: About
     x: f32
@@ -51,12 +62,12 @@ priv fn run_item(facts: Facts, label: str, move command: rex.keys.Command) -> It
         keys: if at is .Some(i) { split_shortcut(facts.commands[i].shortcut) } else { [] },
         destructive: at is .Some(i) && facts.commands[i].destructive,
         enabled: at.is_some(),
-        leads: .Do(.Run(move command)),
+        choice: .Do(.Run(move command)),
     }
 }
 
 priv fn does_item(label: str, icon: rex.chrome.Icon, enabled: bool, move does: Does) -> Item {
-    Item { key: label.clone(), label: label.clone(), icon, enabled, leads: .Do(move does) }
+    Item { key: label.clone(), label: label.clone(), icon, enabled, choice: .Do(move does) }
 }
 
 priv fn host_menu(facts: Facts, host: rex.link.HostId) -> Vec<Item> {
@@ -73,22 +84,6 @@ priv fn host_menu(facts: Facts, host: rex.link.HostId) -> Vec<Item> {
     let changes = host_changes(facts, row)
     let last: Vec<Item> = if changes.try_pop() is .Some(remove) { [remove] } else { [] }
     in_groups([move first, move changes, move last])
-}
-
-/// What can be changed about a host that was added in the app. The last removes it.
-fn host_changes(facts: Facts, row: rex.client.HostRow) -> Vec<Item> {
-    let address = row.address.clone()
-    let count = facts.hosts.len()
-    let place = facts.hosts.find_index({ other => other.host == row.host }) ?? count
-    let mine = added_here(facts, row)
-    let detail = if in_file(facts, row) { "Set in ${rex.config.spoken_file(facts.config_path)}" } else { "" }
-    [
-        Item { key: "Rename Host…", label: "Rename Host…", detail: detail.clone(), icon: .Pencil, enabled: mine, leads: .Enter { wanted: .OtherHostName { address: address.clone() }, text: row.name.clone() } },
-        Item { key: "Change Address…", label: "Change Address…", detail: detail.clone(), icon: .Link, enabled: mine, leads: .Enter { wanted: .OtherAddress { address: address.clone() }, text: address.clone() } },
-        does_item("Move Up", .MoveUp, mine && place > 0, .MoveHost { host: row.host, before: if place > 0 { .Some(facts.hosts[place - 1].host) } else { .None } }),
-        does_item("Move Down", .MoveDown, mine && place + 1 < count, .MoveHost { host: row.host, before: if place + 2 < count { .Some(facts.hosts[place + 2].host) } else { .None } }),
-        Item { key: "Remove Host…", label: "Remove Host…", detail: detail.clone(), icon: .Close, destructive: true, enabled: mine, leads: removal(row) },
-    ]
 }
 
 priv fn session_menu(facts: Facts, host: rex.link.HostId, session: str) -> Vec<Item> {
@@ -144,7 +139,7 @@ priv fn tab_menu(facts: Facts, host: rex.link.HostId, session: str, window: str)
                 label: "Move to Session…",
                 icon: .Session,
                 enabled: online && row.sessions.len() > 1,
-                leads: .Pick(.SendTab { host, session: session.clone(), window: window.clone() }),
+                choice: .Pick(.SendTab { host, session: session.clone(), window: window.clone() }),
             },
         ],
         [closing(facts, "Close Tab", owner.tabs[at].asks, online, shown, .CloseTab, .Close(.Tab { host, session: session.clone(), window: window.clone() }))],
@@ -164,7 +159,7 @@ priv fn pane_menu(facts: Facts, selection: bool, link: Option<str>, closes: Opti
     copy.enabled = selection
     let close = run_item(facts, "Close Pane", .ClosePane)
     if pane_closer(facts) is .Some(row) { close.label = row.title.clone() }
-    if closes is .Some(what) { close.leads = .Do(.Close(what.clone())) }
+    if closes is .Some(what) { close.choice = .Do(.Close(what.clone())) }
     in_groups([
         move links,
         [move copy, run_item(facts, "Paste", .Paste), run_item(facts, "Select All", .SelectAll), run_item(facts, "Find…", .OpenSearch)],
@@ -184,7 +179,7 @@ priv fn MenuPanel.picker(menu: MenuPanel) -> Picker { Picker { query: rex.chrome
 
 fn MenuPanel.overlay(menu: MenuPanel, facts: Facts) -> rex.chrome.Overlay {
     let items = menu.items(facts)
-    if items.is_empty() { items.push(Item { key: "gone", label: "This is closed now.", enabled: false, leads: .Typed }) }
+    if items.is_empty() { items.push(Item { key: "gone", label: "This is closed now.", enabled: false, choice: .Typed }) }
     let rows: Vec<rex.chrome.Row> = []
     let selected: Option<u64> = .None
     for i in 0..items.len() {
@@ -195,7 +190,7 @@ fn MenuPanel.overlay(menu: MenuPanel, facts: Facts) -> rex.chrome.Overlay {
     .Menu(rex.chrome.Menu { x: menu.x, y: menu.y, rows, selected })
 }
 
-fn MenuPanel.tell(mut menu: MenuPanel, input: Input, facts: Facts, mut does: Vec<Does>) -> After {
+fn MenuPanel.handle(mut menu: MenuPanel, input: Input, facts: Facts, mut does: Vec<Does>) -> Next {
     let items = menu.items(facts)
     let picker = menu.picker()
     match input {
@@ -204,11 +199,11 @@ fn MenuPanel.tell(mut menu: MenuPanel, input: Input, facts: Facts, mut does: Vec
         .Stroke(.Type(text)) => if menu.next_named(items, text) is .Some(key) { picker.key = key },
         .Stroke(.Accept) => {
             let .Some(at) = items.find_index({ item => item.enabled && item.key == menu.key }) else { return .Stay }
-            return follow(items[at].leads, mut does)
+            return follow(items[at].choice, mut does)
         },
         .Row { id } => {
             let .Some(item) = picker.select_id(id, items) else { return .Stay }
-            return follow(item.leads, mut does)
+            return follow(item.choice, mut does)
         },
         .Hover { id } => {
             let _ = picker.select_id(id, items)
