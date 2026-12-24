@@ -13,6 +13,9 @@ pub struct Notice {
     token: Option<str>,
 }
 
+/// A click whose token hasn't come yet. Some programs send it only after the click.
+pub struct Click { id: u32, key: str, until: u64 }
+
 pub enum Next { Nothing, Show(Wanted), Withdraw }
 
 /// A note that is of no use any more after `until`.
@@ -31,10 +34,12 @@ priv const NOTIFICATIONS: Target = Target {
     interface: "org.freedesktop.Notifications"
 }
 
-/// How long a note may wait to be shown, and how long the server may take to say that it is.
-priv const NOTE_LIFE: u64 = 30 * SECOND
+/// How long a note may wait to be shown. The person has long seen what an older one is about.
+priv const NOTE_LIFE: u64 = 10 * SECOND
+priv const TOKEN_WAIT: u64 = SECOND / 10
 /// Past this the oldest is forgotten, so that a click on it does nothing.
 priv const MAX_NOTICES: u64 = 200
+priv const MAX_LATE: u64 = 200
 priv const MAX_SUMMARY: u64 = 200
 priv const MAX_BODY: u64 = 2000
 priv const MAX_TOKEN: u64 = 1024
@@ -87,18 +92,18 @@ priv fn Machine.serve_notice(mut m: Machine, i: u64, now: u64) {
     match std.mem.replace(mut m.notices[i].next, .Nothing) {
         .Nothing => {}
         .Withdraw => if std.mem.replace(mut m.notices[i].id, .None) is .Some(id) {
-            m.call(NOTIFICATIONS, "CloseNotification", [.Uint32(id)], .Withdraw, .None)
+            m.call(NOTIFICATIONS, "CloseNotification", [.Uint32(id)], .Withdraw, .Some(now + ANSWER_TIMEOUT))
         },
         .Show(wanted) => {
             let .Some(abilities) = m.abilities else {
                 m.notices[i].next = .Show(wanted)
                 if !m.calls.any({ call => call.purpose is .Abilities }) {
-                    m.call(NOTIFICATIONS, "GetCapabilities", Vec.new(), .Abilities, .None)
+                    m.call(NOTIFICATIONS, "GetCapabilities", Vec.new(), .Abilities, .Some(now + ANSWER_TIMEOUT))
                 }
                 return
             }
             let body = notify_body(wanted.note, m.notices[i].id ?? 0, abilities)
-            m.call(NOTIFICATIONS, "Notify", move body, .Show { key: wanted.note.key.clone() }, .Some(now + NOTE_LIFE))
+            m.call(NOTIFICATIONS, "Notify", move body, .Show { key: wanted.note.key.clone() }, .Some(now + ANSWER_TIMEOUT))
             m.notices[i].asked = .Some(wanted)
         }
     }
@@ -145,15 +150,32 @@ fn Machine.on_shown(mut m: Machine, key: str, message: Message) {
     m.notices[i].id = .Some(id)
 }
 
-/// The server says what happened to a notification, which can be another program's.
-fn Machine.on_notice(mut m: Machine, member: str, message: Message) {
+/// The answer to a call that was given up. Nobody could click or withdraw what it showed.
+fn Machine.on_late(mut m: Machine, message: Message) {
+    let .Some(i) = m.late.find_index({ serial => message.answers == .Some(serial) }) else { return }
+    let _ = m.late.try_remove(i)
     let .Some(.Uint32(id)) = message.body.get_view(0) else { return }
+    if message.kind is .Answer && !m.notices.any({ n => n.id == .Some(id) }) { m.tell(NOTIFICATIONS, "CloseNotification", [.Uint32(id)]) }
+}
+
+/// The server says what happened to a notification, which can be another program's.
+fn Machine.on_notice(mut m: Machine, member: str, message: Message, now: u64) {
+    let .Some(.Uint32(id)) = message.body.get_view(0) else { return }
+    if member == "ActivationToken" && m.clicks.find_index({ c => c.id == id }) is .Some(at) {
+        if message.body.get_view(1) is .Some(.Text(token)) && is_token(token) && m.clicks.try_remove(at) is .Some(click) {
+            m.events.push(.Clicked { key: click.key, token: .Some(token.clone()) })
+        }
+        return
+    }
     let .Some(i) = m.notices.find_index({ n => n.id == .Some(id) }) else { return }
     match (member, message.body.get_view(1)) {
         ("ActivationToken", .Some(.Text(token))) => if is_token(token) { m.notices[i].token = .Some(token.clone()) },
         ("ActionInvoked", .Some(.Text("default"))) => {
-            let token = std.mem.replace(mut m.notices[i].token, .None)
-            m.events.push(.Clicked { key: m.notices[i].key.clone(), token })
+            let key = m.notices[i].key.clone()
+            match std.mem.replace(mut m.notices[i].token, .None) {
+                .Some(token) => m.events.push(.Clicked { key, token: .Some(token) }),
+                .None => m.clicks.push(Click { id, key, until: now + TOKEN_WAIT }),
+            }
         }
         // One that only timed out can still be in a list where the person finds and clicks it.
         ("NotificationClosed", .Some(.Uint32(reason))) => if reason != TIMED_OUT { m.notices[i].id = .None },
@@ -173,6 +195,7 @@ priv fn is_token(text: str) -> bool {
 /// kept for the next one.
 fn Machine.forget_shown(mut m: Machine) {
     m.abilities = .None
+    m.late.clear()
     m.calls.retain({ call => !(call.purpose is .Abilities | .Show { .. } | .Withdraw) })
     for notice in mut m.notices {
         notice.id = .None
@@ -180,6 +203,29 @@ fn Machine.forget_shown(mut m: Machine) {
         if std.mem.replace(mut notice.asked, .None) is .Some(wanted) && notice.next is .Nothing { notice.next = .Show(wanted) }
     }
     m.notices.retain({ n => n.next is .Show(_) })
+}
+
+/// Forgets what the server hasn't answered in time, so that the next note is a new start.
+fn Machine.give_up_calls(mut m: Machine, now: u64) {
+    let at: u64 = 0
+    while at < m.calls.len() {
+        if now < (m.calls[at].until ?? std.u64.MAX) {
+            at += 1
+            continue
+        }
+        let .Some(InFlight { serial, purpose, .. }) = m.calls.try_remove(at) else { return }
+        let .Show { key } = purpose else { continue }
+        if m.notice_of(key) is .Some(i) { m.notices[i].asked = .None }
+        if m.late.len() >= MAX_LATE { let _ = m.late.try_remove(0) }
+        m.late.push(serial)
+        m.complain("Notifications don't work at the moment: the program that shows them doesn't answer.")
+    }
+}
+
+/// Passes on the clicks that no token came for.
+fn Machine.give_up_clicks(mut m: Machine, now: u64) {
+    for click in m.clicks { if now >= click.until { m.events.push(.Clicked { key: click.key.clone(), token: .None }) } }
+    m.clicks.retain({ click => now < click.until })
 }
 
 fn Machine.give_up_notes(mut m: Machine, now: u64) {
