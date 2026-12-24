@@ -43,10 +43,11 @@ priv fn draw_list(scene: Scene, list: List, mut v: ui.View<Intent>) {
         v.stack("list", fixed(area.w, area.h, frame)) { mut v =>
             v.describe_dialog()
             v.describe(0, list.title)
-            let y = 0.0
+            let y = heading_height(list)
             if has_heading(list) {
-                write(mut v, scene, list.title, rect(margin, 4.0, area.w - 2.0 * margin, LIST_HEADING), scene.metrics.text.dialog_title, scene.palette.ink)
-                y += LIST_HEADING
+                let room = area.w - 2.0 * margin
+                if !list.asker.is_empty() { write_asker(mut v, scene, list.asker, margin, 10.0, room) }
+                write(mut v, scene, list.title, rect(margin, y - LIST_HEADING + 4.0, room, LIST_HEADING), scene.metrics.text.dialog_title, scene.palette.ink)
             }
             let field_h = m.field + 2.0 * m.padding
             block(mut v, rect(1.0, y + field_h, inner, 1.0), solid(p.separator), 0.0)
@@ -74,6 +75,11 @@ priv fn draw_list(scene: Scene, list: List, mut v: ui.View<Intent>) {
             }
         }
     }
+}
+
+/// Which host asks, in one quiet line.
+priv fn write_asker(mut v: ui.View<Intent>, scene: Scene, asker: str, x: f32, y: f32, room: f32) {
+    write(mut v, scene, "Question from $asker", rect(x, y, room, ASKER_LINE - 2.0), scene.metrics.text.help, scene.palette.popover.muted)
 }
 
 /// From the edge of a list's window to the icons of its rows.
@@ -125,7 +131,7 @@ priv fn RowPlace.label_x(place: RowPlace, m: rex.look.PopupMetrics) -> f32 {
 }
 
 priv fn row_height(row: Row, m: rex.look.PopupMetrics) -> f32 {
-    if row.kind != .Heading { return m.row }
+    if row.kind != .Heading { return if row.subtitle.is_empty() { m.row } else { m.tall_row } }
     if row.label.is_empty() { SEPARATOR_ROW } else { m.group_heading }
 }
 
@@ -153,7 +159,7 @@ priv fn draw_row(scene: Scene, row: Row, place: RowPlace, selected: bool, mut v:
     v.stack_ix(row.id, fixed(w, h, ui.StyleId.none())) { mut v =>
         if enabled { v.on_click(.Row { id: row.id }) }
         let flags = ui.SELECTABLE | (if selected { ui.SELECTED } else { 0u8 }) | (if enabled { 0u8 } else { ui.DISABLED }) | (if row.checked is .Some(true) { ui.CHECKED } else { 0u8 })
-        v.describe(flags, spoken(row.label, row.word))
+        v.describe(flags, spoken(if row.subtitle.is_empty() { row.label.clone() } else { "${row.label}, ${row.subtitle}" }, row.word))
         if selected {
             let (border_w, border) = if place.typing { (m.selected_border_quiet, choice.border_quiet.on(choice.fill)) } else { (m.selected_border_quiet, choice.fill) }
             outlined_block(mut v, rect(0.0, 0.0, w, h), solid(choice.fill), m.row_radius, border_w, solid(border))
@@ -168,6 +174,12 @@ priv fn draw_row(scene: Scene, row: Row, place: RowPlace, selected: bool, mut v:
         let x = place.label_x(m)
         let text = scene.metrics.text
         let detail_ink = if enabled { muted } else { ink }
+        if !row.ending.is_empty() {
+            let wanted = width_of(mut v, scene, row.ending, text.help) + 1.0
+            let left = right - std.num.min(wanted, std.num.min(m.ending, (right - x) / 2.0))
+            write(mut v, scene, row.ending, rect(left, sink(text.help, text.popup_row), right - left, h), text.help, detail_ink)
+            right = left - 12.0
+        }
         if place.narrow && !row.detail.is_empty() {
             right = write_ending(mut v, scene, row.detail, right, h, text.help, text.popup_row, detail_ink) - 10.0
         }
@@ -175,9 +187,11 @@ priv fn draw_row(scene: Scene, row: Row, place: RowPlace, selected: bool, mut v:
             let room = right - x - 10.0 - width_of(mut v, scene, row.label, text.popup_row)
             right = write_status(mut v, scene, word, right, h, room, text.sidebar_status, text.popup_row, word_ink(word, p.status, muted)) - 10.0
         }
-        let label_end = write_label(mut v, scene, row, x, right, h, ink, selected)
+        let line = if row.subtitle.is_empty() { rect(x, 0.0, right - x, h) } else { rect(x, 3.0, right - x, 20.0) }
+        let label_end = write_label(mut v, scene, row, line, ink, selected)
+        if !row.subtitle.is_empty() { write(mut v, scene, row.subtitle, rect(x, 20.0, right - x, 16.0), text.help, detail_ink) }
         if !place.narrow && !row.detail.is_empty() && right - label_end > 32.0 {
-            write(mut v, scene, row.detail, rect(label_end + 8.0, sink(text.help, text.popup_row), right - label_end - 8.0, h), text.help, detail_ink)
+            write(mut v, scene, row.detail, rect(label_end + 8.0, line.y + sink(text.help, text.popup_row), right - label_end - 8.0, line.h), text.help, detail_ink)
         }
         v.canvas_static(ART, ui.Size { w, h }) { mut c =>
             let icon_x = m.separator_inset + 1.0
@@ -201,17 +215,18 @@ priv fn row_pointer(ev: ui.InputEvent, id: u64, selected: bool) -> ui.Reply<Inte
 }
 
 /// Draws a row's label, with the letters that the query matched standing out. Returns where it ends.
-priv fn write_label(mut v: ui.View<Intent>, scene: Scene, row: Row, x: f32, right: f32, h: f32, ink: rex.look.Rgb, selected: bool) -> f32 {
+priv fn write_label(mut v: ui.View<Intent>, scene: Scene, row: Row, area: ui.Rect, ink: rex.look.Rgb, selected: bool) -> f32 {
     let plain = scene.metrics.text.popup_row
     let strong = rex.look.TextStyle { weight: rex.look.STRONG, ..plain }
     let match_ink = if selected || row.destructive || row.kind == .Disabled { ink } else { scene.palette.popover.match_ink }
-    let left = x
+    let left = area.x
+    let right = area.right()
     for piece in label_pieces(row.label, row.matched) {
         if right - left < 6.0 { break }
         let style = if piece.found { strong } else { plain }
         let font = font_of(scene, style, .Left)
         let w = v.measure_text(piece.text, font)
-        write(mut v, scene, piece.text, rect(left, 0.0, std.num.min(w + 0.5, right - left), h), style, if piece.found { match_ink } else { ink })
+        write(mut v, scene, piece.text, rect(left, area.y, std.num.min(w + 0.5, right - left), area.h), style, if piece.found { match_ink } else { ink })
         left += w
     }
     std.num.min(left, right)
@@ -244,7 +259,9 @@ priv fn draw_menu(scene: Scene, menu: Menu, mut v: ui.View<Intent>) {
         let label = width_of(mut v, scene, row.label, scene.metrics.text.popup_row)
         let keys = if row.keys.is_empty() { 0.0 } else { keycaps_width(mut v, scene, row.keys) + 24.0 }
         let detail = if row.detail.is_empty() { 0.0 } else { width_of(mut v, scene, row.detail, scene.metrics.text.help) + 8.0 }
-        widest = std.num.max(widest, place.label_x(m) + label + keys + detail + m.separator_inset + 1.0)
+        let ending = if row.ending.is_empty() { 0.0 } else { std.num.min(width_of(mut v, scene, row.ending, scene.metrics.text.help) + 1.0, m.ending) + 12.0 }
+        let first_line = label + keys + detail
+        widest = std.num.max(widest, place.label_x(m) + std.num.max(first_line, width_of(mut v, scene, row.subtitle, scene.metrics.text.help)) + ending + m.separator_inset + 1.0)
     }
     place.w = std.num.clamp(widest, m.menu_min_width - 2.0 * m.padding, m.menu_max_width - 2.0 * m.padding)
     let area = menu_area(scene, menu, place.w + 2.0 * m.padding)

@@ -102,7 +102,7 @@ Every setting can be written under its table or in one line: `[font]` and then `
 | Setting | Default | Use | What it does |
 |---|---|---|---|
 | `panes.density` | `"compact"` | "compact" or "comfortable" | Panes edge to edge, or with space around them. |
-| `panes.headers` | `"auto"` | "auto", "always" or "hidden" | `auto` shows a header on every pane of a split and on floating ones, and none on a pane alone. |
+| `panes.headers` | `"auto"` | "auto", "always", "hidden" or "hover" | `auto` shows a header on every pane of a split and on floating ones, and none on a pane alone. `hover` shows one over the top of a pane while the pointer rests there. |
 | `panes.padding` | `8.0` | a number from 0 to 32 | Space around the terminal, in pixels. |
 | `panes.padding_vertical` | none | a number from 0 to 32 | Space above and below, when it differs from `panes.padding`. |
 | `panes.fill_padding` | `true` | true or false | Gives the padding the background that a program gave the cells next to it. |

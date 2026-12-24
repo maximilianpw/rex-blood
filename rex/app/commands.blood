@@ -274,7 +274,12 @@ priv fn App.on_intent(mut a: App, intent: rex.chrome.Intent, now: u64) needs { r
             .Some(.Host(host)) => a.fold(host),
             .Some(.Session { host, session }) => a.client.show(host, session, .None, .None, now, mut effects),
             .Some(.Tab { host, session, window }) => a.client.show(host, session, .Some(window), .None, now, mut effects),
-            .Some(.Pane(_) | .Block { .. } | .Layer(_)) | .None => {}
+            .Some(.Pane(_) | .Block { .. }) => a.pick_pane(id, now),
+            .Some(.Activity) => {
+                let _shown = a.own_command(.ToggleActivity, now)
+            }
+            .Some(.Order { by_session }) => a.by_session = by_session,
+            .Some(.Layer(_)) | .None => {}
         }
         .Close { id } => match a.ids.item(id) {
             .Some(.Tab { host, session, window }) => a.close(.Tab { host, session, window }, now),
@@ -292,14 +297,22 @@ priv fn App.on_intent(mut a: App, intent: rex.chrome.Intent, now: u64) needs { r
                 .Some(.Host(host)) => .Host(host),
                 .Some(.Session { host, session }) => .Session { host, session },
                 .Some(.Tab { host, session, window }) => .Tab { host, session, window },
+                .Some(.Pane(pane)) => {
+                    a.pick_pane(id, now)
+                    let selection = if a.terminal_at(pane) is .Some(i) { a.terminals[i].screen.has_selection() } else { false }
+                    .Pane { selection, link: .None }
+                }
                 _ => .Sidebar,
             }
             let facts = a.facts_now()
             a.panels.open_menu(about, x, y, facts)
         }
-        .Reorder { id, before } => if a.ids.item(id) is .Some(.Tab { window, .. }) {
-            let target: Option<str> = match a.ids.item(before) { .Some(.Tab { window: other, .. }) => .Some(other), _ => .None }
-            a.client.move_tab(window, target, now)
+        .Reorder { id, before } => if a.ids.item(id) is .Some(.Tab { host, session, window }) {
+            match a.ids.item(before) {
+                .Some(.Tab { window: other, .. }) => a.client.move_tab(window, .Some(other), now),
+                .Some(.Session { session: to_session, .. }) => a.perform([.SendTab { host, session, window, to_session }], now),
+                _ => a.client.move_tab(window, .None, now),
+            }
         }
         .Act(act) => a.on_act(act, now),
         .PaneAct { id, act } => a.on_pane_act(id, act, now),
@@ -331,7 +344,10 @@ priv fn App.on_act(mut a: App, act: rex.chrome.Act, now: u64) needs { rex.link.R
         .OpenPalette => .TogglePalette,
         .OpenSettings => .OpenSettings,
         .OpenSwitcher | .Filter => .SwitchSession,
-        .NextNeedy => .GoToNextActivity,
+        .NextNeedy => {
+            a.go_to_needy(now)
+            return
+        }
         .AddHost => .AddHost,
         .Reconnect => match a.client.shown() {
             .Session { host, .. } | .NoSession { host } => {
@@ -342,6 +358,23 @@ priv fn App.on_act(mut a: App, act: rex.chrome.Act, now: u64) needs { rex.link.R
         }
     }
     a.command(move command, now)
+}
+
+/// Opens the next pane that waits for the person in a tab that isn't on show.
+priv fn App.go_to_needy(mut a: App, now: u64) needs { rex.link.Rex, rex.desktop.Desktop } {
+    let needy = a.client.needy()
+    let here: Option<u64> = match a.client.focused_pane() {
+        .Some(pane) => needy.find_index { one => a.client.spot_of(pane) == .Some(one.spot.clone()) }
+        .None => .None
+    }
+    let on_show: Option<(rex.link.HostId, str)> = .None
+    if a.client.shown() is .Session { host, window: .Some(window), .. } { on_show = .Some((host, window)) }
+    let from = match here { .Some(i) => i + 1, .None => 0 }
+    let around = [needy[(from + i) % needy.len()].clone() for i in 0..needy.len()]
+    let .Some(one) = around.find { one => on_show != .Some((one.spot.host, one.window.clone())) } else { return }
+    let effects: Vec<rex.client.Effect> = []
+    a.client.show(one.spot.host, one.spot.session, .Some(one.window), .Some(one.spot.block), now, mut effects)
+    a.carry_out(move effects, now)
 }
 
 /// A button in a pane's header acts on that pane, terminal or not, and on nothing when it has gone.

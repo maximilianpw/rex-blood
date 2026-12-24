@@ -26,8 +26,8 @@ priv fn hover_deadline(hover: Hover) -> Option<u64> {
 priv fn follow_hover(mut hover: Hover, scene: Scene, w: ui.Scene<Intent>, now: u64) -> Option<Tip> {
     if hover.tip is .Shown { .. } { hover.warm = now + TIP_WARM }
     let over = w.hovered()
-    let text = if now == 0 || over.is_none() { "" } else { tip_text(scene, over) }
-    if text.is_empty() {
+    let said: Option<Said> = if now == 0 || over.is_none() { .None } else { said_of(scene, over) }
+    let Some(said) = said else {
         hover.over = ui.Id.none()
         hover.tip = .None
         return .None
@@ -42,7 +42,7 @@ priv fn follow_hover(mut hover: Hover, scene: Scene, w: ui.Scene<Intent>, now: u
     if hover.tip is .Shown { until } && now >= until { hover.tip = .None }
     if !(hover.tip is .Shown { .. }) { return .None }
     let area = w.rect_of(over)?
-    .Some(Tip { text, button: rex.model.Area { x: area.x, y: area.y, w: area.w, h: area.h } })
+    .Some(Tip { text: said.text, button: rex.model.Area { x: area.x, y: area.y, w: area.w, h: area.h }, details: said.details, beside: said.beside })
 }
 
 priv const NEW_TAB: str = "New tab"
@@ -53,42 +53,123 @@ priv const SHOW_SIDEBAR: str = "Show the sidebar"
 priv const HIDE_SIDEBAR: str = "Hide the sidebar"
 priv const FIND_SESSION: str = "Find a session"
 
-/// What a button that is nothing but an icon does. Empty for everything else.
-priv fn tip_text(scene: Scene, id: ui.Id) -> str {
-    if !(scene.overlay is .None) { return "" }
+/// What a tip says, without its place.
+priv struct Said { text: str, details: Vec<str> = [], beside: bool = false }
+
+/// What a button that is nothing but an icon does, or what the program in a row says.
+priv fn said_of(scene: Scene, id: ui.Id) -> Option<Said> {
+    if !(scene.overlay is .None) { return .None }
     let bar = root_id().child("bar").child("row")
     for (key, text) in [("sidebar", SHOW_SIDEBAR), ("palette", COMMANDS), ("new", NEW_TAB), ("settings", SETTINGS)] {
-        if bar.child(key).child("hit") == id { return text.clone() }
+        if bar.child(key).child("hit") == id { return .Some(Said { text: text.clone() }) }
+    }
+    if scene.bar is .Some(top) {
+        if bar.child("needy").child("hit") == id { return .Some(Said { text: needy_text(top.needs_you), details: needy_lines(top.needy) }) }
+        if top.tabs is .Some(tabs) {
+            for tab in tabs { if strip_id().index(tab.id).child("tab") == id { return said_by_tab(tab, false) } }
+        }
     }
     let side = root_id().child("sidebar")
     for (key, text) in [("hide", HIDE_SIDEBAR), ("filter", FIND_SESSION), ("new", NEW_SESSION)] {
-        if side.child(key).child("hit") == id { return text.clone() }
+        if side.child(key).child("hit") == id { return .Some(Said { text: text.clone() }) }
     }
-    if session_with_new_tab(scene) is .Some(session) && side_list_id().index(session).child("new").child("hit") == id { return NEW_TAB.clone() }
+    if session_with_new_tab(scene) is .Some(session) && side_list_id().index(session).child("new").child("hit") == id { return .Some(Said { text: NEW_TAB }) }
+    if scene.sidebar is .Some(sidebar) {
+        if side.child("activity").child("hit") == id { return .Some(Said { text: activity_tip(sidebar) }) }
+        for row in side_rows(sidebar) {
+            if side_row_id(sidebar, row) is .Some(number) && side_list_id().index(number) == id { return said_by_row(sidebar, row) }
+        }
+    }
     for pane in scene.panes {
         let Some(header) = pane.header else { continue }
         let strip = root_id().child("pane").index(pane.id).child("card").child("header").child("strip")
         let acts = header_acts(pane, header, scene.metrics.header.buttons(pane.area.w))
-        for i in 0..acts.len() { if strip.child("act$i").child("hit") == id { return acts[i].2.clone() } }
+        for i in 0..acts.len() { if strip.child("act$i").child("hit") == id { return .Some(Said { text: acts[i].2.clone() }) } }
     }
-    ""
+    .None
 }
 
-/// Under its button, or over it at the bottom of the window.
+priv const NEEDY_SHOWN: u64 = 6
+
+priv fn needy_lines(names: [str]) -> Vec<str> {
+    if names.len() <= NEEDY_SHOWN { return [name.clone() for name in names] }
+    let lines = [name.clone() for name in names[..NEEDY_SHOWN - 1]]
+    lines.push("and ${names.len() - NEEDY_SHOWN + 1} more")
+    lines
+}
+
+priv fn said_by_row(bar: Sidebar, row: SideRow) -> Option<Said> {
+    match row {
+        .Host { host: i } if bar.hosts[i].folded => said_of_state(State { word: bar.hosts[i].word, working: bar.hosts[i].working }, "", true)
+        .Session { host, session } => {
+            let it = bar.hosts[host].sessions[session]
+            if !it.tabs.is_empty() { return .None }
+            said_of_state(State { word: it.word, working: it.working }, it.message, true)
+        }
+        .Tab { host, session, tab } => said_by_tab(bar.hosts[host].sessions[session].tabs[tab], true)
+        .Doing { group, row: i } => {
+            let it = bar.activity?.groups[group].rows[i]
+            said_of_state(State { word: it.word, working: it.working }, it.message, true)
+        }
+        _ => .None
+    }
+}
+
+priv fn said_by_tab(tab: Tab, beside: bool) -> Option<Said> {
+    if tab.muted { return .Some(Said { text: "Muted", beside }) }
+    let said = said_of_state(State { word: tab.word, working: tab.working }, tab.message, beside)
+    if tab.progress is .Some(progress) && progress.percent is .Some(percent) && progress.stage == .Running {
+        return .Some(Said { text: "Working, $percent%", details: match said { .Some(more) => more.details, .None => [] }, beside })
+    }
+    if said is .None && tab.unread { return .Some(Said { text: "Something new", beside }) }
+    said
+}
+
+priv fn said_of_state(state: State, message: str, beside: bool) -> Option<Said> {
+    let details: Vec<str> = if message.is_empty() { [] } else { [message.clone()] }
+    if state.word is .Some(word) { return .Some(Said { text: word.text(), details, beside }) }
+    if state.working { return .Some(Said { text: rex.model.Word.Working.text(), details, beside }) }
+    if message.is_empty() { .None } else { .Some(Said { text: message.clone(), beside }) }
+}
+
+priv const TIP_WIDTH: f32 = 300.0
+/// How many lines one of the details gets.
+priv const DETAIL_LINES: u64 = 4
+
+/// Under its button, or over it at the bottom of the window. A row of the sidebar has it at its right, where it covers no other row.
 priv fn draw_tip(scene: Scene, tip: Tip, mut v: ui.View<Intent>) {
     let p = scene.palette
     let style = scene.metrics.text.help
-    let w = width_of(mut v, scene, tip.text, style) + 16.0
-    let h = 24.0
+    let room = std.num.min(TIP_WIDTH, scene.width - 32.0)
+    let line = line_height(style)
+    let widest = width_of(mut v, scene, tip.text, style)
+    let lines: u64 = 0
+    for detail in tip.details {
+        widest = std.num.max(widest, width_of(mut v, scene, detail, style))
+        lines += std.num.min(lines_of(mut v, scene, detail, style, room).len(), DETAIL_LINES)
+    }
+    let inner = std.num.min(widest, room)
+    let w = inner + 16.0
+    let h = if lines == 0 { 24.0 } else { 14.0 + line * (lines + 1).to_f32() + 2.0 }
     let edge = 4.0
-    let x = std.num.clamp(tip.button.x + (tip.button.w - w) / 2.0, edge, std.num.max(scene.width - w - edge, edge))
-    let below = tip.button.bottom() + 6.0
-    let y = if below + h + edge <= scene.height { below } else { tip.button.y - 6.0 - h }
-    v.stack("tip", at(std.f32.round(x), std.f32.round(y))) { mut v =>
+    let x = if tip.beside { tip.button.right() + 6.0 } else { tip.button.x + (tip.button.w - w) / 2.0 }
+    let below = if tip.beside { tip.button.y } else { tip.button.bottom() + 6.0 }
+    let y = if below + h + edge <= scene.height { below } else if tip.beside { scene.height - h - edge } else { tip.button.y - 6.0 - h }
+    let left = std.f32.round(std.num.clamp(x, edge, std.num.max(scene.width - w - edge, edge)))
+    v.stack("tip", at(left, std.f32.round(y))) { mut v =>
         let frame = v.style(ui.Style { blocks_input: false, fade_enter: false, radius: 7.0, shadow_blur: 12.0, shadow_dy: 4.0, ..popover_style(scene) })
         v.stack("words", fixed(w, h, frame)) { mut v =>
             v.decorative()
-            write_aligned(mut v, scene, tip.text, rect(0.0, 0.0, w, h), style, p.ink, .Center)
+            if lines == 0 {
+                write_aligned(mut v, scene, tip.text, rect(0.0, 0.0, w, h), style, p.ink, .Center)
+                return
+            }
+            write(mut v, scene, tip.text, rect(8.0, 7.0, inner + 1.0, line), rex.look.TextStyle { weight: rex.look.MEDIUM, ..style }, p.ink)
+            let top = 7.0 + line + 2.0
+            for detail in tip.details {
+                write_lines(mut v, scene, detail, rect(8.0, top, inner + 1.0, line), DETAIL_LINES, style, p.popover.muted)
+                top += line * std.num.min(lines_of(mut v, scene, detail, style, room).len(), DETAIL_LINES).to_f32()
+            }
         }
     }
 }

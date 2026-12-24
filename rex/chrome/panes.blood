@@ -26,20 +26,22 @@ priv fn draw_pane(scene: Scene, pane: Pane, mut v: ui.View<Intent>, terminal: |m
     let body = rect(pane.body.x - a.x, pane.body.y - a.y, pane.body.w, pane.body.h)
     let radius = if pane.floating { m.floating_radius } else { m.radius }
     let shadow = glaze(p.shadow, p.bar.fill)
-    let card = v.style(ui.Style {
+    let card = v.style(ground(scene, p.bar.fill, ui.Style {
         radius
         clip_children: true
         overlay: pane.floating
         blocks_input: false
-        bg: .Some(solid(p.bar.fill))
         shadow_blur: if pane.floating { scene.metrics.popup.shadow_blur } else { 0.0 }
         shadow_dy: if pane.floating { scene.metrics.popup.shadow_y } else { 0.0 }
         shadow_alpha: if pane.floating { shadow.a } else { 0.0 }
-    })
+    }))
+    // A veil would make a terminal without the keyboard less see-through than the others.
+    let veiled = scene.opacity >= 1.0
     v.stack_at("pane", pane.id, at(a.x, a.y)) { mut v =>
         v.stack("card", fixed(a.w, a.h, card)) { mut v =>
+            tint(mut v, scene, body, scene.ground)
             v.stack("place", at(body.x, body.y)) { mut v =>
-                let clip = v.style(ui.Style { clip_children: true })
+                let clip = v.style(ui.Style { clip_children: true, opacity: if veiled { 1.0 } else { 1.0 - pane.fade } })
                 v.stack("body", fixed(body.w, body.h, clip)) { mut v =>
                     match pane.placeholder {
                         .Some(text) => v.col("instead", ui.Box { align: .Center, justify: .Center, ..ui.Box.fill() }) { mut v =>
@@ -49,9 +51,9 @@ priv fn draw_pane(scene: Scene, pane: Pane, mut v: ui.View<Intent>, terminal: |m
                     }
                 }
             }
-            if pane.fade > 0.0 { draw_veil(scene, pane, body, mut v) }
+            if veiled && pane.fade > 0.0 { draw_veil(scene, pane, body, mut v) }
             if pane.note is .Some(note) { draw_note(scene, note, body, mut v) }
-            if pane.header is .Some(header) { draw_header(scene, pane, header, mut v) }
+            if pane.header is .Some(header) && header_height(scene, pane) > 0.0 { draw_header(scene, pane, header, mut v) }
             if outline_of(scene, pane) is .Some(ink) {
                 let line = v.style(ui.Style { radius, border_w: m.focus_border, border: .Some(solid(ink)) })
                 v.rect("outline", fixed(a.w, a.h, line))
@@ -108,9 +110,12 @@ priv fn draw_note(scene: Scene, note: str, body: ui.Rect, mut v: ui.View<Intent>
     }
 }
 
-/// How high a pane's header is. It lies over the terminal when the body has the whole area.
-priv fn header_height(pane: Pane, m: rex.look.HeaderMetrics) -> f32 {
-    if pane.header is .None { return 0.0 }
+/// How high a pane's header is, or 0 while there is none in sight. It lies over the terminal when the
+/// body has the whole area.
+priv fn header_height(scene: Scene, pane: Pane) -> f32 {
+    let Some(header) = pane.header else { return 0.0 }
+    if header.on_hover && scene.peeking != .Some(pane.id) { return 0.0 }
+    let m = scene.metrics.header
     let above = pane.body.y - pane.area.y
     if above >= m.height { above } else { m.height }
 }
@@ -118,20 +123,20 @@ priv fn header_height(pane: Pane, m: rex.look.HeaderMetrics) -> f32 {
 priv fn draw_header(scene: Scene, pane: Pane, header: Header, mut v: ui.View<Intent>) {
     let m = scene.metrics.header
     let p = scene.palette.header
-    let h = header_height(pane, m)
+    let h = header_height(scene, pane)
     let w = pane.area.w
     let over = pane.body.y - pane.area.y < m.height
     let fill = if over { p.floating.on(scene.palette.bar.fill) } else if pane.focused { p.fill_focused } else { p.fill }
     let ink = if header.faded { p.muted_faded } else { scene.palette.ink }
     let icon_ink = if header.faded { p.icon_faded } else { p.muted }
-    let strip = v.style(ui.Style { bg: .Some(solid(fill)) })
+    let strip = v.style(ui.Style { bg: .Some(solid(fill).with_alpha(if over { 1.0 } else { scene.opacity })) })
     v.stack("header", at(0.0, 0.0)) { mut v =>
         v.stack("strip", fixed(w, h, strip)) { mut v =>
             v.on_click(.Pick { id: pane.id })
             v.describe(if pane.focused { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, spoken(header.name, pane.word))
             block(mut v, rect(0.0, h - 1.0, w, 1.0), solid(p.border), 0.0)
             let here = v.scope_id()
-            let acts = if pane.focused || scene.pointed == .Some(pane.id) || v.hover_within(here) { header_acts(pane, header, m.buttons(w)) } else { [] }
+            let acts = if header.on_hover || pane.focused || scene.pointed == .Some(pane.id) || v.hover_within(here) { header_acts(pane, header, m.buttons(w)) } else { [] }
             let buttons_x = w - m.padding_right - acts.len().to_f32() * m.button
             let x = m.padding_left
             if header.icon != .None { x += m.icon_slot + m.gap - 1.0 }
@@ -148,11 +153,12 @@ priv fn draw_header(scene: Scene, pane: Pane, header: Header, mut v: ui.View<Int
                     block(mut v, rect(word_x, middle(h, DOT), DOT, DOT), solid(word_ink), DOT / 2.0)
                 }
             }
-            v.canvas_static(ART, ui.Size { w, h }) { mut c => draw_icon(mut c, header.icon, m.padding_left, middle(h, m.icon), m.icon, icon_ink) }
+            let glyph = if header.faded { icon_ink } else { program_ink(scene, header.icon, p.hues, icon_ink) }
+            v.canvas_static(ART, ui.Size { w, h }) { mut c => draw_icon(mut c, header.icon, m.padding_left, middle(h, m.icon), m.icon, glyph) }
             for i in 0..acts.len() {
                 let act = acts[i].0
                 let hover = if act == .Close { p.close_hover } else { p.button_hover }
-                let look = ButtonLook { icon: 14.0, radius: m.button_radius, ink: icon_ink, hover: solid(hover.on(fill)), pressed: solid(hover.on(hover.on(fill))) }
+                let look = ButtonLook { icon: 14.0, radius: m.button_radius, ink: icon_ink, hover: raised(scene, hover.on(fill), fill), pressed: raised(scene, hover.on(hover.on(fill)), fill) }
                 let slot = buttons_x + i.to_f32() * m.button + (m.button - m.button_fill) / 2.0
                 icon_button(mut v, "act${i}", rect(slot, middle(h, m.button_fill), m.button_fill, m.button_fill), look, acts[i].1, acts[i].2, .PaneAct { id: pane.id, act })
             }
@@ -250,12 +256,12 @@ priv fn draw_minimized(scene: Scene, mut v: ui.View<Intent>) {
             })
             v.stack("hit", fixed(area.w, area.h, style)) { mut v =>
                 v.on_click(.Restore { id: pane.id })
-                v.describe(0, "Restore ${spoken(pane.name, pane.word)}")
+                v.describe(0, "Restore ${spoken(pane.name, pane.word, pane.working)}")
                 let right = area.w - CAPSULE_RIGHT
-                if pane.word is .Some(word) {
-                    block(mut v, rect(right - DOT, middle(area.h, DOT), DOT, DOT), solid(word_ink(word, p.popover.status, p.popover.muted)), DOT / 2.0)
-                    right -= DOT + 6.0
-                }
+                let state = State { word: pane.word, working: pane.working }
+                let text = scene.metrics.text
+                let left = write_state(mut v, scene, state, right, area.h, 0.0, text.sidebar_status, text.pane_name, p.popover.status, p.popover.muted)
+                if left < right { right = left - CAPSULE_STATE_GAP }
                 write(mut v, scene, pane.name, rect(CAPSULE_LEFT, 0.0, right - CAPSULE_LEFT, area.h), scene.metrics.text.pane_name, p.ink)
                 v.canvas_static(ART, ui.Size { w: area.w, h: area.h }) { mut c => draw_icon(mut c, .Float, 11.0, middle(area.h, 13.0), 13.0, p.popover.muted) }
             }

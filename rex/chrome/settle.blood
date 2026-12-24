@@ -10,13 +10,30 @@ pub struct Memory {
     priv focused: u64 = 0
     priv pick: Pick = Pick {}
     priv hover: Hover = Hover {}
+    /// When the spinners take their next step, or 0 when none is in sight.
+    priv next_turn: u64 = 0
+    priv peek: Peek = Peek {}
 }
 
 pub fn Memory.new() -> Memory { Memory {} }
 
-/// When `settle` has something to do although nothing happened: the pointer has then rested long
-/// enough on a button for the button to say what it does.
-pub fn Memory.deadline(memory: Memory) -> Option<u64> { hover_deadline(memory.hover) }
+/// When to call `settle` and `peek` although nothing happened: a spinner in sight takes a step, a header
+/// comes out or goes away, or the pointer has rested long enough on a button for the button to say what
+/// it does.
+pub fn Memory.deadline(memory: Memory) -> Option<u64> {
+    let first = hover_deadline(memory.hover)
+    for at in [memory.next_turn, memory.peek.at] {
+        if at != 0 { first = .Some(std.num.min(at, first ?? at)) }
+    }
+    first
+}
+
+/// For a window that can't be seen: no deadline comes before `until`.
+pub fn Memory.put_off(mut memory: Memory, until: u64) {
+    memory.hover = Hover {}
+    if memory.next_turn != 0 { memory.next_turn = std.num.max(memory.next_turn, until) }
+    if memory.peek.at != 0 { memory.peek.at = std.num.max(memory.peek.at, until) }
+}
 
 /// What the pointer chose in the text being edited since the last call. Ask after every event.
 pub fn Memory.take_picked(mut memory: Memory) -> Option<Picked> { std.mem.replace(mut memory.pick.news, .None) }
@@ -29,7 +46,9 @@ priv struct Chosen { id: u64, rows: u64 }
 /// event that the window got. It scrolls to a row that was selected with the keyboard or has to be in
 /// sight, and fills in the parts of the scene that are its business. Without it everything else still
 /// works. `now` is on the clock of the window's events. Buttons only say what they do when it is given.
-pub fn settle(mut memory: Memory, mut scene: Scene, mut w: ui.Scene<Intent>, now: u64 = 0) {
+/// `extend` while Shift is down, so that a click in a text goes on with what is selected.
+pub fn settle(mut memory: Memory, mut scene: Scene, mut w: ui.Scene<Intent>, now: u64 = 0, extend: bool = false) {
+    keep_peeking(mut memory, mut scene)
     let moved = reveal_in_sidebar(mut memory, scene, mut w)
     if reveal_in_popup(mut memory, scene, mut w) { moved = true }
     if first_page(mut memory, scene, mut w) { moved = true }
@@ -39,7 +58,8 @@ pub fn settle(mut memory: Memory, mut scene: Scene, mut w: ui.Scene<Intent>, now
         scene.dragged = dragged
         moved = true
     }
-    follow_pick(mut memory.pick, scene, w)
+    if turn_spinners(mut memory, mut scene, w, now) { moved = true }
+    follow_pick(mut memory.pick, scene, w, extend)
     let scrolled = scrolled_now(scene, w)
     if scrolled != scene.scrolled {
         scene.scrolled = scrolled
@@ -53,10 +73,65 @@ pub fn settle(mut memory: Memory, mut scene: Scene, mut w: ui.Scene<Intent>, now
     if moved { w.invalidate() }
 }
 
+priv const TURN_TIME: u64 = 100_000_000
+
+priv fn turn_spinners(mut memory: Memory, mut scene: Scene, w: ui.Scene<Intent>, now: u64) -> bool {
+    let turns = now > 0 && !scene.still && spins(scene, w)
+    memory.next_turn = if turns { (now / TURN_TIME + 1) * TURN_TIME } else { 0 }
+    let turn = if turns { (now / TURN_TIME % TURNS.to_u64()).to_u32() } else { 0 }
+    let moved = turn != scene.turn
+    scene.turn = turn
+    moved
+}
+
+/// Whether a spinner is in sight.
+priv fn spins(scene: Scene, w: ui.Scene<Intent>) -> bool {
+    for pane in scene.minimized { if turns_for(pane.word, pane.working) { return true } }
+    if scene.bar is .Some(bar) && bar.tabs is .Some(tabs) {
+        for tab in tabs {
+            // The strip leaves out tabs that it has no room for, which only shows once it was drawn.
+            let drawn = w.rect_of(strip_id()) is .None || w.rect_of(strip_id().index(tab.id).child("tab")) is .Some(_)
+            if drawn && turns_for(tab.word, tab.working && !tab.muted) { return true }
+        }
+    }
+    let Some(bar) = scene.sidebar else { return false }
+    let from = w.scroll_of(side_list_id())
+    let to = from + side_list_height(scene, bar)
+    let y = SIDE_TOP
+    for row in side_rows(bar) {
+        let h = side_height(scene, bar, row)
+        if y < to && y + h > from && row_spins(bar, row) { return true }
+        y += h + scene.metrics.sidebar.row_gap
+    }
+    false
+}
+
+priv fn turns_for(word: Option<rex.model.Word>, working: bool) -> bool { State { word, working }.spins() }
+
+priv fn row_spins(bar: Sidebar, row: SideRow) -> bool {
+    match row {
+        .Host { host: i } => {
+            let host = bar.hosts[i]
+            host.folded && host.link == .Online && turns_for(host.word, host.working)
+        }
+        .Session { host, session } => {
+            let it = bar.hosts[host].sessions[session]
+            it.tabs.is_empty() && turns_for(it.word, it.working)
+        }
+        .Tab { host, session, tab } => {
+            let it = bar.hosts[host].sessions[session].tabs[tab]
+            turns_for(it.word, it.working && !it.muted)
+        }
+        .Doing { group, row: i } => bar.activity is .Some(activity) && turns_for(activity.groups[group].rows[i].word, activity.groups[group].rows[i].working)
+        .Gap { .. } | .Note { .. } | .GroupGap { .. } | .Group { .. } => false
+    }
+}
+
 /// The pointer's shape over the chrome.
 pub fn pointer(scene: Scene, w: ui.Scene<Intent>, x: f32, y: f32) -> ui.PointerCursor {
     let handle = root_id().child("edge").child("handle")
     if w.drag_id() == handle { return .ResizeEW }
+    if scene.dragged is .Some(_) { return .Pointer }
     if y < 0.0 { return .Default }
     if edited(scene) is .Some(text) && w.rect_of(text.line) is .Some(area) && (area.contains(x, y) || is_held(text, w)) { return .Text }
     if scene.sidebar is .None || !(scene.overlay is .None) { return .Default }
@@ -123,6 +198,8 @@ priv fn side_row_id(bar: Sidebar, row: SideRow) -> Option<u64> {
         .Host { host } => .Some(bar.hosts[host].id)
         .Session { host, session } => .Some(bar.hosts[host].sessions[session].id)
         .Tab { host, session, tab } => .Some(bar.hosts[host].sessions[session].tabs[tab].id)
+        .GroupGap { .. } | .Group { .. } => .None
+        .Doing { group, row: i } => .Some(bar.activity?.groups[group].rows[i].id)
     }
 }
 
@@ -225,16 +302,38 @@ priv fn dragged_tab(scene: Scene, w: ui.Scene<Intent>) -> Option<Dragged> {
     let id = w.drag_id()
     if scene.bar is .Some(bar) && bar.tabs is .Some(tabs) {
         for tab in tabs {
-            if strip_id().index(tab.id).child("tab") == id { return .Some(Dragged { id: tab.id, before: landing(tabs, tab.id, true, w) }) }
+            if strip_id().index(tab.id).child("tab") != id { continue }
+            return .Some(Dragged { id: tab.id, before: session_under(scene, tab.id, w) ?? landing(tabs, tab.id, true, w) })
         }
     }
     if scene.sidebar is .Some(bar) {
         for host in bar.hosts {
             for session in host.sessions {
                 for tab in session.tabs {
-                    if side_list_id().index(tab.id) == id { return .Some(Dragged { id: tab.id, before: landing(session.tabs, tab.id, false, w) }) }
+                    if side_list_id().index(tab.id) != id { continue }
+                    return .Some(Dragged { id: tab.id, before: session_under(scene, tab.id, w) ?? landing(session.tabs, tab.id, false, w) })
                 }
             }
+        }
+    }
+    .None
+}
+
+/// The session under the pointer that the tab could move to: another one on the same host.
+priv fn session_under(scene: Scene, tab: u64, w: ui.Scene<Intent>) -> Option<u64> {
+    let bar = scene.sidebar?
+    if bar.activity is .Some(_) { return .None }
+    let x = w.eph.pointer_x
+    let y = w.eph.pointer_y
+    let top = side_list_top(scene, bar)
+    if y < top || y >= top + side_list_height(scene, bar) { return .None }
+    for host in bar.hosts {
+        // A tab on top isn't in the sidebar. It belongs to the session on show.
+        let home = host.sessions.find { session => session.tabs.any({ t => t.id == tab }) || session.current }
+        if home is .None { continue }
+        for session in host.sessions {
+            if !session.takes_tabs || home is .Some(own) && own.id == session.id { continue }
+            if w.rect_of(side_list_id().index(session.id)) is .Some(area) && area.contains(x, y) { return .Some(session.id) }
         }
     }
     .None

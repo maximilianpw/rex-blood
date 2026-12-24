@@ -15,7 +15,8 @@ pub struct Window {
     presented_at: Option<u64> = .None
     /// An address that waits for the token with which its program can come to the front, but not past this time.
     opening: Option<(str, u64)> = .None
-    see_through: bool = false
+    /// When the compositor last had no frame of this window that it hadn't shown.
+    seen_at: u64 = 0
     shown: bool = false
 }
 
@@ -23,6 +24,10 @@ priv const MAX_EVENTS: u64 = 128
 priv const MAX_COMPOSED: u64 = 4096
 /// Output alone draws no more often than this.
 priv const FRAME: u64 = 8_000_000
+/// A window that can't be seen turns its spinners no more often than this.
+priv const UNSEEN: u64 = 1_000_000_000
+/// A compositor shows a frame of a window that can be seen sooner than this.
+priv const IN_FLIGHT: u64 = 250_000_000
 priv const MILLISECOND: u64 = 1_000_000
 
 /// `.None` when this computer can't open one.
@@ -55,6 +60,7 @@ pub fn Window.look(mut w: Window, font: rex.config.Font, config: rex.config.Conf
     needs { ui.WindowHost, ui.LinuxHost }
 {
     let fonts = bind_fonts(mut w.host, font)
+    let opacity = config.appearance.background_opacity.to_f32()
     let look = rex.screen.Look {
         faces: fonts.faces
         cells: measure_cells(w.host, fonts.faces.regular, font, config.panes)
@@ -64,6 +70,7 @@ pub fn Window.look(mut w: Window, font: rex.config.Font, config: rex.config.Conf
         copy_on_select: config.clipboard.copy_on_select
         improve_contrast: config.appearance.improve_contrast
         fill_padding: config.panes.fill_padding
+        opacity: if w.host.set_transparent(opacity < 1.0) { opacity } else { 1.0 }
     }
     (look, fonts.missing)
 }
@@ -86,14 +93,20 @@ fn Window.listen(mut w: Window, mut app: App, mut files: Files, until: u64)
             let (x, y) = app.pointer ?? (0.0, 0.0)
             if event.input(x, y) is .Some(input) { w.scene.input_with(mut app, input, draw, take_intent) }
             app.on_intents(now)
-            rex.chrome.settle(mut w.scrolled, mut app.picture, mut w.scene, now)
+            rex.chrome.settle(mut w.scrolled, mut app.picture, mut w.scene, now, mods_of(event).shift)
             if w.scrolled.take_picked() is .Some(picked) { app.pick_text(picked) }
         }
         // A paste goes to the pane and comes before the keys that it had when it was asked for.
         w.run_errands(mut app, mut files, now)
     }
-    if w.scrolled.deadline() is .Some(at) && at <= now { app.stale = true }
-    if count > 0 { w.follow(app) }
+    if w.host.can_present() { w.seen_at = now }
+    if w.scrolled.deadline() is .Some(at) && at <= now {
+        // The picture stays as it is, so there is nothing to put together anew.
+        if now >= w.seen_at + IN_FLIGHT { w.scrolled.put_off(now + UNSEEN) } else { rex.chrome.settle(mut w.scrolled, mut app.picture, mut w.scene, now) }
+    }
+    let peeked = rex.chrome.peek(mut w.scrolled, mut app.picture, app.pointer, !(app.grip is .None), now)
+    if peeked { w.scene.invalidate() }
+    if count > 0 || peeked { w.follow(app) }
 }
 
 /// What an input method holds must be read before the next `poll`.
