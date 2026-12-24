@@ -8,7 +8,12 @@ pub struct Restored {
     vt: Vec<u8>
     /// The start of a sequence whose end is still to come. It goes between `vt` and the live output.
     unfinished: Vec<u8>
+    /// Whether all scrollback is there. It is left out when `vt` would be longer than `MAX_VT`.
+    whole: bool
 }
+
+/// About the longest VT that is handed on. 100,000 full lines of 80 columns take an eighth of it.
+pub const MAX_VT: u64 = 67_108_864
 
 @derive(Copy, Eq, Show)
 pub enum Rejected {
@@ -16,6 +21,8 @@ pub enum Rejected {
     /// This build reads version 1 only.
     Version { found: u16 },
     Damaged,
+    /// Even without scrollback it is longer than `MAX_VT`.
+    TooLarge,
     OutOfMemory,
 }
 
@@ -28,7 +35,10 @@ pub shareable service Snapshots {
 pub shareable extern service GhosttySys {
     priv fn decoder_new(allocator: u64, mut out: u64, bytes: [u8]) -> i32 = "ghostty_snapshot_decoder_new_buf";
     priv fn decoder_set_bool(decoder: u64, option: i32, mut value: u8) -> i32 = "ghostty_snapshot_decoder_set";
+    priv fn decoder_set_u64(decoder: u64, option: i32, mut value: u64) -> i32 = "ghostty_snapshot_decoder_set";
     priv fn decoder_decode(decoder: u64, mut terminal: u64) -> i32 = "ghostty_snapshot_decoder_decode";
+    /// Leaves out the scrollback.
+    priv fn decoder_ready(decoder: u64, mut terminal: u64) -> i32 = "ghostty_snapshot_decoder_ready";
     priv fn decoder_free(decoder: u64) = "ghostty_snapshot_decoder_free";
     priv fn terminal_get_u16(terminal: u64, data: i32, mut out: u16) -> i32 = "ghostty_terminal_get";
     priv fn terminal_get_i32(terminal: u64, data: i32, mut out: i32) -> i32 = "ghostty_terminal_get";
@@ -53,6 +63,8 @@ pub shareable extern service GhosttySys {
 priv const OUT_OF_MEMORY: i32 = -1
 priv const OUT_OF_SPACE: i32 = -3
 priv const DECODER_RETAIN_CONTINUATION: i32 = 2
+priv const DECODER_COMPRESS_HISTORY: i32 = 3
+priv const DECODER_IMAGE_BYTES: i32 = 4
 priv const TERMINAL_COLS: i32 = 1
 priv const TERMINAL_ROWS: i32 = 2
 priv const TERMINAL_ACTIVE_SCREEN: i32 = 6
@@ -83,7 +95,7 @@ priv const EXTRAS_SCREEN: i32 = 0xFC0
 pub layer Snapshots.Ghostty: Snapshots needs { GhosttySys } {
     fn decode(snapshot: [u8]) -> Restored fails { Rejected } {
         check_header(snapshot)?
-        restore(snapshot)?
+        restore(snapshot, MAX_VT)?
     }
 }
 
@@ -97,6 +109,7 @@ pub layer Snapshots.Plain: Snapshots {
             rows: u16_le(snapshot, PLAIN_TEXT - 2)
             vt: snapshot[PLAIN_TEXT..snapshot.len() - RECORD_HEADER].to_vec()
             unfinished: Vec.new()
+            whole: true
         }
     }
 }
@@ -129,8 +142,15 @@ priv fn check_header(snapshot: [u8]) fails { Rejected } {
     if version != 1 { fail .Version { found: version } }
 }
 
-priv fn restore(snapshot: [u8]) -> Restored needs { GhosttySys } fails { Rejected } {
-    let terminal = decode_terminal(snapshot)?
+priv fn restore(snapshot: [u8], limit: u64) -> Restored needs { GhosttySys } fails { Rejected } {
+    let whole: Option<Restored> = try { .Some(rewrite(snapshot, true, limit)?) } catch {
+        e => if e == .TooLarge { .None } else { fail e }
+    }
+    match move whole { .Some(restored) => move restored, .None => rewrite(snapshot, false, limit)? }
+}
+
+priv fn rewrite(snapshot: [u8], whole: bool, limit: u64) -> Restored needs { GhosttySys } fails { Rejected } {
+    let terminal = decode_terminal(snapshot, whole)?
     defer GhosttySys.terminal_free(terminal)
     // A synchronized update that was open would keep the receiving terminal from drawing.
     set_mode(terminal, 2026, false)?
@@ -141,16 +161,16 @@ priv fn restore(snapshot: [u8]) -> Restored needs { GhosttySys } fails { Rejecte
     if screen == 1 {
         // The formatter writes the active screen only, so the primary one comes from a second copy.
         let mode = alternate_mode(terminal)?
-        let primary = decode_terminal(snapshot)?
+        let primary = decode_terminal(snapshot, whole)?
         defer GhosttySys.terminal_free(primary)
         GhosttySys.terminal_vt_write(primary, std.bytes.of_str("\x18\x1b[?${mode}l"))
-        format(primary, EXTRAS_SCREEN, mut out)?
+        format(primary, EXTRAS_SCREEN, limit, mut out)?
         // The formatter expects a plain pen, and the primary screen's is still in place here.
         out.push_str("\x1b[?${mode}h\x1b[0m\x1b[0\"q\x1b]8;;\x1b\\\x1b(B\x1b)B\x0f")
     }
     // One of these can still be on after another one left the alternate screen.
     for mode in ALTERNATE_MODES { set_mode(terminal, mode, false)? }
-    format(terminal, EXTRAS_WHOLE, mut out)?
+    format(terminal, EXTRAS_WHOLE, limit, mut out)?
     write_colors(terminal, mut out)?
     write_cursor_shape(terminal, mut out)?
 
@@ -158,7 +178,7 @@ priv fn restore(snapshot: [u8]) -> Restored needs { GhosttySys } fails { Rejecte
     let rows = 0u16
     check(GhosttySys.terminal_get_u16(terminal, TERMINAL_COLS, mut cols))?
     check(GhosttySys.terminal_get_u16(terminal, TERMINAL_ROWS, mut rows))?
-    Restored { cols, rows, vt: out, unfinished: unfinished(terminal)? }
+    Restored { cols, rows, vt: move out, unfinished: unfinished(terminal, limit)?, whole }
 }
 
 /// Which of the three modes that show the alternate screen is on.
@@ -185,18 +205,27 @@ priv fn check(result: i32) fails { Rejected } {
     if result != 0 { fail .Damaged }
 }
 
-priv fn decode_terminal(snapshot: [u8]) -> u64 needs { GhosttySys } fails { Rejected } {
+priv fn decode_terminal(snapshot: [u8], whole: bool) -> u64 needs { GhosttySys } fails { Rejected } {
     let decoder = 0u64
     check(GhosttySys.decoder_new(0, mut decoder, snapshot))?
     defer GhosttySys.decoder_free(decoder)
-    let retain = 1u8
-    check(GhosttySys.decoder_set_bool(decoder, DECODER_RETAIN_CONTINUATION, mut retain))?
+    configure(decoder)?
     let terminal = 0u64
-    check(GhosttySys.decoder_decode(decoder, mut terminal))?
+    check(if whole { GhosttySys.decoder_decode(decoder, mut terminal) } else { GhosttySys.decoder_ready(decoder, mut terminal) })?
     terminal
 }
 
-priv fn format(terminal: u64, extras: i32, mut out: Vec<u8>) needs { GhosttySys } fails { Rejected } {
+priv fn configure(decoder: u64) needs { GhosttySys } fails { Rejected } {
+    let retain = 1u8
+    let compress = 1u8
+    // The formatter leaves images out, so there is no point in restoring them.
+    let image_bytes = 0u64
+    check(GhosttySys.decoder_set_bool(decoder, DECODER_RETAIN_CONTINUATION, mut retain))?
+    check(GhosttySys.decoder_set_bool(decoder, DECODER_COMPRESS_HISTORY, mut compress))?
+    check(GhosttySys.decoder_set_u64(decoder, DECODER_IMAGE_BYTES, mut image_bytes))?
+}
+
+priv fn format(terminal: u64, extras: i32, limit: u64, mut out: Vec<u8>) needs { GhosttySys } fails { Rejected } {
     let formatter = 0u64
     check(GhosttySys.formatter_new(0, mut formatter, terminal))?
     defer GhosttySys.formatter_free(formatter)
@@ -213,18 +242,20 @@ priv fn format(terminal: u64, extras: i32, mut out: Vec<u8>) needs { GhosttySys 
     let measured = GhosttySys.formatter_format(formatter, mut out[out.len()..], mut size)
     if measured != OUT_OF_SPACE { check(measured)? }
     if size == 0 { return }
+    if out.len() + size > limit { fail .TooLarge }
     let start = out.len()
     out.resize_u8(start + size, 0)
     check(GhosttySys.formatter_format(formatter, mut out[start..], mut size))?
     out.truncate(start + size)
 }
 
-priv fn unfinished(terminal: u64) -> Vec<u8> needs { GhosttySys } fails { Rejected } {
+priv fn unfinished(terminal: u64, limit: u64) -> Vec<u8> needs { GhosttySys } fails { Rejected } {
     let size = 0u64
     let out: Vec<u8> = Vec.new()
     let measured = GhosttySys.terminal_continuation(terminal, mut out[..], mut size)
     if measured != OUT_OF_SPACE { check(measured)? }
     if size == 0 { return out }
+    if size > limit { fail .TooLarge }
     out.resize_u8(size, 0)
     check(GhosttySys.terminal_continuation(terminal, mut out[..], mut size))?
     out.truncate(size)
