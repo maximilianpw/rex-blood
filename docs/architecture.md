@@ -2,7 +2,8 @@
 
 rex-blood is a client. The Rex server owns sessions, tabs, layouts, terminals and custom actions;
 rex-blood draws them, sends input and asks for changes. It never invents layout: every change is a
-request, and the screen follows the server's next view.
+request, and the screen follows the server's next view. A few changes are shown before that view comes, see
+[What is on show](#what-is-on-show).
 
 ## Packages
 
@@ -18,7 +19,7 @@ and kept out of Git.
 | `rex.look` | Themes, the palette derived from one, sizes | nothing |
 | `rex.native` | libghostty-vt behind the `Snapshots` service. The only package that calls C | libghostty-vt |
 | `rex.link` | Connections to hosts behind the `Rex` service | sockets |
-| `rex.client` | Application state and `update` | services |
+| `rex.client` | Everything the app knows and decides without a window: hosts, sessions, tabs, what is attached, owned and sized, commands, shortcuts, status, notifications | servers, through `rex.link` only |
 | `rex.app` | `main`, the window, drawing, files, the desktop | window, files, D-Bus |
 
 ## Threads
@@ -72,6 +73,24 @@ that, scrollback is left out and the pane is inexact too.
 The server's terminal has already answered every query a program made, so whatever Blood's `vt` wants to
 reply is dropped.
 
+## What is on show
+
+`rex.client.Client` is the application without its window. The window tells it what a person did and what
+`rex.link` heard, and does what comes back as `Effect`s: draw again, restore a terminal, notify, copy, ask.
+Its tests run it against a small Rex server that lives in the tests.
+
+Each session has two views: the server's, and that one with every wish still on its way put in. A wish is a
+change whose result is certain enough to show at once: another tab or focus, zoom, a split's ratio, a floating
+pane's place, bringing one back. It goes away when the server refuses it, when a view with its revision comes,
+or after 8 seconds. New, closed and moved panes appear when the server has them.
+
+After every event `settle` compares what is shown with what was asked for: it attaches to the session, opens
+the terminals of the tab, claims and sizes them, and marks their status as seen. The 24 terminals shown last
+stay attached, so going back to one is instant.
+
+After a reconnect the old views stay until the new ones are there, and everything a server told before counts
+for nothing.
+
 ## Input
 
 Every key goes to the server as `client.key` with the pane it is meant for, or runs a command of ours when
@@ -80,18 +99,35 @@ is how Ctrl+H/J/K/L reach Neovim and fzf. Paste, mouse and wheel go through `blo
 handled in the order they were sent; `terminal.write` is not, so it isn't used.
 
 Input goes through `Command.Input`, which the connection itself refuses while the host isn't online or the
-pane isn't live and restored. It is never kept for later.
+pane isn't live and restored. It isn't kept for later, with one exception. Who presses a shortcut for a new
+pane and types on means the new pane. From the request until its terminal is open, at most 3 seconds and 64
+keys, `rex.client` keeps what is typed for it. It is dropped when the server refuses, when that takes longer,
+or when the person turns to another pane.
 
 ## Size and ownership
 
 A terminal has the size its owner gives it. When the window gets the focus or shows another tab, it claims
 the panes on screen, once. A key, click or paste claims the pane it goes to. Scrolling, selecting and
 hovering claim nothing, and neither does losing a pane to another client, or two clients would fight over
-it. Only an owner sends a size. Anyone else draws the grid as it is.
+it. A pane on screen that nobody owns is claimed while the window has the focus. Only an owner sends a size,
+at most 25 a second while the window is dragged. Anyone else draws the grid as it is.
 
 ## Keymap
 
-See [decision 3](decisions/0003-keymap-precedence.md).
+See [decision 3](decisions/0003-keymap-precedence.md). Every host has its own keymap, asked for when it
+connects and whenever a server says its config changed. Until it is there, and when a server says nothing for
+8 seconds, rex-blood's own shortcuts work alone.
+
+## Actions, status and notifications
+
+- An action of `init.lua` runs on this computer's server when its config has it, wherever the session is, and
+  otherwise on the session's host. Only this computer's server may reach other hosts through the window.
+- Other programs may run actions in the window (`rex -C LABEL do ACTION`) only with `client.remote_control`.
+- The status of a program comes from events. What happened before a connection is read once per terminal, the
+  session on show first, at most 3 reads at a time per host.
+- A pane notifies only while the person isn't looking at it: at most once in 2 seconds with the newest text,
+  and 8 times a minute per host. The rest is summed up in one notification.
+- Only the focused pane of the focused window may set the clipboard.
 
 ## Config and state
 
