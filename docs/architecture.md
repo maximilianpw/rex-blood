@@ -83,6 +83,11 @@ A snapshot this build can't read is replaced by `com.superlogical.terminal.forma
 output that arrives while attaching. The pane is marked as inexact. At most 64 MiB of VT are restored. Above
 that, scrollback is left out and the pane is inexact too.
 
+libghostty-vt writes a terminal as text without its pictures, so `rex.native` reads those from the records
+of the snapshot (`pictures.blood`) and writes them between the lines of the text. The records are those of
+snapshot version 1. `agreement_tests.blood` and `pictures_tests.blood` compare Ghostty and `vt` over random
+programs.
+
 The server's terminal has already answered every query a program made, so whatever Blood's `vt` wants to
 reply is dropped.
 

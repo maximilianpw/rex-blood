@@ -136,7 +136,7 @@ Every setting can be written under its table or in one line: `[font]` and then `
 | `terminal.cursor_blink` | `"off"` | "off", "slow", "normal" or "fast" | How fast the cursor blinks. |
 | `terminal.scroll_multiplier` | `1.0` | a number from 0.25 to 5 | 2 scrolls twice as far. |
 | `terminal.links_open_apps` | `"ask_first"` | "ask_first", "always_open" or "never_open" | What a link that opens another app does. Web links always open. |
-| `terminal.images` | `true` | true or false | Shows images that programs draw. |
+| `terminal.images` | `true` | true or false | Shows images that programs draw. Without it their room stays empty. |
 
 ### Closing
 

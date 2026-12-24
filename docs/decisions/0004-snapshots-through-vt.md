@@ -11,5 +11,7 @@ open synchronized update, and images.
 
 **Why.** Blood's `ui.terminal` draws Blood's `vt`, with selection, search and links that would have to be
 written again for another emulator. The losses are few and known, so `rex.native` writes them itself; a
-property test checks that a restored terminal restores to the same thing again. Images are not carried over
-yet. The buffer variants of the C functions need no pointers on our side, which is why no shim is needed.
+property test checks that a restored terminal restores to the same thing again. It reads images from the
+snapshot's own records, because taking them from the library would need pointers into it; those records are of
+version 1, so check them when the library changes. The buffer variants of the C functions need no pointers on
+our side, which is why no shim is needed, and `nix/native-abi.c` compares our numbers with the C headers.

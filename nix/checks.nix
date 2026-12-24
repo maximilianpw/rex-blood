@@ -77,6 +77,14 @@ in
     grep -q '^ok: 0 lint findings' lint.log
   '';
 
+  # Blood trusts what rex.native says about C. This compares it with the headers.
+  native-abi = run "native-abi" ''
+    {
+      sed -nE 's/^priv const ([A-Z_]+): i32 = (.+)$/#define REX_\1 (\2)/p' rex/native/*.blood
+      cat ${./native-abi.c}
+    } | clang -I pkg/ui -Werror=unused-macros -fsyntax-only -xc -
+  '';
+
   test =
     (run "test" ''
       blood test rex | tee test.log

@@ -45,7 +45,8 @@ pub shareable extern service GhosttySys {
     priv fn terminal_get_i32(terminal: u64, data: i32, mut out: i32) -> i32 = "ghostty_terminal_get";
     priv fn terminal_get_u64(terminal: u64, data: i32, mut out: u64) -> i32 = "ghostty_terminal_get";
     priv fn terminal_get_bytes(terminal: u64, data: i32, @ptr mut out: [u8]) -> i32 = "ghostty_terminal_get";
-    priv fn terminal_set_bytes(terminal: u64, option: i32, @ptr value: [u8]) -> i32 = "ghostty_terminal_set";
+    priv fn terminal_get_mode(terminal: u64, data: i32, mut mode: ModeConfig) -> i32 = "ghostty_terminal_get";
+    priv fn terminal_set_mode(terminal: u64, option: i32, mode: ModeConfig) -> i32 = "ghostty_terminal_set";
     priv fn terminal_grid_ref(terminal: u64, move point: GridPoint, mut out: GridRef) -> i32 = "ghostty_terminal_grid_ref";
     priv fn grid_ref_row(at: GridRef, mut row: u64) -> i32 = "ghostty_grid_ref_row";
     priv fn row_get_bool(row: u64, data: i32, mut out: u8) -> i32 = "ghostty_row_get";
@@ -80,9 +81,15 @@ priv struct GridRef { page: u64 = 0, x: u16 = 0, y: u16 = 0, end: u32 = 0 }
 @derive(Copy)
 priv struct Selection { first: GridRef, last: GridRef, rectangle: u8 = 0, end: [u8; 7] = [0u8; 7] }
 
-// Values from the 1.0.2 headers. They moved between releases, so check them when the library changes.
+/// `GhosttyTerminalModeConfig`.
+@repr(C)
+@derive(Copy)
+priv struct ModeConfig { mode: u16, on: u8 = 0, end: u8 = 0 }
+
+// Values from the 1.0.2 headers, which nix/native-abi.c compares them with. They moved between releases.
 priv const OUT_OF_MEMORY: i32 = -1
 priv const OUT_OF_SPACE: i32 = -3
+priv const NO_VALUE: i32 = -4
 priv const DECODER_RETAIN_CONTINUATION: i32 = 2
 priv const DECODER_COMPRESS_HISTORY: i32 = 3
 priv const DECODER_IMAGE_BYTES: i32 = 4
@@ -213,7 +220,8 @@ priv fn rewrite(snapshot: [u8], whole: bool, limit: u64) -> Restored needs { Gho
     let rows = 0u16
     check(GhosttySys.terminal_get_u16(terminal, TERMINAL_COLS, mut cols))?
     check(GhosttySys.terminal_get_u16(terminal, TERMINAL_ROWS, mut rows))?
-    Restored { cols, rows, vt: move out, unfinished: unfinished(terminal, limit)?, whole }
+    let rest = unfinished(terminal, text_limit.saturating_sub(out.len()))?
+    Restored { cols, rows, vt: move out, unfinished: move rest, whole }
 }
 
 /// Which of the three modes that show the alternate screen is on.
@@ -223,18 +231,13 @@ priv fn alternate_mode(terminal: u64) -> u16 needs { GhosttySys } fails { Reject
 }
 
 priv fn has_mode(terminal: u64, mode: u16) -> bool needs { GhosttySys } fails { Rejected } {
-    let query = mode_config(mode, false)
-    check(GhosttySys.terminal_get_bytes(terminal, TERMINAL_GET_MODE, mut query[..]))?
-    query[2] != 0
+    let query = ModeConfig { mode }
+    check(GhosttySys.terminal_get_mode(terminal, TERMINAL_GET_MODE, mut query))?
+    query.on != 0
 }
 
 priv fn set_mode(terminal: u64, mode: u16, on: bool) needs { GhosttySys } fails { Rejected } {
-    check(GhosttySys.terminal_set_bytes(terminal, TERMINAL_SET_MODE, mode_config(mode, on)[..]))?
-}
-
-/// `GhosttyTerminalModeConfig`: the mode number, then whether it is on.
-priv fn mode_config(mode: u16, on: bool) -> [u8; 4] {
-    [(mode & 0xFF).to_u8(), (mode >> 8).to_u8(), if on { 1 } else { 0 }, 0]
+    check(GhosttySys.terminal_set_mode(terminal, TERMINAL_SET_MODE, ModeConfig { mode, on: if on { 1 } else { 0 } }))?
 }
 
 priv fn check(result: i32) fails { Rejected } {
@@ -433,14 +436,17 @@ priv fn write_colors(terminal: u64, mut out: Vec<u8>) needs { GhosttySys } fails
         (11u8, TERMINAL_BACKGROUND, TERMINAL_BACKGROUND_DEFAULT),
         (12u8, TERMINAL_CURSOR, TERMINAL_CURSOR_DEFAULT),
     ] {
-        let color: [u8; 3] = [0u8; 3]
-        if GhosttySys.terminal_get_bytes(terminal, set, mut color[..]) != 0 { continue }
-        let default_color: [u8; 3] = [0u8; 3]
-        let has_default = GhosttySys.terminal_get_bytes(terminal, unset, mut default_color[..]) == 0
-        if !has_default || color != default_color {
-            push_color(mut out, "$code", color[..])
-        }
+        let color = read_color(terminal, set)?
+        if color is .Some(rgb) && color != read_color(terminal, unset)? { push_color(mut out, "$code", rgb[..]) }
     }
+}
+
+priv fn read_color(terminal: u64, data: i32) -> Option<[u8; 3]> needs { GhosttySys } fails { Rejected } {
+    let color: [u8; 3] = [0u8; 3]
+    let result = GhosttySys.terminal_get_bytes(terminal, data, mut color[..])
+    if result == NO_VALUE { return .None }
+    check(result)?
+    .Some(color)
 }
 
 /// `code` is the start of the OSC, up to the colour.
