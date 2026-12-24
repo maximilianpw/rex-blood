@@ -136,7 +136,8 @@ it. What reads more than a few cells there has to unpack the history first, as `
 
 An address is shown to a person through `rex.screen.shown_address`, in the line below a terminal and in the question
 before an unusual link. The host that will be asked is always in it, and what stands before an `@` is left out unless
-it is a plain user name.
+it is a plain user name. The questions before a file is opened or fetched show its path through
+`shown_path_in_lines`, which keeps the end of the file's name.
 
 ## What is on show
 
