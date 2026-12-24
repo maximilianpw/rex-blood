@@ -1,0 +1,136 @@
+namespace rex.client
+
+/// A folder to read on the computer that a pane is on. The answer repeats it.
+@derive(Eq, Show)
+pub struct FolderAsk {
+    pub pane: rex.link.PaneId
+    /// Absolute, or under `~`. Empty is where the program in the foreground is.
+    pub path: str
+    /// Only names that begin with it, for a folder with too much in it to list.
+    pub prefix: str = ""
+    pub files: bool = false
+}
+
+@derive(Eq, Show)
+enum FolderCall {
+    Read(FolderAsk)
+    /// What runs in the pane is asked for before anything is typed there.
+    Change { pane: rex.link.PaneId, path: str }
+}
+
+/// Reads a folder. `Effect.Folder` has the answer.
+pub fn Client.read_folder(mut c: Client, ask: FolderAsk, now: u64, mut effects: Vec<Effect>) needs { rex.link.Rex } {
+    if c.reachable(ask.pane) is .Some((i, spot)) {
+        let _ = c.ask(i, .Folders(.Read(ask.clone())), rex.wire.ask.list_folder(spot.session, spot.block, ask.path, ask.files, ask.prefix))
+    } else {
+        let why = if c.spot_of(ask.pane).is_none() { "This terminal is closed." } else { "This terminal's host isn't connected." }
+        c.effects.push(.Folder { ask: ask.clone(), result: .Err(why) })
+    }
+    c.finish(now, mut effects)
+}
+
+/// Makes the shell in the pane change to a folder, or says why it can't.
+pub fn Client.change_folder(mut c: Client, pane: rex.link.PaneId, path: str, now: u64, mut effects: Vec<Effect>) needs { rex.link.Rex } {
+    if c.reachable(pane) is .Some((i, spot)) {
+        let _ = c.ask(i, .Folders(.Change { pane, path: path.clone() }), rex.wire.ask.program(spot.session, spot.block))
+    } else { c.say(.Warning, NOT_TYPED) }
+    c.finish(now, mut effects)
+}
+
+/// Types a path into the pane, quoted where it has to be, and leaves Enter to the person.
+pub fn Client.insert_path(mut c: Client, pane: rex.link.PaneId, path: str, now: u64, mut effects: Vec<Effect>) needs { rex.link.Rex } {
+    if !c.paste(pane, quoted(path), now) { c.say(.Warning, NOT_TYPED) }
+    c.finish(now, mut effects)
+}
+
+priv const NOT_TYPED: str = "Nothing was typed, because this terminal takes no input now."
+
+priv fn Client.reachable(c: Client, pane: rex.link.PaneId) -> Option<(u64, Spot)> {
+    let spot = c.spot_of(pane)?
+    let i = c.host_at(spot.host)?
+    if c.hosts[i].is_online() { .Some((i, spot)) } else { .None }
+}
+
+fn Client.on_folders(mut c: Client, i: u64, call: FolderCall, result: Result<std.json.Value, rex.link.CallError>, now: u64) needs { rex.link.Rex } {
+    match call {
+        .Read(ask) => c.effects.push(.Folder { ask: ask.clone(), result: c.folder_read(i, result) })
+        .Change { pane, path } => match result {
+            .Ok(answer) => c.type_change(pane, path, answer, now)
+            .Err(error) => c.say(.Error, "The folder couldn't be changed: ${c.reason(i, error)}")
+        }
+    }
+}
+
+priv fn Client.folder_read(c: Client, i: u64, result: Result<std.json.Value, rex.link.CallError>) -> Result<rex.wire.Folder, str> {
+    match result {
+        .Ok(answer) => try { rex.wire.read_folder(answer)? }.map_err { move _bad => "The server's answer can't be read." }
+        .Err(error) => .Err("The folder can't be read: ${c.reason(i, error)}")
+    }
+}
+
+/// Those that take `cd` and what `quoted` makes.
+priv const CD_SHELLS: [str; 9] = ["bash", "zsh", "fish", "sh", "dash", "ash", "ksh", "mksh", "yash"]
+
+priv fn Client.type_change(mut c: Client, pane: rex.link.PaneId, path: str, answer: std.json.Value, now: u64) needs { rex.link.Rex } {
+    let program = try { rex.wire.read_program(answer)? } catch { rex.wire.Malformed { .. } => rex.wire.Program {} }
+    if !CD_SHELLS.any({ shell => shell == program.name }) {
+        let name = rex.model.clean_text(program.name, 40)
+        c.say(.Warning, "The folder wasn't changed, because ${if name.is_empty() { "rex-blood can't tell what" } else { name }} runs in this pane. It needs the prompt of a shell such as bash, zsh or fish.")
+        return
+    }
+    if program.cwd == path { return }
+    let .Some(p) = c.ready_pane(pane, true, now) else {
+        c.say(.Warning, NOT_TYPED)
+        return
+    }
+    let spot = c.panes[p].spot.clone()
+    let command = "cd ${quoted(path)}"
+    // A shell that another program started may be running a script, which Ctrl+C would stop.
+    let at_first_shell = try { rex.wire.is_first_program(answer)? } catch { rex.wire.Malformed { .. } => false }
+    if !at_first_shell {
+        c.type_command(p, command)
+        c.say(.Info, "Press Enter to change the folder. rex-blood left that to you, because this shell may be busy.")
+        return
+    }
+    // Enter would run whatever is typed at the prompt already with the path at its end, so Ctrl+C clears that first.
+    c.tap_key(p, spot, rex.keys.Chord { key: .Char('c'), mods: rex.keys.Mods { ctrl: true } })
+    c.folder_changes.push(FolderChange { pane, command, at: now + CLEARING_TIME })
+}
+
+/// How long a shell gets to clear its line. Until zsh has, it takes what is pasted for a part of that line.
+priv const CLEARING_TIME: u64 = 150_000_000
+
+/// What to type into a shell once it has cleared its line.
+struct FolderChange { pane: rex.link.PaneId, command: str, at: u64 }
+
+fn Client.type_folder_changes(mut c: Client, now: u64) needs { rex.link.Rex } {
+    while c.folder_changes.find_index({ change => now >= change.at }) is .Some(at) && c.folder_changes.try_remove(at) is .Some(change) {
+        if c.ready_pane(change.pane, true, now) is .Some(p) {
+            c.type_command(p, change.command)
+            c.tap_key(p, c.panes[p].spot.clone(), rex.keys.Chord { key: .Enter })
+        } else { c.say(.Warning, NOT_TYPED) }
+    }
+}
+
+fn Client.folder_changes_due(c: Client) -> Option<u64> {
+    let next: Option<u64> = .None
+    for change in c.folder_changes { next = sooner(next, change.at) }
+    next
+}
+
+priv fn Client.type_command(mut c: Client, p: u64, command: str) needs { rex.link.Rex } {
+    let spot = c.panes[p].spot.clone()
+    c.send_input(p, .Typed { failed: "The folder couldn't be changed" }, rex.wire.ask.paste(spot.session, spot.block, command))
+}
+
+priv fn Client.tap_key(mut c: Client, p: u64, spot: Spot, chord: rex.keys.Chord) needs { rex.link.Rex } {
+    let key = rex.keys.Press.from_chord(chord).to_wire()
+    c.send_input(p, .Nothing, rex.wire.ask.key_event(spot.session, spot.block, key))
+    c.send_input(p, .Nothing, rex.wire.ask.key_event(spot.session, spot.block, rex.wire.KeyPress { motion: .Release, text: "", ..key }))
+}
+
+/// A path as one word for a POSIX shell or fish. A backslash stays out of the quotes, where fish would read it as an escape.
+priv fn quoted(path: str) -> str {
+    let plain = !path.is_empty() && std.text.skip_bytes(path, 0, { b => std.text.is_ascii_alnum(b) || b == '/' || b == '.' || b == '_' || b == '-' || b == '+' }) == path.len()
+    if plain { path.clone() } else { "'${path.replace("\\", "\u{0}").replace("'", "'\\''").replace("\u{0}", "'\\\\'")}'" }
+}

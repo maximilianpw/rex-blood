@@ -251,8 +251,10 @@ You can write the keys in `config.toml` as they are here, or in lower case. Only
 
 | Keys | What it does | Action |
 |---|---|---|
-| `Ctrl+Shift+P`, `Alt+Shift+P`, `Alt+P` | Command Palette… | `client.palette.toggle` |
+| `Ctrl+Shift+P`, `Alt+Shift+P` | Command Palette… | `client.palette.toggle` |
+| `Alt+P` | Go to Anything… | `pane.go_to` |
 | `Ctrl+,`, `Alt+,` | Settings… | `client.settings` |
+| `Alt+Shift+,` | Diagnostics | `client.diagnostics` |
 | `Ctrl+Alt+F` | Toggle Full Screen | `client.window.fullscreen.toggle` |
 | `Alt+Shift+W` | Close Window | `client.window.close` |
 | `Alt+Shift+.` | Dismiss Notice | `client.notice.dismiss` |
@@ -294,6 +296,8 @@ You can write the keys in `config.toml` as they are here, or in lower case. Only
 | `Ctrl+Alt+M` | Minimise Floating Pane | `pane.minimize_floating` |
 | `Ctrl+Alt+Shift+Enter` | Minimise All Floating Panes | `pane.minimize_all_floating` |
 | `Alt+Shift+Enter` | Zoom Pane | `pane.zoom` |
+| `Alt+Shift+G` | Go to Directory… | `pane.go_to_directory` |
+| `Ctrl+Alt+I` | Insert Path… | `pane.insert_path` |
 | `Alt+A` | Select All | `pane.select_all` |
 | `Alt+C`, `Ctrl+Shift+C` | Copy | `pane.copy` |
 | `Alt+V`, `Ctrl+Shift+V` | Paste | `pane.paste` |
