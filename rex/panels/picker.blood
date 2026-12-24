@@ -1,0 +1,221 @@
+namespace rex.panels
+
+@derive(Eq, Show)
+enum Leads {
+    Do(Does)
+    Ask { confirm: rex.client.Confirm, then: Does }
+    Pick(ListKind)
+    Theme(str)
+    Item(str)
+    Typed
+}
+
+@derive(Eq, Show)
+struct Item {
+    /// The same for the same thing, however the list changes.
+    key: str
+    /// The heading it goes under, or its group in a menu.
+    section: str = ""
+    label: str
+    detail: str = ""
+    keywords: str = ""
+    icon: rex.chrome.Icon = .None
+    keys: Vec<str> = []
+    word: Option<rex.model.Word> = .None
+    destructive: bool = false
+    checked: Option<bool> = .None
+    enabled: bool = true
+    /// Listed only while the query matches it.
+    on_query: bool = false
+    leads: Leads
+}
+
+struct Line {
+    heading: str = ""
+    item: Option<u64> = .None
+    matched: Vec<(u64, u64)> = []
+}
+
+/// What is typed and selected in a list. Which row that is follows from the items of the moment.
+struct Picker {
+    query: rex.chrome.Field
+    /// The selected item. Empty selects the first.
+    key: str = ""
+    /// Where it was among the items to choose from, for when it is gone.
+    at: u64 = 0
+}
+
+enum Picked {
+    Nothing
+    Entered(Option<Item>)
+    Clicked(Item)
+    Tabbed(Item)
+}
+
+fn Picker.new() -> Picker { Picker { query: rex.chrome.Field.empty() } }
+
+fn id_of(key: str) -> u64 { std.hash.fnv1a(std.bytes.of_str(key)) }
+
+fn words(text: str) -> Vec<str> { [word.clone() for word in text.split(" ") if !word.is_empty()] }
+
+fn Picker.lines(picker: Picker, items: Vec<Item>) -> Vec<Line> {
+    let terms = words(picker.query.text)
+    if !terms.is_empty() { return best_first(terms, items) }
+    let lines: Vec<Line> = []
+    let section = ""
+    for i in 0..items.len() {
+        if items[i].on_query { continue }
+        if items[i].section != section {
+            section = items[i].section.clone()
+            lines.push(Line { heading: section.clone() })
+        }
+        lines.push(Line { item: .Some(i) })
+    }
+    lines
+}
+
+priv fn choices(lines: Vec<Line>, items: Vec<Item>) -> Vec<u64> {
+    [i for i in 0..lines.len() if lines[i].item is .Some(item) && items[item].enabled]
+}
+
+priv fn Picker.place(picker: Picker, lines: Vec<Line>, items: Vec<Item>, open: Vec<u64>) -> Option<u64> {
+    if open.is_empty() { return .None }
+    for i in 0..open.len() {
+        if lines[open[i]].item is .Some(item) && items[item].key == picker.key { return .Some(i) }
+    }
+    .Some(std.num.min(picker.at, open.len() - 1))
+}
+
+fn Picker.selected(picker: Picker, lines: Vec<Line>, items: Vec<Item>) -> Option<u64> {
+    let open = choices(lines, items)
+    let place = picker.place(lines, items, open)?
+    .Some(open[place])
+}
+
+fn Picker.selected_item(picker: Picker, items: Vec<Item>) -> Option<Item> {
+    let lines = picker.lines(items)
+    let line = picker.selected(lines, items)?
+    let item = lines[line].item?
+    .Some(items[item].clone())
+}
+
+priv const PAGE: u64 = 10
+
+fn Picker.move_by(mut picker: Picker, motion: Motion, items: Vec<Item>) {
+    let lines = picker.lines(items)
+    let open = choices(lines, items)
+    let .Some(place) = picker.place(lines, items, open) else { return }
+    let last = open.len() - 1
+    let to = match motion {
+        .Up => if place == 0 { last } else { place - 1 },
+        .Down => if place == last { 0 } else { place + 1 },
+        .PageUp => place - std.num.min(place, PAGE),
+        .PageDown => std.num.min(place + PAGE, last),
+        .First => 0,
+        .Last => last,
+    }
+    if lines[open[to]].item is .Some(item) { picker.key = items[item].key.clone() }
+    picker.at = to
+}
+
+fn Picker.select_id(mut picker: Picker, id: u64, items: Vec<Item>) -> Option<Item> {
+    let lines = picker.lines(items)
+    let open = choices(lines, items)
+    for i in 0..open.len() {
+        if lines[open[i]].item is .Some(item) && id_of(items[item].key) == id {
+            picker.key = items[item].key.clone()
+            picker.at = i
+            return .Some(items[item].clone())
+        }
+    }
+    .None
+}
+
+fn Picker.tell(mut picker: Picker, input: Input, items: Vec<Item>, mut does: Vec<Does>) -> Picked {
+    match input {
+        .Stroke(.Move(motion)) => picker.move_by(motion, items),
+        .Stroke(.Accept) => return .Entered(picker.selected_item(items)),
+        .Stroke(.Tab { back }) => if picker.selected_item(items) is .Some(item) {
+            picker.move_by(if back { .Up } else { .Down }, items)
+            return .Tabbed(item)
+        },
+        .Stroke(stroke) => {
+            let before = picker.query.text.clone()
+            let _ = edit(mut picker.query, stroke, mut does)
+            picker.requery(before)
+        },
+        .Paste(text) => {
+            let before = picker.query.text.clone()
+            insert(mut picker.query, text)
+            picker.requery(before)
+        },
+        .Row { id } => if picker.select_id(id, items) is .Some(item) { return .Clicked(item) },
+        .Hover { id } => {
+            let _ = picker.select_id(id, items)
+        },
+        .Page { .. } | .Change { .. } => {},
+    }
+    .Nothing
+}
+
+/// Another query has another best match.
+priv fn Picker.requery(mut picker: Picker, before: str) {
+    if picker.query.text == before { return }
+    picker.key = ""
+    picker.at = 0
+}
+
+fn row_of(item: Item, matched: Vec<(u64, u64)>) -> rex.chrome.Row {
+    rex.chrome.Row {
+        id: id_of(item.key),
+        kind: if item.enabled { .Choice } else { .Disabled },
+        label: item.label.clone(),
+        matched: matched.clone(),
+        detail: item.detail.clone(),
+        icon: item.icon,
+        keys: item.keys.clone(),
+        word: item.word,
+        destructive: item.destructive,
+        checked: item.checked,
+    }
+}
+
+/// Without a text it separates the groups of a menu.
+fn heading(text: str) -> rex.chrome.Row {
+    rex.chrome.Row {
+        id: id_of("heading:$text"),
+        kind: .Heading,
+        label: text.clone(),
+        matched: [],
+        detail: "",
+        icon: .None,
+        keys: [],
+        word: .None,
+        destructive: false,
+        checked: .None,
+    }
+}
+
+struct Frame {
+    title: str
+    heading: bool = false
+    hint: str = ""
+    empty: str
+}
+
+fn Picker.list(picker: Picker, items: Vec<Item>, move frame: Frame) -> rex.chrome.List {
+    let lines = picker.lines(items)
+    let rows = [
+        if line.item is .Some(item) { row_of(items[item], line.matched) } else { heading(line.heading) }
+        for line in lines
+    ]
+    rex.chrome.List {
+        title: frame.title,
+        heading: frame.heading,
+        query: picker.query.clone(),
+        rows,
+        selected: picker.selected(lines, items) ?? 0,
+        hint: frame.hint,
+        empty: if picker.query.text.trim().is_empty() { frame.empty } else { "Nothing matches “${picker.query.text.trim()}”." },
+    }
+}

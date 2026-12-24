@@ -1,0 +1,316 @@
+namespace rex.client
+
+/// The server forgets what was closed after about this long, whatever the config says.
+priv const UNDO_LIMIT: u32 = 60u32
+
+/// Asks for a change that puts another pane in focus.
+fn Client.change(mut c: Client, i: u64, session: str, request: rex.wire.Request, failed: str, now: u64) needs { rex.link.Rex } {
+    let call = c.ask(i, .Said { session: session.clone(), failed: failed.clone() }, request.clone(), now)
+    c.await_view(call, session, now)
+    c.matcher.cancel_sequence()
+}
+
+/// Where a new terminal on this host starts. The server's own choice is the home directory.
+fn Client.directory_for_new(c: Client, i: u64) -> Option<str> {
+    if c.config.tabs.new_tab_directory == .Home { return .None }
+    let .Some(spot) = c.focus() else { return .None }
+    if spot.host != c.hosts[i].id { return .None }
+    let path = c.directory(spot)
+    if path.starts_with("/") { .Some(path) } else { .None }
+}
+
+fn Client.new_tab(mut c: Client, i: u64, j: u64, now: u64) needs { rex.link.Rex } {
+    let session = c.hosts[i].sessions[j].id.clone()
+    c.change(i, session, rex.wire.ask.new_tab(session, .None, c.directory_for_new(i), true), "The tab couldn't be opened", now)
+}
+
+fn Client.split(mut c: Client, i: u64, j: u64, block: str, side: rex.keys.SplitSide, now: u64) needs { rex.link.Rex } {
+    let (direction, at): (rex.wire.Direction, rex.wire.Side) = match side {
+        .Right => (.Horizontal, .After)
+        .Left => (.Horizontal, .Before)
+        .Down => (.Vertical, .After)
+        .Up => (.Vertical, .Before)
+        .Auto => rex.model.split_for(c.placement().area_of(block) ?? rex.model.Area { w: 2.0, h: 1.0 })
+    }
+    let session = c.hosts[i].sessions[j].id.clone()
+    c.change(i, session, rex.wire.ask.new_split(session, block, direction, at, c.directory_for_new(i)), "The pane couldn't be split", now)
+}
+
+/// `label` is what the person typed, or the server names it.
+pub fn Client.new_session(mut c: Client, host: rex.link.HostId, label: Option<str>, now: u64) needs { rex.link.Rex } {
+    c.create_session(host, label, now)
+    c.settle(now)
+}
+
+fn Client.create_session(mut c: Client, host: rex.link.HostId, label: Option<str>, now: u64) needs { rex.link.Rex } {
+    let .Some(i) = c.host_at(host) else { return }
+    if !c.hosts[i].is_online() {
+        c.say(.Warning, "${c.hosts[i].name} isn't connected, so it can't have a new session now.")
+        return
+    }
+    let key = "rex-blood-${c.hosts[i].client_id}-${c.next_call}"
+    let request = rex.wire.ask.create_session(label, c.directory_for_new(i), key)
+    let call = c.ask(i, .CreateSession, move request, now)
+    c.await_view(call, "", now)
+}
+
+fn Client.on_created(mut c: Client, i: u64, call: u64, result: Result<std.json.Value, rex.link.CallError>, now: u64) needs { rex.link.Rex } {
+    match result {
+        .Ok(answer) => {
+            let made = try { rex.wire.read_created(answer)? } catch {
+                rex.wire.Malformed { .. } => {
+                    c.give_up_awaited(call)
+                    return
+                }
+            }
+            c.await_session(i, call, made.session_id)
+            c.go_when_there(c.hosts[i].id, made.session_id, .None, now)
+        }
+        .Err(error) => {
+            c.give_up_awaited(call)
+            c.say(.Error, "The session couldn't be made: ${c.reason(i, error)}")
+        }
+    }
+}
+
+/// Goes to a session that the server has made but may not have announced yet.
+fn Client.go_when_there(mut c: Client, host: rex.link.HostId, session: str, block: Option<str>, now: u64) needs { rex.link.Rex } {
+    let .Some(i) = c.host_at(host) else { return }
+    if c.session_at(i, session) is .Some(_) { c.go_to(host, session, .None, block, now) } else {
+        c.expected = .Some(Spot { host, session: session.clone(), block: block.clone() ?? "" })
+    }
+}
+
+/// A session that was waited for is there.
+fn Client.on_arrival(mut c: Client, host: rex.link.HostId, session: str, now: u64) needs { rex.link.Rex } {
+    if !(c.expected is .Some(spot) && spot.host == host && spot.session == session) { return }
+    c.expected = .None
+    c.go_to(host, session, .None, .None, now)
+}
+
+// Closing
+
+/// Whether the server keeps what is closed, for `UndoClose`.
+priv fn Client.keeps_closed(c: Client) -> bool { c.config.closing.undo.seconds() > 0u32 }
+
+priv fn Client.note_closed(mut c: Client, host: rex.link.HostId, now: u64) {
+    if c.keeps_closed() { c.closed.push((host, now)) }
+}
+
+fn Client.undoable(c: Client) -> Option<rex.link.HostId> {
+    let keep = std.num.min(c.config.closing.undo.seconds(), UNDO_LIMIT).to_u64() * 1_000_000_000
+    let last = c.closed.get_view(c.closed.len().saturating_sub(1))
+    if last is .Some(closed) && c.now < closed.1 + keep { .Some(closed.0) } else { .None }
+}
+
+fn Client.close_block(mut c: Client, i: u64, j: u64, block: str, now: u64) needs { rex.link.Rex } {
+    let session = c.hosts[i].sessions[j].id.clone()
+    c.note_closed(c.hosts[i].id, now)
+    c.change(i, session, rex.wire.ask.close_block(session, block, c.keeps_closed()), "The pane couldn't be closed", now)
+}
+
+fn Client.close_window(mut c: Client, i: u64, j: u64, window: str, now: u64) needs { rex.link.Rex } {
+    let session = c.hosts[i].sessions[j].id.clone()
+    c.note_closed(c.hosts[i].id, now)
+    c.change(i, session, rex.wire.ask.close_tab(session, window, c.keeps_closed()), "The tab couldn't be closed", now)
+}
+
+/// Closes a tab of the session on show, wherever it is.
+pub fn Client.close_tab(mut c: Client, window: str, now: u64, mut effects: Vec<Effect>) needs { rex.link.Rex } {
+    if c.session_on_show() is .Some((i, j)) { c.close_window(i, j, window, now) }
+    c.finish(now, mut effects)
+}
+
+fn Client.close_session(mut c: Client, now: u64) needs { rex.link.Rex } {
+    let .Some((i, j)) = c.session_on_show() else { return }
+    let session = c.hosts[i].sessions[j].id.clone()
+    c.note_closed(c.hosts[i].id, now)
+    let request = rex.wire.ask.close_session(session, c.keeps_closed())
+    let _ = c.ask(i, .Said { session: move session, failed: "The session couldn't be closed" }, move request, now)
+}
+
+fn Client.undo_close(mut c: Client, now: u64) needs { rex.link.Rex } {
+    let .Some(host) = c.undoable() else {
+        c.say(.Info, "There is nothing to bring back.")
+        return
+    }
+    let _ = c.closed.try_pop()
+    if c.host_at(host) is .Some(i) { let _ = c.ask(i, .Undone, rex.wire.ask.undo_close(), now) }
+}
+
+fn Client.on_undone(mut c: Client, i: u64, result: Result<std.json.Value, rex.link.CallError>, now: u64) needs { rex.link.Rex } {
+    match result {
+        .Ok(answer) => {
+            let back = try { rex.wire.read_reopened(answer)? } catch { rex.wire.Malformed { .. } => return }
+            if c.session_at(i, back.session_id) is .Some(j) {
+                // The answer comes before the view that has the pane again.
+                c.hosts[i].sessions[j].stale = true
+                c.want_view(i, j, now)
+            }
+            c.go_when_there(c.hosts[i].id, back.session_id, back.block_id, now)
+        }
+        .Err(error) => if error is .Refused(refusal) && refusal.status == 404 { c.say(.Info, "There is nothing to bring back any more.") } else {
+            c.say(.Error, "That couldn't be brought back: ${c.reason(i, error)}")
+        }
+    }
+}
+
+// Moving a pane to a tab of its own. The server can't, so a tab with a shell is made, the pane is put
+// beside that shell, and the shell is closed.
+
+fn Client.move_out(mut c: Client, i: u64, j: u64, block: str, now: u64) needs { rex.link.Rex } {
+    let session = c.hosts[i].sessions[j].id.clone()
+    let call = c.ask(i, .MovedOut { session: session.clone(), block: block.clone() }, rex.wire.ask.new_tab(session, .None, .None, false), now)
+    c.await_view(call, session, now)
+}
+
+fn Client.on_moved_out(
+    mut c: Client,
+    i: u64,
+    session: str,
+    block: str,
+    call: u64,
+    result: Result<std.json.Value, rex.link.CallError>,
+    now: u64,
+) needs { rex.link.Rex } {
+    let helper: Option<str> = match result {
+        .Ok(answer) => try { rex.wire.read_made(answer)?.block_id } catch { rex.wire.Malformed { .. } => .None }
+        .Err(error) => {
+            c.give_up_awaited(call)
+            c.say(.Error, "The pane couldn't be moved: ${c.reason(i, error)}")
+            return
+        }
+    }
+    let .Some(shell) = helper else {
+        c.give_up_awaited(call)
+        return
+    }
+    c.claim_all = true
+    let _ = c.ask(i, .Said { session: session.clone(), failed: "The pane couldn't be moved" }, rex.wire.ask.move_block(session, block, shell, .Horizontal, .After), now)
+    let _ = c.ask(i, .Nothing, rex.wire.ask.close_block(session, shell, false), now)
+    c.change(i, session, rex.wire.ask.focus_block(session, block), "The pane couldn't be shown", now)
+}
+
+// Names and places
+
+/// Something with a name that can be changed.
+@derive(Eq, Show)
+pub enum Named {
+    Session { host: rex.link.HostId, session: str }
+    Tab { host: rex.link.HostId, session: str, window: str }
+    Pane(rex.link.PaneId)
+}
+
+/// An empty `label` brings back the name the server gives it.
+pub fn Client.rename(mut c: Client, what: Named, label: str, now: u64) needs { rex.link.Rex } {
+    let clean = rex.model.clean_text(label, 160)
+    match what {
+        .Session { host, session } => c.ask_rename(host, session, rex.wire.ask.rename_session(session, clean), now)
+        .Tab { host, session, window } => c.ask_rename(host, session, rex.wire.ask.rename_tab(session, window, clean), now)
+        .Pane(pane) => if c.spot_of(pane) is .Some(spot) {
+            c.ask_rename(spot.host, spot.session, rex.wire.ask.rename_block(spot.session, spot.block, clean), now)
+        }
+    }
+    c.settle(now)
+}
+
+priv fn Client.ask_rename(mut c: Client, host: rex.link.HostId, session: str, request: rex.wire.Request, now: u64) needs { rex.link.Rex } {
+    let .Some(i) = c.host_at(host) else { return }
+    let _ = c.ask(i, .Said { session: session.clone(), failed: "The name couldn't be changed" }, request.clone(), now)
+}
+
+/// Puts a tab of the session on show before another, or last.
+pub fn Client.move_tab(mut c: Client, window: str, before: Option<str>, now: u64) needs { rex.link.Rex } {
+    if c.session_on_show() is .Some((i, j)) { c.request_move(i, j, window, before, now) }
+}
+
+/// Puts the border of a split at `ratio`. Call it on every move of the pointer; requests are paced.
+pub fn Client.drag_divider(mut c: Client, divider: rex.model.Divider, ratio: f64, now: u64) needs { rex.link.Rex } {
+    if c.session_on_show() is .Some((i, j)) {
+        c.wish(i, j, .Divide { split_id: divider.split_id.clone(), direction: divider.direction, before: divider.before_block.clone(), after: divider.after_block.clone(), ratio: std.num.clamp(ratio, 0.02, 0.98) }, now)
+    }
+    c.settle(now)
+}
+
+/// Moves or sizes a floating layer, in fractions of the tab. It is kept inside, or the server refuses it.
+pub fn Client.place_layer(mut c: Client, layer_id: str, bounds: rex.wire.Frac, now: u64) needs { rex.link.Rex } {
+    let w = std.num.clamp(bounds.w, 0.05, 1.0)
+    let h = std.num.clamp(bounds.h, 0.05, 1.0)
+    let inside = rex.wire.Frac { x: std.num.clamp(bounds.x, 0.0, 1.0 - w), y: std.num.clamp(bounds.y, 0.0, 1.0 - h), w, h }
+    if c.session_on_show() is .Some((i, j)) { c.wish(i, j, .Place { layer: layer_id.clone(), bounds: inside }, now) }
+    c.settle(now)
+}
+
+/// Brings a minimized layer back, in front and focused.
+pub fn Client.restore_layer(mut c: Client, layer_id: str, now: u64) needs { rex.link.Rex } {
+    if c.session_on_show() is .Some((i, j)) && c.shown_view(i, j) is .Some(view) && layer_index(view, layer_id) is .Some((t, l)) {
+        let session = view.session_id.clone()
+        let alone = view.tabs[t].layers[l].blocks.len() == 1
+        c.claim_all = true
+        // Which of several panes had the focus before only the server knows.
+        if alone { c.wish(i, j, .Restore { layer: layer_id.clone() }, now) } else {
+            c.change(i, session, rex.wire.ask.set_layer_state(session, layer_id, .Focused), "The pane couldn't be brought back", now)
+        }
+    }
+    c.settle(now)
+}
+
+// Asking first
+
+/// A question to ask before a command runs.
+@derive(Eq, Show)
+pub struct Confirm {
+    pub title: str
+    pub body: str
+    /// The label of the button that goes ahead.
+    pub accept: str
+    pub destructive: bool
+}
+
+/// What to ask before `command` runs on what is on show, when the config wants that.
+pub fn Client.confirm_for(c: Client, command: rex.keys.Command) -> Option<Confirm> {
+    let (i, j) = c.session_on_show()?
+    let s = c.hosts[i].sessions[j]
+    let view = c.shown_view(i, j)?
+    let blocks: Vec<str> = match command {
+        .ClosePane => [c.focus()?.block]
+        .CloseTab => rex.model.blocks_of(view.tabs[active_tab(view)?])
+        .CloseSession => all_blocks(view)
+        _ => return .None
+    }
+    let running = s.busy(blocks)
+    match c.config.closing.confirm {
+        .Never => return .None
+        .IfProgram => if running.is_empty() { return .None }
+        .Always => {}
+    }
+    let undo = if c.keeps_closed() { " You can undo this for a moment." } else { "" }
+    let what = if running.is_empty() { "Nothing but a shell runs in it." } else { "${std.text.join(running, ", ")} will be stopped." }
+    let title = match command {
+        .ClosePane => "Close this pane?"
+        .CloseTab => "Close the tab “${s.tab_name(view.tabs[active_tab(view)?])}”?"
+        _ => "Close the session “${s.name()}”?"
+    }
+    let accept = match command { .ClosePane => "Close Pane", .CloseTab => "Close Tab", _ => "Close Session" }
+    .Some(Confirm { title, body: "$what$undo", accept, destructive: true })
+}
+
+priv fn all_blocks(view: rex.wire.View) -> Vec<str> {
+    let blocks: Vec<str> = []
+    for tab in view.tabs { for block in rex.model.blocks_of(tab) { blocks.push(block.clone()) } }
+    blocks
+}
+
+priv const SHELLS: [str; 14] = ["sh", "bash", "zsh", "fish", "dash", "ash", "ksh", "mksh", "tcsh", "csh", "nu", "elvish", "xonsh", "pwsh"]
+
+/// The programs in these blocks that aren't an idle shell, each named once. One nobody knows about counts.
+priv fn Session.busy(s: Session, blocks: Vec<str>) -> Vec<str> {
+    let names: Vec<str> = []
+    for block in blocks {
+        let program = match s.facts.get_view(block) { .Some(facts) => rex.model.clean_text(facts.program, 40), .None => "" }
+        if SHELLS.any({ shell => shell == program }) { continue }
+        let name = if program.is_empty() { "A program" } else { program }
+        if !names.contains(name) { names.push(name) }
+    }
+    names
+}

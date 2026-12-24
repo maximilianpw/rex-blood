@@ -1,0 +1,130 @@
+namespace rex.app
+
+const SECOND: u64 = 1_000_000_000
+
+/// An app whose server has one session with two tabs, the first split into two panes.
+struct Desk {
+    app: App
+    now: u64 = SECOND
+    host: rex.link.HostId
+    /// Every request that went to the server: the method and its payload.
+    log: Vec<str> = []
+}
+
+fn a_look() -> rex.screen.Look {
+    rex.screen.Look {
+        faces: rex.screen.Faces { regular: 16, bold: 17, italic: 18, bold_italic: 19 }
+        cells: ui.terminal.CellMetrics { cell_w: 10.0, cell_h: 20.0, ascent: 15.0, descent: 5.0, pad_x: 0.0, pad_y: 0.0 }
+        font_pixels: 16.0
+        theme: rex.look.default_theme(true)
+        settings: rex.config.Terminal {}
+        copy_on_select: false
+    }
+}
+
+fn a_config(text: str) -> rex.config.Parsed { read_config(rex.config.Parsed {}, .Text(text.clone())) }
+
+/// Online, with everything on show attached.
+fn desk(config: str) -> Desk needs { rex.link.Rex, rex.link.RexControl, rex.desktop.Desktop } {
+    let start = Start {
+        config_file: a_config(config), state: rex.config.State {}, dark: true, width: 1000.0, height: 640.0
+        server: .Some(.Unix { path: "/run/rex.sock" })
+        info: Info { config_path: "/c/config.toml", config_writable: false, state_path: "/s/state.toml", version: "0" }
+    }
+    let d = Desk { app: App.new(move start, a_look(), SECOND), host: rex.link.HostId { raw: 0 } }
+    d.run()
+    rex.link.RexControl.happen(.Host { host: d.host, state: .Online(rex.wire.Bootstrap {
+        client_id: "client:me"
+        sessions: [rex.wire.SessionName { session_id: "s1", label: "one" }]
+        selected: .Some(rex.wire.View { revision: 1, session_id: "s1", label: "one", active_window_id: .Some("w1"), tabs: two_tabs() })
+        attached: []
+    }) })
+    d.run()
+    d.app.compose(d.now)
+    d
+}
+
+priv fn two_tabs() -> Vec<rex.wire.Tab> {
+    let split: rex.wire.Node = .Split {
+        split_id: "split", direction: .Horizontal, ratio: 0.5, before: Box.new(.Leaf { block_id: "b1" }), after: Box.new(.Leaf { block_id: "b2" })
+    }
+    [a_tab("w1", split, ["b1", "b2"]), a_tab("w2", .Leaf { block_id: "b3" }, ["b3"])]
+}
+
+priv fn a_tab(id: str, layout: rex.wire.Node, blocks: [str]) -> rex.wire.Tab {
+    rex.wire.Tab {
+        window_id: id.clone(), label: id.clone(), focused_block_id: .Some(blocks[0].clone()), zoomed_block_id: .None, tiled_zoomed_block_id: .None
+        layers: [rex.wire.Layer {
+            layer_id: "$id-tiled", kind: .Tiled, bounds: rex.wire.Frac {}, minimized: false, layout: .Some(layout.clone())
+            blocks: [rex.wire.Block { block_id: block.clone(), label: "shell", creator_name: rex.wire.TERMINAL_CREATOR } for block in blocks]
+        }]
+    }
+}
+
+/// Passes on what was asked and what happened until nothing more comes.
+fn Desk.run(mut d: Desk) needs { rex.link.Rex, rex.link.RexControl, rex.desktop.Desktop } {
+    for _ in 0..50 {
+        let asked = rex.link.RexControl.asked()
+        for one in asked {
+            match one {
+                .Open { host, .. } => d.host = host,
+                .Close { .. } => {}
+                .Command { command: .Attach { pane, .. }, .. } =>
+                    rex.link.RexControl.happen(.Pane { pane, event: .Restored { cols: 40u16, rows: 20u16, vt: std.bytes.of_str("hello"), exact: true } }),
+                .Command { command: .Call { request, .. }, .. } | .Command { command: .Input { request, .. }, .. } => d.log.push("${request.method} ${request.payload}"),
+                .Command { .. } => {}
+            }
+        }
+        let events: Vec<rex.link.Event> = []
+        rex.link.Rex.drain(mut events)
+        if asked.is_empty() && events.is_empty() { break }
+        for event in move events { d.app.on_link(move event, d.now) }
+    }
+    d.app.tick(d.now)
+    d.app.compose(d.now)
+}
+
+fn Desk.hear(mut d: Desk, event: ui.engine.HostEvent) -> Heard needs { rex.link.Rex, rex.link.RexControl, rex.desktop.Desktop } {
+    let heard = d.app.hear(event, "", d.now)
+    d.run()
+    heard
+}
+
+/// Presses a key and lets it go.
+fn Desk.tap(mut d: Desk, event: ui.engine.HostEvent) needs { rex.link.Rex, rex.link.RexControl, rex.desktop.Desktop } {
+    let _ = d.hear(event)
+    let _ = d.hear(ui.engine.HostEvent { kind: ui.engine.EV_KEY_UP, ..event })
+}
+
+fn at(kind: u32, x: f32, y: f32, button: u32 = 0) -> ui.engine.HostEvent {
+    ui.engine.HostEvent { kind, mods: button << ui.engine.BUTTON_SHIFT, a: (x * 16.0).to_i32(), b: (y * 16.0).to_i32(), t_ns: 0 }
+}
+
+/// What the server was asked since the last call, of the methods whose name has `part` in it.
+fn Desk.asked(mut d: Desk, part: str) -> Vec<str> {
+    let found = [line.clone() for line in d.log if line.contains(part)]
+    d.log = []
+    found
+}
+
+fn middle_of(area: rex.model.Area) -> (f32, f32) { (area.x + area.w / 2.0, area.y + area.h / 2.0) }
+
+/// The middle of the pane that shows `block`.
+fn Desk.middle(d: Desk, block: str) -> (f32, f32) {
+    for pane in d.app.picture.panes {
+        if d.app.ids.item(pane.id) is .Some(.Pane(id)) && d.app.client.spot_of(id) is .Some(spot) && spot.block == block { return middle_of(pane.body) }
+    }
+    (-1.0, -1.0)
+}
+
+fn Desk.saves(mut d: Desk) -> bool { std.mem.take(mut d.app.errands).any({ e => e is .SaveState }) }
+
+/// Text that an input method finished.
+fn committed() -> ui.engine.HostEvent { ui.engine.HostEvent { kind: ui.engine.EV_COMMIT, mods: 0, a: 0, b: 0, t_ns: 0 } }
+
+/// What the clipboard was given last.
+fn Desk.copied(mut d: Desk) -> Option<str> {
+    let last: Option<str> = .None
+    for errand in move std.mem.take(mut d.app.errands) { if move errand is .SetClipboard(text) { last = .Some(text) } }
+    last
+}

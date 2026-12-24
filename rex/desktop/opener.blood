@@ -1,0 +1,80 @@
+namespace rex.desktop
+
+/// A program that opens something for the person, from its start until it is reaped.
+pub struct Opener {
+    child: std.sys.IoChild,
+    target: str,
+    started_at: u64,
+    /// When to look next whether it has ended.
+    look_at: u64,
+}
+
+pub const OPENER: str = "xdg-open"
+
+priv const FIRST_LOOK: u64 = SECOND / 20
+priv const LONGEST_BREAK: u64 = 5 * SECOND
+/// How soon a failure has to come to be about the opening. Without a desktop, xdg-open runs the
+/// browser itself and ends when that does.
+priv const FAILS_WITHIN: u64 = 30 * SECOND
+priv const MAX_TARGET_SHOWN: u64 = 120
+
+/// Starts `program` in a session of its own, so that it outlives this one. Fails with a sentence to show.
+pub fn Opener.start(program: str, target: str, now: u64) -> Result<Opener, str> needs { std.sys.Process } {
+    let command = std.sys.command(program)
+    // A name that starts with a dash would be read as an option.
+    command.args.push(if target.starts_with("-") { "./$target" } else { target.clone() })
+    let options = std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true
+    }
+    let started: Result<std.sys.IoChild, str> = try { .Ok(std.sys.spawn_io(command, options)?) } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .Err("Nothing can be opened, because $program isn't installed."),
+        std.sys.IoError { .. } => .Err("${shown(target)} can't be opened, because $program doesn't start."),
+    }
+    match move started {
+        .Ok(child) => .Ok(Opener { child: move child, target: target.clone(), started_at: now, look_at: now + FIRST_LOOK }),
+        .Err(why) => .Err(why),
+    }
+}
+
+/// Reaps those that have ended. Returns a sentence for each that failed.
+pub fn reap_openers(mut openers: Vec<Opener>, now: u64) -> Vec<str> needs { std.sys.Process } {
+    let failures: Vec<str> = Vec.new()
+    let i: u64 = 0
+    while i < openers.len() {
+        if now < openers[i].look_at {
+            i += 1
+            continue
+        }
+        let age = now - openers[i].started_at
+        let ended = try { openers[i].child.try_wait()? } catch { std.sys.IoError { .. } => .Some(.Unknown) }
+        let .Some(exit) = ended else {
+            openers[i].look_at = now + std.num.clamp(age / 2, FIRST_LOOK, LONGEST_BREAK)
+            i += 1
+            continue
+        }
+        if age < FAILS_WITHIN {
+            let target = shown(openers[i].target)
+            match exit {
+                .Code { code: 0 } | .Unknown => {}
+                .Code { code: 2 } => failures.push("$target doesn't exist."),
+                .Code { .. } | .Signal { .. } => failures.push("No program could open $target."),
+            }
+        }
+        if openers.try_remove(i) is .Some(opener) { opener.let_go() }
+    }
+    failures
+}
+
+/// Leaves the program to itself.
+pub fn Opener.let_go(move o: Opener) needs { std.sys.Process } {
+    let Opener { child, .. } = move o
+    match child.detach() {
+        .Ok(_) => {}
+        .Err(failed) => {
+            let std.sys.IoDetachError { child, .. } = move failed
+            child.abort()
+        }
+    }
+}
+
+priv fn shown(target: str) -> str { tidy(target, MAX_TARGET_SHOWN, false) }

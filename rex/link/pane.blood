@@ -1,12 +1,13 @@
 namespace rex.link
 
 fn Machine.attach(mut m: Machine, id: PaneId, session: str, block: str, now: u64) {
-    if m.pane_at(id) is .Some(i) {
+    if m.pane(id) is .Some(i) {
         if !(m.panes[i].phase is .Ended) { return }
         let _ = m.panes.try_remove(i)
     }
     m.panes.push(Pane {
         id
+        attempt: m.new_attempt()
         session: session.clone()
         block: block.clone()
         phase: .Idle
@@ -17,15 +18,18 @@ fn Machine.attach(mut m: Machine, id: PaneId, session: str, block: str, now: u64
         received: 0
         resume_until: 0
         stream: rex.wire.TerminalStream.new(0)
-        failures: 0
-        rebuild: .None
+        restarts: 0
+        refusals: 0
+        contents: .Missing
+        later: Vec.new()
+        later_len: 0
     })
     m.report(id, .Attaching)
-    if m.control.phase is .Online { m.ask_ticket(m.panes.len() - 1) }
+    if m.control.phase is .Online { .. } { m.ask_ticket(m.panes.len() - 1, now) }
 }
 
 fn Machine.detach(mut m: Machine, id: PaneId, now: u64) {
-    let .Some(i) = m.pane_at(id) else { return }
+    let .Some(i) = m.pane(id) else { return }
     if m.panes[i].ws.phase() is .Open {
         let _ = said_goodbye(mut m.panes[i].ws, m.mask())
         m.leaving.push(Leaving { socket: m.panes[i].socket, bytes: m.panes[i].ws.tx_view().to_vec(), sent: 0, until: now + LEAVE_TIMEOUT })
@@ -33,27 +37,42 @@ fn Machine.detach(mut m: Machine, id: PaneId, now: u64) {
     let _ = m.panes.try_remove(i)
 }
 
+/// Whether a person who acts on this pane sees what they act on, and what comes of it.
+fn Machine.is_live(m: Machine, id: PaneId) -> bool {
+    match m.pane(id) {
+        .Some(i) => m.panes[i].phase is .Live { .. } && m.panes[i].contents is .Shown,
+        .None => false,
+    }
+}
+
+fn Machine.new_attempt(mut m: Machine) -> u64 {
+    let attempt = m.next_attempt
+    m.next_attempt += 1
+    attempt
+}
+
 fn Machine.report(mut m: Machine, pane: PaneId, move event: PaneEvent) {
     m.events.push(.Pane { pane, event: move event })
 }
 
 /// Asks for a ticket, and for the session first when this client hasn't attached to it yet.
-fn Machine.ask_ticket(mut m: Machine, i: u64) {
-    if !(m.control.phase is .Online) {
+fn Machine.ask_ticket(mut m: Machine, i: u64, now: u64) {
+    if !(m.control.phase is .Online { .. }) {
         m.panes[i].phase = .Idle
         return
     }
-    m.panes[i].phase = .AwaitingTicket
     let session = m.panes[i].session.clone()
     if m.attached.contains(session) {
+        m.panes[i].phase = .AwaitingTicket
         let request = rex.wire.ask.data_connect(session, m.panes[i].block)
-        m.ask(.Ticket { pane: m.panes[i].id }, request)
+        m.ask(.Ticket { pane: m.panes[i].id, attempt: m.panes[i].attempt }, request, now)
         return
     }
+    m.panes[i].phase = .AwaitingSession
     for call in m.calls {
         if call.purpose is .AttachSession { session: other } && other == session { return }
     }
-    m.ask(.AttachSession { session: session.clone() }, rex.wire.ask.attach_session(session))
+    m.ask(.AttachSession { session: session.clone() }, rex.wire.ask.attach_session(session), now)
 }
 
 fn Machine.on_ticket(mut m: Machine, i: u64, result: Result<std.json.Value, rex.wire.ServerError>, now: u64) {
@@ -68,8 +87,17 @@ fn Machine.on_ticket(mut m: Machine, i: u64, result: Result<std.json.Value, rex.
             m.panes[i].ticket = .Some(ticket)
             m.dial_pane(i, false, now)
         }
-        .Err(e) => if e.status == 404 || e.code == "not_found" { m.end(i, "") } else { m.restart(i, e.message, now) },
+        .Err(e) => {
+            // This is how it says that it no longer counts this client as attached.
+            if e.code == "conflict" { m.left_session(m.panes[i].session) }
+            m.refuse(i, e, now)
+        }
     }
+}
+
+/// The server wouldn't take a step towards the pane's stream.
+fn Machine.refuse(mut m: Machine, i: u64, e: rex.wire.ServerError, now: u64) {
+    if e.status == 404 { m.end(i, "") } else { m.restart(i, e.message, now) }
 }
 
 fn Machine.dial_pane(mut m: Machine, i: u64, resuming: bool, now: u64) {
@@ -86,21 +114,21 @@ fn Machine.hang_up(mut m: Machine, i: u64) {
 /// The socket is gone. Goes on with the stream when the server still has it.
 fn Machine.interrupt(mut m: Machine, i: u64, now: u64) {
     let (give_up, was_live): (u64, bool) = match m.panes[i].phase {
-        .Live => match m.panes[i].mark {
+        .Live { .. } => match m.panes[i].mark {
             .Some(mark) => (now + mark.keep_ms.to_u64() * 1_000_000, true),
             .None => (0, true),
         },
         .Dialing { resuming: true, .. } | .Greeting { resuming: true, .. } => (m.panes[i].resume_until, false),
         _ => (0, false),
     }
-    if m.panes[i].rebuild is .Some(_) || now + RESUME_EVERY >= give_up {
+    if now + RESUME_EVERY >= give_up {
         m.restart(i, "", now)
         return
     }
     m.hang_up(i)
     if was_live {
         m.panes[i].resume_until = give_up
-        m.report(m.panes[i].id, .Interrupted)
+        if m.panes[i].contents is .Shown { m.report(m.panes[i].id, .Interrupted) }
     }
     // The first try is at once: most drops are over by then.
     let at = if was_live { now } else { now + RESUME_EVERY }
@@ -111,26 +139,40 @@ fn Machine.interrupt(mut m: Machine, i: u64, now: u64) {
 /// did wrong; when the network is to blame it is empty, and there is no limit to the tries.
 fn Machine.restart(mut m: Machine, i: u64, why: str, now: u64) {
     m.hang_up(i)
+    m.panes[i].attempt = m.new_attempt()
     m.panes[i].mark = .None
     m.panes[i].ticket = .None
-    m.panes[i].rebuild = .None
-    if !why.is_empty() && m.panes[i].failures >= MAX_FAILURES {
-        m.end(i, why)
-        return
+    m.forget_contents(i)
+    if !why.is_empty() {
+        if m.panes[i].refusals == MAX_REFUSALS {
+            m.end(i, why)
+            return
+        }
+        m.panes[i].refusals += 1
     }
-    let wait = (SECOND / 4) << std.num.min(m.panes[i].failures, 5).to_u64()
-    m.panes[i].failures += 1
+    let wait = (SECOND / 4) << std.num.min(m.panes[i].restarts, 5).to_u64()
+    m.panes[i].restarts += 1
     m.panes[i].phase = .RetryTicket { at: now + wait }
     m.report(m.panes[i].id, .Attaching)
 }
 
+/// Nothing more comes. What came before is still shown first, when only its decoding is missing.
 fn Machine.end(mut m: Machine, i: u64, why: str) {
     m.hang_up(i)
     m.panes[i].phase = .Ended
-    m.report(m.panes[i].id, .Ended { why: why.clone() })
+    if m.panes[i].contents is .Decoding { m.follow(i, .Ended { why: why.clone() }) } else {
+        m.forget_contents(i)
+        m.report(m.panes[i].id, .Ended { why: why.clone() })
+    }
 }
 
-fn Machine.on_data(mut m: Machine, i: u64, move event: http.WsEvent, now: u64) needs { rex.native.Snapshots } {
+fn Machine.forget_contents(mut m: Machine, i: u64) {
+    m.panes[i].contents = .Missing
+    m.panes[i].later.clear()
+    m.panes[i].later_len = 0
+}
+
+fn Machine.on_data(mut m: Machine, i: u64, move event: http.WsEvent, now: u64) {
     match move event {
         .Opened { protocol } => {
             let .Greeting { resuming, .. } = m.panes[i].phase else { return }
@@ -152,7 +194,7 @@ fn Machine.on_data(mut m: Machine, i: u64, move event: http.WsEvent, now: u64) n
         }
         .Message(.Binary(bytes)) => match m.panes[i].phase {
             .Greeting { resuming, .. } => m.on_greeting(i, bytes, resuming, now),
-            .Live => m.on_stream(i, bytes, now),
+            .Live { .. } => m.on_stream(i, bytes, now),
             _ => {}
         },
         .Message(.Text(_)) | .Ping(_) | .Pong(_) => {}
@@ -162,7 +204,7 @@ fn Machine.on_data(mut m: Machine, i: u64, move event: http.WsEvent, now: u64) n
             match code {
                 1000 | 4000 => m.end(i, ""),
                 1001 => if reason.contains("keepalive") { m.interrupt(i, now) } else { m.restart(i, "", now) },
-                1008 => if m.panes[i].phase is .Live { m.end(i, "This pane has no terminal to show.") } else { m.restart(i, "", now) },
+                1008 => if m.panes[i].phase is .Live { .. } { m.end(i, "This pane has no terminal to show.") } else { m.restart(i, "", now) },
                 _ => m.restart(i, "", now),
             }
         }
@@ -183,13 +225,13 @@ fn Machine.on_greeting(mut m: Machine, i: u64, message: Vec<u8>, resuming: bool,
                     m.restart(i, "", now)
                     return
                 }
-                m.report(m.panes[i].id, .Resumed)
+                if m.panes[i].contents is .Shown { m.report(m.panes[i].id, .Resumed) }
             } else {
                 m.panes[i].received = 0
                 m.panes[i].stream = rex.wire.TerminalStream.new(mark.nonce)
             }
             m.panes[i].mark = .Some(mark)
-            m.panes[i].phase = .Live
+            m.panes[i].phase = .Live { pulse: .Some(Pulse.new(now)) }
         }
         .Rejected(why) => if resuming && why is .AlreadyConnected { m.interrupt(i, now) } else {
             m.restart(i, if resuming { "" } else { "The Rex server turned the terminal's stream away." }, now)
@@ -197,59 +239,75 @@ fn Machine.on_greeting(mut m: Machine, i: u64, message: Vec<u8>, resuming: bool,
     }
 }
 
-fn Machine.on_stream(mut m: Machine, i: u64, bytes: Vec<u8>, now: u64) needs { rex.native.Snapshots } {
+fn Machine.on_stream(mut m: Machine, i: u64, bytes: Vec<u8>, now: u64) {
     m.panes[i].received += bytes.len()
     let parts: Vec<rex.wire.StreamPart> = Vec.new()
     let broken: Option<str> = try { m.panes[i].stream.push(bytes, mut parts)?; .None } catch {
         rex.wire.Malformed { why } => .Some(why)
     }
     for part in move parts {
-        let event = match move part {
+        match move part {
             .Snapshot(snapshot) => {
-                m.panes[i].failures = 0
-                try {
-                    let r = rex.native.Snapshots.decode(snapshot)?
-                    let vt = r.vt.clone()
-                    vt.push_bytes(r.unfinished)
-                    PaneEvent.Restored { cols: r.cols, rows: r.rows, vt, exact: true }
-                } catch {
-                    rex.native.Rejected.NotASnapshot | rex.native.Rejected.Damaged | rex.native.Rejected.OutOfMemory
-                        | rex.native.Rejected.Version { .. } => {
-                        m.panes[i].rebuild = .Some(Rebuild { vt: Vec.new(), size: .None, later: Vec.new() })
-                        let request = rex.wire.ask.format_vt(m.panes[i].session, m.panes[i].block, CONTENTS_PART)
-                        m.ask(.Contents { pane: m.panes[i].id }, request)
-                        continue
-                    }
-                }
+                m.panes[i].contents = .Decoding
+                m.undecoded.push(Undecoded { pane: m.panes[i].id, attempt: m.panes[i].attempt, snapshot: move snapshot })
             }
-            .Output(output) => PaneEvent.Output(move output),
-            .Resized(size) => PaneEvent.Resized(size),
-            .Exited { code } => PaneEvent.Exited { code },
+            .Output(output) => m.follow(i, .Output(move output)),
+            .Resized(size) => m.follow(i, .Resized(size)),
+            .Exited { code } => m.follow(i, .Exited { code }),
         }
-        if m.panes[i].rebuild is .None { m.report(m.panes[i].id, move event) } else { m.postpone(i, move event) }
     }
+    if m.panes[i].contents is .Decoding | .Fetching { .. } { m.panes[i].later_len += bytes.len() }
     if broken is .Some(why) { m.restart(i, why, now) }
 }
 
-/// Keeps `event` until the contents before it are here.
-fn Machine.postpone(mut m: Machine, i: u64, move event: PaneEvent) {
-    let .Some(rebuild) = m.panes[i].rebuild.take() else { return }
-    if rebuild.size is .None && event is .Resized(size) { rebuild.size = .Some(size) }
-    rebuild.later.push(move event)
-    m.panes[i].rebuild = .Some(move rebuild)
+/// Reports what the stream brought, after the contents it changes.
+fn Machine.follow(mut m: Machine, i: u64, move event: PaneEvent) {
+    if m.panes[i].contents is .Shown { m.report(m.panes[i].id, move event) } else { m.panes[i].later.push(move event) }
 }
 
-/// Another part of the contents asked for in place of a snapshot.
+/// What came of `Undecoded` for try `attempt`.
+pub fn Machine.on_decoded(
+    mut m: Machine,
+    pane: PaneId,
+    attempt: u64,
+    move decoded: Result<rex.native.Restored, rex.native.Rejected>,
+    now: u64,
+) {
+    let .Some(i) = m.pane_at(pane, attempt) else { return }
+    match move decoded {
+        .Ok(restored) => {
+            let rex.native.Restored { cols, rows, vt, unfinished, whole } = move restored
+            vt.push_bytes(unfinished)
+            m.show(i, .Restored { cols, rows, vt: move vt, exact: whole })
+        }
+        .Err(_) => m.fetch(i, .None, Vec.new(), now),
+    }
+}
+
+/// Asks for the contents as text, from where `vt` ends.
+fn Machine.fetch(mut m: Machine, i: u64, id: Option<u64>, move vt: Vec<u8>, now: u64) {
+    if !(m.control.phase is .Online { .. }) {
+        m.restart(i, "", now)
+        return
+    }
+    let request = match id {
+        .Some(rest) => rex.wire.ask.blob_read(m.panes[i].session, m.panes[i].block, rest, vt.len(), CONTENTS_PART),
+        .None => rex.wire.ask.format_vt(m.panes[i].session, m.panes[i].block, CONTENTS_PART),
+    }
+    m.panes[i].contents = .Fetching { vt: move vt, id }
+    m.ask(.Contents { pane: m.panes[i].id, attempt: m.panes[i].attempt }, request, now)
+}
+
 fn Machine.on_contents(mut m: Machine, i: u64, result: Result<std.json.Value, rex.wire.ServerError>, now: u64) {
-    let .Some(rebuild) = m.panes[i].rebuild.take() else { return }
+    let .Fetching { vt, id } = std.mem.replace(mut m.panes[i].contents, .Missing) else { return }
     let .Ok(value) = result else {
         m.restart(i, "The Rex server couldn't show this terminal's contents.", now)
         return
     }
-    let (text, more): (str, Option<u64>) = try {
-        if rebuild.vt.is_empty() {
+    let (text, rest): (str, Option<u64>) = try {
+        if id is .None {
             let first = rex.wire.read_text(value)?
-            (first.content, if first.eof { .None } else { first.id })
+            (first.content, first.id)
         } else {
             let part = rex.wire.read_blob(value)?
             (part.data, if part.eof { .None } else { .Some(part.id) })
@@ -260,15 +318,32 @@ fn Machine.on_contents(mut m: Machine, i: u64, result: Result<std.json.Value, re
             return
         }
     }
-    rebuild.vt.push_str(text)
-    if more is .Some(id) && rebuild.vt.len() < MAX_CONTENTS {
-        let request = rex.wire.ask.blob_read(m.panes[i].session, m.panes[i].block, id, rebuild.vt.len(), CONTENTS_PART)
-        m.ask(.Contents { pane: m.panes[i].id }, request)
-        m.panes[i].rebuild = .Some(move rebuild)
-        return
+    vt.push_str(text)
+    if rest is .None {
+        let (cols, rows) = first_size(m.panes[i].later)
+        m.show(i, .Restored { cols, rows, vt: move vt, exact: false })
+    } else if vt.len() >= rex.native.MAX_VT {
+        m.end(i, "This terminal holds more text than rex-blood can show.")
+    } else {
+        m.fetch(i, rest, move vt, now)
     }
-    let Rebuild { vt, size, later } = move rebuild
-    let (cols, rows): (u16, u16) = match size { .Some(s) => (s.cols, s.rows), .None => (80, 24) }
-    m.report(m.panes[i].id, .Restored { cols, rows, vt: move vt, exact: false })
-    for event in move later { m.report(m.panes[i].id, move event) }
+}
+
+/// The size of the grid before anything in `later`: the server sends it right after the snapshot.
+priv fn first_size(later: Vec<PaneEvent>) -> (u16, u16) {
+    for event in later { if event is .Resized(size) { return (size.cols, size.rows) } }
+    (80, 24)
+}
+
+/// Gives the window the contents and all that came after them.
+fn Machine.show(mut m: Machine, i: u64, move restored: PaneEvent) {
+    let pane = m.panes[i].id
+    m.panes[i].restarts = 0
+    m.panes[i].refusals = 0
+    m.panes[i].contents = .Shown
+    m.report(pane, move restored)
+    let later = std.mem.replace(mut m.panes[i].later, Vec.new())
+    for event in move later { m.report(pane, move event) }
+    m.panes[i].later_len = 0
+    if !(m.panes[i].phase is .Live { .. } | .Ended) { m.report(pane, .Interrupted) }
 }

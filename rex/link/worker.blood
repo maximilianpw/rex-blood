@@ -1,172 +1,44 @@
 namespace rex.link
 
-/// What the worker thread and `Rex.Live` pass to each other.
-priv struct Desk {
-    orders: Vec<Order>,
-    /// Names for `look_up` to find the addresses of.
-    names: Vec<(HostId, str, u16)>,
+/// What the worker thread knows. Its hosts hold open sockets.
+pub struct Worker {
+    identity: Identity,
+    hosts: Vec<Desked>,
+    /// How many hosts were ever opened. It tells a host from an earlier one with the same `HostId`.
+    openings: u64,
+    lookups: Vec<LookUp>,
+    jobs: Vec<Job>,
     events: Vec<Event>,
-    /// Terminal output waiting in `events`, by pane.
-    unread: Vec<(PaneId, u64)>,
-    /// The doorbell rang and nobody drained since.
-    rung: bool,
-    /// A pane has so much unread output that its socket isn't read.
-    choked: bool,
-    closing: bool,
-    left: bool,
-    poller: Option<std.sys.Poller>,
-    names_poller: Option<std.sys.Poller>,
 }
 
-priv enum Order {
-    Open { host: HostId, endpoint: rex.wire.Endpoint, preferred: Option<str> },
-    Close { host: HostId },
-    Command { host: HostId, command: Command },
-    Found { host: HostId, addresses: Vec<std.sys.SocketAddr>, why: str },
-}
-
-/// Joins `Rex.Live` to the two threads behind it, `work` and `look_up`.
-// Its parts are linear, so it is too. Saying so would stop it from crossing to another thread (Blood 0.0.19).
-pub struct Bridge {
-    priv desk: std.sync.Shared<std.sync.Mutex<Vec<Desk>>>,
-    priv waker: std.sys.Waker,
-    priv names_waker: std.sys.Waker,
-}
-
-priv const WAKE: std.sys.Token = std.sys.Token { raw: 0 }
-priv const READ_SIZE: u64 = 65536
-/// How much one socket may bring before the others get a turn.
-priv const READ_TURN: u64 = 262_144
-priv const MAX_UNREAD: u64 = 2_097_152
-
-pub fn Bridge.open() -> Bridge needs { std.sys.Poll } fails { std.sys.IoError } {
-    let poller = std.sys.Poll.open()?
-    let names_poller = std.sys.Poll.open()?
-    let waker = poller.waker(WAKE)?
-    errdefer std.sys.Waker.release(move waker)
-    let names_waker = names_poller.waker(WAKE)?
-    let desk = Desk {
-        orders: Vec.new(), names: Vec.new(), events: Vec.new(), unread: Vec.new(), rung: false, choked: false
-        closing: false, left: false, poller: .Some(move poller), names_poller: .Some(move names_poller)
-    }
-    let desks: Vec<Desk> = Vec.with_capacity(1)
-    desks.push(move desk)
-    Bridge { desk: std.sync.Shared.new_mutex(move desks), waker: move waker, names_waker: move names_waker }
-}
-
-pub fn Bridge.share(b: Bridge) -> Bridge { Bridge { desk: b.desk.share(), waker: b.waker.share(), names_waker: b.names_waker.share() } }
-
-pub fn Bridge.release(move b: Bridge) {
-    let Bridge { desk, waker, names_waker } = move b
-    std.sync.Shared.release_mutex(move desk)
-    std.sys.Waker.release(move waker)
-    std.sys.Waker.release(move names_waker)
-}
-
-/// Tells the worker to say goodbye to every host.
-pub fn Bridge.close(b: Bridge) {
-    std.sync.Shared.with_mutex(b.desk) { mut d => d[0].closing = true }
-    b.waker.wake()
-    b.names_waker.wake()
-}
-
-/// Whether the goodbyes are out, so the program can end.
-pub fn Bridge.has_left(b: Bridge) -> bool {
-    std.sync.Shared.with_mutex(b.desk) { mut d => d[0].left }
-}
-
-priv fn Bridge.order(b: Bridge, move order: Order) {
-    std.sync.Shared.with_mutex(b.desk) { mut d => d[0].orders.push(move order) }
-    b.waker.wake()
-}
-
-/// Hosts reached over real sockets, by the thread that runs `work` on the same bridge.
-pub layer Rex.Live(bridge: Bridge): Rex {
-    fn open(host: HostId, endpoint: rex.wire.Endpoint, preferred_session: Option<str>) {
-        bridge.order(.Open { host, endpoint: endpoint.clone(), preferred: preferred_session.clone() })
-    }
-    fn close(host: HostId) { bridge.order(.Close { host }) }
-    fn send(host: HostId, move command: Command) { bridge.order(.Command { host, command: move command }) }
-    fn drain(mut events: Vec<Event>) {
-        let was_choked = std.sync.Shared.with_mutex(bridge.desk) { mut d =>
-            let fresh = std.mem.replace(mut d[0].events, Vec.new())
-            for event in move fresh { events.push(move event) }
-            d[0].unread.clear()
-            d[0].rung = false
-            std.mem.replace(mut d[0].choked, false)
-        }
-        if was_choked { bridge.waker.wake() }
-    }
-}
-
-/// One host the worker looks after.
-pub struct Desked {
-    host: HostId,
-    endpoint: rex.wire.Endpoint,
-    machine: Machine,
-    lines: Vec<Line>,
-    /// Sockets that wait for the host's address.
-    looking: Vec<u64>,
-    addresses: Vec<std.sys.SocketAddr>,
-    /// Which address the next dial takes. It moves on when one fails.
-    next_address: u64,
-    found_at: u64,
-    closing: bool,
-}
-
-/// An open or opening socket.
-pub struct Line {
-    socket: u64,
-    fd: std.os.Fd,
-    connected: bool,
-    /// What the poller watches: 0 nothing, 1 reading, 2 writing, 3 both.
-    watched: u8,
-}
-
-/// How long the addresses of a name stay good.
-priv const ADDRESS_LIFE: u64 = 60 * SECOND
+/// A name a helper was asked for, and the hosts that wait for it.
+priv struct LookUp { name: str, openings: Vec<u64> }
 
 /// Runs every host's connections until `Bridge.close`. Give it a thread of its own.
 ///
 /// `caller` is the thread that forked this. When no other thread could be had, `fork` runs its work
 /// on the caller, where this would never end, so it returns false at once.
 pub fn work(move bridge: Bridge, identity: Identity, caller: u64) -> bool
-    needs { Doorbell, rex.native.Snapshots, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.os.Libc }
+    needs { Doorbell, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.os.Libc }
 {
     defer Bridge.release(move bridge)
     if std.perf.thread_id() == caller { return false }
     let taken = std.sync.Shared.with_mutex(bridge.desk) { mut d => std.mem.replace(mut d[0].poller, .None) }
     let .Some(poller) = move taken else { return false }
-    let hosts: Vec<Desked> = Vec.new()
+    let w = Worker.new(identity)
     let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(64)
     let buffer = std.bytes.Bytes.with_capacity(READ_SIZE)
-    let is_leaving = false
     loop {
         let (orders, closing, unread) = std.sync.Shared.with_mutex(bridge.desk) { mut d =>
             (std.mem.replace(mut d[0].orders, Vec.new()), d[0].closing, d[0].unread.clone())
         }
         let now = std.sys.Clock.now()
-        for order in move orders { take_order(mut hosts, move order, identity, now) }
-        if closing && !is_leaving {
-            for host in mut hosts { host.leave(now) }
-            is_leaving = true
-        }
-
-        let events: Vec<Event> = Vec.new()
-        let next: Option<u64> = .None
-        for host in mut hosts {
-            if host.turn(mut poller, unread, now) is .Some((name, port)) {
-                let request = (host.host, name, port)
-                std.sync.Shared.with_mutex(bridge.desk) { mut d => d[0].names.push(move request) }
-                bridge.names_waker.wake()
-            }
-            let fresh = std.mem.replace(mut host.machine.events, Vec.new())
-            for event in move fresh { events.push(move event) }
-            if host.machine.deadline() is .Some(at) { next = .Some(std.num.min(next ?? at, at)) }
-        }
-        drop_left(mut hosts)
-        if hand_over(bridge, move events) { Doorbell.ring() }
-        if is_leaving && hosts.is_empty() { break }
+        for order in move orders { w.take_order(move order, now) }
+        if closing { for host in mut w.hosts { host.leave(now) } }
+        let next = w.turn(mut poller, unread, now)
+        w.hand_jobs(bridge)
+        if hand_events(bridge, std.mem.replace(mut w.events, Vec.new())) { Doorbell.ring() }
+        if closing && w.hosts.is_empty() { break }
 
         let timeout: Option<u64> = match next { .Some(at) => .Some(at - std.num.min(now, at)), .None => .None }
         let count = try { std.sys.Poll.wait(mut poller, mut ready, timeout)? } catch { std.sys.IoError { .. } => 0 }
@@ -174,65 +46,128 @@ pub fn work(move bridge: Bridge, identity: Identity, caller: u64) -> bool
         let then = std.sys.Clock.now()
         for event in ready {
             if event.token == WAKE { continue }
-            for i in 0u64..hosts.len() {
-                if hosts[i].host.raw.to_u64() == event.token.raw >> 32 { hosts[i].on_ready(mut poller, event, mut buffer, then) }
+            for i in 0u64..w.hosts.len() {
+                if w.hosts[i].opening == event.token.raw >> 32 { w.hosts[i].on_ready(mut poller, event, mut buffer, then) }
             }
         }
     }
-    close_all(move hosts)
+    w.release()
     std.sync.Shared.with_mutex(bridge.desk) { mut d => d[0].left = true }
     let closed = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false }
     closed
 }
 
-priv fn take_order(mut hosts: Vec<Desked>, move order: Order, identity: Identity, now: u64)
-    needs { std.sys.Net, std.sys.Random, std.os.Libc }
-{
+fn Worker.new(identity: Identity) -> Worker {
+    Worker { identity: identity.clone(), hosts: Vec.new(), openings: 0, lookups: Vec.new(), jobs: Vec.new(), events: Vec.new() }
+}
+
+fn Worker.release(move w: Worker) needs { std.sys.Net } {
+    let Worker { hosts, .. } = move w
+    for host in move hosts { host.release() }
+}
+
+fn Worker.take_order(mut w: Worker, move order: Order, now: u64) needs { std.sys.Net, std.sys.Random } {
     match move order {
         .Open { host, endpoint, preferred } => {
-            if at_desk(hosts, host) is .None { hosts.push(Desked.new(host, move endpoint, identity, preferred)) }
+            if w.at_desk(host) is .None {
+                w.openings += 1
+                w.hosts.push(Desked.new(host, w.openings, move endpoint, w.identity, preferred))
+            }
         }
-        .Close { host } => if at_desk(hosts, host) is .Some(i) { hosts[i].leave(now) },
-        .Command { host, command } => if at_desk(hosts, host) is .Some(i) { hosts[i].machine.command(move command, now) },
-        .Found { host, addresses, why } => {
-            if at_desk(hosts, host) is .Some(i) { hosts[i].on_addresses(move addresses, why, now) }
+        .Close { host } => if w.at_desk(host) is .Some(i) { w.hosts[i].leave(now) },
+        .Command { host, command } => match w.at_desk(host) {
+            .Some(i) => w.hosts[i].machine.command(move command, now),
+            .None => match move command {
+                .Call { id, .. } | .Input { id, .. } => w.events.push(.Answered { host, id, result: .Err(.NotSent) }),
+                .Attach { .. } | .Detach { .. } | .Reconnect => {}
+            },
+        },
+        .Found { name, found } => {
+            let waiting: Vec<u64> = Vec.new()
+            for lookup in w.lookups { if lookup.name == name { waiting = lookup.openings.clone() } }
+            w.lookups.retain({ l => l.name != name })
+            for host in mut w.hosts { if waiting.contains(host.opening) { host.on_found(found, now) } }
+        }
+        .Decoded { opening, pane, attempt, contents } => {
+            for i in 0u64..w.hosts.len() {
+                if w.hosts[i].opening != opening { continue }
+                w.hosts[i].machine.on_decoded(pane, attempt, move contents, now)
+                return
+            }
         }
     }
 }
 
-priv fn at_desk(hosts: Vec<Desked>, host: HostId) -> Option<u64> {
-    for i in 0u64..hosts.len() { if hosts[i].host == host && !hosts[i].closing { return .Some(i) } }
+fn Worker.at_desk(w: Worker, host: HostId) -> Option<u64> {
+    for i in 0u64..w.hosts.len() { if w.hosts[i].host == host && !w.hosts[i].closing { return .Some(i) } }
     .None
 }
 
-priv fn drop_left(mut hosts: Vec<Desked>) needs { std.sys.Net } {
-    let i = 0u64
-    while i < hosts.len() {
-        if !hosts[i].closing || !hosts[i].lines.is_empty() || !hosts[i].machine.has_left() {
-            i += 1
-            continue
+/// Does what the machines ask for. Returns when the next one has something to do by itself.
+fn Worker.turn(mut w: Worker, mut poller: std.sys.Poller, unread: Vec<(PaneId, u64)>, now: u64) -> Option<u64>
+    needs { std.sys.Poll, std.sys.Net, std.os.Libc }
+{
+    let next: Option<u64> = .None
+    for i in 0u64..w.hosts.len() {
+        if w.hosts[i].turn(mut poller, unread, now) is .Some(name) { w.want_name(name, w.hosts[i].opening) }
+        let opening = w.hosts[i].opening
+        let undecoded = std.mem.replace(mut w.hosts[i].machine.undecoded, Vec.new())
+        for u in move undecoded {
+            let Undecoded { pane, attempt, snapshot } = move u
+            w.jobs.push(.Decode { opening, pane, attempt, snapshot: move snapshot })
         }
-        let .Some(gone) = hosts.try_remove(i) else { return }
-        close_all([move gone])
+        let fresh = std.mem.replace(mut w.hosts[i].machine.events, Vec.new())
+        for event in move fresh { w.events.push(move event) }
+        if w.hosts[i].machine.deadline() is .Some(at) { next = .Some(std.num.min(next ?? at, at)) }
+    }
+    let i = 0u64
+    while i < w.hosts.len() {
+        if w.hosts[i].has_left() { if w.hosts.try_remove(i) is .Some(gone) { gone.release() } } else { i += 1 }
+    }
+    next
+}
+
+fn Worker.want_name(mut w: Worker, name: str, opening: u64) {
+    for lookup in mut w.lookups {
+        if lookup.name != name { continue }
+        if !lookup.openings.contains(opening) { lookup.openings.push(opening) }
+        return
+    }
+    w.lookups.push(LookUp { name: name.clone(), openings: [opening] })
+    w.jobs.push(.LookUp { name: name.clone() })
+}
+
+/// Whether somebody still waits for what comes of `job`.
+fn Worker.wants(w: Worker, job: Job) -> bool {
+    match job {
+        .LookUp { .. } => true,
+        .Decode { opening, pane, attempt, .. } => w.hosts.any({ h => h.opening == opening && h.machine.pane_at(pane, attempt) is .Some(_) }),
     }
 }
 
-priv fn close_all(move hosts: Vec<Desked>) needs { std.sys.Net } {
-    for host in move hosts {
-        let Desked { lines, .. } = move host
-        for line in move lines {
-            let Line { fd, .. } = move line
-            std.sys.Net.close_quiet(move fd)
-        }
+/// Passes new jobs to the helpers and takes back those that became pointless.
+fn Worker.hand_jobs(mut w: Worker, bridge: Bridge) {
+    let fresh = std.mem.replace(mut w.jobs, Vec.new())
+    let count = fresh.len()
+    std.sync.Shared.with_mutex(bridge.desk) { mut d =>
+        let waiting = std.mem.replace(mut d[0].jobs, Vec.new())
+        for job in move waiting { if w.wants(job) { d[0].jobs.push(move job) } }
+        for job in move fresh { d[0].jobs.push(move job) }
     }
+    // It fails only when it is closed, and then nobody takes jobs any more.
+    bridge.job_bell.with { bell => for _ in 0u64..count { let _ = bell.try_send(()) } }
 }
 
 /// Whether the doorbell has to ring for `events`.
-priv fn hand_over(bridge: Bridge, move events: Vec<Event>) -> bool {
+priv fn hand_events(bridge: Bridge, move events: Vec<Event>) -> bool {
     if events.is_empty() { return false }
     let bytes: Vec<(PaneId, u64)> = Vec.new()
     for event in events {
-        if event is .Pane { pane, event: .Output(output) } { bytes.push((pane, output.len())) }
+        match event {
+            .Pane { pane, event: .Output(output) } => bytes.push((pane, output.len())),
+            .Pane { pane, event: .Restored { vt, .. } } => bytes.push((pane, vt.len())),
+            _ => {}
+        }
     }
     std.sync.Shared.with_mutex(bridge.desk) { mut d =>
         for event in move events { d[0].events.push(move event) }
@@ -242,120 +177,10 @@ priv fn hand_over(bridge: Bridge, move events: Vec<Event>) -> bool {
                 if d[0].unread[i].0 != pane { continue }
                 d[0].unread[i].1 += count
                 known = true
-                if d[0].unread[i].1 >= MAX_UNREAD { d[0].choked = true }
             }
             if !known { d[0].unread.push((pane, count)) }
         }
+        if d[0].unread.any({ u => u.1 >= MAX_UNREAD }) { d[0].choked = true }
         !std.mem.replace(mut d[0].rung, true)
     }
-}
-
-/// Finds the addresses of host names, which can block for many seconds, until `Bridge.close`.
-/// Give it a thread of its own, as with `work`.
-pub fn look_up(move bridge: Bridge, caller: u64) needs { std.sys.Poll, std.sys.Dns } {
-    defer Bridge.release(move bridge)
-    if std.perf.thread_id() == caller { return }
-    let taken = std.sync.Shared.with_mutex(bridge.desk) { mut d => std.mem.replace(mut d[0].names_poller, .None) }
-    let .Some(poller) = move taken else { return }
-    let ready: Vec<std.sys.PollEvent> = Vec.new()
-    loop {
-        let (names, closing) = std.sync.Shared.with_mutex(bridge.desk) { mut d =>
-            (std.mem.replace(mut d[0].names, Vec.new()), d[0].closing)
-        }
-        if closing { break }
-        for (host, name, port) in names {
-            let (addresses, why) = find_addresses(name, port)
-            bridge.order(.Found { host, addresses, why })
-        }
-        if !names.is_empty() { continue }
-        let waited = try { let _ = std.sys.Poll.wait(mut poller, mut ready, .None)?; true } catch { std.sys.IoError { .. } => false }
-        if !waited { break }
-    }
-    let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false }
-}
-
-priv fn find_addresses(name: str, port: u16) -> (Vec<std.sys.SocketAddr>, str) needs { std.sys.Dns } {
-    try { (std.sys.SocketAddr.from_dns(std.sys.Dns.resolve(name)?, port)?, "") } catch {
-        std.sys.DnsError.NotFound { .. } | std.sys.DnsError.InvalidHost { .. } => (Vec.new(), "There is no host called $name.")
-        std.sys.DnsError.TemporaryFailure { .. } | std.sys.DnsError.ServerFailure { .. } | std.sys.DnsError.OutOfMemory { .. }
-            | std.sys.DnsError.Platform { .. } | std.Malformed { .. } => (Vec.new(), "The name $name couldn't be looked up.")
-    }
-}
-
-fn Desked.new(host: HostId, move endpoint: rex.wire.Endpoint, identity: Identity, preferred: Option<str>) -> Desked needs { std.sys.Random } {
-    let address = match endpoint {
-        .Unix { .. } => "localhost",
-        .Tcp { host: name, port } => if name.contains(":") { "[$name]:$port" } else { "$name:$port" },
-    }
-    // Only for WebSocket masks and nonces, which guard against confused proxies, not against anyone here.
-    let seed = 0u64
-    for byte in std.sys.Random.bytes(8) ?? [7u8] { seed = (seed << 8) | byte.to_u64() }
-    Desked {
-        host
-        endpoint: move endpoint
-        machine: Machine.new(host, address, identity, preferred, seed)
-        lines: Vec.new()
-        looking: Vec.new()
-        addresses: Vec.new()
-        next_address: 0
-        found_at: 0
-        closing: false
-    }
-}
-
-fn Desked.leave(mut h: Desked, now: u64) {
-    if h.closing { return }
-    h.machine.leave(now)
-    h.looking.clear()
-    h.closing = true
-}
-
-/// Does what the machine asks for. Returns a name and port to look up when it needs one.
-fn Desked.turn(mut h: Desked, mut poller: std.sys.Poller, unread: Vec<(PaneId, u64)>, now: u64) -> Option<(str, u16)>
-    needs { std.sys.Poll, std.sys.Net, std.os.Libc }
-{
-    h.machine.on_tick(now)
-    let wanted: Option<(str, u16)> = .None
-    let dials = std.mem.replace(mut h.machine.dials, Vec.new())
-    for socket in dials {
-        match h.endpoint {
-            .Unix { path } => {
-                let opened: Result<std.os.Fd, str> = try { .Ok(std.os.unix_connect_nonblocking(path)?) } catch {
-                    std.os.Errno { code } => .Err(unreachable(code))
-                }
-                match move opened {
-                    .Ok(fd) => h.connected(socket, move fd, now),
-                    .Err(why) => h.machine.on_closed(socket, why, now),
-                }
-            }
-            .Tcp { host: name, port } => {
-                let literal: Vec<std.sys.SocketAddr> = try { [std.sys.SocketAddr.parse_ip(name, port)?] } catch { std.Malformed { .. } => Vec.new() }
-                if !literal.is_empty() { h.addresses = literal; h.found_at = now }
-                if h.addresses.is_empty() || now - h.found_at > ADDRESS_LIFE {
-                    if h.looking.is_empty() { wanted = .Some((name.clone(), port)) }
-                    h.looking.push(socket)
-                } else { h.dial(socket, now) }
-            }
-        }
-    }
-    for i in 0u64..h.lines.len() {
-        if h.lines[i].connected { h.flush(i) }
-    }
-    let closes = std.mem.replace(mut h.machine.closes, Vec.new())
-    for socket in closes {
-        h.looking.retain({ s => s != socket })
-        if h.line_of(socket) is .Some(i) { h.hang_up(mut poller, i) }
-    }
-    for i in 0u64..h.lines.len() {
-        let socket = h.lines[i].socket
-        let choked = match h.machine.pane_of(socket) {
-            .Some(pane) => unread.any({ u => u.0 == pane && u.1 >= MAX_UNREAD }),
-            .None => false,
-        }
-        let wants = if !h.lines[i].connected { 2u8 } else {
-            (if choked { 0u8 } else { 1u8 }) | (if h.machine.unsent(socket).len() > 0 { 2u8 } else { 0u8 })
-        }
-        h.watch(mut poller, i, wants)
-    }
-    wanted
 }

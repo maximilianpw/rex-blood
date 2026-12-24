@@ -1,0 +1,211 @@
+namespace rex.desktop
+
+/// A notification, by the caller's key for it.
+pub struct Notice {
+    key: str,
+    /// The server's number for what it shows.
+    id: Option<u32>,
+    /// What the server was given and hasn't answered yet. Until it does, nothing more is asked about
+    /// this one, because its number is what replaces or withdraws it.
+    asked: Option<Wanted>,
+    next: Next,
+    /// Lets a window come to the front. It comes just before the click it is for.
+    token: Option<str>,
+}
+
+pub enum Next { Nothing, Show(Wanted), Withdraw }
+
+/// A note that is of no use any more after `until`.
+pub struct Wanted { note: Note, until: u64 }
+
+/// What the program that shows notifications can do.
+@derive(Copy, Eq, Show)
+pub struct Abilities {
+    markup: bool,
+    actions: bool,
+}
+
+priv const NOTIFICATIONS: Target = Target {
+    name: "org.freedesktop.Notifications"
+    path: "/org/freedesktop/Notifications"
+    interface: "org.freedesktop.Notifications"
+}
+
+/// How long a note may wait to be shown, and how long the server may take to say that it is.
+priv const NOTE_LIFE: u64 = 30 * SECOND
+/// Past this the oldest is forgotten, so that a click on it does nothing.
+priv const MAX_NOTICES: u64 = 200
+priv const MAX_SUMMARY: u64 = 200
+priv const MAX_BODY: u64 = 2000
+priv const MAX_TOKEN: u64 = 1024
+
+pub fn Machine.notify(mut m: Machine, note: Note, now: u64) {
+    if m.leave_by is .Some(_) { return }
+    if m.phase is .Stopped {
+        m.complain("Notifications can't be shown, because this session has no D-Bus.")
+        return
+    }
+    let next = Next.Show(Wanted {
+        note: Note {
+            key: note.key.clone()
+            summary: tidy(note.summary, MAX_SUMMARY, false)
+            body: tidy(note.body, MAX_BODY, true)
+            urgent: note.urgent
+        }
+        until: now + NOTE_LIFE
+    })
+    if m.notice_of(note.key) is .Some(i) { m.notices[i].next = move next } else {
+        if m.notices.len() >= MAX_NOTICES {
+            let .Some(oldest) = m.notices.find_index({ n => n.asked is .None }) else {
+                m.complain("Too many notifications wait for an answer from the desktop.")
+                return
+            }
+            let _ = m.notices.try_remove(oldest)
+        }
+        m.notices.push(Notice { key: note.key.clone(), id: .None, asked: .None, next: move next, token: .None })
+    }
+    m.serve_notices(now)
+}
+
+pub fn Machine.withdraw(mut m: Machine, key: str, now: u64) {
+    let .Some(i) = m.notice_of(key) else { return }
+    m.notices[i].next = .Withdraw
+    m.serve_notices(now)
+}
+
+/// Asks the server for everything it can be asked now.
+fn Machine.serve_notices(mut m: Machine, now: u64) {
+    if m.phase is .Online {
+        for i in 0..m.notices.len() {
+            if m.notices[i].asked is .None && m.out.len() < MAX_UNSENT { m.serve_notice(i, now) }
+        }
+    }
+    m.notices.retain({ n => n.is_needed() })
+}
+
+priv fn Machine.serve_notice(mut m: Machine, i: u64, now: u64) {
+    match std.mem.replace(mut m.notices[i].next, .Nothing) {
+        .Nothing => {}
+        .Withdraw => if std.mem.replace(mut m.notices[i].id, .None) is .Some(id) {
+            m.call(NOTIFICATIONS, "CloseNotification", [.Uint32(id)], .Withdraw, .None)
+        },
+        .Show(wanted) => {
+            let .Some(abilities) = m.abilities else {
+                m.notices[i].next = .Show(wanted)
+                if !m.calls.any({ call => call.purpose is .Abilities }) {
+                    m.call(NOTIFICATIONS, "GetCapabilities", Vec.new(), .Abilities, .None)
+                }
+                return
+            }
+            let body = notify_body(wanted.note, m.notices[i].id ?? 0, abilities)
+            m.call(NOTIFICATIONS, "Notify", move body, .Show { key: wanted.note.key.clone() }, .Some(now + NOTE_LIFE))
+            m.notices[i].asked = .Some(wanted)
+        }
+    }
+}
+
+/// The arguments of `Notify`. `replaces` is zero for a new notification.
+fn notify_body(note: Note, replaces: u32, abilities: Abilities) -> Vec<Value> {
+    [
+        .Text("rex-blood"), .Uint32(replaces), .Text(""), .Text(note.summary.clone())
+        .Text(if abilities.markup { escape_markup(note.body) } else { note.body.clone() })
+        .Array { of: "s", items: if abilities.actions { [.Text("default"), .Text("Show")] } else { Vec.new() } }
+        .Array {
+            of: "{sv}"
+            items: [
+                .Entry(.Text("urgency"), .Variant(.Byte(if note.urgent { 2 } else { 1 })))
+                .Entry(.Text("desktop-entry"), .Variant(.Text("rex-blood")))
+            ]
+        }
+        .Int32(-1)
+    ]
+}
+
+fn Machine.on_abilities(mut m: Machine, message: Message) {
+    if message.kind is .Error {
+        for notice in mut m.notices { if notice.next is .Show(_) { notice.next = .Nothing } }
+        m.complain("Notifications can't be shown, because no program on this desktop shows them.")
+        return
+    }
+    if m.server is .None { m.server = message.sender.clone() }
+    let words: Vec<Value> = match message.body.get_view(0) { .Some(.Array { items, .. }) => items.clone(), _ => Vec.new() }
+    m.abilities = .Some(Abilities { markup: words.contains(.Text("body-markup")), actions: words.contains(.Text("actions")) })
+}
+
+fn Machine.on_shown(mut m: Machine, key: str, message: Message) {
+    let .Some(i) = m.notice_of(key) else { return }
+    m.notices[i].asked = .None
+    let id: u32 = match message.body.get_view(0) { .Some(.Uint32(id)) if message.kind is .Answer => id, _ => 0 }
+    if id == 0 {
+        m.complain("The desktop refused to show a notification.")
+        return
+    }
+    m.complained = false
+    for notice in mut m.notices { if notice.id == .Some(id) { notice.id = .None } }
+    m.notices[i].id = .Some(id)
+}
+
+/// The server says what happened to a notification, which can be another program's.
+fn Machine.on_notice(mut m: Machine, member: str, message: Message) {
+    let .Some(.Uint32(id)) = message.body.get_view(0) else { return }
+    let .Some(i) = m.notices.find_index({ n => n.id == .Some(id) }) else { return }
+    match (member, message.body.get_view(1)) {
+        ("ActivationToken", .Some(.Text(token))) => if is_token(token) { m.notices[i].token = .Some(token.clone()) },
+        ("ActionInvoked", .Some(.Text("default"))) => {
+            let token = std.mem.replace(mut m.notices[i].token, .None)
+            m.events.push(.Clicked { key: m.notices[i].key.clone(), token })
+        }
+        // One that only timed out can still be in a list where the person finds and clicks it.
+        ("NotificationClosed", .Some(.Uint32(reason))) => if reason != TIMED_OUT { m.notices[i].id = .None },
+        _ => {}
+    }
+}
+
+priv const TIMED_OUT: u32 = 1
+
+priv fn is_token(text: str) -> bool {
+    if text.is_empty() || text.len() > MAX_TOKEN { return false }
+    for i in 0..text.len() { if text.byte(i) <= ' ' || text.byte(i) > '~' { return false } }
+    true
+}
+
+/// The program that showed the notifications is gone, and they with it. A note it didn't answer for is
+/// kept for the next one.
+fn Machine.forget_shown(mut m: Machine) {
+    m.abilities = .None
+    m.calls.retain({ call => !(call.purpose is .Abilities | .Show { .. } | .Withdraw) })
+    for notice in mut m.notices {
+        notice.id = .None
+        notice.token = .None
+        if std.mem.replace(mut notice.asked, .None) is .Some(wanted) && notice.next is .Nothing { notice.next = .Show(wanted) }
+    }
+    m.notices.retain({ n => n.next is .Show(_) })
+}
+
+fn Machine.give_up_notes(mut m: Machine, now: u64) {
+    let is_late = false
+    for notice in mut m.notices {
+        if notice.waits_until() is .Some(until) && now >= until {
+            notice.next = .Nothing
+            is_late = true
+        }
+    }
+    if !is_late { return }
+    m.notices.retain({ n => n.is_needed() })
+    m.complain("Notifications can't be shown at the moment, because the desktop doesn't answer.")
+}
+
+fn Notice.is_needed(n: Notice) -> bool { n.id is .Some(_) || n.asked is .Some(_) || n.next is .Show(_) }
+
+/// When a note that no server has been given is dropped.
+fn Notice.waits_until(n: Notice) -> Option<u64> {
+    match n.next { .Show(wanted) if n.asked is .None => .Some(wanted.until), _ => .None }
+}
+
+/// Says so once, until notifications work again.
+fn Machine.complain(mut m: Machine, why: str) {
+    if m.leave_by is .Some(_) || std.mem.replace(mut m.complained, true) { return }
+    m.events.push(.Failed { why: why.clone() })
+}
+
+priv fn Machine.notice_of(m: Machine, key: str) -> Option<u64> { m.notices.find_index({ n => n.key == key }) }

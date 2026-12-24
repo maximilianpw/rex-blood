@@ -1,0 +1,201 @@
+namespace rex.screen
+
+test "a screen has the server's grid whatever its size" {
+    for size in [grid(1, 1), grid(85, 22), grid(213, 61), grid(500, 200)] {
+        let s = Screen.new(size, test_look(), 0)
+        assert s.pane.term.size() == vt.GridSize.new(size.rows.to_u64(), size.cols.to_u64())
+        s.resize(grid(80, 24), SECOND)
+        assert s.pane.term.size() == vt.GridSize.new(24, 80)
+    }
+}
+
+test "another font keeps the grid" {
+    let s = Screen.new(grid(85, 22), test_look(), 0)
+    let larger = test_look()
+    larger.cells.cell_w = 15.3
+    larger.cells.cell_h = 34.0
+    s.dress(larger, SECOND)
+    assert s.pane.term.size() == vt.GridSize.new(22, 85)
+    assert s.pane.metrics.cell_w == 15.3
+}
+
+test "a snapshot and the output after it show in order" {
+    let s = Screen.new(grid(20, 3), test_look(), 0)
+    s.restore(grid(20, 3), "hel\u{1b}[1mlo", 0)
+    s.feed(" there", 1)
+    assert s.pane.term.row_text(0).starts_with("hello there")
+}
+
+test "a snapshot starts from nothing and keeps the focus" {
+    let s = screen_with(20, 3, "old\r\nolder\r\n\u{1b}[2 qmore")
+    s.restore(grid(30, 4), "new", SECOND)
+    s.settle()
+    assert s.pane.term.size() == vt.GridSize.new(4, 30)
+    assert s.pane.term.row_text(0).starts_with("new")
+    assert !s.pane.term.row_text(1).contains("older")
+    assert s.pane.focused
+}
+
+test "output is dirty until it was drawn, and drawing builds the only snapshot" {
+    let s = screen_with(20, 3, "one")
+    assert !s.is_dirty()
+    s.feed("\r\ntwo", SECOND)
+    assert s.is_dirty()
+    let acts: Vec<Act> = []
+    s.tick(SECOND + 1, mut acts)
+    assert s.pane.has_pending_snapshot()
+    s.settle()
+    assert !s.pane.has_pending_snapshot()
+    s.presented()
+    assert !s.is_dirty()
+}
+
+test "a screen that isn't drawn asks for no frames while output comes" {
+    let s = screen_with(20, 3, "one")
+    s.set_focused(false, 0)
+    s.settle()
+    s.presented()
+    s.feed("more", SECOND)
+    assert (s.deadline(SECOND) ?? std.u64.MAX) > SECOND
+}
+
+test "questions in the output get no answer" {
+    let s = screen_with(20, 3, "\u{1b}[c\u{1b}[6n\u{1b}]10;?\u{7}hi")
+    assert s.pane.term.row_text(0).starts_with("hi")
+}
+
+fn shape_shown(mut s: Screen) -> Option<vt.CursorShape> {
+    s.settle()
+    match s.pane.snap.cursor { .Visible { shape, .. } => .Some(shape), _ => .None }
+}
+
+fn look_with(style: rex.config.CursorStyle, blink: rex.config.CursorBlink) -> Look {
+    let look = test_look()
+    look.settings.cursor_style = style
+    look.settings.cursor_blink = blink
+    look
+}
+
+test "the settings pick the cursor until the program does" {
+    let s = Screen.new(grid(20, 3), look_with(.Bar, .Off), 0)
+    s.set_focused(true, 0)
+    assert shape_shown(mut s) == .Some(.Bar)
+    // A steady block is what a terminal starts with, and still a choice.
+    s.feed("\u{1b}[2 q", 1)
+    assert shape_shown(mut s) == .Some(.Block)
+    s.feed("\u{1b}[4 q", 2)
+    assert shape_shown(mut s) == .Some(.Underline)
+    s.feed("\u{1b}[0 q", 3)
+    assert shape_shown(mut s) == .Some(.Bar)
+}
+
+test "a cursor sequence can come in pieces" {
+    let whole = "\u{1b}[31m\u{1b}[4 q"
+    for cut in 0..whole.len() + 1 {
+        let s = Screen.new(grid(20, 3), look_with(.Bar, .Off), 0)
+        s.feed(whole[0..cut], 1)
+        s.feed(whole[cut..whole.len()], 2)
+        assert shape_shown(mut s) == .Some(.Underline)
+    }
+}
+
+test "a reset gives the cursor back to the settings" {
+    for reset in ["\u{1b}[!p", "\u{1b}c"] {
+        let s = Screen.new(grid(20, 3), look_with(.Bar, .Off), 0)
+        s.feed("\u{1b}[4 q", 1)
+        s.feed(reset, 2)
+        assert shape_shown(mut s) == .Some(.Bar)
+    }
+}
+
+test "the block at the end of a snapshot isn't a choice at a shell's prompt" {
+    let s = Screen.new(grid(20, 3), look_with(.Bar, .Off), 0)
+    s.restore(grid(20, 3), "$ \u{1b}[2 q", 1)
+    assert shape_shown(mut s) == .Some(.Bar)
+    s.restore(grid(20, 3), "\u{1b}[?1049hvim\u{1b}[2 q", 2)
+    assert shape_shown(mut s) == .Some(.Block)
+}
+
+test "the cursor blinks at the rate of the settings while it has the keyboard" {
+    let s = Screen.new(grid(20, 3), look_with(.Block, .Fast), 0)
+    s.set_focused(true, 0)
+    s.settle()
+    s.presented()
+    let acts: Vec<Act> = []
+    assert s.deadline(0) == .Some(400_000_000)
+    s.tick(400_000_000, mut acts)
+    assert s.is_dirty()
+    assert shape_shown(mut s) is .None
+    s.tick(800_000_000, mut acts)
+    assert shape_shown(mut s) == .Some(.Block)
+    s.tick(1_200_000_000, mut acts)
+    s.typed(1_250_000_000)
+    assert shape_shown(mut s) == .Some(.Block)
+    s.tick(61_300_000_000, mut acts)
+    assert shape_shown(mut s) == .Some(.Block)
+    assert (s.deadline(61_300_000_000) ?? std.u64.MAX) > 61_300_000_000
+    s.set_focused(false, 62 * SECOND)
+    s.tick(62 * SECOND + 400_000_000, mut acts)
+    assert shape_shown(mut s) == .Some(.Block)
+}
+
+test "typing goes back to the newest output and drops the selection" {
+    let s = screen_with(20, 3, lines_of(30))
+    s.scroll_lines(-10)
+    s.select(selection_between(Place { row: 2, col: 0 }, Place { row: 2, col: 3 }, .Char))
+    s.typed(SECOND)
+    assert s.pane.term.viewport_offset() == 0
+    assert !s.has_selection()
+}
+
+test "a fade beyond what the terminal draws goes on over it" {
+    let s = screen_with(20, 3, "x")
+    s.set_fade(0.4)
+    s.settle()
+    assert s.pane.dim_alpha == 0.4
+    s.set_fade(3.0)
+    s.settle()
+    assert s.fade == 1.0 && s.pane.dim_alpha == MAX_DIM
+}
+
+test "the caret is where the cursor is" {
+    let s = screen_with(20, 3, "abc\r\nde")
+    s.settle()
+    assert s.caret() == .Some(rex.model.Area { x: PAD + 2.0 * CELL_W, y: PAD + CELL_H, w: CELL_W, h: CELL_H })
+    s.feed("\u{1b}[?25l", 1)
+    s.settle()
+    assert s.caret() is .None
+}
+
+test "what an input method composes shows at the cursor, and nothing ends it" {
+    let s = screen_with(20, 3, "abc")
+    s.compose("にほ", 3)
+    assert s.is_dirty()
+    assert s.pane.ime == ui.terminal.ImeState.Preedit { text: "にほ", cursor: 3 }
+    s.compose("", 0)
+    assert s.pane.ime == ui.terminal.ImeState.Inactive
+}
+
+test "output fed in any pieces shows the same" {
+    verify.property(seed: 41, trials: 150) { mut t =>
+        let parts = [
+            "plain ", "\r\n", "\u{1b}[31m", "\u{1b}[H", "\u{1b}[5 q", "日本", "\u{1b}[2J", "\u{1b}]8;;https://example.com\u{7}link\u{1b}]8;;\u{7}"
+            "\u{1b}[?1049h", "\u{1b}[?1049l", "\u{1b}[?2026h", "\u{1b}[?2026l", "é", "\u{1b}[", "\u{9b}", "\u{1b}P0q#0~\u{1b}\\", "\u{1b}c", "\u{1b}[3J"
+        ]
+        let bytes = std.bytes.Bytes.new()
+        for _ in 0..t.pick(60) { bytes.push_str(parts[t.pick(parts.len())]) }
+        let whole = Screen.new(grid(12, 4), test_look(), 0)
+        whole.feed(bytes.view_of(), 1)
+        let pieces = Screen.new(grid(12, 4), test_look(), 0)
+        let at: u64 = 0
+        while at < bytes.len() {
+            let end = std.num.min(at + 1 + t.pick(9), bytes.len())
+            pieces.feed(bytes.view_range(at, end), 1)
+            if t.pick(3) == 0 { pieces.settle() }
+            at = end
+        }
+        let same = whole.cursor.chosen == pieces.cursor.chosen && whole.pane.term.cursor() == pieces.pane.term.cursor()
+        for row in 0..4u64 { same = same && whole.pane.term.row_text(row) == pieces.pane.term.row_text(row) }
+        same
+    }
+}

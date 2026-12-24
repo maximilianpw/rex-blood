@@ -1,0 +1,67 @@
+namespace rex.client
+
+// Hosts from this computer's own Rex server. They come after those of the config and follow its list.
+
+fn Client.want_listed(mut c: Client, i: u64, now: u64) needs { rex.link.Rex } {
+    if c.hosts[i].local && c.hosts[i].is_online() { let _ = c.ask(i, .Hosts, rex.wire.ask.list_hosts(), now) }
+}
+
+fn Client.on_listed(mut c: Client, result: Result<std.json.Value, rex.link.CallError>) needs { rex.link.Rex } {
+    let .Ok(answer) = result else { return }
+    let listed = try { rex.wire.read_hosts(answer)? } catch { rex.wire.Malformed { .. } => return }
+    let i: u64 = 0
+    while i < c.hosts.len() {
+        if c.hosts[i].configured || c.is_listed(i, listed) { i += 1 } else { c.remove_host(i) }
+    }
+    for host in listed { if !c.is_known_host(host) { c.add_listed(host) } }
+    if c.current is .Some(id) && c.host_at(id) is .None { c.current = c.first_host() }
+    c.touch()
+}
+
+priv fn Client.is_listed(c: Client, i: u64, listed: Vec<rex.wire.ListedHost>) -> bool {
+    let name = c.hosts[i].name
+    let address = c.hosts[i].address()
+    listed.any({ host => rex.model.clean_text(host.label, 64) == name && match usable(host.endpoints) { .Ok(endpoint) => endpoint.format() == address, .Err(_) => address.is_empty() } })
+}
+
+/// Whether one of its addresses belongs to a host that is there already.
+priv fn Client.is_known_host(c: Client, listed: rex.wire.ListedHost) -> bool {
+    for text in listed.endpoints {
+        let .Ok(endpoint) = read_address(text) else { continue }
+        let address = endpoint.format()
+        if c.hosts.any({ host => host.address() == address }) { return true }
+    }
+    let name = rex.model.clean_text(listed.label, 64)
+    c.hosts.any({ host => !host.configured && host.name == name })
+}
+
+priv fn Client.add_listed(mut c: Client, listed: rex.wire.ListedHost) needs { rex.link.Rex } {
+    match usable(listed.endpoints) {
+        .Ok(endpoint) => c.add_host(HostSetup { name: listed.label.clone(), endpoint, local: false, remote_control: false }, false)
+        .Err(why) => {
+            c.hosts.push(Host.new(rex.link.HostId { raw: c.next_host }, listed.label, .None))
+            c.hosts[c.hosts.len() - 1].phase = .Unsupported { why }
+            c.next_host += 1u32
+        }
+    }
+}
+
+/// The first address that rex-blood can connect to, or why the first of them can't be used.
+priv fn usable(endpoints: Vec<str>) -> Result<rex.wire.Endpoint, str> {
+    let first: Option<str> = .None
+    for text in endpoints {
+        match read_address(text) {
+            .Ok(endpoint) => return .Ok(endpoint)
+            .Err(why) => if first is .None { first = .Some(why) }
+        }
+    }
+    .Err(first ?? "It has no address.")
+}
+
+/// A bare name means the port that Rex servers have by default.
+priv fn read_address(text: str) -> Result<rex.wire.Endpoint, str> {
+    let bare = !text.contains(":") && !text.starts_with("/")
+    try { .Ok(rex.wire.Endpoint.parse(if bare { "$text:${rex.wire.DEFAULT_PORT}" } else { text })?) } catch {
+        rex.wire.BadEndpoint { why } => .Err(why)
+    }
+}

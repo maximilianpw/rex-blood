@@ -1,0 +1,151 @@
+namespace rex.client
+
+priv const MAX_HISTORY: u64 = 64
+
+/// What the window shows.
+@derive(Eq, Show)
+pub enum Shown {
+    /// No host at all.
+    NoHosts
+    /// The chosen host has no session to show. Its `HostRow.phase` says why.
+    NoSession { host: rex.link.HostId }
+    Session { host: rex.link.HostId, session: str, window: Option<str> }
+}
+
+pub fn Client.shown(c: Client) -> Shown {
+    let .Some(id) = c.current else { return .NoHosts }
+    let .Some((i, j)) = c.session_on_show() else { return .NoSession { host: id } }
+    .Session { host: id, session: c.hosts[i].sessions[j].id.clone(), window: c.window_on_show() }
+}
+
+/// Goes to a session, and in it to a tab or a pane.
+pub fn Client.show(
+    mut c: Client,
+    host: rex.link.HostId,
+    session: str,
+    window: Option<str>,
+    block: Option<str>,
+    now: u64,
+    mut effects: Vec<Effect>,
+) needs { rex.link.Rex } {
+    c.go_to(host, session, window, block, now)
+    c.finish(now, mut effects)
+}
+
+fn Client.go_to(
+    mut c: Client,
+    host: rex.link.HostId,
+    session: str,
+    window: Option<str>,
+    block: Option<str>,
+    now: u64,
+) needs { rex.link.Rex } {
+    let .Some(i) = c.host_at(host) else { return }
+    if !(c.awaiting is .Some(awaited) && awaited.session == session) { c.awaiting = .None }
+    c.expected = .None
+    c.current = .Some(host)
+    c.hosts[i].selected = .Some(session.clone())
+    c.claim_all = true
+    c.touch()
+    let .Some(j) = c.session_at(i, session) else { return }
+    let .Some(view) = c.hosts[i].sessions[j].shown else { return }
+    if block is .Some(wanted) && find_block(view, wanted) is .Some((t, _, _)) {
+        let there = active_tab(view) == .Some(t) && view.tabs[t].focused_block_id == .Some(wanted.clone())
+        if !there { c.wish_focus(i, j, wanted, now) }
+        return
+    }
+    if window is .Some(wanted) && tab_index(view, wanted) is .Some(t) && active_tab(view) != .Some(t) {
+        c.wish(i, j, .ShowTab { window: wanted.clone() }, now)
+    }
+}
+
+/// The host and the session on show.
+fn Client.session_on_show(c: Client) -> Option<(u64, u64)> {
+    let i = c.host_at(c.current?)?
+    let selected = c.hosts[i].selected.clone()?
+    .Some((i, c.session_at(i, selected)?))
+}
+
+fn Client.shown_view(c: Client, i: u64, j: u64) -> Option<view rex.wire.View> {
+    match c.hosts[i].sessions[j].shown { .Some(view) => .Some(view), .None => .None }
+}
+
+/// The host, the session and the tab on show.
+fn Client.tab_on_show(c: Client) -> Option<(u64, u64, u64)> {
+    let (i, j) = c.session_on_show()?
+    .Some((i, j, active_tab(c.shown_view(i, j)?)?))
+}
+
+fn Client.window_on_show(c: Client) -> Option<str> {
+    let (i, j, k) = c.tab_on_show()?
+    .Some(c.shown_view(i, j)?.tabs[k].window_id.clone())
+}
+
+/// The spot of the focused pane, terminal or not.
+fn Client.focus(c: Client) -> Option<Spot> {
+    let (i, j, k) = c.tab_on_show()?
+    let tab = c.shown_view(i, j)?.tabs[k]
+    let block = tab.focused_block_id.clone()?
+    .Some(Spot { host: c.hosts[i].id, session: c.hosts[i].sessions[j].id.clone(), block })
+}
+
+/// Sees to it that the host on show has a session on show, if it has any.
+fn Client.choose_session(mut c: Client) {
+    if c.current is .None { c.current = c.first_host() }
+    let .Some(id) = c.current else { return }
+    let .Some(i) = c.host_at(id) else { return }
+    if c.hosts[i].sessions.is_empty() { return }
+    if c.hosts[i].selected is .Some(selected) && c.session_at(i, selected) is .Some(_) { return }
+    let suggested = c.hosts[i].suggested.clone()
+    c.hosts[i].selected = if suggested is .Some(session) && c.session_at(i, session) is .Some(_) { suggested } else {
+        .Some(c.hosts[i].sessions[0].id.clone())
+    }
+    c.claim_all = c.claim_all || c.focused
+    c.dirty = true
+}
+
+/// Where to go when the session at `j` is gone.
+fn Client.next_to_show(c: Client, i: u64, j: u64) -> Option<str> {
+    if j + 1 < c.hosts[i].sessions.len() { return .Some(c.hosts[i].sessions[j + 1].id.clone()) }
+    if j > 0 { .Some(c.hosts[i].sessions[j - 1].id.clone()) } else { .None }
+}
+
+/// Attaches to the session on show, remembers it, and notices another tab.
+fn Client.follow_session(mut c: Client, now: u64) needs { rex.link.Rex } {
+    let .Some((i, j)) = c.session_on_show() else {
+        c.on_show = .None
+        return
+    }
+    let session = c.hosts[i].sessions[j].id.clone()
+    c.remember(c.hosts[i].address(), session)
+    let here: Option<Tabspot> = match c.window_on_show() {
+        .Some(window) => .Some(Tabspot { host: c.hosts[i].id, session: session.clone(), window })
+        .None => .None
+    }
+    if here != c.on_show && c.hosts[i].sessions[j].attached == .Refused { c.hosts[i].sessions[j].attached = .No }
+    if c.hosts[i].is_online() && c.hosts[i].sessions[j].attached == .No {
+        c.hosts[i].sessions[j].attached = .Asked
+        let _ = c.ask(i, .Attach { session: session.clone() }, rex.wire.ask.attach_session(session), now)
+    }
+    if here == c.on_show { return }
+    c.on_show = here
+    c.turn += 1
+}
+
+fn Client.remember(mut c: Client, address: str, session: str) {
+    if c.history.get_view(0) is .Some(newest) && newest.0 == address && newest.1 == session { return }
+    c.history.retain { shown => shown.0 != address }
+    c.history.insert(0, (address.clone(), session.clone())) catch { NotFound { .. } => return }
+    c.history.truncate(MAX_HISTORY)
+    c.dirty = true
+}
+
+/// For the state file: the session shown last on each host, newest first.
+pub fn Client.history(c: Client) -> Vec<(str, str)> { c.history.clone() }
+
+/// Where everything in the tab on show goes.
+pub fn Client.placement(c: Client) -> rex.model.Placement {
+    let stage = c.stage ?? Stage { area: rex.model.Area { w: 1000.0, h: 1000.0 }, gap: 0.0, header: 0.0, cells: Cells { width: 10.0, height: 20.0, pad_x: 0.0, pad_y: 0.0, width_px: 10u16, height_px: 20u16 } }
+    if c.tab_on_show() is .Some((i, j, k)) && c.shown_view(i, j) is .Some(view) { return rex.model.place(view.tabs[k], stage.area, stage.gap) }
+    rex.model.Placement { panes: [], dividers: [], frames: [], minimized: [] }
+}

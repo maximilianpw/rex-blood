@@ -1,0 +1,243 @@
+namespace rex.app
+
+test "the session on show gets a terminal for each pane in sight, and typing goes to the focused one" {
+    provide { rex.link.Rex.Memory(), rex.desktop.Desktop.Memory() } {
+        let d = desk("")
+        assert d.app.terminals.len() == 2
+        assert d.app.picture.panes.len() == 2
+        let _ = d.asked("")
+        let _ = d.hear(typing('a', 'a', 30))
+        let sent = d.asked("client.key")
+        assert sent.len() == 1
+        assert sent[0].contains("\"b1\"") && sent[0].contains("\"text\":\"a\"")
+    }
+}
+
+test "the question before closing stays when the key that asked goes up" {
+    provide { rex.link.Rex.Memory(), rex.desktop.Desktop.Memory() } {
+        let d = desk("closing.confirm = \"always\"")
+        let _ = d.asked("")
+        d.tap(typing('w', 'w', 17, ALT))
+        assert d.app.panels.is_open()
+        assert d.app.picture.overlay is .Confirm(_)
+        assert d.asked("close") == []
+        d.tap(named(ui.engine.HOST_KEY_ESCAPE, 1))
+        assert !d.app.panels.is_open()
+        assert d.asked("close") == []
+        d.tap(typing('w', 'w', 17, ALT))
+        d.tap(named(ui.engine.HOST_KEY_ENTER, 28))
+        assert !d.app.panels.is_open()
+        assert d.asked("close").len() == 1
+    }
+}
+
+test "nothing is asked before closing when the config says never" {
+    provide { rex.link.Rex.Memory(), rex.desktop.Desktop.Memory() } {
+        let d = desk("closing.confirm = \"never\"")
+        let _ = d.asked("")
+        d.tap(typing('w', 'w', 17, ALT))
+        assert !d.app.panels.is_open()
+        assert d.asked("close").len() == 1
+    }
+}
+
+test "a click focuses the pane under it, and the right button opens its menu" {
+    provide { rex.link.Rex.Memory(), rex.desktop.Desktop.Memory() } {
+        let d = desk("")
+        let _ = d.asked("")
+        let (x, y) = d.middle("b2")
+        assert d.hear(at(ui.engine.EV_DOWN, x, y)) == .Done
+        let _ = d.hear(at(ui.engine.EV_UP, x, y))
+        assert d.asked("focus_block").len() == 1
+        let _ = d.hear(typing('a', 'a', 30))
+        assert d.asked("client.key")[0].contains("\"b2\"")
+        let _ = d.hear(at(ui.engine.EV_DOWN, x, y, 1))
+        assert d.app.picture.overlay is .Menu(_)
+    }
+}
+
+test "dragging the line between two panes changes their share" {
+    provide { rex.link.Rex.Memory(), rex.desktop.Desktop.Memory() } {
+        let d = desk("")
+        let _ = d.asked("")
+        let line = middle_of(d.app.picture.dividers[0].line)
+        let before = d.app.picture.panes[0].area.w
+        let _ = d.hear(at(ui.engine.EV_MOVE, line.0, line.1))
+        assert d.app.cursor() == .Some(.ResizeEW)
+        let _ = d.hear(at(ui.engine.EV_DOWN, line.0, line.1))
+        let _ = d.hear(at(ui.engine.EV_MOVE, line.0 - 100.0, line.1))
+        let _ = d.hear(at(ui.engine.EV_UP, line.0 - 100.0, line.1))
+        d.now += SECOND
+        d.run()
+        assert (before - d.app.picture.panes[0].area.w - 100.0).abs() < 1.5
+        assert d.asked("session.resize").len() > 0
+    }
+}
+
+test "pasting reads the clipboard first and then writes to the focused terminal" {
+    provide { rex.link.Rex.Memory(), rex.desktop.Desktop.Memory() } {
+        let d = desk("")
+        let _ = d.asked("")
+        d.tap(typing('V', 'v', 47, CTRL | SHIFT, SHIFT))
+        assert std.mem.take(mut d.app.errands).any({ e => e is .ReadClipboard })
+        d.app.pasted("two\nlines", d.now)
+        d.run()
+        let sent = d.asked("block.event")
+        assert sent.len() == 1
+        assert sent[0].contains("two\\nlines")
+    }
+}
+
+test "a paste goes to the pane it was asked for in, even when the focus moves right after" {
+    provide { rex.link.Rex.Memory(), rex.desktop.Desktop.Memory() } {
+        let d = desk("")
+        let _ = d.asked("")
+        d.tap(typing('v', 'v', 47, ALT))
+        assert std.mem.take(mut d.app.errands).any({ e => e is .ReadClipboard })
+        d.app.pasted("text", d.now)
+        d.tap(named(ui.engine.HOST_KEY_RIGHT, 106, CTRL | ALT))
+        let sent = d.asked("block.event")
+        assert sent.len() == 1 && sent[0].contains("\"b1\"")
+    }
+}
+
+test "a search takes pasted and composed text, and the program gets none of it" {
+    provide { rex.link.Rex.Memory(), rex.desktop.Desktop.Memory() } {
+        let d = desk("")
+        d.tap(typing('C', 'c', 46, ALT | SHIFT, SHIFT))
+        d.tap(typing('/', '/', 53))
+        assert d.app.terminals[d.app.focused_terminal() ?? 99].screen.is_searching()
+        let _ = d.asked("")
+        d.app.pasted("l", d.now)
+        let _ = d.app.hear(committed(), "lo", d.now)
+        d.tap(named(ui.engine.HOST_KEY_ENTER, 28))
+        d.tap(typing('v', 'v', 47))
+        d.tap(typing('$', '4', 5, SHIFT, SHIFT))
+        d.tap(typing('y', 'y', 21))
+        assert d.copied() == .Some("llo")
+        assert d.log == []
+    }
+}
+
+test "copy mode keeps pasted and composed text from the program" {
+    provide { rex.link.Rex.Memory(), rex.desktop.Desktop.Memory() } {
+        let d = desk("")
+        d.tap(typing('C', 'c', 46, ALT | SHIFT, SHIFT))
+        assert d.app.terminals[d.app.focused_terminal() ?? 99].screen.is_copying()
+        let _ = d.asked("")
+        d.app.pasted("text", d.now)
+        let _ = d.app.hear(committed(), "text", d.now)
+        d.run()
+        assert d.log == []
+    }
+}
+
+test "a server that goes away leaves its panes on show, with nothing sent and no solid cursor" {
+    provide { rex.link.Rex.Memory(), rex.desktop.Desktop.Memory() } {
+        let d = desk("")
+        let i = d.app.focused_terminal() ?? 99
+        assert d.app.client.is_live(d.app.terminals[i].pane)
+        rex.link.RexControl.happen(.Host { host: d.host, state: .Waiting { retry_at: d.now + 60 * SECOND, why: "The connection was closed." } })
+        d.run()
+        let _ = d.asked("")
+        let _ = d.hear(typing('a', 'a', 30))
+        d.app.pasted("text", d.now)
+        d.run()
+        assert d.app.picture.panes.len() == 2
+        assert d.app.terminals.len() == 2
+        assert !d.app.client.is_live(d.app.terminals[i].pane)
+        assert !d.app.picture.panes.any({ pane => pane.note is .None })
+        assert d.log == []
+        d.app.command(.SelectAll, d.now)
+        d.app.command(.Copy, d.now)
+        assert std.text.trim(d.copied() ?? "") == "hello"
+    }
+}
+
+test "a setting changed in the app is saved, unless the config file has it" {
+    provide { rex.link.Rex.Memory(), rex.desktop.Desktop.Memory() } {
+        let d = desk("sidebar.open = true")
+        d.app.change("appearance.dark_theme", d.now) { mut s => s.dark_theme = .Some("dracula") }
+        assert d.app.theme.id == "dracula"
+        assert d.app.state.dark_theme == .Some("dracula")
+        assert d.saves()
+
+        d.app.change("sidebar.open", d.now) { mut s => s.sidebar_open = .Some(false) }
+        assert !d.app.config.sidebar.open
+        assert d.app.state.sidebar_open is .None
+        assert !d.saves()
+
+        d.app.set_config(a_config("sidebar.open = true\nfont.size = 10"), d.now)
+        assert d.app.config.sidebar.open
+        assert d.app.config.font.size == 10.0
+        assert d.app.theme.id == "dracula"
+    }
+}
+
+test "a config file with a mistake says where and keeps the last good value" {
+    provide { rex.link.Rex.Memory(), rex.desktop.Desktop.Memory() } {
+        let d = desk("font.size = 12")
+        d.app.set_config(read_config(d.app.config_file, .Text("font.size = \"big\"")), d.now)
+        d.app.compose(d.now)
+        assert d.app.config.font.size == 12.0
+        assert d.app.picture.notices.any({ n => n.text.starts_with("/c/config.toml:1:13: font.size") })
+    }
+}
+
+test "the window follows the desktop between light and dark, unless the config picks one" {
+    provide { rex.link.Rex.Memory(), rex.desktop.Desktop.Memory() } {
+        let d = desk("")
+        assert d.app.theme.dark
+        d.app.on_desktop(.SchemeChanged(.Some(.Light)), d.now)
+        assert !d.app.theme.dark
+        assert d.app.terminals.len() == 2
+        d.app.set_config(a_config("appearance.mode = \"dark\""), d.now)
+        assert d.app.theme.dark
+    }
+}
+
+test "web links open at once, other programs are asked about and nonsense isn't opened" {
+    provide { rex.link.Rex.Memory(), rex.desktop.Desktop.Memory() } {
+        let d = desk("")
+        d.app.open_address("https://example.com/a", d.now)
+        assert rex.desktop.DesktopControl.asked() == [rex.desktop.Asked.Open { target: "https://example.com/a" }]
+        d.app.open_address("steam://run/1", d.now)
+        assert rex.desktop.DesktopControl.asked() == []
+        assert d.app.panels.is_open()
+        d.tap(named(ui.engine.HOST_KEY_ENTER, 28))
+        assert rex.desktop.DesktopControl.asked() == [rex.desktop.Asked.Open { target: "steam://run/1" }]
+        d.app.open_address("no address", d.now)
+        d.app.open_address("https://example.com/\nrm", d.now)
+        assert rex.desktop.DesktopControl.asked() == []
+        assert !d.app.panels.is_open()
+    }
+}
+
+test "a click on a notification shows the pane it was about" {
+    provide { rex.link.Rex.Memory(), rex.desktop.Desktop.Memory() } {
+        let d = desk("")
+        let spot = rex.client.Spot { host: d.host, session: "s1", block: "b3" }
+        d.app.carry_out([.Notify { spot, notice: rex.model.Notice { word: .Some(.NeedsApproval), summary: "claude needs you", body: "one" } }], d.now)
+        let .Some(.Notify(note)) = rex.desktop.DesktopControl.asked().get_cloned(0) else { return assert false }
+        assert note.summary == "claude needs you" && note.urgent
+        let _ = d.asked("")
+        rex.desktop.DesktopControl.happen(.Clicked { key: note.key, token: .None })
+        let events: Vec<rex.desktop.Event> = []
+        rex.desktop.Desktop.drain(mut events)
+        for event in move events { d.app.on_desktop(move event, d.now) }
+        d.run()
+        assert d.app.client.window_on_show() == .Some("w2")
+    }
+}
+
+test "closing the window gives the terminals back and leaves everything running" {
+    provide { rex.link.Rex.Memory(), rex.desktop.Desktop.Memory() } {
+        let d = desk("")
+        let _ = d.asked("")
+        let _ = d.hear(ui.engine.HostEvent { kind: ui.engine.EV_QUIT, mods: 0, a: 0, b: 0, t_ns: 0 })
+        assert !d.app.open
+        d.app.leave()
+        d.run()
+        assert d.asked("close") == []
+    }
+}

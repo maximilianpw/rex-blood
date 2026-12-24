@@ -1,0 +1,187 @@
+namespace rex.client
+
+fn World.status(mut w: World, session: str, block: str, state: rex.wire.ProgramState, message: str) needs { rex.link.Rex, rex.link.RexControl } {
+    w.block_event(session, block, .StatusChanged(rex.wire.StatusRecord { id: "", state, app: "helper", message: message.clone() }))
+}
+
+/// A host whose tabs show the words.
+fn talkative() -> Setup {
+    let open = setup(["desk"])
+    open.config.notifications.show_in_tabs = true
+    open
+}
+
+fn World.tab_word(w: World, session: str, window: str) -> Option<rex.model.Word> {
+    for host in w.client.hosts() { for row in host.sessions { for tab in row.tabs { if row.session == session && tab.window == window { return tab.word } } } }
+    .None
+}
+
+fn World.notified(mut w: World) -> Vec<str> {
+    let told: Vec<str> = []
+    for effect in w.effects { if effect is .Notify { spot, notice } { told.push("${spot.block}: ${notice.summary}") } }
+    w.effects = []
+    told
+}
+
+test "every terminal is asked once what went on before, three at a time" {
+    provide { rex.link.Rex.Memory } {
+        let w = world_with(setup(["desk"]))
+        w.servers[0].slow = ["com.superlogical.terminal.program_status", "com.superlogical.terminal.title", "com.superlogical.terminal.process"]
+        w.start(0, two_sessions())
+        w.pass(SECOND_NS)
+        assert w.servers[0].held.len() == 3
+        w.release(0)
+        w.pass(2 * SECOND_NS)
+        for part in ["program_status", "terminal.title", "terminal.process"] { assert w.log.count({ line => line.contains(part) }) == 4 }
+        w.other(0, rex.wire.ask.rename_tab("work", "w1", "first"))
+        w.log = []
+        w.pass(SECOND_NS)
+        assert w.log.is_empty()
+        w.disconnect(0)
+        w.connect(0)
+        w.pass(2 * SECOND_NS)
+        assert w.asked("program_status").len() == 4
+    }
+}
+
+test "an answer that is older than an event is dropped" {
+    provide { rex.link.Rex.Memory } {
+        let w = world_with(talkative())
+        w.servers[0].slow = ["com.superlogical.terminal.program_status"]
+        w.servers[0].answers = [("com.superlogical.terminal.program_status", "{\"records\":[{\"state\":\"working\",\"msg\":\"old\"}]}")]
+        w.start(0, two_sessions())
+        w.status("work", "a", .Blocked, "new")
+        w.status("work", "b", .Error, "new")
+        w.pass(SECOND_NS)
+        w.release(0)
+        w.pass(SECOND_NS)
+        assert w.tab_word("work", "w1") is .Some(word) && word == .NeedsInput
+        assert w.client.hosts()[0].sessions[0].tabs[0].message == "new"
+    }
+}
+
+test "a tab says what goes on in it until it was seen" {
+    provide { rex.link.Rex.Memory } {
+        let w = world_with(talkative())
+        w.start(0, two_sessions())
+        w.pass(SECOND_NS)
+        w.status("work", "c", .Blocked, "May I?")
+        w.status("notes", "d", .Done, "Built")
+        assert w.tab_word("work", "w2") == .Some(.NeedsInput) && w.tab_word("notes", "w3") == .Some(.Done)
+        assert w.client.needs_you() == 1
+        assert w.client.hosts()[0].sessions[0].word == .Some(.NeedsInput) && w.client.hosts()[0].sessions[0].waiting == 1
+        w.run_command(.GoToNextActivity)
+        assert w.window() == "w2"
+        w.run_command(.GoToNextActivity)
+        assert w.window() == "w3"
+        // Seen, and there is nothing more to say about it.
+        w.go("work", .Some("w1"))
+        assert w.tab_word("notes", "w3") == .None
+        // It still waits, seen or not.
+        assert w.client.needs_you() == 1
+        w.disconnect(0)
+        assert w.client.needs_you() == 0
+    }
+}
+
+test "someone who looks elsewhere is told, once per pane every two seconds" {
+    provide { rex.link.Rex.Memory } {
+        let w = world(two_sessions())
+        w.pass(SECOND_NS)
+        w.effects = []
+        w.status("work", "a", .Blocked, "May I?")
+        assert w.notified().is_empty()
+        w.status("work", "c", .Blocked, "May I?")
+        assert w.notified().len() == 1
+        w.status("work", "c", .Working, "")
+        w.status("work", "c", .Done, "Built")
+        assert w.notified().is_empty()
+        w.pass(3 * SECOND_NS)
+        assert w.notified().len() == 1
+        // What no longer holds isn't told late.
+        w.status("work", "c", .Working, "")
+        w.status("work", "c", .Blocked, "Again?")
+        w.status("work", "c", .Working, "")
+        w.pass(3 * SECOND_NS)
+        assert w.notified().len() <= 1
+        w.client.set_focused(false, w.now)
+        w.status("work", "a", .Working, "")
+        w.pass(3 * SECOND_NS)
+        w.status("work", "a", .Blocked, "And now?")
+        assert w.notified().any({ text => text.starts_with("a: ") })
+    }
+}
+
+test "many at once end in one that counts the others" {
+    provide { rex.link.Rex.Memory } {
+        let w = world([a_session("work", [a_tab("w$n", leaf("b$n")) for n in 0..20])])
+        w.pass(2 * SECOND_NS)
+        w.effects = []
+        for n in 1..20 { w.status("work", "b$n", .Blocked, "May I?") }
+        assert w.notified().len() == 8
+        w.pass(61 * SECOND_NS)
+        assert w.notified() == ["b19: 11 more notifications from desk"]
+        w.pass(61 * SECOND_NS)
+        assert w.notified().is_empty()
+    }
+}
+
+test "without system notifications nobody is told, but tabs still say it" {
+    provide { rex.link.Rex.Memory } {
+        let quiet = talkative()
+        quiet.config.notifications.desktop = false
+        let w = world_with(quiet)
+        w.start(0, two_sessions())
+        w.status("work", "c", .Blocked, "May I?")
+        assert w.notified().is_empty() && w.tab_word("work", "w2") == .Some(.NeedsInput)
+    }
+}
+
+test "what a program copies reaches the clipboard only from the pane someone works in" {
+    provide { rex.link.Rex.Memory } {
+        let w = world(two_sessions())
+        w.effects = []
+        w.block_event("work", "b", .ClipboardWritten(rex.wire.Copied { text: .Some("secret"), id: .None, bytes: 6 }))
+        assert !w.effects.any({ effect => effect is .Copy { .. } })
+        w.block_event("work", "a", .ClipboardWritten(rex.wire.Copied { text: .Some("text"), id: .None, bytes: 4 }))
+        assert w.effects.any({ effect => effect is .Copy { text: "text", .. } })
+        w.effects = []
+        w.client.set_focused(false, w.now)
+        w.block_event("work", "a", .ClipboardWritten(rex.wire.Copied { text: .Some("text"), id: .None, bytes: 4 }))
+        assert !w.effects.any({ effect => effect is .Copy { .. } })
+    }
+}
+
+test "a long copy is read in parts" {
+    provide { rex.link.Rex.Memory } {
+        let w = world(two_sessions())
+        w.effects = []
+        w.log = []
+        w.servers[0].slow = ["com.superlogical.terminal.clipboard_read"]
+        w.block_event("work", "a", .ClipboardWritten(rex.wire.Copied { text: .None, id: .Some(7), bytes: 10 }))
+        assert w.asked("clipboard_read")[0].contains("\"offset\":0")
+        let (first, _) = w.servers[0].held[0].clone()
+        w.servers[0].held = []
+        w.servers[0].reply(first, .Ok("{\"id\":7,\"total\":11,\"data\":\"hello \",\"eof\":false}"))
+        w.run()
+        assert w.asked("clipboard_read")[0].contains("\"offset\":6")
+        let (second, _) = w.servers[0].held[0].clone()
+        w.servers[0].held = []
+        w.servers[0].reply(second, .Ok("{\"id\":7,\"total\":11,\"data\":\"world\",\"eof\":true}"))
+        w.run()
+        assert w.effects.any({ effect => effect is .Copy { text: "hello world", .. } })
+        w.block_event("work", "a", .ClipboardWritten(rex.wire.Copied { text: .None, id: .Some(8), bytes: 9000000 }))
+        assert w.said() == ["A program copied more text than fits on the clipboard here, so it was left out."]
+    }
+}
+
+test "a link that was clicked opens for the pane someone works in" {
+    provide { rex.link.Rex.Memory } {
+        let w = world(two_sessions())
+        w.effects = []
+        w.block_event("work", "b", .UrlClicked { url: "https://example.org/" })
+        assert !w.effects.any({ effect => effect is .OpenUrl { .. } })
+        w.block_event("work", "a", .UrlClicked { url: "https://example.org/" })
+        assert w.effects.any({ effect => effect is .OpenUrl { url: "https://example.org/", .. } })
+    }
+}

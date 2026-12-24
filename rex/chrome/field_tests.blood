@@ -1,0 +1,173 @@
+namespace rex.chrome
+
+test "a new field is all selected, so that typing replaces it" {
+    let field = Field.new("notes")
+    assert field.selected_text() == "notes"
+    field.insert("maps")
+    assert field == Field { text: "maps", caret: 4, anchor: 4 }
+    assert Field.empty().selected_text() == ""
+}
+
+test "pasted lines become one line" {
+    let field = Field.empty()
+    field.insert("one\ntwo\tthree\r\x1b[31m")
+    assert field.text == "one two three[31m"
+}
+
+test "words are letters, or marks, with the space before them" {
+    let word = EditMods { word: true }
+    let field = Field { text: "git push --force 'näïve one'", caret: 0, anchor: 0 }
+    let stops: Vec<u64> = []
+    while field.edit(.Right, word) { stops.push(field.caret) }
+    assert stops == [3, 8, 11, 16, 18, 25, 29, 30]
+    let back: Vec<u64> = []
+    while field.edit(.Left, word) { back.push(field.caret) }
+    assert back == [29, 26, 18, 17, 11, 9, 4, 0]
+}
+
+test "a key that has nothing to do is left to the caller" {
+    let field = Field.empty()
+    for key in [EditKey.Left, .Right, .Home, .End, .Backspace, .Delete, .SelectAll, .ClearToStart, .DeleteWord] {
+        assert !field.edit(key)
+    }
+    field.insert("a")
+    assert field.edit(.Backspace) && field == Field.empty()
+}
+
+test "an arrow key leaves a selection at the side it points to" {
+    let field = Field { text: "a long name", caret: 6, anchor: 2 }
+    let left = field.clone()
+    assert left.edit(.Left) && left.caret == 2 && left.anchor == 2
+    let right = field.clone()
+    assert right.edit(.Right) && right.caret == 6 && right.anchor == 6
+    assert field.edit(.Right, EditMods { extend: true }) && field.selected_text() == "long "
+}
+
+test "an accent and a flag go as one" {
+    let field = Field { text: "e\u{301}\u{1f1e9}\u{1f1ea}", caret: 0, anchor: 0 }
+    field.edit(.End)
+    assert field.edit(.Backspace) && field.text == "e\u{301}"
+    assert field.edit(.Backspace) && field.text == ""
+}
+
+test "offsets that the caller got wrong are moved onto a character" {
+    let field = Field { text: "né", caret: 2, anchor: 99 }
+    assert field.selection() == (1, 3)
+    field.insert("o")
+    assert field == Field { text: "no", caret: 2, anchor: 2 }
+}
+
+/// A field as a list of whole characters, which is slow and easy to believe.
+priv struct Plain { letters: Vec<str>, caret: u64, anchor: u64 }
+
+priv const LETTERS: [str; 7] = ["a", "Z", "7", " ", "-", "é", "🦖"]
+
+priv fn Plain.text(p: Plain, to: u64) -> str {
+    let text = ""
+    for i in 0..to { text.push(p.letters[i]) }
+    text
+}
+
+priv fn Plain.cut(mut p: Plain) {
+    let from = std.num.min(p.caret, p.anchor)
+    let to = std.num.max(p.caret, p.anchor)
+    p.letters = [p.letters[i].clone() for i in 0..p.letters.len() if i < from || i >= to]
+    p.caret = from
+    p.anchor = from
+}
+
+priv fn Plain.type_letter(mut p: Plain, letter: str) {
+    p.cut()
+    let rest = [p.letters[i].clone() for i in p.caret..p.letters.len()]
+    p.letters.truncate(p.caret)
+    p.letters.push(letter.clone())
+    p.letters.append_move(rest)
+    p.caret += 1
+    p.anchor = p.caret
+}
+
+priv fn Plain.edit(mut p: Plain, key: EditKey, extend: bool) {
+    let from = std.num.min(p.caret, p.anchor)
+    let to = std.num.max(p.caret, p.anchor)
+    let count = p.letters.len()
+    let held = p.anchor
+    match key {
+        .Left => { p.caret = if from != to && !extend { from } else if p.caret > 0 { p.caret - 1 } else { 0 } }
+        .Right => { p.caret = if from != to && !extend { to } else { std.num.min(p.caret + 1, count) } }
+        .Home => { p.caret = 0 }
+        .End => { p.caret = count }
+        .Backspace => {
+            if from == to && from > 0 { p.anchor = from - 1 }
+            p.cut()
+            return
+        }
+        .Delete => {
+            if from == to && from < count { p.anchor = from + 1 }
+            p.cut()
+            return
+        }
+        .SelectAll => {
+            p.anchor = 0
+            p.caret = count
+            return
+        }
+        .ClearToStart | .DeleteWord => {
+            p.anchor = 0
+            p.caret = to
+            p.cut()
+            return
+        }
+    }
+    p.anchor = if extend { held } else { p.caret }
+}
+
+test "editing does what it would do to a list of characters" {
+    verify.property(seed: 7100, trials: 1500) { mut t =>
+        let field = Field.empty()
+        let plain = Plain { letters: [], caret: 0, anchor: 0 }
+        let same = true
+        for _ in 0..t.pick(30) + 1 {
+            if t.pick(2) == 0 {
+                let letter = LETTERS[t.pick(LETTERS.len())]
+                field.insert(letter)
+                plain.type_letter(letter)
+            } else {
+                let keys: [EditKey; 8] = [.Left, .Right, .Home, .End, .Backspace, .Delete, .SelectAll, .ClearToStart]
+                let key = keys[t.pick(8)]
+                let extend = t.pick(2) == 0
+                let before = field.clone()
+                let changed = field.edit(key, EditMods { extend })
+                plain.edit(key, extend)
+                same = same && changed == (field != before)
+            }
+            same = same && field.text == plain.text(plain.letters.len())
+                && field.caret == plain.text(plain.caret).len() && field.anchor == plain.text(plain.anchor).len()
+        }
+        same
+    }
+}
+
+test "going by words never splits a character or touches the text after the caret" {
+    verify.property(seed: 7200, trials: 1500) { mut t =>
+        let text = ""
+        for _ in 0..t.pick(24) { text.push(LETTERS[t.pick(LETTERS.len())]) }
+        let field = Field { text: text.clone(), caret: 0, anchor: 0 }
+        for _ in 0..t.pick(25) { let _moved = field.edit(.Right) }
+        let after = field.text[field.caret..].clone()
+        let there = field.clone()
+        let _moved = there.edit(.Left, EditMods { word: true })
+        let cut = field.clone()
+        let _cut = cut.edit(.DeleteWord)
+        cut.text.ends_with(after) && cut.text == "${text[..there.caret]}$after" && cut.caret == there.caret
+    }
+}
+
+test "the caret stays in sight, however long the text is" {
+    verify.property(seed: 7300, trials: 2000) { mut t =>
+        let room = 20.0 + t.pick(300).to_f32()
+        let total = t.pick(2000).to_f32()
+        let caret = std.num.min(t.pick(2001).to_f32(), total)
+        let shift = field_shift(total, caret, room)
+        shift >= 0.0 && caret - shift >= 0.0 && caret - shift + CARET <= room && (total + CARET + 1.0 > room || shift == 0.0)
+    }
+}

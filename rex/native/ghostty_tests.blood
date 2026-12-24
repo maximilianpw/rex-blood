@@ -4,6 +4,8 @@ priv extern service EncoderSys {
     fn terminal_new(allocator: u64, mut out: u64, cols: u16, rows: u16) -> i32 = "ghostty_terminal_new";
     fn terminal_set_u64(terminal: u64, option: i32, mut value: u64) -> i32 = "ghostty_terminal_set";
     fn encode(terminal: u64, mut into: [u8], mut written: u64) -> i32 = "ghostty_snapshot_encode_buf";
+    fn decoder_get_bool(decoder: u64, data: i32, mut out: u8) -> i32 = "ghostty_snapshot_decoder_get";
+    fn decoder_get_u64(decoder: u64, data: i32, mut out: u64) -> i32 = "ghostty_snapshot_decoder_get";
 }
 
 priv const SCROLLBACK_MAX_BYTES: i32 = 28
@@ -51,6 +53,38 @@ test "a snapshot becomes VT with its size, text and scrollback" {
         assert vt.contains("first")
         assert vt.contains("last")
         assert r.unfinished.is_empty()
+    }
+}
+
+test "scrollback that makes too long a text is left out, and the screen is not" {
+    provide { GhosttySys, EncoderSys } {
+        let long = std.bytes.of_str("oldest")
+        for i in 0u64..1500 { long.push_str("\r\nline $i") }
+        let snapshot = snapshot_of([move long])
+        let all = restore(snapshot, 100_000)?
+        assert all.whole
+        assert str.from_utf8_lossy(all.vt).contains("oldest")
+        let screen = restore(snapshot, all.vt.len() * 2 / 3)?
+        assert !screen.whole
+        assert screen.vt.len() <= all.vt.len() * 2 / 3
+        assert str.from_utf8_lossy(screen.vt).contains("line 1499")
+        assert !str.from_utf8_lossy(screen.vt).contains("oldest")
+        assert try { restore(snapshot, 20)?; false } catch { e => e == .TooLarge }
+    }
+}
+
+test "a decoder packs scrollback, leaves out images and keeps cut sequences" {
+    provide { GhosttySys, EncoderSys } {
+        let snapshot = snapshot_of([std.bytes.of_str("hi")])
+        let decoder = 0u64
+        assert GhosttySys.decoder_new(0, mut decoder, snapshot) == 0
+        defer GhosttySys.decoder_free(decoder)
+        configure(decoder)?
+        let (keeps, packs, image_bytes) = (0u8, 0u8, 1u64)
+        assert EncoderSys.decoder_get_bool(decoder, 8, mut keeps) == 0
+        assert EncoderSys.decoder_get_bool(decoder, 9, mut packs) == 0
+        assert EncoderSys.decoder_get_u64(decoder, 10, mut image_bytes) == 0
+        assert (keeps, packs, image_bytes) == (1, 1, 0)
     }
 }
 
@@ -108,7 +142,7 @@ test "restoring twice changes nothing" {
             let input: Vec<u8> = Vec.new()
             for _ in 0u64..t.uint_span(0, 24) { input.push_str(pieces[t.pick(pieces.len())]) }
             let shown = str.from_utf8_lossy(input)
-            let same = try { settles(move input)? } catch { Rejected.Damaged | Rejected.NotASnapshot | Rejected.OutOfMemory | Rejected.Version { .. } => false }
+            let same = try { settles(move input)? } catch { Rejected.Damaged | Rejected.NotASnapshot | Rejected.OutOfMemory | Rejected.TooLarge | Rejected.Version { .. } => false }
             if !same { let _ = dbg(shown) }
             same
         }

@@ -102,6 +102,9 @@ pub fn data_connect(session: str, block: str) -> rex.wire.Request {
     }
 }
 
+/// The hosts this server knows by name.
+pub fn list_hosts() -> rex.wire.Request { request("hosts.list") { mut _w => } }
+
 pub fn server_version() -> rex.wire.Request { request("server.version") { mut _w => } }
 
 /// Reads the configuration file again. Only a server on a Unix socket does it.
@@ -189,22 +192,45 @@ priv fn put_args(mut w: std.json.Writer, args: str) fails { std.json.Bad } {
 @derive(Copy, Eq, Show)
 pub enum Origin { Key, Palette }
 
-/// Runs an action the server knows. `block` is the focused pane, if there is one. Fails when `args`
-/// isn't JSON.
+/// Another server this client is connected to, which an action can call by `name`. Calls for it come
+/// back as `Event.CallRequested` with its `id`.
+@derive(Eq, Show)
+pub struct OtherServer {
+    pub name: str
+    pub id: str
+}
+
+/// Runs an action the server knows. `block` is the focused pane, if there is one, and `session` is empty
+/// when none is on show. When the session is on another server, `on` is that server's name in
+/// `servers`. Fails when `args` isn't JSON.
 pub fn client_action(
     action: str,
     args: str,
     origin: Origin,
     session: str,
     block: Option<str>,
+    servers: Vec<OtherServer>,
+    on: Option<str>,
 ) -> rex.wire.Request fails { std.json.Bad } {
     let w = std.json.Writer.new()
     w.begin_object()
     w.field_str("action", action)
     put_args(mut w, args)?
     w.field_str("origin", match origin { .Key => "key", .Palette => "palette" })
-    w.field_str("session_id", session)
+    if !session.is_empty() { w.field_str("session_id", session) }
     w.field_opt("block_id", block)
+    if !servers.is_empty() {
+        w.key("servers")
+        w.begin_array()
+        for server in servers {
+            w.begin_object()
+            w.field_str("name", server.name)
+            w.field_str("id", server.id)
+            w.end_object()
+        }
+        w.end_array()
+        w.field_opt("server", on)
+    }
     w.end_object()
     rex.wire.Request { method: "client.action", payload: w.finish() }
 }
@@ -458,12 +484,11 @@ pub fn create_session(label: Option<str>, cwd: Option<str>, idempotency_key: str
     }
 }
 
-/// Focuses the tab it makes.
-pub fn new_tab(session: str, label: Option<str>, cwd: Option<str>) -> rex.wire.Request {
+pub fn new_tab(session: str, label: Option<str>, cwd: Option<str>, focus: bool) -> rex.wire.Request {
     in_session("session.new_window", session) { mut w =>
         w.field_opt("window_label", label)
         put_shell(mut w, cwd)
-        w.field_bool("focus", true)
+        w.field_bool("focus", focus)
     }
 }
 
@@ -582,25 +607,33 @@ pub fn set_layer_state(session: str, layer: str, state: LayerState) -> rex.wire.
     }
 }
 
-// Closing. The server keeps what was closed for about a minute, for `undo_close`. API 33 renamed
+/// Moves or sizes a floating layer. The server refuses one that isn't wholly inside the tab.
+pub fn resize_layer(session: str, layer: str, bounds: rex.wire.Frac) -> rex.wire.Request {
+    in_session("session.resize_layer", session) { mut w =>
+        w.field_str("layer_id", layer)
+        put_bounds(mut w, bounds)
+    }
+}
+
+// Closing. The server keeps what was closed `undoable` for about a minute, for `undo_close`. API 33 renamed
 // `undoable` to `undoable_for_secs`; it belongs with API_REVISION.
 
-pub fn close_block(session: str, block: str) -> rex.wire.Request {
+pub fn close_block(session: str, block: str, undoable: bool) -> rex.wire.Request {
     in_session("block.close", session) { mut w =>
         w.field_str("block_id", block)
-        w.field_bool("undoable", true)
+        w.field_bool("undoable", undoable)
     }
 }
 
-pub fn close_tab(session: str, window: str) -> rex.wire.Request {
+pub fn close_tab(session: str, window: str, undoable: bool) -> rex.wire.Request {
     in_session("session.close_window", session) { mut w =>
         w.field_str("window_id", window)
-        w.field_bool("undoable", true)
+        w.field_bool("undoable", undoable)
     }
 }
 
-pub fn close_session(session: str) -> rex.wire.Request {
-    in_session("session.destroy", session) { mut w => w.field_bool("undoable", true) }
+pub fn close_session(session: str, undoable: bool) -> rex.wire.Request {
+    in_session("session.destroy", session) { mut w => w.field_bool("undoable", undoable) }
 }
 
 /// Brings back what this client closed last.

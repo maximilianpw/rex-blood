@@ -11,7 +11,7 @@ priv const KEYS: std.sys.Token = std.sys.Token { raw: 1 }
 priv const SIZE_CHECK: u64 = 200_000_000
 
 /// Runs until the terminal ends or the person leaves. The connection's threads are ready before and
-/// stopped after.
+/// stopped after. When one of them is still looking up a name by then, this ends the program itself.
 pub fn attach(move options: AttachOptions, identity: rex.link.Identity) -> Outcome
     needs {
         rex.native.Snapshots, std.sys.Poll, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Tty,
@@ -30,14 +30,39 @@ pub fn attach(move options: AttachOptions, identity: rex.link.Identity) -> Outco
     provide { Bell(waker) } {
         scope {
             let worker = fork { rex.link.work(bridge.share(), identity, caller) }
-            let names = fork { rex.link.look_up(bridge.share(), caller) }
+            let helpers: Vec<std.tasks.Task<(), std.tasks.NoError>> = [
+                fork { rex.link.help(bridge.share(), caller) },
+                fork { rex.link.help(bridge.share(), caller) },
+                fork { rex.link.help(bridge.share(), caller) },
+                fork { rex.link.help(bridge.share(), caller) },
+            ]
             provide { rex.link.Rex.Live(bridge) } { outcome = try on_terminal(mut poller, move options) }
             bridge.close()
             let _ = worker.join()
-            names.join()
+            if bridge.is_busy() { std.os.exit(report(outcome)) }
+            for helper in move helpers { helper.join() }
         }
     }
     outcome?
+}
+
+/// Says how it ended and returns the program's exit status.
+priv fn report(outcome: Result<Outcome, std.sys.IoError>) -> u8 needs { std.sys.Stdio } {
+    match outcome {
+        .Ok(.Detached) => 0,
+        .Ok(.Ended { why }) => {
+            std.sys.Stdio.eprintln(why)
+            0
+        }
+        .Ok(.Failed { why }) => {
+            std.sys.Stdio.eprintln(why)
+            1
+        }
+        .Err(error) => {
+            std.sys.Stdio.eprintln("This terminal can't be used: ${error.path}")
+            1
+        }
+    }
 }
 
 /// Has the terminal in raw mode and on its alternate screen for as long as it runs.

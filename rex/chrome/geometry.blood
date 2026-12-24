@@ -1,0 +1,181 @@
+namespace rex.chrome
+
+/// Where the panes go in a window this large.
+pub fn stage(width: f32, height: f32, bar: bool, sidebar: Option<f32>, metrics: rex.look.Metrics) -> rex.model.Area {
+    let margin = metrics.panes.margin
+    let left = match sidebar { .Some(w) => sidebar_width(w, width, metrics), .None => 0.0 }
+    let top = if bar { metrics.bar.height } else { margin }
+    rex.model.Area {
+        x: left + margin
+        y: top
+        w: std.num.max(width - left - 2.0 * margin, 0.0)
+        h: std.num.max(height - top - margin, 0.0)
+    }
+}
+
+/// The width the sidebar gets when it asks for `wanted`, in whole points.
+pub fn sidebar_width(wanted: f32, window_width: f32, metrics: rex.look.Metrics) -> f32 {
+    std.f32.round(std.num.clamp(wanted, metrics.sidebar.min_width, metrics.sidebar.limit(window_width)))
+}
+
+priv fn sidebar_edge(scene: Scene) -> f32 {
+    match scene.sidebar { .Some(bar) => sidebar_width(bar.width, scene.width, scene.metrics), .None => 0.0 }
+}
+
+priv fn stage_of(scene: Scene) -> rex.model.Area {
+    let sidebar: Option<f32> = match scene.sidebar { .Some(bar) => .Some(bar.width), .None => .None }
+    stage(scene.width, scene.height, scene.bar.is_some(), sidebar, scene.metrics)
+}
+
+/// Whether the pointer there belongs to the chrome and not to a terminal or a divider. True
+/// everywhere under a dialog.
+pub fn covers(scene: Scene, x: f32, y: f32) -> bool {
+    if !(scene.overlay is .None) { return true }
+    if scene.bar.is_some() && y < scene.metrics.bar.height { return true }
+    if scene.sidebar.is_some() && x < sidebar_edge(scene) + scene.metrics.sidebar.handle / 2.0 { return true }
+    if scene.panes.is_empty() || over_a_popup(scene, x, y) { return true }
+    match pane_at(scene, x, y) {
+        .Some(i) => y < scene.panes[i].area.y + header_height(scene.panes[i], scene.metrics.header)
+        .None => false
+    }
+}
+
+priv fn over_a_popup(scene: Scene, x: f32, y: f32) -> bool {
+    for i in 0..notices_shown(scene) {
+        if notice_area(scene, i).contains(x, y) { return true }
+    }
+    for i in 0..scene.minimized.len() {
+        if capsule_area(scene, i).contains(x, y) { return true }
+    }
+    scene.keys is .Some(keys) && keys_area(scene, keys).contains(x, y)
+}
+
+/// The pane on top there. Floating panes are drawn over the others, and later panes over earlier.
+priv fn pane_at(scene: Scene, x: f32, y: f32) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..scene.panes.len() {
+        let pane = scene.panes[i]
+        let below = found is .Some(j) && scene.panes[j].floating && !pane.floating
+        if pane.area.contains(x, y) && !below { found = .Some(i) }
+    }
+    found
+}
+
+priv const CAPSULE_WIDTH: f32 = 148.0
+priv const CAPSULE_HEIGHT: f32 = 28.0
+
+/// From the right to the left, and up when a row is full.
+priv fn capsule_area(scene: Scene, index: u64) -> ui.Rect {
+    let area = stage_of(scene)
+    let inset = 10.0
+    let pitch = CAPSULE_WIDTH + 6.0
+    let per_row = std.num.max(std.f32.floor((area.w - 2.0 * inset + 6.0) / pitch).to_u64(), 1)
+    let column = (index % per_row).to_f32()
+    let row = (index / per_row).to_f32()
+    rect(
+        area.right() - inset - CAPSULE_WIDTH - column * pitch,
+        area.bottom() - inset - CAPSULE_HEIGHT - row * (CAPSULE_HEIGHT + 6.0),
+        CAPSULE_WIDTH,
+        CAPSULE_HEIGHT,
+    )
+}
+
+priv const NOTICE_LINE: f32 = 17.0
+priv const NOTICE_LINES: u64 = 4
+priv const NOTICE_ACTION: f32 = 28.0
+priv const NOTICE_LEFT: f32 = 38.0
+priv const NOTICE_RIGHT: f32 = 38.0
+
+/// Under each other at the top right of the stage, the newest on top. The sizes are estimated from
+/// the letters, so that `covers` needs no font.
+priv fn notice_area(scene: Scene, index: u64) -> ui.Rect {
+    let m = scene.metrics.notice
+    let area = stage_of(scene)
+    let y = area.y + m.inset
+    let size = scene.metrics.text.notice.size
+    let widest = std.num.min(m.max_width, area.w - 2.0 * m.inset)
+    let i: u64 = 0
+    loop {
+        let notice = scene.notices[scene.notices.len() - 1 - i]
+        let wanted = std.f32.ceil(estimated_width(notice.text, size, scene.faces)) + NOTICE_LEFT + NOTICE_RIGHT
+        let w = std.num.clamp(wanted, std.num.min(m.min_width, widest), widest)
+        let lines = std.num.min(estimated_lines(notice.text, size, scene.faces, w - NOTICE_LEFT - NOTICE_RIGHT), NOTICE_LINES)
+        let action = if notice.action.is_empty() { 0.0 } else { NOTICE_ACTION }
+        let h = lines.to_f32() * NOTICE_LINE + 22.0 + action
+        if i == index { return rect(area.right() - m.inset - w, y, w, h) }
+        y += h + m.gap
+        i += 1
+    }
+}
+
+priv fn notices_shown(scene: Scene) -> u64 {
+    std.num.min(scene.notices.len(), scene.metrics.notice.max_shown.to_u64())
+}
+
+priv const KEYS_COLUMN: f32 = 176.0
+priv const KEYS_ROW: f32 = 24.0
+priv const KEYS_TITLE: f32 = 30.0
+
+/// At the bottom of the stage, in the middle.
+priv fn keys_area(scene: Scene, keys: Keys) -> ui.Rect {
+    let area = stage_of(scene)
+    let columns = keys_columns(scene, keys)
+    let rows = if keys.hints.is_empty() { 0 } else { (keys.hints.len() + columns - 1) / columns }
+    let w = if rows == 0 {
+        std.f32.ceil(estimated_width(keys.title, scene.metrics.text.button.size, scene.faces)) + 32.0
+    } else {
+        columns.to_f32() * KEYS_COLUMN + 16.0
+    }
+    let h = KEYS_TITLE + rows.to_f32() * KEYS_ROW + (if rows == 0 { 2.0 } else { 8.0 })
+    rect(std.f32.round(area.x + (area.w - w) / 2.0), area.bottom() - 16.0 - h, w, h)
+}
+
+priv fn keys_columns(scene: Scene, keys: Keys) -> u64 {
+    let fit = std.f32.floor((stage_of(scene).w - 48.0) / KEYS_COLUMN)
+    std.num.clamp(std.num.min(keys.hints.len(), std.num.max(fit, 1.0).to_u64()), 1, 4)
+}
+
+priv const LIST_HEADING: f32 = 34.0
+priv const LIST_FOOT: f32 = 30.0
+priv const EMPTY_LIST: f32 = 64.0
+
+priv fn has_heading(list: List) -> bool { list.heading && !list.title.is_empty() }
+
+/// In the middle of the window, below the bar. It grows down with its rows.
+priv fn list_area(scene: Scene, list: List) -> ui.Rect {
+    let m = scene.metrics.palette
+    let popup = scene.metrics.popup
+    let w = std.num.min(m.width, scene.width - 2.0 * popup.window_inset)
+    let y = if scene.height < m.short_below { m.top_short } else { m.top }
+    let heading = if has_heading(list) { LIST_HEADING } else { 0.0 }
+    let foot = if list.hint.is_empty() { 1.0 } else { LIST_FOOT }
+    let h = heading + popup.field + 2.0 * popup.padding + 1.0 + rows_height(list, popup, m.visible_rows) + foot
+    rect(std.f32.round((scene.width - w) / 2.0), y, w, std.num.min(h, scene.height - y - popup.window_inset))
+}
+
+/// The height of the part that scrolls.
+priv fn rows_height(list: List, m: rex.look.PopupMetrics, most: u32) -> f32 {
+    if list.rows.is_empty() { return EMPTY_LIST }
+    std.num.min(column_height(list.rows, m), most.to_f32() * (m.row + m.row_gap) - m.row_gap + 2.0 * m.padding)
+}
+
+priv fn column_height(rows: [Row], m: rex.look.PopupMetrics) -> f32 {
+    let h = 2.0 * m.padding - m.row_gap
+    for row in rows { h += row_height(row, m) + m.row_gap }
+    h
+}
+
+/// Down and to the right of the pointer where there is room, else on its other side.
+priv fn menu_area(scene: Scene, menu: Menu, w: f32) -> ui.Rect {
+    let m = scene.metrics.popup
+    let inset = m.window_inset
+    let h = std.num.min(column_height(menu.rows, m), scene.height - 2.0 * inset)
+    let x = if menu.x + w + inset <= scene.width { menu.x } else { menu.x - w }
+    let y = if menu.y + h + inset <= scene.height { menu.y } else { menu.y - h }
+    rect(
+        std.f32.round(std.num.clamp(x, inset, std.num.max(scene.width - w - inset, inset))),
+        std.f32.round(std.num.clamp(y, inset, std.num.max(scene.height - h - inset, inset))),
+        w,
+        h,
+    )
+}

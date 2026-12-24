@@ -68,7 +68,7 @@ priv fn same_meaning() -> Vec<(str, str)> {
         ("interface.focus_follows_mouse", "panes.focus_follows_mouse"),
         ("notifications.show_in_tabs", "notifications.show_in_tabs"),
         ("notifications.show_working_in_tabs", "notifications.show_working_in_tabs"),
-        ("notifications.system_notifications", "notifications.system_notifications"),
+        ("notifications.system_notifications", "notifications.desktop"),
         ("notifications.blocked", "notifications.blocked"),
         ("notifications.error", "notifications.error"),
         ("notifications.done", "notifications.done"),
@@ -333,10 +333,11 @@ priv fn import_window(mut i: Import) {
     }
 }
 
-/// Why rex-blood can't connect to an address yet, or `.None` when it can.
-priv fn unsupported(address: str) -> Option<str> {
-    if address.starts_with("https://") || address.starts_with("wss://") { return .Some("HTTPS") }
-    if address.starts_with("ssh://") { .Some("SSH") } else { .None }
+/// Rex Rune connects to `ws://` as it does to `http://`.
+priv fn address_from(endpoint: str) -> str fails { rex.wire.BadEndpoint } {
+    let plain = endpoint.trim()
+    if plain.starts_with("ws://") { plain = "http${plain["ws".len()..plain.len()]}" }
+    rex.wire.Endpoint.parse(plain)?.format()
 }
 
 priv fn import_hosts(mut i: Import) {
@@ -353,10 +354,17 @@ priv fn import_hosts(mut i: Import) {
     if json_at(i.root, "sessions") is .Some(sessions) {
         if sessions is .Object { keys, values } {
             for at in 0..keys.len() {
-                let session = values.get(at).as_str() ?? ""
-                if session.is_empty() || refused.contains(keys.get(at)) { continue }
-                let visit = Visit { host: keys.get(at).clone(), session_id: session }
-                if keys.get(at) == last { i.state.recent.push(visit) } else { older.push(visit) }
+                let endpoint = keys.get(at)
+                let session = (values.get(at).as_str() ?? "").trim()
+                if session.is_empty() || refused.contains(endpoint) { continue }
+                let host = address_from(endpoint) catch {
+                    rex.wire.BadEndpoint { why } => {
+                        note(mut i, "The recent session on $endpoint was left out. $why")
+                        continue
+                    }
+                }
+                let visit = Visit { host, session_id: session }
+                if endpoint == last { i.state.recent.push(visit) } else { older.push(visit) }
             }
         } else {
             note(mut i, "sessions isn't a table, so no recent sessions were carried over.")
@@ -369,30 +377,37 @@ priv fn import_hosts(mut i: Import) {
 }
 
 priv fn import_host(mut i: Import, index: u64, host: std.json.Value, mut refused: Vec<str>) {
-    let address = (text_at(host, "endpoint") ?? "").trim()
-    if address.is_empty() {
+    let endpoint = text_at(host, "endpoint") ?? ""
+    let .Some(written) = filled(endpoint) else {
         note(mut i, "hosts[$index] has no endpoint, so it was left out.")
         return
     }
-    let label = (text_at(host, "label") ?? "").trim()
-    let name = if label.is_empty() { address.clone() } else { label }
-    if unsupported(address) is .Some(kind) {
-        note(mut i, "The host $name ($address) was left out. rex-blood can't connect over $kind yet.")
-        refused.push(address)
-        return
-    }
-    if host is .Object { keys, .. } {
-        for at in 0..keys.len() {
-            let key = keys.get(at)
-            if key != "label" && key != "endpoint" { unmatched(mut i, "hosts.$key") }
+    let name = filled(text_at(host, "label") ?? "") ?? written.clone()
+    let address = address_from(endpoint) catch {
+        rex.wire.BadEndpoint { why } => {
+            note(mut i, "The host $name ($written) was left out. $why")
+            refused.push(endpoint)
+            return
         }
     }
-    if flag_at(host, "remote_control") ?? false {
-        note(mut i, "The host $name could control Rex Rune. In rex-blood client.remote_control is for all hosts, so it stays off until you turn it on.")
+    if host is .Object { keys, .. } {
+        let known: Vec<str> = ["label", "endpoint", "remote_control", "collapsed"]
+        for at in 0..keys.len() {
+            if !known.contains(keys.get(at)) { unmatched(mut i, "hosts.${keys.get(at)}") }
+        }
     }
     if i.state.hosts.any({ other => other.address == address }) {
         note(mut i, "hosts has $address twice, so the second was left out.")
         return
     }
-    i.state.hosts.push(Host { name, address })
+    let remote_control = flag_at(host, "remote_control") ?? false
+    if remote_control && is_own_server(address) {
+        remote_control = false
+        give(mut i, "client.remote_control", .Bool(true), "hosts.remote_control")
+    }
+    i.state.hosts.push(Host { name, address, remote_control })
+}
+
+priv fn is_own_server(address: str) -> bool {
+    address.starts_with("unix:///run/user/") && address.ends_with("/rex/server.sock")
 }
