@@ -26,12 +26,15 @@ and kept out of Git.
 - The UI thread owns all application state and never waits for a socket.
 - One worker thread runs every host's connections with one poller (`rex.link.work`). Connecting never
   blocks it.
-- Looking up a host name does block, so `rex.link.look_up` has a thread of its own.
+- Looking up a host name blocks and decoding a big snapshot takes long, so `rex.link.help` does both, on as
+  many threads as the program forks. They share one queue, and names never take the last one. A look-up
+  can't be interrupted: when `Bridge.is_busy()` after `has_left()`, the program exits without joining.
 - `Rex.send` puts an order on a shared desk and wakes the worker. The worker puts events there and rings
   the `Doorbell` once, until the UI drains them.
-- A pane with 2 MiB of undrained output isn't read until the UI catches up. Only that pane waits.
-- `fork` can run its work on the calling thread when no other can be had. `work` and `look_up` notice
-  that and return at once.
+- A pane with 2 MiB of contents and output that wasn't drained, or that waits for its snapshot to be
+  decoded, isn't read until that is used up. Only that pane waits.
+- `fork` can run its work on the calling thread when no other can be had. `work` and `help` notice that and
+  return at once.
 
 ## Connections
 
@@ -48,7 +51,12 @@ It takes care of what no caller should have to know:
 - A session is attached to before its terminals are streamed.
 - A terminal's socket that drops goes on where it stopped (`RESUME` with the exact byte count). When the
   server no longer has the stream, it starts over from a new snapshot.
-- A server that goes silent is given up after 40 seconds.
+- A request that isn't answered within 60 seconds is `Lost`, except for an action of the server's
+  configuration file, which can wait for a person.
+- Answers for an earlier try at a pane or an earlier opening of a host are ignored.
+- A server or a single terminal's socket that goes silent is given up after 40 seconds, unless we have
+  stopped reading it ourselves.
+- An address that doesn't answer makes way for the next one of the same name.
 
 ## A pane, from the server to the screen
 
@@ -58,7 +66,8 @@ takes them out and turns them into events at the exact byte where they apply. Th
 thing that changes a pane's grid.
 
 A snapshot this build can't read is replaced by `com.superlogical.terminal.format`, which can repeat
-output that arrives while attaching. The pane is marked as inexact.
+output that arrives while attaching. The pane is marked as inexact. At most 64 MiB of VT are restored. Above
+that, scrollback is left out and the pane is inexact too.
 
 The server's terminal has already answered every query a program made, so whatever Blood's `vt` wants to
 reply is dropped.
@@ -70,7 +79,8 @@ the keymap says so. The server runs a Lua function bound to the key, or hands th
 is how Ctrl+H/J/K/L reach Neovim and fzf. Paste, mouse and wheel go through `block.event`. All of these are
 handled in the order they were sent; `terminal.write` is not, so it isn't used.
 
-Input is refused while the host isn't online or the pane isn't live. It is never kept for later.
+Input goes through `Command.Input`, which the connection itself refuses while the host isn't online or the
+pane isn't live and restored. It is never kept for later.
 
 ## Size and ownership
 
