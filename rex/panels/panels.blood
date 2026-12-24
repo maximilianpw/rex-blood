@@ -30,6 +30,12 @@ pub enum Does {
     Save(rex.config.State)
     Copy(str)
     OpenUrl(str)
+    /// `Panels.folder_read` takes the answer.
+    ReadFolder(rex.client.FolderAsk)
+    /// The shell in the pane changes to this folder.
+    ChangeFolder { pane: rex.link.PaneId, path: str }
+    /// Types the path into the pane.
+    InsertPath { pane: rex.link.PaneId, path: str }
     /// The person said yes to this. Do it without asking again.
     Confirmed(Does)
 }
@@ -75,6 +81,7 @@ pub enum About {
 
 enum Panel {
     List(Listing)
+    Folders(FolderPanel)
     Themes(ThemeChooser)
     Question(PickQuestion)
     Menu(MenuPanel)
@@ -111,6 +118,7 @@ pub fn Panels.is_about_pane(p: Panels) -> bool {
         .Menu(menu) => menu.about is .Pane { .. },
         .Confirm(asking) => asking.then == .Run(.ClosePane),
         .Entry(entry) => entry.wanted is .Name { what: .Pane(_), .. },
+        .Folders(_) => true,
         _ => false,
     }
 }
@@ -119,6 +127,7 @@ pub fn Panels.overlay(p: Panels, facts: Facts) -> rex.chrome.Overlay {
     if p.stack.is_empty() { return .None }
     match p.stack[p.stack.len() - 1] {
         .List(listing) => listing.overlay(facts, p.recent),
+        .Folders(browser) => browser.overlay(),
         .Themes(chooser) => chooser.overlay(facts),
         .Question(question) => question.overlay(),
         .Menu(menu) => menu.overlay(facts),
@@ -144,6 +153,24 @@ pub fn Panels.open(mut p: Panels, command: rex.keys.Command, facts: Facts) -> bo
 
 /// Opens the list of every pane, tab and session, or closes it when it is on top already.
 pub fn Panels.open_go_to(mut p: Panels) { p.show(.List(Listing.new(.Anywhere))) }
+
+/// Opens a browser for the folders of the focused pane's computer, or closes the one on top. It chooses a folder for
+/// the shell to change to, or a path to type when `inserts`. False when no pane has the focus.
+pub fn Panels.browse(mut p: Panels, inserts: bool, facts: Facts, mut does: Vec<Does>) -> bool {
+    let .Some(pane) = facts.pane else { return false }
+    p.show(.Folders(FolderPanel.new(pane.0, inserts, facts, mut does)))
+    true
+}
+
+/// The answer to `Does.ReadFolder`. One that nothing waits for any more is dropped.
+pub fn Panels.folder_read(mut p: Panels, ask: rex.client.FolderAsk, result: Result<rex.wire.Folder, str>, mut does: Vec<Does>) {
+    let .Some(at) = p.stack.find_index({ open => open is .Folders(browser) && browser.waiting == .Some(ask.clone()) }) else { return }
+    if p.stack.try_remove(at) is .Some(.Folders(it)) {
+        let browser = it
+        browser.answered(ask, result, mut does)
+        p.stack.insert(at, .Folders(move browser)) ?? ()
+    }
+}
 
 priv fn Panels.show(mut p: Panels, move panel: Panel) {
     p.close_menus()
@@ -197,6 +224,7 @@ priv fn rename_shown(facts: Facts, tab: bool) -> Option<Panel> {
 priv fn same_panel(a: Panel, b: Panel) -> bool {
     match a {
         .List(one) => b is .List(other) && one.kind == other.kind,
+        .Folders(one) => b is .Folders(other) && one.pane == other.pane && one.inserts == other.inserts,
         .Themes(_) => b is .Themes(_),
         .Settings(_) => b is .Settings(_),
         .Entry(one) => b is .Entry(other) && one.wanted == other.wanted,
@@ -244,7 +272,7 @@ priv fn call_of(panel: Panel) -> Option<str> {
     match panel {
         .Question(question) => .Some(question.call_id.clone()),
         .Entry(entry) => if entry.wanted is .Answer { call_id, .. } { .Some(call_id.clone()) } else { .None },
-        .List(_) | .Themes(_) | .Menu(_) | .Settings(_) | .Confirm(_) => .None,
+        .List(_) | .Folders(_) | .Themes(_) | .Menu(_) | .Settings(_) | .Confirm(_) => .None,
     }
 }
 
@@ -294,6 +322,10 @@ pub fn Panels.pick_text(mut p: Panels, picked: rex.chrome.Picked) {
         .List(listing) => {
             listing.picker.query.select(picked.anchor, picked.caret)
             .List(move listing)
+        }
+        .Folders(browser) => {
+            browser.picker.query.select(picked.anchor, picked.caret)
+            .Folders(move browser)
         }
         .Themes(chooser) => {
             chooser.picker.query.select(picked.anchor, picked.caret)
@@ -352,6 +384,11 @@ priv fn told(move panel: Panel, input: Input, facts: Facts, mut recent: Vec<str>
             let listing = it
             let after = listing.tell(input, facts, mut recent, mut does)
             (.List(move listing), move after)
+        },
+        .Folders(it) => {
+            let browser = it
+            let after = browser.tell(input, mut does)
+            (.Folders(move browser), move after)
         },
         .Themes(it) => {
             let chooser = it

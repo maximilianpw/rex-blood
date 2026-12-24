@@ -1,0 +1,87 @@
+namespace rex.client
+
+priv const SITE: str = "{\"path\":\"/home/sam/site\",\"home\":\"/home/sam\",\"status\":\"ok\",\"entries\":[{\"name\":\"docs\"}],\"truncated\":false}"
+
+priv fn World.read(mut w: World, ask: FolderAsk) -> Vec<str> needs { rex.link.Rex, rex.link.RexControl } {
+    w.effects = []
+    w.client.read_folder(ask, w.now, mut w.effects)
+    w.run()
+    let found: Vec<str> = []
+    for effect in w.effects {
+        let .Folder { ask: of, result } = effect else { continue }
+        assert of == ask
+        found.push(match result { .Ok(folder) => "${folder.path}: ${folder.entries.len()}", .Err(why) => why.clone() })
+    }
+    found
+}
+
+test "a folder is read once, on the computer of the pane, and the answer says what it is for" {
+    provide { rex.link.Rex.Memory } {
+        let w = world([a_session("work", [a_tab("w1", leaf("a"))])])
+        w.servers[0].answers = [("com.superlogical.terminal.list_dir", SITE)]
+        let ask = FolderAsk { pane: w.pane("a"), path: "~/site" }
+        w.log = []
+        assert w.read(ask) == ["/home/sam/site: 1"]
+        assert w.asked("list_dir") == ["com.superlogical.terminal.list_dir {\"session_id\":\"work\",\"block_id\":\"a\",\"args\":{\"path\":\"~/site\",\"files\":false}}"]
+        w.servers[0].answers = [("com.superlogical.terminal.list_dir", "{}")]
+        assert w.read(ask) == ["The server's answer can't be read."]
+        w.disconnect(0)
+        assert w.read(ask) == ["This terminal's host isn't connected."]
+    }
+}
+
+priv fn World.runs(mut w: World, program: str, cwd: str) {
+    w.servers[0].answers = [("com.superlogical.terminal.process", "{\"foreground\":{\"pid\":7,\"name\":\"$program\",\"cwd\":\"$cwd\"}}")]
+}
+
+test "cd is typed for a shell, after clearing what was typed there, and then entered" {
+    provide { rex.link.Rex.Memory } {
+        let w = world([a_session("work", [a_tab("w1", leaf("a"))])])
+        w.runs("fish", "/srv")
+        w.client.change_folder(w.pane("a"), "/srv/Alice's work", w.now, mut w.effects)
+        w.run()
+        let typed: Vec<str> = []
+        for line in w.asked("block.event") {
+            if line.contains("\"action\":\"press\"") { typed.push(if line.contains("\"ctrl\"") { "ctrl+c" } else { "enter" }) }
+            if line.contains("cd ") { typed.push(if line.contains("cd '/srv/Alice'\\\\''s work'") { "cd" } else { line.clone() }) }
+        }
+        assert typed == ["ctrl+c", "cd", "enter"]
+        assert w.said() == []
+
+        w.client.change_folder(w.pane("a"), "/srv", w.now, mut w.effects)
+        w.run()
+        assert w.asked("cd ") == []
+    }
+}
+
+test "cd is typed for nothing but a shell" {
+    provide { rex.link.Rex.Memory } {
+        let w = world([a_session("work", [a_tab("w1", leaf("a"))])])
+        w.runs("vim", "/srv")
+        w.log = []
+        w.client.change_folder(w.pane("a"), "/srv/site", w.now, mut w.effects)
+        w.run()
+        assert w.asked("client.key") == []
+        assert w.said() == ["The folder wasn't changed, because vim runs in this pane. It needs the prompt of a shell such as bash, zsh or fish."]
+        w.disconnect(0)
+        let _ = w.said()
+        w.client.change_folder(w.pane("a"), "/srv/site", w.now, mut w.effects)
+        assert w.said() == [NOT_TYPED]
+    }
+}
+
+test "a path is typed without Enter, and with quotes only where they are needed" {
+    provide { rex.link.Rex.Memory } {
+        let w = world([a_session("work", [a_tab("w1", leaf("a"))])])
+        w.log = []
+        w.client.insert_path(w.pane("a"), "/srv/site-2.0", w.now, mut w.effects)
+        w.run()
+        let sent = w.asked("")
+        assert sent.len() == 1 && sent[0].contains("\"/srv/site-2.0\"")
+    }
+    assert quoted("/srv/a b") == "'/srv/a b'"
+    assert quoted("/srv/$$HOME;rm") == "'/srv/$$HOME;rm'"
+    assert quoted("it's") == "'it'\\''s'"
+    assert quoted("a\\b") == "'a'\\\\'b'"
+    assert quoted("-rf") == "-rf" && quoted("") == "''"
+}

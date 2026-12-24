@@ -1,0 +1,209 @@
+namespace rex.panels
+
+/// Browses the folders of the computer that a pane is on.
+struct FolderPanel {
+    pane: rex.link.PaneId
+    /// A path goes to the prompt. Otherwise the shell changes to a folder.
+    inserts: bool
+    /// The pane's host, when there is more than one.
+    host: str = ""
+    /// The last one that was read.
+    folder: Option<rex.wire.Folder> = .None
+    /// What `folder` was read with.
+    prefix: str = ""
+    /// `folder` as it was read without a prefix had too much in it, so its rows follow what is typed.
+    cut: bool = false
+    waiting: Option<rex.client.FolderAsk> = .None
+    /// Why there is no folder to show.
+    failure: str = ""
+    picker: Picker
+}
+
+fn FolderPanel.new(pane: rex.link.PaneId, inserts: bool, facts: Facts, mut does: Vec<Does>) -> FolderPanel {
+    let host = if facts.hosts.len() > 1 && shown_host(facts) is .Some(id) && host_row(facts, id) is .Some(row) { row.name.clone() } else { "" }
+    let browser = FolderPanel { pane, inserts, host, picker: Picker.new() }
+    browser.read("", "", mut does)
+    browser
+}
+
+priv fn FolderPanel.read(mut browser: FolderPanel, path: str, prefix: str, mut does: Vec<Does>) {
+    let ask = rex.client.FolderAsk { pane: browser.pane, path: path.clone(), prefix: prefix.clone(), files: browser.inserts }
+    browser.waiting = .Some(ask.clone())
+    browser.failure = ""
+    does.push(.ReadFolder(ask))
+}
+
+/// Goes to another folder and leaves `filter` in the field.
+priv fn FolderPanel.enter(mut browser: FolderPanel, path: str, filter: str, mut does: Vec<Does>) {
+    browser.picker = Picker.new()
+    insert(mut browser.picker.query, filter)
+    browser.read(path, "", mut does)
+}
+
+/// The answer to `waiting`.
+fn FolderPanel.answered(mut browser: FolderPanel, ask: rex.client.FolderAsk, result: Result<rex.wire.Folder, str>, mut does: Vec<Does>) {
+    browser.waiting = .None
+    match result {
+        .Ok(folder) => {
+            browser.failure = match folder.state {
+                .Read => "",
+                .Missing => "There is no folder ${short_path(folder.path, folder.home)}.",
+                .NotAFolder => "${short_path(folder.path, folder.home)} isn't a folder.",
+                .Denied => "You aren't allowed to read ${short_path(folder.path, folder.home)}.",
+            }
+            if ask.prefix.is_empty() { browser.cut = folder.cut }
+            browser.folder = .Some(folder.clone())
+            browser.prefix = ask.prefix.clone()
+            if browser.cut && ask.prefix != browser.typed() { browser.read(folder.path, browser.typed(), mut does) }
+        },
+        .Err(why) => browser.failure = why.clone(),
+    }
+}
+
+priv fn FolderPanel.typed(browser: FolderPanel) -> str { browser.picker.query.text.trim_start() }
+
+/// Where a path that is typed starts from. It may still be on its way.
+priv fn FolderPanel.base(browser: FolderPanel) -> str {
+    if browser.waiting is .Some(ask) { ask.path.clone() } else if browser.folder is .Some(folder) { folder.path.clone() } else { "" }
+}
+
+priv fn FolderPanel.home(browser: FolderPanel) -> str { if browser.folder is .Some(folder) { folder.home.clone() } else { "" } }
+
+/// Absolute wherever that can be told from here. The server knows the rest.
+priv fn FolderPanel.resolve(browser: FolderPanel, typed: str) -> str {
+    let home = browser.home()
+    let full = if typed.starts_with("/") {
+        typed.clone()
+    } else if typed == "~" || typed.starts_with("~/") {
+        if home.is_empty() { return typed.clone() }
+        "$home${typed[1..]}"
+    } else {
+        let base = browser.base()
+        if !base.starts_with("/") { return if base.is_empty() { typed.clone() } else { "$base/$typed" } }
+        "$base/$typed"
+    }
+    std.path.normalize(full)
+}
+
+priv fn FolderPanel.go_up(mut browser: FolderPanel, mut does: Vec<Does>) {
+    let up = browser.resolve("..")
+    if up != browser.base() { browser.enter(up, "", mut does) }
+}
+
+/// The folder whose rows are on show: none while another is read, or when it can't be.
+priv fn FolderPanel.on_show(browser: FolderPanel) -> Option<view rex.wire.Folder> from { browser } {
+    let .Some(folder) = browser.folder else { return .None }
+    if !browser.failure.is_empty() { return .None }
+    if browser.waiting is .Some(ask) && ask.path != folder.path { return .None }
+    .Some(folder)
+}
+
+priv fn FolderPanel.items(browser: FolderPanel) -> Vec<Item> {
+    let .Some(folder) = browser.on_show() else { return [] }
+    let typed = browser.typed()
+    let items: Vec<Item> = []
+    if typed.is_empty() {
+        items.push(Item {
+            key: "here",
+            label: if browser.inserts { "Insert This Folder" } else { "Go to This Folder" },
+            icon: .Check,
+            leads: .Path(folder.path.clone()),
+        })
+    }
+    if typed.starts_with("~") && !folder.home.is_empty() { items.push(folder_item("~", folder.home, "Home folder")) }
+    if typed.starts_with(".") { items.push(folder_item("..", browser.resolve(".."), "The folder above")) }
+    let found = [entry.clone() for entry in folder.entries if typed.starts_with(".") || !entry.name.starts_with(".")]
+    found.sort_by { a, b =>
+        let by_kind = a.is_file.cmp(b.is_file)
+        if by_kind != .Equal { by_kind } else { std.text.lower(a.name).cmp(std.text.lower(b.name)) }
+    }
+    for entry in found {
+        let path = std.path.join(folder.path, entry.name)
+        items.push(if entry.is_file { Item { key: "file:${entry.name}", label: entry.name.clone(), leads: .Path(path) } } else { folder_item(entry.name, path, "") })
+    }
+    items
+}
+
+priv fn folder_item(label: str, path: str, detail: str) -> Item {
+    Item { key: "folder:$label", label: label.clone(), detail: detail.clone(), icon: .Folder, leads: .Folder(path.clone()) }
+}
+
+fn FolderPanel.overlay(browser: FolderPanel) -> rex.chrome.Overlay {
+    let what = if browser.inserts { "Insert Path" } else { "Go to Directory" }
+    let place = if browser.host.is_empty() { what } else { "$what on ${browser.host}" }
+    let path = short_path(browser.base(), browser.home())
+    let list = browser.picker.list(browser.items(), Frame {
+        title: if path.is_empty() { place } else { "$place · $path" },
+        heading: true,
+        hint: if browser.inserts { "Enter opens a folder or inserts a file. Backspace goes up." } else { "Enter opens a folder. Backspace goes up." },
+        empty: "",
+    })
+    if !browser.failure.is_empty() { list.empty = browser.failure.clone() } else if browser.on_show().is_none() { list.empty = "Reading the folder…" }
+    .List(list)
+}
+
+fn FolderPanel.tell(mut browser: FolderPanel, input: Input, mut does: Vec<Does>) -> After {
+    if input is .Stroke(.Edit { key: .Backspace, .. } | .Tab { back: true }) && browser.picker.query.text.is_empty() {
+        browser.go_up(mut does)
+        return .Stay
+    }
+    let items = browser.items()
+    let chosen: Option<Item> = if input is .Stroke(.Tab { .. }) {
+        browser.picker.selected_item(items)
+    } else {
+        match browser.picker.tell(input, items, mut does) {
+            .Entered(item) => item,
+            .Clicked(item) => .Some(item),
+            .Tabbed(_) | .Nothing => .None,
+        }
+    }
+    if chosen is .Some(item) { return browser.choose(item, input is .Stroke(.Tab { .. }), mut does) }
+    browser.follow_typing(mut does)
+    .Stay
+}
+
+priv fn FolderPanel.choose(mut browser: FolderPanel, item: Item, tab: bool, mut does: Vec<Does>) -> After {
+    match item.leads {
+        .Folder(path) => {
+            browser.enter(path, "", mut does)
+            .Stay
+        },
+        .Path(path) if !tab => {
+            does.push(if browser.inserts { .InsertPath { pane: browser.pane, path: path.clone() } } else { .ChangeFolder { pane: browser.pane, path: path.clone() } })
+            .Close
+        },
+        _ => .Stay,
+    }
+}
+
+/// A slash finishes a folder's name, and the rest of what is typed is looked for in there.
+priv fn FolderPanel.follow_typing(mut browser: FolderPanel, mut does: Vec<Does>) {
+    let typed = browser.typed()
+    if (try std.text.rfind(typed, "/")).ok() is .Some(slash) {
+        let folder = typed[..slash + 1].clone()
+        browser.enter(browser.resolve(folder), typed[slash + 1..], mut does)
+        return
+    }
+    if !browser.cut || browser.on_show().is_none() { return }
+    let known = if browser.waiting is .Some(ask) { ask.prefix.clone() } else { browser.prefix.clone() }
+    if known != typed { browser.read(browser.base(), typed, mut does) }
+}
+
+priv const LONGEST_PATH: u64 = 56
+
+/// With `~` for the home folder, and without its beginning when it is long.
+fn short_path(path: str, home: str) -> str {
+    let short = if home.is_empty() || home == "/" {
+        path.clone()
+    } else if path == home {
+        "~"
+    } else if path.starts_with("$home/") {
+        "~${path[home.len()..]}"
+    } else {
+        path.clone()
+    }
+    if short.len() <= LONGEST_PATH { return short }
+    let tail = short[std.text.floor_char_boundary(short, short.len() - LONGEST_PATH)..].clone()
+    let from = tail.find("/") ?? 0
+    "…${tail[from..]}"
+}
