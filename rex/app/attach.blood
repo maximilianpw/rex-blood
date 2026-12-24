@@ -7,6 +7,8 @@ pub struct AttachOptions {
     session: Option<str>
     /// The terminal's colours. `.None` leaves them alone.
     theme: Option<rex.wire.ask.Theme>
+    /// The terminal of a Rex server that this runs in, if any.
+    inside: Option<str>
 }
 
 /// What there is to say when it ends.
@@ -25,7 +27,12 @@ pub struct ScreenSize { cols: u16, rows: u16, cell_width: u16, cell_height: u16 
 pub struct Target { session: str, block: str }
 
 @derive(Copy, Eq, Show)
-priv enum Asked { View, Line, Take, Resize, Theme, Input, Disown }
+priv enum Asked {
+    View, Line, Take, Resize, Theme, Input
+    /// Input with the end of a paste that began in an earlier request.
+    PasteEnd
+    Disown
+}
 
 @derive(Copy, Eq, Show)
 priv enum Stream { Waiting, Live, Interrupted }
@@ -74,6 +81,7 @@ priv const HOST: rex.link.HostId = rex.link.HostId { raw: 1 }
 priv const PANE: rex.link.PaneId = rex.link.PaneId { raw: 1 }
 /// The smallest `max_message_bytes` is 65536, and JSON makes at most six bytes of one.
 priv const INPUT_PART: u64 = 8192
+priv const UNSENT: str = "Some of what you typed or pasted didn't reach the program."
 /// How long an Escape waits for the rest of a key's sequence.
 priv const HOLD: u64 = 20_000_000
 /// After this much silence in a paste, the key that leaves is one and no part of it.
@@ -205,6 +213,11 @@ priv fn focused_terminal(view: rex.wire.View) -> Result<Target, str> {
 }
 
 priv fn start(mut a: Attach, move target: Target) needs { rex.link.Rex } {
+    // Every picture would be news to draw, for ever.
+    if a.options.inside == .Some(target.block.clone()) {
+        a.outcome = .Some(.Failed { why: "This command runs in that terminal, which can't show itself. Name another session." })
+        return
+    }
     a.target = .Some(target.clone())
     rex.link.Rex.send(HOST, .Attach { pane: PANE, session: target.session, block: target.block })
     claim(mut a, .Request)
@@ -244,19 +257,27 @@ priv fn on_answer(mut a: Attach, asked: Asked, move result: Result<std.json.Valu
                 .Err(why) => a.outcome = .Some(.Failed { why }),
             }
         }
-        (.Resize | .Theme | .Input, .Ok(_)) | (.Disown, _) => {}
+        (.Resize | .Theme | .Input | .PasteEnd, .Ok(_)) | (.Disown, _) => {}
         (.View, .Err(error)) => a.outcome = .Some(.Failed { why: sentence(error) }),
-        (.Input, .Err(.NotSent | .TooLong)) => {
-            if a.away is .None { a.trouble = .Some("Some of what you typed or pasted didn't reach the program.") }
+        (.Input | .PasteEnd, .Err(.NotSent | .TooLong)) => {
+            on_unsent(mut a, asked, UNSENT)
             a.break_off()
         }
+        (.Input | .PasteEnd, .Err(.Lost)) => on_unsent(mut a, asked, "Some of what you typed or pasted may not have reached the program."),
         // Losing the connection has its own note, and `Online` claims again.
-        (.Line | .Take | .Resize | .Theme | .Input, .Err(.Lost | .NotSent)) => {}
-        (.Line | .Take | .Resize | .Theme | .Input, .Err(error)) => {
+        (.Line | .Take | .Resize | .Theme, .Err(.Lost | .NotSent)) => {}
+        (.Line | .Take | .Resize | .Theme | .Input | .PasteEnd, .Err(error)) => {
             a.trouble = .Some(sentence(error))
             a.dirty = true
         }
     }
+}
+
+/// A program that never gets the end of a paste takes every key for a part of it. A second end does less harm.
+priv fn on_unsent(mut a: Attach, asked: Asked, why: str) {
+    a.trouble = .Some(why.clone())
+    if asked == .PasteEnd && a.paste == .None { a.paste = .Cut }
+    a.dirty = true
 }
 
 priv fn sentence(error: rex.link.CallError) -> str {
@@ -361,6 +382,9 @@ priv fn Attach.take_held(mut a: Attach, is_all: bool) needs { rex.link.Rex } {
     let held = std.mem.replace(mut a.held, Vec.new())
     let bytes: Vec<u8> = []
     let takes_over = false
+    let was_open = a.paste != .None
+    let ends_paste = false
+    let is_dropped = false
     // The program would take clicks for other rows than the person.
     let is_shifted = a.screen is .Some(screen) && top_row(screen, a.size) > 0
     let at = 0u64
@@ -378,10 +402,14 @@ priv fn Attach.take_held(mut a: Attach, is_all: bool) needs { rex.link.Rex } {
         }
         if sent == .PasteStart { a.pasting = true }
         if sent == .PasteEnd { a.pasting = false }
-        if !a.takes_input() { continue }
+        if !a.takes_input() || sent == .Pasted && a.paste != .Open {
+            if sent is .Typed | .PasteStart | .Pasted { is_dropped = true }
+            continue
+        }
         if a.paste == .Cut && sent is .Typed | .Press | .PasteStart {
             bytes.push_bytes(std.bytes.of_str(PASTE_END))
             a.paste = .None
+            ends_paste = true
         }
         match sent {
             .Typed => {
@@ -399,28 +427,30 @@ priv fn Attach.take_held(mut a: Attach, is_all: bool) needs { rex.link.Rex } {
                 takes_over = true
                 a.paste = .Open
             }
-            .Pasted => if a.paste == .Open { bytes.push_bytes(part) }
+            .Pasted => bytes.push_bytes(part),
             .PasteEnd => if a.paste != .None {
                 bytes.push_bytes(part)
                 a.paste = .None
+                ends_paste = true
             }
             .Answer | .Leave => {}
         }
     }
     a.held.push_bytes(held[at..])
     if takes_over && !a.owned && !a.awaits(.Take) { claim(mut a, .Take) }
-    if takes_over && a.trouble is .Some(_) {
-        a.trouble = .None
+    if is_dropped || takes_over && a.trouble is .Some(_) {
+        a.trouble = if is_dropped { .Some(UNSENT) } else { .None }
         a.dirty = true
     }
-    a.write(bytes[..])
+    // A whole paste in one request arrives with its end or not at all.
+    a.write(bytes[..], if ends_paste && (was_open || bytes.len() > INPUT_PART) { .PasteEnd } else { .Input })
 }
 
 /// `terminal.write` itself may overtake another write. Actions keep their order.
 priv const WRITE: str = "com.superlogical.terminal.write"
 
-/// Types `bytes` into the terminal, in as many requests as it takes.
-priv fn Attach.write(mut a: Attach, bytes: [u8]) needs { rex.link.Rex } {
+/// Types `bytes` into the terminal, in as many requests as it takes. The last of them is asked as `last`.
+priv fn Attach.write(mut a: Attach, bytes: [u8], last: Asked) needs { rex.link.Rex } {
     let .Some(target) = a.target.clone() else { return }
     let at = 0u64
     while at < bytes.len {
@@ -432,7 +462,7 @@ priv fn Attach.write(mut a: Attach, bytes: [u8]) needs { rex.link.Rex } {
         let request = rex.wire.ask.client_action(WRITE, w.finish(), .Key, target.session, .Some(target.block.clone()), [], .None) catch {
             std.json.Bad { .. } => return
         }
-        let id = a.new_call(.Input)
+        let id = a.new_call(if at == bytes.len { last } else { .Input })
         rex.link.Rex.send(HOST, .Input { pane: PANE, id, request })
     }
 }
@@ -440,7 +470,7 @@ priv fn Attach.write(mut a: Attach, bytes: [u8]) needs { rex.link.Rex } {
 /// Gives the terminal back. Whatever runs in it goes on. Rex 1.0.1 doesn't carry out what the end of the connection
 /// follows at once, so that has to wait until `has_left`.
 pub fn Attach.leave(mut a: Attach) needs { rex.link.Rex } {
-    if a.paste != .None && a.takes_input() { a.write(std.bytes.of_str(PASTE_END)) }
+    if a.paste != .None && a.takes_input() { a.write(std.bytes.of_str(PASTE_END), .Input) }
     a.paste = .None
     let .Some(target) = a.target.clone() else { return }
     let .Some(request) = rex.wire.ask.disown_blocks(target.session, [target.block]) else { return }
