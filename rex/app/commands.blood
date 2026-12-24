@@ -11,6 +11,7 @@ fn App.own_command(mut a: App, command: rex.keys.Command, now: u64) -> bool need
     a.stale = true
     let facts = a.facts_now()
     if a.panels.open(command, facts) {
+        a.close_filter(now)
         return true
     }
     if a.focused_terminal() is .Some(i) {
@@ -24,6 +25,10 @@ fn App.own_command(mut a: App, command: rex.keys.Command, now: u64) -> bool need
     match command {
         .Paste => a.errands.push(.ReadClipboard),
         .ToggleSidebar => {
+            // A sidebar that is only there for the filter goes with it.
+            let only_filter = a.filter is .Some(_) && !a.config.sidebar.open
+            a.close_filter(now)
+            if only_filter { return true }
             let open = !a.config.sidebar.open
             a.change("sidebar.open", now) { mut s => s.sidebar_open = .Some(open) }
         }
@@ -81,6 +86,18 @@ fn App.own_command(mut a: App, command: rex.keys.Command, now: u64) -> bool need
             a.state.activity_only = .Some(a.activity)
             a.errands.push(.SaveState)
             if a.activity && !a.config.sidebar.open { return a.own_command(.ToggleSidebar, now) }
+        }
+        .OrderActivity { by } => {
+            a.by_session = by == .Session
+            a.state.activity_by_session = .Some(a.by_session)
+            a.errands.push(.SaveState)
+            if !a.activity { return a.own_command(.ToggleActivity, now) }
+            if !a.config.sidebar.open { return a.own_command(.ToggleSidebar, now) }
+        }
+        .FilterSidebar => a.toggle_filter(now),
+        .FoldSession { session_id, how } => {
+            let wanted: Option<str> = if session_id is .Some(id) { .Some(id.clone()) } else { a.session_on_show() }
+            if wanted is .Some(session) { a.fold_sessions(session, how) }
         }
         _ => return false,
     }
@@ -216,8 +233,7 @@ fn App.perform(mut a: App, move does: Vec<rex.panels.Does>, now: u64) needs { re
             .ForwardPort { pane, port, program } => a.client.forward_port(pane, port, program, now, mut effects),
             .StopForward(forward) => a.client.stop_forward(forward, now, mut effects),
             .MoveTab { host, session, window, before } => {
-                a.client.show(host, session, .None, .None, now, mut effects)
-                a.client.move_tab(window, before, now)
+                a.client.move_tab_in(host, session, window, before)
             }
             .SendTab { host, session, window, to_session } => {
                 a.client.show(host, session, .Some(window), .None, now, mut effects)
@@ -281,25 +297,29 @@ pub fn App.on_intents(mut a: App, now: u64) needs { rex.link.Rex, rex.desktop.De
 
 priv fn App.on_intent(mut a: App, intent: rex.chrome.Intent, now: u64) needs { rex.link.Rex, rex.desktop.Desktop } {
     let effects: Vec<rex.client.Effect> = []
+    if intent is .Pick { id } && a.ids.item(id) is .Some(.Session { .. } | .Tab { .. }) { a.close_filter(now) }
     match intent {
         .Pick { id } => match a.ids.item(id) {
             .Some(.Host(host)) => a.fold(host),
             .Some(.Session { host, session }) => a.client.show(host, session, .None, .None, now, mut effects),
             .Some(.Tab { host, session, window }) => a.client.show(host, session, .Some(window), .None, now, mut effects),
+            .Some(.Agent { host, session, window, block }) => a.client.show(host, session, .Some(window), .Some(block), now, mut effects),
             .Some(.Pane(_) | .Block { .. }) => a.pick_pane(id, now),
             .Some(.Activity) => {
                 let _shown = a.own_command(.ToggleActivity, now)
             }
-            .Some(.Order { by_session }) => a.by_session = by_session,
+            .Some(.Order { by_session }) => {
+                let _shown = a.own_command(.OrderActivity { by: if by_session { .Session } else { .Priority } }, now)
+            }
             .Some(.Layer(_)) | .None => {}
         }
         .Close { id } => match a.ids.item(id) {
-            .Some(.Tab { host, session, window }) => a.close(.Tab { host, session, window }, now),
+            .Some(.Tab { host, session, window } | .Agent { host, session, window, .. }) => a.close(.Tab { host, session, window }, now),
             .Some(.Session { host, session }) => a.close(.Session { host, session }, now),
             _ => {}
         }
         .Rename { id } => match a.ids.item(id) {
-            .Some(.Tab { host, session, window }) => a.ask_name(.Tab { host, session, window }),
+            .Some(.Tab { host, session, window } | .Agent { host, session, window, .. }) => a.ask_name(.Tab { host, session, window }),
             .Some(.Session { host, session }) => a.ask_name(.Session { host, session }),
             .Some(.Pane(pane)) => a.ask_name(.Pane(pane)),
             _ => {}
@@ -308,28 +328,44 @@ priv fn App.on_intent(mut a: App, intent: rex.chrome.Intent, now: u64) needs { r
             let about: rex.panels.About = match a.ids.item(id) {
                 .Some(.Host(host)) => .Host(host),
                 .Some(.Session { host, session }) => .Session { host, session },
-                .Some(.Tab { host, session, window }) => .Tab { host, session, window },
+                .Some(.Tab { host, session, window } | .Agent { host, session, window, .. }) => .Tab { host, session, window },
                 .Some(.Pane(pane)) => {
                     a.pick_pane(id, now)
                     let selection = if a.terminal_at(pane) is .Some(i) { a.terminals[i].screen.has_selection() } else { false }
                     .Pane { selection, link: .None }
+                }
+                .Some(.Block { .. }) => {
+                    a.pick_pane(id, now)
+                    .Pane { selection: false, link: .None }
                 }
                 _ => .Sidebar,
             }
             let facts = a.facts_now()
             a.panels.open_menu(about, x, y, facts)
         }
-        .Reorder { id, before } => if a.ids.item(id) is .Some(.Tab { host, session, window }) {
-            match a.ids.item(before) {
-                .Some(.Tab { window: other, .. }) => a.client.move_tab(window, .Some(other), now),
+        .Fold { id } => if a.ids.item(id) is .Some(.Session { session, .. }) { a.fold_sessions(session, if a.is_folded(session) { .Expand } else { .Collapse }) }
+        .Reorder { id, before } => match a.ids.item(id) {
+            .Some(.Tab { host, session, window }) => match a.ids.item(before) {
+                .Some(.Tab { window: other, .. }) => a.client.move_tab_in(host, session, window, .Some(other)),
                 .Some(.Session { session: to_session, .. }) => a.perform([.SendTab { host, session, window, to_session }], now),
-                _ => a.client.move_tab(window, .None, now),
+                _ => a.client.move_tab_in(host, session, window, .None),
             }
+            .Some(.Session { host, session }) => {
+                let other: Option<str> = if a.ids.item(before) is .Some(.Session { session: id, .. }) { .Some(id) } else { .None }
+                a.move_session(host, session, other, now)
+            }
+            .Some(.Host(host)) => a.move_host(host, if a.ids.item(before) is .Some(.Host(id)) { .Some(id) } else { .None }),
+            _ => {}
         }
         .Act(act) => a.on_act(act, now),
         .PaneAct { id, act } => a.on_pane_act(id, act, now),
         .Restore { id } => if a.ids.item(id) is .Some(.Layer(layer)) { a.client.restore_layer(layer, now) },
-        .CloseNotice { id } | .NoticeAction { id } => a.notices.close(id),
+        .CloseNotice { id } => a.notices.close(id),
+        .NoticeAction { id } => {
+            let offered = a.notices.offered_by(id)
+            a.notices.close(id)
+            if move offered is .Some(command) { a.command(command, now) }
+        }
         .SidebarWidth { width } => a.change("sidebar.width", now) { mut s => s.sidebar_width = .Some(std.f32.round(width).to_u32()) },
         .Row { .. } | .Hover { .. } | .Page { .. } | .Change { .. } | .Accept | .Dismiss => {
             let does: Vec<rex.panels.Does> = []
@@ -341,13 +377,13 @@ priv fn App.on_intent(mut a: App, intent: rex.chrome.Intent, now: u64) needs { r
     a.carry_out(move effects, now)
 }
 
-fn App.is_folded(a: App, address: str) -> bool { a.state.folded_hosts is .Some(folded) && folded.contains(address) }
+fn App.is_host_folded(a: App, address: str) -> bool { a.state.folded_hosts is .Some(folded) && folded.contains(address) }
 
 /// Folds the sessions of a host away, or unfolds them, and keeps that for the next start.
 priv fn App.fold(mut a: App, host: rex.link.HostId) {
     let .Some(row) = a.client.hosts().find({ h => h.host == host }) else { return }
     let folded = a.state.folded_hosts.clone() ?? []
-    if a.is_folded(row.address) { folded.retain { address => address != row.address } } else { folded.push(row.address.clone()) }
+    if a.is_host_folded(row.address) { folded.retain { address => address != row.address } } else { folded.push(row.address.clone()) }
     a.state.folded_hosts = .Some(folded)
     a.errands.push(.SaveState)
 }
@@ -367,7 +403,8 @@ priv fn App.on_act(mut a: App, act: rex.chrome.Act, now: u64) needs { rex.link.R
         .NewSession => .NewSession,
         .OpenPalette => .TogglePalette,
         .OpenSettings => .OpenSettings,
-        .OpenSwitcher | .Filter => .SwitchSession,
+        .OpenSwitcher => .SwitchSession,
+        .Filter => .FilterSidebar,
         .NextNeedy => {
             a.go_to_needy(now)
             return

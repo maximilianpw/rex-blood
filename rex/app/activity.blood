@@ -4,14 +4,72 @@ priv const SECOND_NS: u64 = 1_000_000_000
 /// How often "4m" can turn into "5m".
 const AGO_STEP: u64 = 60 * SECOND_NS
 
-/// What programs do on every host, as the sidebar lists it.
+/// What programs do on every host, as the sidebar lists it: those that are idle at the end.
 fn App.activity_rows(mut a: App, hosts: Vec<rex.client.HostRow>, now: u64) -> rex.chrome.Activity {
     let orders: Vec<rex.chrome.Order> = [
         rex.chrome.Order { id: a.ids.number(.Order { by_session: false }), name: "By priority", chosen: !a.by_session }
         rex.chrome.Order { id: a.ids.number(.Order { by_session: true }), name: "By session", chosen: a.by_session }
     ]
-    let groups = if a.by_session { by_session(mut a, hosts, now) } else { by_priority(mut a, hosts, now) }
+    let agents = agents_of(hosts)
+    let busy = [one.clone() for one in agents if !one.agent.idle]
+    let groups = if a.by_session { by_session(mut a, busy, now) } else { by_priority(mut a, busy, now) }
+    if a.config.sidebar.idle_in_activity {
+        let rows = [a.doing(one, one.place(), now) for one in agents if one.agent.idle]
+        if !rows.is_empty() { groups.push(rex.chrome.Group { title: "Idle", rows }) }
+    }
     rex.chrome.Activity { orders, groups, empty: "Agents and other programs appear here when they work, need you or are done." }
+}
+
+/// A program and where it runs.
+@derive(Eq, Show)
+priv struct Placed {
+    host: rex.link.HostId
+    session: str
+    /// What a person calls that session. It names the host too, unless that is this computer.
+    session_name: str
+    window: str
+    tab_name: str
+    agent: rex.client.Agent
+    /// The tab has other agents.
+    shares: bool
+    on_show: bool
+    icon: rex.chrome.Icon
+}
+
+priv fn agents_of(hosts: Vec<rex.client.HostRow>) -> Vec<Placed> {
+    let found: Vec<Placed> = []
+    for host in hosts {
+        for session in host.sessions {
+            let session_name = if host.local { session.name.clone() } else { "${session.name} · ${host.name}" }
+            for tab in session.tabs {
+                for agent in tab.agents {
+                    let icon = icon_for(agent.name)
+                    found.push(Placed {
+                        host: host.host
+                        session: session.session.clone()
+                        session_name: session_name.clone()
+                        window: tab.window.clone()
+                        tab_name: tab.name.clone()
+                        agent: agent.clone()
+                        shares: tab.agents.len() > 1
+                        on_show: session.current && tab.current
+                        icon: if icon == .Terminal { icons_of(tab, 1)[0] } else { icon }
+                    })
+                }
+            }
+        }
+    }
+    found
+}
+
+/// The program is only named where its tab has several.
+priv fn Placed.name_there(one: Placed) -> str {
+    if one.shares && one.agent.name != one.tab_name { one.agent.name.clone() } else { "" }
+}
+
+priv fn Placed.place(one: Placed) -> str {
+    let name = one.name_there()
+    if name.is_empty() { one.session_name.clone() } else { "$name · ${one.session_name}" }
 }
 
 /// The order of the groups, the most pressing first.
@@ -27,55 +85,49 @@ priv fn priority_of(word: rex.model.Word) -> u64 {
     }
 }
 
-priv fn by_priority(mut a: App, hosts: Vec<rex.client.HostRow>, now: u64) -> Vec<rex.chrome.Group> {
-    let found: Vec<(u64, u64, rex.chrome.Doing)> = []
-    for host in hosts {
-        for session in host.sessions {
-            let place = place_of(host, session)
-            for tab in session.tabs {
-                if tab.doing is .Some(word) { found.push((priority_of(word), tab.since, a.doing(host.host, session, tab, place, now))) }
-            }
-        }
-    }
+priv fn by_priority(mut a: App, busy: Vec<Placed>, now: u64) -> Vec<rex.chrome.Group> {
+    let found = busy.clone()
     // The latest first.
-    found.sort_by { x, y => y.1.cmp(x.1) }
+    found.sort_by { x, y => y.agent.since.cmp(x.agent.since) }
     let groups: Vec<rex.chrome.Group> = []
     for i in 0..PRIORITIES.len() {
-        let rows = [row.2.clone() for row in found if row.0 == i]
+        let rows = [a.doing(one, one.place(), now) for one in found if one.agent.word is .Some(word) && priority_of(word) == i]
         if !rows.is_empty() { groups.push(rex.chrome.Group { title: PRIORITIES[i], rows }) }
     }
     groups
 }
 
-priv fn by_session(mut a: App, hosts: Vec<rex.client.HostRow>, now: u64) -> Vec<rex.chrome.Group> {
+priv fn by_session(mut a: App, busy: Vec<Placed>, now: u64) -> Vec<rex.chrome.Group> {
     let groups: Vec<rex.chrome.Group> = []
-    for host in hosts {
-        for session in host.sessions {
-            let rows: Vec<rex.chrome.Doing> = []
-            for tab in session.tabs { if tab.doing is .Some(_) { rows.push(a.doing(host.host, session, tab, "", now)) } }
-            if rows.is_empty() { continue }
-            groups.push(rex.chrome.Group { title: place_of(host, session), rows })
+    let last: Option<(rex.link.HostId, str)> = .None
+    for one in busy {
+        let session = (one.host, one.session.clone())
+        let row = a.doing(one, one.name_there(), now)
+        if last == .Some(session.clone()) {
+            let end = groups.len() - 1
+            groups[end].rows.push(row)
+        } else {
+            groups.push(rex.chrome.Group { title: one.session_name.clone(), rows: [row] })
         }
+        last = .Some(session)
     }
     groups
 }
 
-/// Nobody needs to be told that something is on this computer.
-priv fn place_of(host: rex.client.HostRow, session: rex.client.SessionRow) -> str {
-    if host.local { session.name.clone() } else { "${session.name} · ${host.name}" }
-}
-
-priv fn App.doing(mut a: App, host: rex.link.HostId, session: rex.client.SessionRow, tab: rex.client.TabRow, place: str, now: u64) -> rex.chrome.Doing {
+priv fn App.doing(mut a: App, one: Placed, place: str, now: u64) -> rex.chrome.Doing {
+    let agent = one.agent
+    let focused = a.client.focus() is .Some(spot) && spot.block == agent.block
     rex.chrome.Doing {
-        id: a.ids.number(.Tab { host, session: session.session.clone(), window: tab.window.clone() })
-        name: tab.name.clone()
+        id: a.ids.number(.Agent { host: one.host, session: one.session.clone(), window: one.window.clone(), block: agent.block.clone() })
+        name: one.tab_name.clone()
         place: place.clone()
-        icon: icons_of(tab, 1)[0]
-        message: tab.says.clone()
-        word: if tab.doing == .Some(.Working) { .None } else { tab.doing }
-        working: tab.doing == .Some(.Working)
-        ago: if tab.since == 0 { "" } else { ago_text(tab.since, now) }
-        current: session.current && tab.current
+        icon: one.icon
+        message: agent.says.clone()
+        word: if agent.word == .Some(.Working) { .None } else { agent.word }
+        working: agent.word == .Some(.Working)
+        ago: if agent.since == 0 { "" } else { ago_text(agent.since, now) }
+        current: one.on_show && (focused || !one.shares)
+        idle: agent.idle
     }
 }
 
