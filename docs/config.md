@@ -5,7 +5,7 @@ rex-blood has two files.
 | File | Who writes it | What is in it |
 |---|---|---|
 | `$XDG_CONFIG_HOME/rex-blood/config.toml` (usually `~/.config/rex-blood/config.toml`) | You, or Nix | Your settings, hosts and shortcuts. rex-blood only reads it, so it can be read-only. |
-| `$XDG_STATE_HOME/rex-blood/state.toml` (usually `~/.local/state/rex-blood/state.toml`) | rex-blood | The window size, recent sessions, folded hosts, whether the bar and the activity filter are on, hosts you added in the app and settings you changed in the app. |
+| `$XDG_STATE_HOME/rex-blood/state.toml` (usually `~/.local/state/rex-blood/state.toml`) | rex-blood | The window size, recent sessions, folded hosts and sessions, the order of the hosts, whether the bar and the activity view are on and how that is sorted, hosts you added in the app and settings you changed in the app. |
 
 A setting in `config.toml` always wins, and the app can't change it. So leave out what you want to change
 in the app and have remembered, such as `sidebar.open`. Hosts from both files are listed. Shortcuts are only
