@@ -1,0 +1,144 @@
+namespace rex.app
+
+/// Rings by ending a window's wait.
+layer WindowBell(host: u64): rex.link.Doorbell needs { rex.native.WindowWakeSys } {
+    fn ring() { rex.native.wake_window(host) }
+}
+
+pub struct WindowOptions {
+    attach: AttachOptions
+    config: rex.config.Config
+    theme: rex.look.Theme
+}
+
+/// Runs until the window closes.
+pub fn run_window(move options: WindowOptions, identity: rex.link.Identity) -> Outcome
+    needs {
+        rex.native.Snapshots, rex.native.WindowWakeSys, ui.WindowHost, std.sys.Poll, std.sys.Net, std.sys.Dns, std.sys.Clock
+        std.sys.Random, std.os.Libc, std.tasks.Tasks
+    }
+    fails { std.sys.IoError }
+{
+    let .Some(window) = Window.open("rex-blood", 1000.0, 640.0, options.config, options.theme) else {
+        return .Failed { why: "This computer can't open a window. rex-blood needs Wayland or X11, and Vulkan or OpenGL." }
+    }
+    defer window.close()
+    let bridge = rex.link.Bridge.open()?
+    defer bridge.release()
+    let caller = std.perf.thread_id()
+    let outcome = Outcome.Detached
+    provide { WindowBell(window.host.host_handle()) } {
+        scope {
+            let worker = fork { rex.link.work(bridge.share(), identity, caller) }
+            let names = fork { rex.link.look_up(bridge.share(), caller) }
+            provide { rex.link.Rex.Live(bridge) } { outcome = follow(mut window, move options.attach) }
+            bridge.close()
+            let _ = worker.join()
+            names.join()
+        }
+    }
+    outcome
+}
+
+/// Shows one terminal until it ends or the window closes.
+priv fn follow(mut w: Window, move options: AttachOptions) -> Outcome needs { rex.link.Rex, ui.WindowHost, std.sys.Clock } {
+    let a = Attach.new(move options, w.grid())
+    let events: Vec<rex.link.Event> = []
+    while w.open && a.outcome is .None {
+        let heard = w.listen(std.sys.Clock.now())
+        let now = std.sys.Clock.now()
+        rex.link.Rex.drain(mut events)
+        let fresh = std.mem.replace(mut events, Vec.new())
+        for event in move fresh {
+            if event is .Pane { pane, event: pane_event } { w.on_pane(pane, pane_event, now) }
+            a.on_event(move event)
+        }
+        for item in move heard {
+            let typed = w.on_heard(move item, now)
+            if !typed.is_empty() { a.on_input(typed.view_of()) }
+        }
+        a.on_size(w.grid())
+        w.tick(now)
+        w.present(now)
+    }
+    a.leave()
+    a.outcome ?? .Detached
+}
+
+fn Window.on_pane(mut w: Window, pane: rex.link.PaneId, event: rex.link.PaneEvent, now: u64) {
+    w.dirty = true
+    if event is .Restored { cols, rows, vt: contents, .. } {
+        let screen = Screen.new(pane, rex.wire.GridSize { cols, rows, cell_width: 0, cell_height: 0 }, w.look, now)
+        screen.feed(contents.view_of(), now)
+        w.picture.screens = [move screen]
+        return
+    }
+    let .Some(i) = w.picture.screens.find_index { s => s.pane == pane } else { return }
+    match event {
+        .Output(bytes) => w.picture.screens[i].feed(bytes.view_of(), now),
+        .Resized(size) => w.picture.screens[i].resize(size, now),
+        _ => {}
+    }
+}
+
+fn Window.tick(mut w: Window, now: u64) {
+    let actions: Vec<ui.terminal.PaneAction> = []
+    for screen in mut w.picture.screens { screen.state.tick(now, mut actions) }
+}
+
+/// Deals with one event and gives back the bytes it typed.
+fn Window.on_heard(mut w: Window, move heard: Heard, now: u64) -> std.bytes.Bytes needs { ui.WindowHost } {
+    let Heard { event, text } = move heard
+    match event.kind {
+        ui.engine.EV_QUIT => {
+            w.open = false
+            return std.bytes.Bytes.new()
+        }
+        ui.engine.EV_RESIZE => {
+            w.width = event.a.to_f32() / 16.0
+            w.height = event.b.to_f32() / 16.0
+            w.scene.input_with(mut w.picture, .Resize { width: w.width, height: w.height }, draw, on_message)
+            w.dirty = true
+            return std.bytes.Bytes.new()
+        }
+        ui.engine.EV_MOVE | ui.engine.EV_DOWN | ui.engine.EV_UP => {
+            w.pointer = .Some((event.a.to_f32() / 16.0, event.b.to_f32() / 16.0))
+        }
+        ui.engine.EV_FOCUS | ui.engine.EV_BLUR => w.dirty = true,
+        _ => {}
+    }
+    w.typed(event, text, now)
+}
+
+priv fn on_message(mut picture: Picture, move message: u8, move cmds: ui.Cmds<u8>) -> ui.Cmds<u8> { cmds }
+
+priv fn Window.typed(mut w: Window, event: ui.engine.HostEvent, text: str, now: u64) -> std.bytes.Bytes needs { ui.WindowHost } {
+    let out = std.bytes.Bytes.new()
+    if w.picture.screens.is_empty() { return out }
+    if w.picture.screens[0].state.has_pending_snapshot() { w.picture.screens[0].state.flush_snapshot() }
+    let context = ui.terminal.InputContext {
+        overlay_open: !(w.picture.screens[0].state.overlay is .None)
+        has_selection: w.picture.screens[0].state.selection is .Some(_)
+        platform: .Other
+    }
+    let (x, y) = w.pointer ?? (0.0, 0.0)
+    let metrics = w.picture.screens[0].state.metrics
+    let size = w.picture.screens[0].state.term.size()
+    let stamped = ui.engine.HostEvent { t_ns: now, ..event }
+    let .Some(input) = ui.terminal.translate_host_event(stamped, metrics, size, x, y, context, text, mut w.tracker) else { return out }
+    let actions: Vec<ui.terminal.PaneAction> = []
+    w.picture.screens[0].state.handle_input(input, now, mut actions)
+    for action in move actions {
+        match move action {
+            .SendBytes(bytes) => out.push_bytes(bytes.view_of()),
+            .CopyText(copied) => { let _ = w.host.clipboard_write(copied) }
+            .RequestPaste => if w.host.clipboard_read() is .Some(pasted) {
+                let more: Vec<ui.terminal.PaneAction> = []
+                w.picture.screens[0].state.handle_input(.Paste(pasted), now, mut more)
+                for reply in move more { if move reply is .SendBytes(bytes) { out.push_bytes(bytes.view_of()) } }
+            }
+            _ => {}
+        }
+    }
+    out
+}

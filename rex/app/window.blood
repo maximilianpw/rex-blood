@@ -1,0 +1,153 @@
+namespace rex.app
+
+/// What there is to draw.
+struct Picture {
+    ground: ui.Color
+    screens: Vec<Screen>
+}
+
+/// A window and its state. Everything in it belongs to the thread that opened it.
+pub struct Window {
+    host: ui.Window
+    scene: ui.Scene<u8>
+    picture: Picture
+    look: ScreenLook
+    tracker: ui.terminal.InputTracker
+    heard: buf<ui.engine.HostEvent>
+    composed: buf<u8>
+    width: f32
+    height: f32
+    pointer: Option<(f32, f32)> = .None
+    /// Something besides a terminal's contents changed.
+    dirty: bool = true
+    presented_at: Option<u64> = .None
+    open: bool = true
+}
+
+/// One event of the window, with the text an input method composed.
+priv struct Heard { event: ui.engine.HostEvent, text: str }
+
+priv const MAX_EVENTS: u64 = 128
+priv const MAX_COMPOSED: u64 = 4096
+/// Output alone draws no more often than this.
+priv const FRAME: u64 = 8_000_000
+priv const IDLE_WAIT: u64 = 1000
+priv const MILLISECOND: u64 = 1_000_000
+
+/// `.None` when this computer can't open one.
+pub fn Window.open(title: str, width: f32, height: f32, config: rex.config.Config, theme: rex.look.Theme) -> Option<Window> needs { ui.WindowHost } {
+    let mode = ui.SurfaceMode.Standard { start_hidden: true, min_w_pt: 360.0, min_h_pt: 240.0 }
+    let host = ui.Window.open(width, height, title, if theme.dark { .Dark } else { .Light }, mode)
+    if !host.is_open() { return .None }
+    let fonts = bind_fonts(mut host, config.font)
+    let scene = ui.Scene.open<u8>(1024, width, height)
+    scene.prefer(.Instant)
+    let look = ScreenLook {
+        faces: fonts.faces
+        cells: measure_cells(host, fonts.faces.regular, config.font, config.panes)
+        font_pixels: font_pixels(config.font.size)
+        theme: theme.clone()
+        terminal: config.terminal
+        copy_on_select: config.clipboard.copy_on_select
+    }
+    let _ = host.set_visible(true)
+    .Some(Window {
+        host: move host
+        scene: move scene
+        picture: Picture { ground: color(theme.ground), screens: [] }
+        look: move look
+        tracker: ui.terminal.InputTracker.new()
+        heard: std.buf.filled(MAX_EVENTS, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
+        composed: std.buf.filled(MAX_COMPOSED, 0u8)
+        width
+        height
+    })
+}
+
+priv fn color(c: rex.look.Rgb) -> ui.Color { ui.Color.srgb(c.r, c.g, c.b, 1.0) }
+
+pub fn Window.close(mut w: Window) needs { ui.WindowHost } {
+    for screen in mut w.picture.screens { screen.state.release_gpu_media(mut w.host) }
+    w.scene.close()
+    w.host.close()
+}
+
+/// The grid that fits, and the size of a cell in device pixels.
+fn Window.grid(w: Window) -> ScreenSize {
+    let cells = w.look.cells
+    let size = cells.grid_for(w.width, w.height)
+    ScreenSize {
+        cols: std.num.min(size.cols, 65535).to_u16()
+        rows: std.num.min(size.rows, 65535).to_u16()
+        cell_width: std.f32.round(cells.cell_w * cells.scale_factor).to_u16()
+        cell_height: std.f32.round(cells.cell_h * cells.scale_factor).to_u16()
+    }
+}
+
+/// Waits for something to happen and says what the window heard.
+fn Window.listen(mut w: Window, now: u64) -> Vec<Heard> needs { ui.WindowHost } {
+    let wait = w.wait_ms(now)
+    let count = w.host.poll(wait, mut std.buf.slice_mut(mut w.heard, 0, MAX_EVENTS))
+    let out: Vec<Heard> = []
+    for i in 0..count {
+        let event = w.heard.get(i)
+        out.push(Heard { event, text: w.composed_text(event.kind) })
+    }
+    out
+}
+
+/// What an input method holds must be read before the next `poll`.
+priv fn Window.composed_text(mut w: Window, kind: u32) -> str needs { ui.WindowHost } {
+    if kind != ui.engine.EV_PREEDIT && kind != ui.engine.EV_COMMIT { return "" }
+    let into = std.buf.slice_u8_mut(mut w.composed, 0, MAX_COMPOSED)
+    let len = if kind == ui.engine.EV_PREEDIT { w.host.ime_preedit(mut into) } else { w.host.ime_commit(mut into) }
+    let bytes = std.bytes.Bytes.new()
+    for i in 0..len { bytes.push_byte(w.composed.get(i)) }
+    bytes.into_str_lossy()
+}
+
+/// How long nothing has to be done, in milliseconds.
+priv fn Window.wait_ms(w: Window, now: u64) -> u64 {
+    if w.dirty { return 0 }
+    let until = now + IDLE_WAIT * MILLISECOND
+    if w.scene.wants_frame() { until = std.num.min(until, now + 2 * FRAME) }
+    for screen in w.picture.screens {
+        if screen.state.dirty || screen.state.has_pending_snapshot() {
+            until = std.num.min(until, (w.presented_at ?? 0) + FRAME)
+        }
+        if screen.state.next_tick_deadline_ns(now) is .Some(at) { until = std.num.min(until, at) }
+        if screen.state.next_animation_deadline_ns() is .Some(at) { until = std.num.min(until, at) }
+    }
+    if until <= now { 0 } else { (until - now + MILLISECOND - 1) / MILLISECOND }
+}
+
+fn draw(picture: Picture, mut v: ui.View<u8>) {
+    let ground = v.style(ui.Style { bg: .Some(picture.ground) })
+    v.stack("window", ui.Box { style: ground, w: .Fill, h: .Fill }) { mut v =>
+        for screen in picture.screens {
+            v.col_ix(screen.pane.raw, ui.Box { style: v.style(ui.Style { clip_children: true }), w: .Fill, h: .Fill }) { mut v => ui.terminal.view_pane(screen.state, mut v) }
+        }
+    }
+}
+
+/// Draws what changed and hands it to the screen.
+fn Window.present(mut w: Window, now: u64) needs { ui.WindowHost } {
+    let changed = w.dirty
+    for screen in mut w.picture.screens {
+        if screen.state.has_pending_snapshot() { screen.state.flush_snapshot() }
+        if screen.state.has_pending_media_sync() { screen.state.sync_gpu_media(mut w.host) }
+        if screen.state.dirty { changed = true }
+    }
+    let waiting = w.host.has_pending_submit()
+    if !changed && !waiting && !w.scene.wants_frame() { return }
+    if !w.dirty && !waiting && now < (w.presented_at ?? 0) + FRAME { return }
+    w.dirty = false
+    for screen in mut w.picture.screens { screen.state.dirty = false }
+    w.scene.invalidate()
+    let kind = w.scene.step_host_with(w.picture, mut w.host, draw)
+    if !(kind is .Idle) || waiting {
+        let _ = w.host.present(mut w.scene, kind, w.scene.wants_frame())
+        w.presented_at = .Some(now)
+        if !w.host.has_pending_submit() { for screen in mut w.picture.screens { screen.state.mark_presented() } }
+    }
+}

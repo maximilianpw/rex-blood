@@ -5,6 +5,13 @@ pub const VERSION: str = "0.1.0"
 @derive(cli.Command)
 @cli.Command(name: "rex-blood", about: "An unofficial desktop client for the Rex terminal multiplexer")
 priv enum Words {
+    @cli.Command(root: true, help: "Open the window")
+    Open {
+        @cli.Command(value_name: "ADDRESS", help: "A server, such as unix:///run/rex.sock or http://desk:7297 (default: this computer's)")
+        server: Option<str>,
+        @cli.Command(value_name: "FILE", help: "Read this file instead of ~/.config/rex-blood/config.toml")
+        config: Option<str>,
+    },
     @cli.Command(help: "Show one terminal of a session in this terminal. Ctrl+] leaves")
     Attach {
         @cli.Command(value_name: "ADDRESS", help: "A server, such as unix:///run/rex.sock or http://desk:7297 (default: this computer's)")
@@ -24,7 +31,7 @@ priv enum Words {
 pub fn main() -> u8 {
     provide {
         std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemProcess, std.sys.Tty.Live, std.sys.Clock.Live
-        std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Random.Live, std.os.Libc, rex.native.GhosttySys
+        std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Random.Live, std.os.Libc, rex.native.GhosttySys, rex.native.WindowWakeSys, ui.WindowHost
         std.tasks.Tasks = std.tasks.PoolTasks
     } {
         provide { rex.native.Snapshots.Ghostty } {
@@ -36,11 +43,12 @@ pub fn main() -> u8 {
 
 priv fn run(words: Words) -> u8
     needs {
-        rex.native.Snapshots, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Poll, std.sys.Net, std.sys.Dns
+        rex.native.Snapshots, rex.native.WindowWakeSys, ui.WindowHost, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Poll, std.sys.Net, std.sys.Dns
         std.sys.Clock, std.sys.Random, std.sys.Tty, std.os.Libc, std.tasks.Tasks
     }
 {
     match words {
+        .Open { server, config } => run_open(server, config ?? Paths.find().config),
         .CheckConfig { file } => check_config(file ?? Paths.find().config),
         .Attach { server, config, session } => run_attach(server, config ?? Paths.find().config, session),
     }
@@ -64,6 +72,50 @@ priv fn check_config(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     }
 }
 
+/// The config at `path`, or the defaults when it can't be used. Mistakes go to standard error.
+priv fn load_config(path: str) -> rex.config.Config needs { std.sys.Fs, std.sys.Stdio } {
+    match read_config(path) {
+        .Missing => rex.config.Config {},
+        .Unusable { why } => {
+            std.sys.Stdio.eprintln(why)
+            rex.config.Config {}
+        }
+        .Read(parsed) => {
+            for line in problem_lines(path, parsed) { std.sys.Stdio.eprintln(line) }
+            parsed.config
+        }
+    }
+}
+
+priv fn run_open(server: Option<str>, config_path: str) -> u8
+    needs {
+        rex.native.Snapshots, rex.native.WindowWakeSys, ui.WindowHost, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Poll
+        std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks
+    }
+{
+    let config = load_config(config_path)
+    let endpoint = try { find_server(server, config)? } catch {
+        rex.wire.BadEndpoint { why } => {
+            std.sys.Stdio.eprintln(why)
+            return 2
+        }
+    }
+    let identity = rex.link.Identity { name: "rex-blood", version: VERSION, label: config.client.label.clone() ?? "window" }
+    let theme = rex.look.find(config.appearance.dark_theme) ?? rex.look.default_theme(true)
+    let options = WindowOptions { attach: AttachOptions { server: endpoint, session: .None, theme: terminal_colors(config) }, config, theme }
+    match (try run_window(move options, identity)) {
+        .Ok(.Detached | .Ended { .. }) => 0,
+        .Ok(.Failed { why }) => {
+            std.sys.Stdio.eprintln(why)
+            1
+        }
+        .Err(error) => {
+            std.sys.Stdio.eprintln("The connection couldn't be set up: ${error.path}")
+            1
+        }
+    }
+}
+
 priv fn run_attach(server: Option<str>, config_path: str, session: Option<str>) -> u8
     needs {
         rex.native.Snapshots, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Poll, std.sys.Net, std.sys.Dns
@@ -74,17 +126,7 @@ priv fn run_attach(server: Option<str>, config_path: str, session: Option<str>) 
         std.sys.Stdio.eprintln("rex-blood attach needs a terminal.")
         return 2
     }
-    let config = match read_config(config_path) {
-        .Missing => rex.config.Config {},
-        .Unusable { why } => {
-            std.sys.Stdio.eprintln(why)
-            rex.config.Config {}
-        }
-        .Read(parsed) => {
-            for line in problem_lines(config_path, parsed) { std.sys.Stdio.eprintln(line) }
-            parsed.config
-        }
-    }
+    let config = load_config(config_path)
     let endpoint = try { find_server(server, config)? } catch {
         rex.wire.BadEndpoint { why } => {
             std.sys.Stdio.eprintln(why)
