@@ -1,103 +1,55 @@
 namespace rex.screen
 
-/// Whether the program picked its cursor, and which half of a blink is showing.
+/// Which half of a blink is showing.
 @derive(Copy)
-struct CursorChoice {
-    /// Set from the output itself, because a terminal forgets whether its shape was asked for.
-    chosen: bool = false
+struct Blink {
     lit: bool = true
     /// A key or the keyboard's arrival starts the blinking again, with the cursor showing.
     awake_since: u64 = 0
-    reading: Escape = .Text
 }
 
-/// How much of a sequence about the cursor has come by. One can be split over two pieces of output.
-@derive(Copy, Eq, Show)
-enum Escape {
-    Text
-    Started
-    Number(u32)
-    NumberAndSpace(u32)
-    Bang
-}
-
-priv const ESC: u8 = 0x1b
 /// The blinking stops after a while without a key, showing the cursor.
 priv const BLINK_FOR: u64 = 60_000_000_000
 priv const MILLISECOND: u64 = 1_000_000
 
-/// Follows `CSI n SP q`, which picks a cursor or gives it back with 0, and both kinds of reset.
-fn CursorChoice.watch(mut c: CursorChoice, bytes: [u8]) {
-    let i: u64 = 0
-    while i < bytes.len() {
-        if c.reading == .Text {
-            let .Some(at) = std.bytes.find_byte_opt(bytes[i..], ESC) else { return }
-            c.reading = .Started
-            i += at + 1
-            continue
-        }
-        c.reading = c.after(bytes[i])
-        i += 1
-    }
-}
-
-priv fn CursorChoice.after(mut c: CursorChoice, byte: u8) -> Escape {
-    if byte == ESC { return .Started }
-    match c.reading {
-        .Started => {
-            if byte == 'c' { c.chosen = false }
-            return if byte == '[' { .Number(0) } else { .Text }
-        }
-        .Number(n) => {
-            if byte >= '0' && byte <= '9' { return .Number(std.num.min(n * 10 + (byte - '0').to_u32(), 100)) }
-            if byte == ' ' { return .NumberAndSpace(n) }
-            return if byte == '!' { .Bang } else { .Text }
-        }
-        .NumberAndSpace(n) => if byte == 'q' && n <= 6 { c.chosen = n != 0 },
-        .Bang => if byte == 'p' { c.chosen = false },
-        .Text => {}
-    }
-    .Text
-}
-
-fn CursorChoice.wake(mut c: CursorChoice, now: u64) {
-    c.awake_since = now
-    c.lit = true
+fn Blink.wake(mut b: Blink, now: u64) {
+    b.awake_since = now
+    b.lit = true
 }
 
 /// Says whether the cursor came or went. `half` is how long each half of a blink takes.
-fn CursorChoice.tick(mut c: CursorChoice, now: u64, half: Option<u64>) -> bool {
+fn Blink.tick(mut b: Blink, now: u64, half: Option<u64>) -> bool {
     let lit = match half {
-        .Some(each) if now < c.awake_since + BLINK_FOR => (now.saturating_sub(c.awake_since) / each) % 2 == 0,
+        .Some(each) if now < b.awake_since + BLINK_FOR => (now.saturating_sub(b.awake_since) / each) % 2 == 0,
         _ => true,
     }
-    if lit == c.lit { return false }
-    c.lit = lit
+    if lit == b.lit { return false }
+    b.lit = lit
     true
 }
 
-fn CursorChoice.deadline(c: CursorChoice, now: u64, half: Option<u64>) -> Option<u64> {
-    if half is .Some(each) && now < c.awake_since + BLINK_FOR {
-        return .Some(c.awake_since + (now.saturating_sub(c.awake_since) / each + 1) * each)
+fn Blink.deadline(b: Blink, now: u64, half: Option<u64>) -> Option<u64> {
+    if half is .Some(each) && now < b.awake_since + BLINK_FOR {
+        return .Some(b.awake_since + (now.saturating_sub(b.awake_since) / each + 1) * each)
     }
-    if c.lit { .None } else { .Some(now) }
+    if b.lit { .None } else { .Some(now) }
 }
 
 /// Half a blink, when the cursor blinks.
 fn Screen.wants_blink(s: Screen) -> Option<u64> {
     if !s.has_keyboard() || (s.copying is .Some(_)) || !(s.pane.ime is .Inactive) { return .None }
     let settings = s.look.settings.cursor_blink
-    if s.cursor.chosen && !s.pane.term.cursor().blink { return .None }
-    let cycle: Option<u32> = if s.cursor.chosen { .Some(settings.cycle_ms() ?? 1200) } else { settings.cycle_ms() }
-    match cycle { .Some(ms) => .Some(ms.to_u64() * MILLISECOND / 2), .None => .None }
+    if s.output.chose_cursor && !s.pane.term.cursor().blink { return .None }
+    let cycle: Option<u32> = if s.output.chose_cursor { .Some(settings.cycle_ms() ?? 1200) } else { settings.cycle_ms() }
+    cycle.map({ move ms => ms.to_u64() * MILLISECOND / 2 })
 }
 
 /// The cursor to draw in place of the snapshot's.
 fn Screen.shown_cursor(s: Screen) -> vt.CursorSnapshot {
     if s.copying is .Some(session) { return session.mode.shown_cursor(s.top_on_show(), s.size.rows.to_u64()) }
     let .Visible { row, col, shape: asked, .. } = s.pane.snap.cursor else { return s.pane.snap.cursor }
-    if !s.cursor.lit { return .Hidden }
-    let shape: vt.CursorShape = if s.cursor.chosen && !s.look.settings.cursor_force { asked } else {
+    if !s.blink.lit { return .Hidden }
+    let shape: vt.CursorShape = if s.output.chose_cursor && !s.look.settings.cursor_force { asked } else {
         match s.look.settings.cursor_style { .Block => .Block, .Bar => .Bar, .Underline => .Underline }
     }
     .Visible { row, col, shape, blink: false }

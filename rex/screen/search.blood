@@ -2,10 +2,8 @@ namespace rex.screen
 
 /// The find bar and what was found.
 struct Find {
-    open: bool = false
+    state: FindState = .Closed
     field: Field = Field {}
-    /// Marks stay after the bar closes while copy mode goes through them.
-    marked: bool = false
     /// From the oldest to the newest.
     found: Vec<vt.SearchMatch>
     /// What the terminal had lost from its history when `found` counted its rows.
@@ -14,12 +12,17 @@ struct Find {
     renumbered: u64 = 0
     current: Option<u64> = .None
     from: Anchor = Anchor { row: 0, col: 0 }
-    /// When `found` stopped being all there is.
-    stale_since: Option<u64> = .None
-    /// The next frame searches again.
-    due: bool = false
+    freshness: Freshness = .Fresh
     under_pointer: Option<FindPart> = .None
 }
+
+/// Marks stay after the bar closes while copy mode goes through them.
+@derive(Copy, Eq, Show)
+enum FindState { Closed, Open, OnlyMarks }
+
+/// Whether `found` is still all there is. The next frame does a search that is due.
+@derive(Copy, Eq, Show)
+enum Freshness { Fresh, StaleSince(u64), SearchDue }
 
 @derive(Copy, Eq, Show)
 enum FindPart { Bar, Field, Older, Newer, Close }
@@ -27,29 +30,30 @@ enum FindPart { Bar, Field, Older, Newer, Close }
 /// Output that keeps coming is searched this often.
 priv const SEARCH_EVERY: u64 = 100_000_000
 
-fn Find.is_open(f: Find) -> bool { f.open }
+fn Find.is_open(f: Find) -> bool { f.state == .Open }
 
 fn Find.new() -> Find { Find { found: [] } }
 
 fn Find.contents_changed(mut f: Find, now: u64) {
-    if (f.open || f.marked) && !f.due && (f.stale_since is .None) { f.stale_since = .Some(now) }
+    if f.state != .Closed && f.freshness == .Fresh { f.freshness = .StaleSince(now) }
 }
 
+fn Find.search_next_frame(mut f: Find) { if f.state != .Closed { f.freshness = .SearchDue } }
+
 fn Find.deadline(f: Find) -> Option<u64> {
-    match f.stale_since { .Some(at) => .Some(at + SEARCH_EVERY), .None => .None }
+    if f.freshness is .StaleSince(at) { .Some(at + SEARCH_EVERY) } else { .None }
 }
 
 /// Says when a frame is needed to search again. The search waits for the frame, so a terminal that
 /// nobody sees doesn't search.
 fn Find.tick(mut f: Find, now: u64) -> bool {
-    let .Some(since) = f.stale_since else { return false }
-    if now < since + SEARCH_EVERY { return false }
-    f.stale_since = .None
-    f.due = true
+    let .Some(at) = f.deadline() else { return false }
+    if now < at { return false }
+    f.freshness = .SearchDue
     true
 }
 
-pub fn Screen.is_searching(s: Screen) -> bool { s.find.open }
+pub fn Screen.is_searching(s: Screen) -> bool { s.find.is_open() }
 
 /// Such as "3 of 17". Matches are counted from the newest.
 fn Find.count_text(f: Find) -> str {
@@ -61,7 +65,7 @@ fn Find.count_text(f: Find) -> str {
 
 /// A key while Find is open and no shortcut took it.
 pub fn Screen.search_key(mut s: Screen, press: rex.keys.Press, _now: u64, mut _acts: Vec<Act>) {
-    if !s.find.open { return }
+    if !s.find.is_open() { return }
     s.dirty = true
     let shift = press.mods.shift
     match press.key {
@@ -82,7 +86,7 @@ pub fn Screen.search_key(mut s: Screen, press: rex.keys.Press, _now: u64, mut _a
 
 /// Text for the find bar that no key typed: pasted, or from an input method.
 pub fn Screen.search_text(mut s: Screen, text: str) {
-    if !s.find.open { return }
+    if !s.find.is_open() { return }
     s.find.field.insert(text)
     s.dirty = true
     s.search_anew()
@@ -93,8 +97,8 @@ pub fn Screen.search_text(mut s: Screen, text: str) {
 fn Screen.open_search(mut s: Screen, text: str) {
     s.dirty = true
     s.pane.ime = .Inactive
-    if !s.find.open {
-        s.find.open = true
+    if !s.find.is_open() {
+        s.find.state = .Open
         s.find.from = s.anchor(Place { row: s.top_row() + s.pane.term.rows(), col: 0 })
     }
     s.find.field.set(if text.is_empty() { s.find.field.text.clone() } else { text })
@@ -103,16 +107,15 @@ fn Screen.open_search(mut s: Screen, text: str) {
 
 /// Closes the bar and leaves the terminal where the search took it.
 fn Screen.close_search(mut s: Screen) {
-    if !s.find.open && !s.find.marked { return }
-    let field = std.mem.replace(mut s.find.field, Field {})
-    field.compose("", 0)
-    s.find = Find { field: move field, ..Find.new() }
+    if s.find.state == .Closed { return }
+    s.find.field.compose("", 0)
+    s.find = Find { field: s.find.field.clone(), ..Find.new() }
     s.dirty = true
 }
 
 /// Escape. In copy mode the cursor goes back to where the search started.
 fn Screen.give_up_search(mut s: Screen) {
-    if s.find.open && s.take_search_start() is .Some(start) {
+    if s.find.is_open() && s.take_search_start() is .Some(start) {
         let _ = s.change_copy_mode { mut mode, term =>
             mode = start.clone()
             mode.clamp(term)
@@ -127,8 +130,7 @@ priv fn Screen.settle_search(mut s: Screen) {
         s.give_up_search()
         return
     }
-    s.find.open = false
-    s.find.marked = true
+    s.find.state = .OnlyMarks
     let _ = s.take_search_start()
 }
 
@@ -159,8 +161,7 @@ fn Screen.search_again(mut s: Screen) {
 
 priv fn Screen.look_up(mut s: Screen) {
     let text = s.find.field.text.clone()
-    s.find.stale_since = .None
-    s.find.due = false
+    s.find.freshness = .Fresh
     s.find.lost = s.lost_rows()
     s.find.renumbered = s.pane.term.renumbered
     s.find.found = if text.is_empty() { Vec.new() }
@@ -198,24 +199,24 @@ priv fn is_before(m: vt.SearchMatch, lost: u64, from: Anchor) -> bool {
 /// Goes to the match before the current one, or to the newer one after it. With the bar closed it opens
 /// again with what it looked for last.
 fn Screen.step_match(mut s: Screen, newer: bool) {
-    if !s.find.open && !s.find.marked {
-        if s.copying is .Some(_) && !s.find.field.text.is_empty() { s.find.marked = true } else {
+    if s.find.state == .Closed {
+        if s.copying is .None || s.find.field.text.is_empty() {
             s.open_search("")
             return
         }
+        s.find.state = .OnlyMarks
     }
     s.look_up_if_stale()
-    let from = if s.copying is .Some(session) && !s.find.open { s.anchor(session.mode.cursor) } else { s.current_match() ?? s.find.from }
+    let from = if s.copying is .Some(session) && !s.find.is_open() { s.anchor(session.mode.cursor) } else { s.current_match() ?? s.find.from }
     s.find.current = s.next_match(from, newer)
     s.show_match()
 }
 
 priv fn Screen.look_up_if_stale(mut s: Screen) {
-    if s.find.due || (s.find.stale_since is .Some(_)) || s.find.found.is_empty() {
-        let at = s.current_match()
-        s.look_up()
-        s.find.current = match at { .Some(at) => s.next_match(Anchor { row: at.row, col: at.col + 1 }, false), .None => .None }
-    }
+    if s.find.freshness == .Fresh && !s.find.found.is_empty() { return }
+    let at = s.current_match()
+    s.look_up()
+    s.find.current = at.and_then({ move at => s.next_match(Anchor { row: at.row, col: at.col + 1 }, false) })
 }
 
 /// Scrolls to the current match unless it is in sight, and takes copy mode's cursor there.
@@ -229,7 +230,7 @@ priv fn Screen.show_match(mut s: Screen) {
     }
     // A terminal can be so low that the bar hides the middle of it wherever it is. The oldest lines can only go up.
     for first in [row.saturating_sub(s.pane.term.rows() - 1), row] {
-        if !s.find.open || !s.current_is_under(s.find_ground(false)) || !s.current_is_under(s.find_ground(true)) { return }
+        if !s.find.is_open() || !s.current_is_under(s.find_ground(false)) || !s.current_is_under(s.find_ground(true)) { return }
         let moved = s.change_copy_mode { mut mode, term =>
             mode.top = first
             mode.clamp(term)
@@ -280,7 +281,7 @@ fn Screen.current_spans(s: Screen) -> Vec<MatchSpan> {
 }
 
 priv fn Screen.shows_matches(s: Screen) -> bool {
-    (s.find.open || s.find.marked) && s.find.renumbered == s.pane.term.renumbered
+    s.find.state != .Closed && s.find.renumbered == s.pane.term.renumbered
 }
 
 /// The first cell on the screen and the one after the last, counted through all rows as `found` numbers them.
@@ -305,8 +306,8 @@ priv fn Screen.add_spans(s: Screen, from: u64, to: u64, current: bool, mut spans
 
 /// Where the parts of the find bar are. `ground` hides the text that the bar would cut through. A part that has no room
 /// has no width.
-@derive(Eq, Show)
-struct FindPlaces { ground: rex.model.Area, bar: rex.model.Area, glass: rex.model.Area, field: rex.model.Area, count: rex.model.Area, line: rex.model.Area, older: rex.model.Area, newer: rex.model.Area, close: rex.model.Area }
+@derive(Copy)
+struct FindPlaces { ground: ui.Rect, bar: ui.Rect, glass: ui.Rect, field: ui.Rect, count: ui.Rect, line: ui.Rect, older: ui.Rect, newer: ui.Rect, close: ui.Rect }
 
 priv const FIND: rex.look.FindMetrics = rex.look.FindMetrics {}
 priv const FIND_PADDING: f32 = 4.0
@@ -364,7 +365,7 @@ priv fn Screen.find_width(s: Screen) -> f32 { std.f32.max(std.f32.min(FIND.width
 priv fn rows_for_bar(cell_h: f32) -> f32 { std.f32.ceil((FIND.height + 2.0 * FIND.clear) / cell_h) }
 
 /// The whole rows and columns that the bar takes at the top, or at the bottom when it is `low`, to the edges of the pane.
-priv fn Screen.find_ground(s: Screen, low: bool) -> rex.model.Area {
+priv fn Screen.find_ground(s: Screen, low: bool) -> ui.Rect {
     let (width, height) = s.body_size()
     let m = s.pane.metrics
     let left = std.f32.floor((width - s.find_width() - s.find_inset() - FIND.clear - m.pad_x) / m.cell_w)
@@ -372,7 +373,7 @@ priv fn Screen.find_ground(s: Screen, low: bool) -> rex.model.Area {
     let taken = rows_for_bar(m.cell_h)
     let y = if low { m.pad_y + std.f32.max(s.whole_rows() - taken, 0.0) * m.cell_h } else { 0.0 }
     let bottom = if low { height } else { std.f32.min(m.pad_y + taken * m.cell_h, height) }
-    rex.model.Area { x, y, w: width - x, h: std.f32.max(bottom - y, 0.0) }
+    ui.Rect { x, y, w: width - x, h: std.f32.max(bottom - y, 0.0) }
 }
 
 /// How many rows have room, which are fewer than the terminal has until it hears of a new size.
@@ -391,40 +392,40 @@ fn Screen.find_places(s: Screen) -> FindPlaces {
     let ground = if low { below } else { above }
     let first_row = if low { below.y } else { m.pad_y }
     let y = std.f32.max(std.f32.min(first_row + (rows_for_bar(m.cell_h) * m.cell_h - FIND.height) / 2.0, height - FIND.height), 0.0)
-    let bar = rex.model.Area { x: std.f32.max(width - w - s.find_inset(), 0.0), y, w, h: FIND.height }
+    let bar = ui.Rect { x: std.f32.max(width - w - s.find_inset(), 0.0), y, w, h: FIND.height }
     let parts = find_parts(w)
-    let button = rex.model.Area { x: bar.x + w - FIND_PADDING - FIND_BUTTON, y: bar.y + (FIND.height - FIND_BUTTON) / 2.0, w: FIND_BUTTON, h: FIND_BUTTON }
-    let newer = rex.model.Area { x: button.x - FIND_BUTTON, ..button }
-    let older = rex.model.Area { x: newer.x - FIND_BUTTON, ..button }
-    let nothing = rex.model.Area { x: bar.x, y: bar.y, w: 0.0, h: 0.0 }
+    let button = ui.Rect { x: bar.x + w - FIND_PADDING - FIND_BUTTON, y: bar.y + (FIND.height - FIND_BUTTON) / 2.0, w: FIND_BUTTON, h: FIND_BUTTON }
+    let newer = ui.Rect { x: button.x - FIND_BUTTON, ..button }
+    let older = ui.Rect { x: newer.x - FIND_BUTTON, ..button }
+    let nothing = ui.Rect { x: bar.x, y: bar.y, w: 0.0, h: 0.0 }
     let line_x = (if parts.steps { older } else { button }).x - LINE_GAP
     let field_x = bar.x + parts.field_x()
     let count_w = parts.count_width(w)
     FindPlaces {
         ground
         bar
-        glass: if parts.glass { rex.model.Area { x: bar.x + FIND_PADDING + FIELD_GAP, y: bar.y + (FIND.height - FIND_ICON) / 2.0, w: FIND_ICON, h: FIND_ICON } } else { nothing }
-        field: rex.model.Area { x: field_x, y: bar.y, w: parts.field_width(w), h: FIND.height }
-        count: rex.model.Area { x: field_x + parts.room(w) - count_w, y: bar.y, w: count_w, h: FIND.height }
-        line: if parts.close { rex.model.Area { x: line_x, y: bar.y + (FIND.height - LINE_HIGH) / 2.0, w: 1.0, h: LINE_HIGH } } else { nothing }
+        glass: if parts.glass { ui.Rect { x: bar.x + FIND_PADDING + FIELD_GAP, y: bar.y + (FIND.height - FIND_ICON) / 2.0, w: FIND_ICON, h: FIND_ICON } } else { nothing }
+        field: ui.Rect { x: field_x, y: bar.y, w: parts.field_width(w), h: FIND.height }
+        count: ui.Rect { x: field_x + parts.room(w) - count_w, y: bar.y, w: count_w, h: FIND.height }
+        line: if parts.close { ui.Rect { x: line_x, y: bar.y + (FIND.height - LINE_HIGH) / 2.0, w: 1.0, h: LINE_HIGH } } else { nothing }
         older: if parts.steps { older } else { nothing }
         newer: if parts.steps { newer } else { nothing }
         close: if parts.close { button } else { nothing }
     }
 }
 
-priv fn Screen.current_is_under(s: Screen, area: rex.model.Area) -> bool {
+priv fn Screen.current_is_under(s: Screen, area: ui.Rect) -> bool {
     s.current_spans().any { span =>
         let at = s.cells_area(span.row, span.from, span.to)
-        at.x + at.w > area.x && at.x < area.x + area.w && at.y + at.h > area.y && at.y < area.y + area.h
+        at.right() > area.x && at.x < area.right() && at.bottom() > area.y && at.y < area.bottom()
     }
 }
 
 /// Whether the bar hides what the terminal has there.
-fn Screen.is_under_find(s: Screen, x: f32, y: f32) -> bool { s.find.open && s.find_places().ground.contains(x, y) }
+fn Screen.is_under_find(s: Screen, x: f32, y: f32) -> bool { s.find.is_open() && s.find_places().ground.contains(x, y) }
 
 fn Screen.find_part_at(s: Screen, x: f32, y: f32) -> Option<FindPart> {
-    if !s.find.open { return .None }
+    if !s.find.is_open() { return .None }
     let places = s.find_places()
     if !places.bar.contains(x, y) { return .None }
     if places.older.contains(x, y) { return .Some(.Older) }
@@ -435,7 +436,7 @@ fn Screen.find_part_at(s: Screen, x: f32, y: f32) -> Option<FindPart> {
 }
 
 fn Screen.point_at_find(mut s: Screen) {
-    let next: Option<FindPart> = match s.mouse.at { .Some((x, y)) => s.find_part_at(x, y), .None => .None }
+    let next: Option<FindPart> = if s.mouse.at is .Some((x, y)) { s.find_part_at(x, y) } else { .None }
     if s.find.under_pointer == next { return }
     s.find.under_pointer = next
     s.dirty = true
@@ -451,10 +452,10 @@ fn Screen.press_find(mut s: Screen, part: FindPart) {
 }
 
 /// Close enough for the window of an input method: the letters are only measured when they are drawn.
-fn Screen.find_caret(s: Screen) -> rex.model.Area {
+fn Screen.find_caret(s: Screen) -> ui.Rect {
     let field = s.find_places().field
-    let typed = ui.tokens.str_width_with(s.find.field.head(), .Unicode).to_f32() * FIND_LETTER
-    rex.model.Area { x: field.x + std.f32.min(typed, field.w), y: field.y, w: 1.0, h: field.h }
+    let typed = std.text.str_width(s.find.field.head()).to_f32() * FIND_LETTER
+    ui.Rect { x: field.x + std.f32.min(typed, field.w), y: field.y, w: 1.0, h: field.h }
 }
 
 /// How wide a letter in the bar is on average.

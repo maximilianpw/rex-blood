@@ -1,0 +1,111 @@
+namespace rex.screen
+
+/// What a program says in its output that a terminal forgets. A sequence can be split over two pieces of output.
+@derive(Copy)
+struct OutputReader {
+    reading: Sequence = .Text
+    chose_cursor: bool = false
+    question: Option<ClipboardQuestion> = .None
+}
+
+/// A program's question for what is on a clipboard: OSC 52 with a `?`.
+@derive(Copy, Eq, Show)
+pub struct ClipboardQuestion {
+    /// The letter it called the clipboard by, which the answer repeats. `p` is what the middle button pastes.
+    priv letter: u8
+    priv ends_with_bell: bool
+}
+
+@derive(Copy, Eq)
+enum Sequence {
+    Text
+    Escape
+    Number(u32)
+    NumberAndSpace(u32)
+    Bang
+    /// How much of `QUESTION` has come by.
+    Question(u64)
+    /// The first letter counts.
+    Letters(Option<u8>)
+    Value(u8)
+    Asked(u8)
+    AskedEscape(u8)
+}
+
+priv const QUESTION: [u8; 4] = [']', '5', '2', ';']
+priv const ESCAPE: u8 = 0x1b
+priv const BEL: u8 = 7
+
+fn OutputReader.watch(mut r: OutputReader, bytes: [u8]) {
+    let i: u64 = 0
+    while i < bytes.len() {
+        if r.reading == .Text {
+            let .Some(at) = std.bytes.find_byte_opt(bytes[i..], ESCAPE) else { return }
+            r.reading = .Escape
+            i += at + 1
+            continue
+        }
+        r.reading = r.after(bytes[i])
+        i += 1
+    }
+}
+
+priv fn OutputReader.after(mut r: OutputReader, byte: u8) -> Sequence {
+    if byte == ESCAPE { return if r.reading is .Asked(letter) { .AskedEscape(letter) } else { .Escape } }
+    match r.reading {
+        .Text => .Text,
+        .Escape => r.after_escape(byte),
+        .AskedEscape(letter) => {
+            if byte == '\\' { r.question = .Some(ClipboardQuestion { letter, ends_with_bell: false }) }
+            r.after_escape(byte)
+        }
+        // `CSI n SP q` picks a cursor, or gives it back with 0. `CSI ! p` resets it.
+        .Number(n) => match byte {
+            d if d >= '0' && d <= '9' => .Number(std.num.min(n * 10 + (d - '0').to_u32(), 100)),
+            ' ' => .NumberAndSpace(n),
+            '!' => .Bang,
+            _ => .Text,
+        },
+        .NumberAndSpace(n) => {
+            if byte == 'q' && n <= 6 { r.chose_cursor = n != 0 }
+            .Text
+        }
+        .Bang => {
+            if byte == 'p' { r.chose_cursor = false }
+            .Text
+        }
+        .Question(n) => if byte != QUESTION[n] { .Text } else if n + 1 < QUESTION.len() { .Question(n + 1) } else { .Letters(.None) },
+        .Letters(first) => match byte {
+            ';' => .Value(first ?? 'c'),
+            'c' | 'p' | 'q' | 's' | '0' | '1' | '2' | '3' | '4' | '5' | '6' | '7' => .Letters(.Some(first ?? byte)),
+            _ => .Text,
+        },
+        .Value(letter) => if byte == '?' { .Asked(letter) } else { .Text },
+        .Asked(letter) => {
+            if byte == BEL { r.question = .Some(ClipboardQuestion { letter, ends_with_bell: true }) }
+            .Text
+        }
+    }
+}
+
+priv fn OutputReader.after_escape(mut r: OutputReader, byte: u8) -> Sequence {
+    match byte {
+        '[' => .Number(0),
+        ']' => .Question(1),
+        'c' => {
+            r.chose_cursor = false
+            .Text
+        }
+        _ => .Text,
+    }
+}
+
+/// A newer question takes the place of one before it.
+pub fn Screen.take_question(mut s: Screen) -> Option<ClipboardQuestion> { s.output.question.take() }
+
+pub fn ClipboardQuestion.is_about_selected(q: ClipboardQuestion) -> bool { q.letter == 'p' }
+
+pub fn ClipboardQuestion.answer(q: ClipboardQuestion, text: str) -> str {
+    let body = std.enc.base64_str(std.bytes.of_str(text), .Standard)
+    "\u{1b}]52;${std.text.from_scalar(q.letter.to_u32())};$body${if q.ends_with_bell { "\u{7}" } else { "\u{1b}\\" }}"
+}

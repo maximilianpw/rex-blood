@@ -55,13 +55,13 @@ pub struct Screen {
     priv body: Option<(f32, f32)> = .None
     priv focused: bool = true
     priv dirty: bool = true
-    priv cursor: CursorChoice = CursorChoice {}
+    priv blink: Blink = Blink {}
     /// What the terminal's own snapshot says while `prepare` has put this screen's cursor in it.
     priv plain: Option<Plain> = .None
     priv mouse: Mouse = Mouse {}
     priv wheel: WheelRest = WheelRest {}
     priv thumb: Thumb = Thumb {}
-    priv questions: QuestionReader = QuestionReader {}
+    priv output: OutputReader = OutputReader {}
     priv find: Find
     priv copying: Option<CopySession> = .None
     /// The key that ended copy mode, while it may still be down.
@@ -112,16 +112,18 @@ pub fn Screen.restore(mut s: Screen, size: rex.wire.GridSize, contents: [u8], no
     s.mouse = Mouse {}
     s.wheel = WheelRest {}
     s.thumb = Thumb {}
-    s.questions = QuestionReader {}
+    s.output = OutputReader {}
     if s.copying.take() is .Some(_) { s.close_search() }
-    s.cursor = CursorChoice { awake_since: now }
+    s.blink = Blink { awake_since: now }
     let look = s.look.clone()
     s.dress(look, now)
     s.take_in(contents, now)
+    // An old one, which the server's own terminal has answered.
+    s.output.question = .None
     // A snapshot always ends by setting a cursor shape, also when no program chose one. A block is what
     // a terminal starts with, so only a full-screen program is believed about it.
-    if s.pane.term.cursor().shape == .Block && !s.pane.term.is_alt_screen() { s.cursor.chosen = false }
-    s.find.due = s.find.open
+    if s.pane.term.cursor().shape == .Block && !s.pane.term.is_alt_screen() { s.output.chose_cursor = false }
+    s.find.search_next_frame()
 }
 
 /// Applies fonts, colours and settings.
@@ -138,7 +140,7 @@ pub fn Screen.dress(mut s: Screen, look: Look, now: u64) {
     s.pane.cursor_blink_enabled = false
     s.pane.min_contrast = if look.improve_contrast { READABLE } else { 1.0 }
     s.pane.bold_is_bright = look.settings.bold_is_bright
-    s.pane.cursor_thickness = if look.settings.cursor_thickness is .Some(pixels) { .Some(pixels.to_f32()) } else { .None }
+    s.pane.cursor_thickness = look.settings.cursor_thickness.map({ move pixels => pixels.to_f32() })
     keep_images(mut s.pane, look.settings.images)
     s.palette = rex.look.Palette.new(look.theme)
     s.look = look.clone()
@@ -165,7 +167,7 @@ pub fn Screen.resize(mut s: Screen, size: rex.wire.GridSize, now: u64) {
     // The server's own terminal ends a frame here too.
     s.end_frame()
     s.mouse.drag = .None
-    s.find.due = s.find.open || s.find.marked
+    s.find.search_next_frame()
     s.reflow_copy_mode()
     s.dirty = true
 }
@@ -176,7 +178,6 @@ pub fn Screen.resize(mut s: Screen, size: rex.wire.GridSize, now: u64) {
 pub fn Screen.feed(mut s: Screen, bytes: [u8], now: u64) {
     if bytes.is_empty() { return }
     let (rows, lost, renumbered) = (s.pane.term.primary.pages.total_rows, s.lost_rows(), s.pane.term.renumbered)
-    s.questions.watch(bytes)
     let goes_on = if s.copying is .Some(_) && !s.pane.term.is_alt_screen() { s.take_in_under_copy_mode(bytes, now) } else {
         s.take_in(bytes, now)
         s.pane.term.renumbered == renumbered
@@ -197,7 +198,7 @@ priv fn Screen.forget_gone_rows(mut s: Screen, rows_before: u64) {
 
 fn Screen.take_in(mut s: Screen, bytes: [u8], now: u64) {
     s.undress()
-    s.cursor.watch(bytes)
+    s.output.watch(bytes)
     let actions: Vec<ui.terminal.PaneAction> = []
     s.pane.feed_deferred(bytes, now, mut actions)
 }
@@ -209,12 +210,12 @@ pub fn Screen.set_focused(mut s: Screen, focused: bool, now: u64) {
         s.pane.ime = .Inactive
         s.find.field.compose("", 0)
     }
-    s.cursor.wake(now)
+    s.blink.wake(now)
     s.dirty = true
 }
 
 /// Whether the program hears what is typed. Only then is its cursor solid.
-fn Screen.has_keyboard(s: Screen) -> bool { s.focused && !s.find.open }
+fn Screen.has_keyboard(s: Screen) -> bool { s.focused && !s.find.is_open() }
 
 /// The size of the space the terminal is drawn in, when it isn't exactly its grid with the padding.
 /// The find bar and dragging past the edge go by it.
@@ -240,7 +241,7 @@ pub fn Screen.tick(mut s: Screen, now: u64, mut _acts: Vec<Act>) {
     let actions: Vec<ui.terminal.PaneAction> = []
     s.pane.tick(now, mut actions)
     if due { s.pane.snap_dirty = true }
-    if s.cursor.tick(now, s.wants_blink()) { s.dirty = true }
+    if s.blink.tick(now, s.wants_blink()) { s.dirty = true }
     s.drag_past_edge(now)
     if s.thumb.tick(now) { s.dirty = true }
     if s.find.tick(now) { s.dirty = true }
@@ -248,7 +249,7 @@ pub fn Screen.tick(mut s: Screen, now: u64, mut _acts: Vec<Act>) {
 
 pub fn Screen.deadline(s: Screen, now: u64) -> Option<u64> {
     let due = if s.pane.has_pending_snapshot() { s.pane.next_animation_deadline_ns() } else { s.pane.next_tick_deadline_ns(now) }
-    let shown = earliest(s.cursor.deadline(now, s.wants_blink()), s.thumb.deadline(now))
+    let shown = earliest(s.blink.deadline(now, s.wants_blink()), s.thumb.deadline(now))
     earliest(earliest(due, shown), earliest(s.edge_deadline(), s.find.deadline()))
 }
 
@@ -272,7 +273,7 @@ pub fn Screen.prepare(mut s: Screen, mut window: ui.Window) needs { ui.WindowHos
 /// Everything `prepare` does that needs no window.
 fn Screen.settle(mut s: Screen) {
     s.undress()
-    if s.find.due { s.search_again() }
+    if s.find.freshness == .SearchDue { s.search_again() }
     if s.pane.has_pending_snapshot() { s.pane.flush_snapshot() }
     s.look_for_link()
     s.pane.focused = s.has_keyboard()
@@ -330,14 +331,14 @@ pub fn Screen.release(mut s: Screen, mut window: ui.Window) needs { ui.WindowHos
 
 /// Scrolls back to the newest output, as typing does. Call it for every key that goes to the terminal.
 pub fn Screen.typed(mut s: Screen, now: u64) {
-    s.cursor.wake(now)
+    s.blink.wake(now)
     s.clear_selection()
     if s.pane.term.viewport_offset() > 0 { s.scroll_to(.Bottom) }
 }
 
 /// Text an input method is still composing, shown at the cursor or in the find bar. Empty ends it.
 pub fn Screen.compose(mut s: Screen, text: str, cursor: u64) {
-    if s.find.open {
+    if s.find.is_open() {
         s.find.field.compose(text, cursor)
         s.dirty = true
         return
@@ -350,14 +351,18 @@ pub fn Screen.compose(mut s: Screen, text: str, cursor: u64) {
 
 /// What an input method is still composing here.
 pub fn Screen.composing(s: Screen) -> str {
-    if s.find.open { return s.find.field.composing.clone() }
+    if s.find.is_open() { return s.find.field.composing.clone() }
     match s.pane.ime { .Preedit { text, .. } => text.clone(), .Inactive => "" }
 }
 
 /// Where text goes, for an input method. Also under a hidden cursor, because a program that hides it to draw
 /// one of its own takes text all the same.
 pub fn Screen.caret(s: Screen) -> Option<rex.model.Area> {
-    if s.find.open { return .Some(s.find_caret()) }
+    let at = if s.find.is_open() { s.find_caret() } else { s.cursor_area()? }
+    .Some(rex.model.Area { x: at.x, y: at.y, w: at.w, h: at.h })
+}
+
+priv fn Screen.cursor_area(s: Screen) -> Option<ui.Rect> {
     if s.is_copying() { return .None }
     let at: vt.CursorSnapshot = match s.plain { .Some(plain) => plain.cursor, .None => s.pane.snap.cursor }
     let (row, col) = match at {
@@ -368,9 +373,7 @@ pub fn Screen.caret(s: Screen) -> Option<rex.model.Area> {
         }
         .ScrolledAway => return .None,
     }
-    if row >= s.size.rows.to_u64() { return .None }
-    let cell = s.cells_area(row, col, col + 1)
-    .Some(rex.model.Area { x: cell.x, y: cell.y, w: cell.w, h: cell.h })
+    if row < s.size.rows.to_u64() { .Some(s.cells_area(row, col, col + 1)) } else { .None }
 }
 
 pub fn terminal_theme(theme: rex.look.Theme) -> ui.terminal.Theme {
