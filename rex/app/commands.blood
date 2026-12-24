@@ -10,6 +10,7 @@ fn App.own_command(mut a: App, command: rex.keys.Command, now: u64) -> bool need
     a.stale = true
     let facts = a.facts_now()
     if a.panels.open(command, facts) {
+        a.close_filter(now)
         return true
     }
     if a.focused_terminal() is .Some(i) {
@@ -23,6 +24,10 @@ fn App.own_command(mut a: App, command: rex.keys.Command, now: u64) -> bool need
     match command {
         .Paste => a.errands.push(.ReadClipboard),
         .ToggleSidebar => {
+            // A sidebar that is only there for the filter goes with it.
+            let only_filter = a.filter is .Some(_) && !a.config.sidebar.open
+            a.close_filter(now)
+            if only_filter { return true }
             let open = !a.config.sidebar.open
             a.change("sidebar.open", now) { mut s => s.sidebar_open = .Some(open) }
         }
@@ -74,6 +79,11 @@ fn App.own_command(mut a: App, command: rex.keys.Command, now: u64) -> bool need
             a.state.activity_only = .Some(a.activity)
             a.errands.push(.SaveState)
             if a.activity && !a.config.sidebar.open { return a.own_command(.ToggleSidebar, now) }
+        }
+        .FilterSidebar => a.toggle_filter(now),
+        .FoldSession { session_id, how } => {
+            let wanted: Option<str> = if session_id is .Some(id) { .Some(id.clone()) } else { a.session_on_show() }
+            if wanted is .Some(session) { a.fold_sessions(session, how) }
         }
         _ => return false,
     }
@@ -204,8 +214,7 @@ fn App.perform(mut a: App, move does: Vec<rex.panels.Does>, now: u64) needs { re
             .ChangeFolder { pane, path } => a.client.change_folder(pane, path, now, mut effects),
             .InsertPath { pane, path } => a.client.insert_path(pane, path, now, mut effects),
             .MoveTab { host, session, window, before } => {
-                a.client.show(host, session, .None, .None, now, mut effects)
-                a.client.move_tab(window, before, now)
+                a.client.move_tab_in(host, session, window, before)
             }
             .SendTab { host, session, window, to_session } => {
                 a.client.show(host, session, .Some(window), .None, now, mut effects)
@@ -269,6 +278,7 @@ pub fn App.on_intents(mut a: App, now: u64) needs { rex.link.Rex, rex.desktop.De
 
 priv fn App.on_intent(mut a: App, intent: rex.chrome.Intent, now: u64) needs { rex.link.Rex, rex.desktop.Desktop } {
     let effects: Vec<rex.client.Effect> = []
+    if intent is .Pick { id } && a.ids.item(id) is .Some(.Session { .. } | .Tab { .. }) { a.close_filter(now) }
     match intent {
         .Pick { id } => match a.ids.item(id) {
             .Some(.Host(host)) => a.fold(host),
@@ -307,11 +317,12 @@ priv fn App.on_intent(mut a: App, intent: rex.chrome.Intent, now: u64) needs { r
             let facts = a.facts_now()
             a.panels.open_menu(about, x, y, facts)
         }
+        .Fold { id } => if a.ids.item(id) is .Some(.Session { session, .. }) { a.fold_sessions(session, if a.is_folded(session) { .Expand } else { .Collapse }) }
         .Reorder { id, before } => if a.ids.item(id) is .Some(.Tab { host, session, window }) {
             match a.ids.item(before) {
-                .Some(.Tab { window: other, .. }) => a.client.move_tab(window, .Some(other), now),
+                .Some(.Tab { window: other, .. }) => a.client.move_tab_in(host, session, window, .Some(other)),
                 .Some(.Session { session: to_session, .. }) => a.perform([.SendTab { host, session, window, to_session }], now),
-                _ => a.client.move_tab(window, .None, now),
+                _ => a.client.move_tab_in(host, session, window, .None),
             }
         }
         .Act(act) => a.on_act(act, now),
@@ -343,7 +354,8 @@ priv fn App.on_act(mut a: App, act: rex.chrome.Act, now: u64) needs { rex.link.R
         .NewSession => .NewSession,
         .OpenPalette => .TogglePalette,
         .OpenSettings => .OpenSettings,
-        .OpenSwitcher | .Filter => .SwitchSession,
+        .OpenSwitcher => .SwitchSession,
+        .Filter => .FilterSidebar,
         .NextNeedy => {
             a.go_to_needy(now)
             return
