@@ -462,6 +462,217 @@ test "problems with shortcuts name where they are" {
     }
 }
 
+/// The world of both computers with these shortcuts, and a session of "forge" on show.
+priv fn on_forge(local: rex.wire.Keymap, remote: rex.wire.Keymap) -> World needs { rex.link.Rex, rex.link.RexControl } {
+    let w = world_with(setup(["desk", "forge"]))
+    w.servers[0].keymap = local.clone()
+    w.servers[1].keymap = remote.clone()
+    w.start(0, two_panes())
+    w.start(1, [a_session("build", [a_tab("w9", leaf("z"))])])
+    w.client.show(w.servers[1].host, "build", .None, .None, w.now, mut w.effects)
+    w.run()
+    w.log = []
+    w
+}
+
+test "a function that both computers have runs on this one for its own shortcut, whichever answer comes first" {
+    provide { rex.link.Rex.Memory } {
+        let w = world_with(setup(["desk", "forge"]))
+        w.servers[0].keymap = a_keymap([a_binding("f6", "tidy", "{}", .None)])
+        w.servers[1].keymap = a_keymap([])
+        w.servers[0].slow = ["client.keymap"]
+        w.start(1, [a_session("build", [a_tab("w9", leaf("z"))])])
+        w.start(0, two_panes())
+        w.client.show(w.servers[1].host, "build", .None, .None, w.now, mut w.effects)
+        w.run()
+        let runs: u64 = 0
+        for _ in 0u64..8 {
+            if w.servers[0].held.try_pop() is .Some((newest, request)) { w.servers[0].answer(newest, request) }
+            w.run()
+            w.log = []
+            let _ = w.type_key("f6")
+            for asked in w.asked("client.action") {
+                assert asked.contains("\"servers\"")
+                runs += 1
+            }
+        }
+        assert runs > 0
+    }
+}
+
+test "a shortcut of this computer in a mode doesn't take the same one of another host outside it" {
+    provide { rex.link.Rex.Memory } {
+        let w = on_forge(a_keymap([a_binding("f6", "tidy", "{}", .Some("move"))]), a_keymap([a_binding("f6", "tidy", "{}", .None)]))
+        let _ = w.type_key("f6")
+        let there = w.asked("client.action")
+        assert there.len() == 1 && !there[0].contains("\"servers\"")
+        w.log = []
+        w.run_command(.EnterMode { name: "move", once: false })
+        let _ = w.type_key("f6")
+        let here = w.asked("client.action")
+        assert here.len() == 1 && here[0].contains("\"servers\"")
+    }
+}
+
+test "without this computer's server the others go by their own config" {
+    provide { rex.link.Rex.Memory } {
+        let local = a_keymap([a_binding("f6", "client.tab.new", "{}", .None)])
+        local.modes[0].exclusive = false
+        let w = on_forge(local, a_keymap([a_binding("f6", "pane.zoom", "{}", .None)]))
+        assert w.caps().contains("f6 client.tab.new") && !w.is_strict("resize")
+        w.run_command(.DisconnectHost { host: .Some("desk") })
+        assert w.caps().contains("f6 pane.zoom") && !w.caps().contains("f6 client.tab.new") && w.is_strict("resize")
+    }
+}
+
+test "this computer's config takes a terminal's action from the keys of another host by its name" {
+    provide { rex.link.Rex.Memory } {
+        let clear = "com.superlogical.terminal.clear"
+        let local = a_keymap([])
+        for mode in [Option<str>.None, .Some("resize")] {
+            local.diagnostics.push(rex.wire.Diagnostic { severity: .Warning, message: "\"$clear\" is not bound to \"f7\"", source: "init.lua:1", key: "F7", action: clear.clone(), mode: mode.clone() })
+        }
+        let remote = a_keymap([a_binding("f7", clear, "{}", .None), a_binding("f7", clear, "{}", .Some("resize")), a_binding("f8", clear, "{}", .None), a_binding("f7", "pane.zoom", "{}", .Some("move"))])
+        remote.actions.push(rex.wire.ActionInfo { name: clear.clone(), title: "Clear", kind: .Block })
+        let w = on_forge(local, remote)
+        let .Some(keymap) = w.client.hosts[1].keys.keymap else {
+            assert false
+            return
+        }
+        assert ["${binding.keys[0]} ${binding.mode ?? "-"}" for binding in keymap.bindings if binding.keys[0].starts_with("f")] == ["f8 -", "f7 move"]
+        assert w.problems() == ["init.lua:1: \"$clear\" is not bound to \"f7\"" for _ in 0u64..2]
+    }
+}
+
+test "a server that doesn't answer for a changed config, or not in a way that can be read, leaves the earlier shortcuts and the person hears of it" {
+    provide { rex.link.Rex.Memory } {
+        let mine = setup(["desk", "forge"])
+        let w = world_with(mine.clone())
+        w.start(0, two_panes())
+        w.start(1, two_panes())
+        w.servers[1].slow = ["client.keymap"]
+        mine.config.shortcuts.bindings = [own_shortcut(1, a_binding("f6", "pane.zoom", "{}", .None))]
+        w.client.configure(mine, w.now, mut w.effects)
+        w.run()
+        w.pass(7 * SECOND_NS)
+        assert w.said().is_empty()
+        w.pass(20 * SECOND_NS)
+        assert w.said() == ["forge keeps its earlier shortcuts: it hasn't answered."]
+        w.servers[0].slow = ["client.keymap"]
+        w.release(1)
+        w.pass(20 * SECOND_NS)
+        assert w.said() == ["This computer's Rex server can't put its shortcuts together with those of forge: it hasn't answered."]
+        w.release(0)
+        w.servers[1].answers = [("client.keymap", "{}")]
+        w.happen(1, .KeymapChanged { hash: "3" })
+        assert w.said() == ["forge keeps its earlier shortcuts: its answer can't be read."]
+    }
+}
+
+/// The function keys that have a shortcut on "forge".
+priv fn World.keys_there(w: World) -> Vec<str> {
+    let .Some(keymap) = w.client.hosts[1].keys.keymap else { return [] }
+    [binding.keys[0].clone() for binding in keymap.bindings if binding.keys[0].starts_with("f")]
+}
+
+priv fn World.changes_config(mut w: World, at: u64, key: str, hash: str) needs { rex.link.Rex, rex.link.RexControl } {
+    w.servers[at].keymap = a_keymap([a_binding(key, "pane.zoom", "{}", .None)])
+    w.servers[at].keymap.config_hash = hash.clone()
+    w.happen(at, .KeymapChanged { hash: hash.clone() })
+}
+
+test "this computer's changed config reaches another host that has nothing new to say itself, in any order" {
+    for (is_first, is_lost) in [(false, false), (false, true), (true, false), (true, true)] {
+        provide { rex.link.Rex.Memory } {
+            let w = on_forge(a_keymap([a_binding("f6", "pane.zoom", "{}", .None)]), a_keymap([]))
+            assert w.keys_there() == ["f6"]
+            for i in 0u64..2 { w.servers[i].slow = ["client.keymap"] }
+            w.changes_config(0, "f9", "2")
+            if is_first { w.release(0) }
+            if is_lost {
+                for (id, _) in std.mem.take(mut w.servers[1].held) { w.servers[1].reply(id, .Err(.Lost)) }
+                w.run()
+            } else {
+                w.servers[1].broken = [("client.keymap", "busy")]
+                w.release(1)
+            }
+            w.release(0)
+            assert w.keys_there() == ["f9"]
+        }
+    }
+}
+
+test "a host's changed config counts while this computer's server says nothing" {
+    provide { rex.link.Rex.Memory } {
+        let w = world_with(setup(["desk", "forge"]))
+        w.servers[0].slow = ["client.keymap"]
+        w.servers[1].keymap = a_keymap([a_binding("f6", "pane.zoom", "{}", .None)])
+        w.start(0, two_panes())
+        w.start(1, two_panes())
+        assert w.keys_there() == ["f6"]
+        w.changes_config(1, "f9", "2")
+        assert w.keys_there() == ["f9"]
+    }
+}
+
+test "a config that is changed back while its server is asked counts as it is in the end" {
+    provide { rex.link.Rex.Memory } {
+        let w = on_forge(a_keymap([]), a_keymap([a_binding("f6", "pane.zoom", "{}", .None)]))
+        w.servers[1].slow = ["client.keymap"]
+        w.changes_config(1, "f9", "2")
+        let .Some((id, request)) = w.servers[1].held.try_pop() else {
+            assert false
+            return
+        }
+        w.changes_config(1, "f6", "1")
+        let last = w.servers[1].keymap.clone()
+        w.servers[1].keymap = a_keymap([a_binding("f9", "pane.zoom", "{}", .None)])
+        w.servers[1].answer(id, request)
+        w.run()
+        w.servers[1].keymap = last
+        w.release(1)
+        assert w.keys_there() == ["f6"]
+    }
+}
+
+test "nobody is told that a host doesn't answer when it isn't connected" {
+    provide { rex.link.Rex.Memory } {
+        let w = on_forge(a_keymap([]), a_keymap([]))
+        w.servers[0].slow = ["client.keymap"]
+        w.happen(1, .KeymapChanged { hash: "2" })
+        assert w.servers[0].held.len() == 1
+        w.disconnect(1)
+        w.run_command(.DisconnectHost { host: .Some("desk") })
+        w.pass(20 * SECOND_NS)
+        assert w.said().is_empty()
+    }
+}
+
+test "of two spellings of a key a problem names the one that it is about" {
+    provide { rex.link.Rex.Memory } {
+        let mine = setup(["desk"])
+        mine.config.shortcuts.bindings = [
+            own_shortcut(1, a_binding("Ctrl+Left", "client.mode.enter", "{\"name\":\"missing\"}", .None))
+            own_shortcut(2, a_binding("ctrl+[ArrowLeft]", "client.mode.enter", "{\"name\":\"resize\"}", .None))
+        ]
+        let w = world_with(mine)
+        w.servers[0].keymap = a_keymap([])
+        w.servers[0].keymap.diagnostics = [of_ours("mode \"missing\" is not defined", "ctrl+left", "client.mode.enter")]
+        w.start(0, two_panes())
+        assert w.problems() == ["rex-blood/init.lua:1: mode \"missing\" is not defined"]
+    }
+}
+
+test "a key that can't be blocked is told for the computer whose mode it is in" {
+    provide { rex.link.Rex.Memory } {
+        let (local, remote) = (a_keymap([]), a_keymap([]))
+        local.modes[0].blocked = [["[NumpadAdd]"]]
+        remote.modes[0].blocked = [["[NumpadEnter]"]]
+        let told = on_forge(local, remote).problems()
+        assert told.len() == 2 && told[0].starts_with("desk: This key can't be blocked") && told[1].starts_with("forge: This key can't be blocked")
+    }
+}
+
 /// The keys of the shortcuts in force, each with what it does.
 priv fn World.caps(w: World) -> Vec<str> {
     let ours = rex.keys.linux_defaults().name
@@ -738,11 +949,30 @@ test "when a server refuses the shortcuts of a changed config, the earlier ones 
         mine.config.shortcuts.bindings = [own_shortcut(1, a_binding("f6", "tidy", "{}", .None))]
         w.client.configure(mine, w.now, mut w.effects)
         w.run()
-        assert w.said() == ["desk doesn't take the shortcuts, so the earlier ones stay: no such thing"]
+        assert w.said() == ["desk keeps its earlier shortcuts: no such thing."]
         assert w.type_key("ctrl+b") == .Taken
         w.servers[1].keymap = a_keymap([])
         w.start(1, two_panes())
-        assert w.said() == ["This computer's Rex server can't put its shortcuts together with those of forge: no such thing"]
+        assert w.said() == ["This computer's Rex server can't put its shortcuts together with those of forge: no such thing."]
+    }
+}
+
+test "shortcuts that are too long to send leave no config out without a word" {
+    provide { rex.link.Rex.Memory } {
+        let long = "{\"junk\":\"${std.text.repeat("x", 1_048_576)}\"}"
+        let mine = setup(["desk", "forge"])
+        let w = world_with(mine.clone())
+        w.servers[0].keymap = a_keymap([])
+        w.servers[1].keymap = a_keymap([a_binding("f7", "tidy", long, .None)])
+        w.start(0, two_panes())
+        w.start(1, two_panes())
+        assert w.said() == ["This computer's Rex server can't put its shortcuts together with those of forge: it is too long to send."]
+        w.servers[1].keymap = a_keymap([])
+        mine.config.shortcuts.bindings = [own_shortcut(1, a_binding("f6", "tidy", long, .None))]
+        w.client.configure(mine, w.now, mut w.effects)
+        w.run()
+        let stays = "keeps its earlier shortcuts: it is too long to send."
+        assert w.said() == ["desk $stays", "forge $stays", "This computer's Rex server can't put its shortcuts together with those of forge: it is too long to send."]
     }
 }
 
@@ -797,7 +1027,7 @@ test "a key that rex-blood's config takes from a mode leaves it as strict as its
     }
 }
 
-test "this computer's Rex config decides over a mode, whichever of its answers comes first" {
+test "this computer's Rex config decides over a mode, also when its server is slow" {
     provide { rex.link.Rex.Memory } {
         let w = world_with(setup(["desk", "forge"]))
         let local = a_keymap([])
@@ -807,7 +1037,8 @@ test "this computer's Rex config decides over a mode, whichever of its answers c
         w.servers[0].slow = ["client.keymap"]
         w.start(0, two_panes())
         w.start(1, [a_session("build", [a_tab("w9", leaf("z"))])])
-        assert w.servers[0].held.len() == 2
+        // What it makes of the other host's shortcuts waits for its own answer.
+        assert w.servers[0].held.len() == 1
         w.release_backwards(0)
         w.client.show(w.servers[1].host, "build", .None, .None, w.now, mut w.effects)
         w.run()
@@ -1006,7 +1237,7 @@ test "a mode that this computer only declares is as strict as it says, also when
         // It is asked a third time, alone, for a key goes by the last answer of a server.
         for (id, request) in std.mem.take(mut w.servers[1].held) { w.servers[1].answer(id, request) }
         w.run()
-        assert w.servers[0].held.len() == 2 && w.servers[1].held.len() == 1
+        assert w.servers[0].held.len() == 1 && w.servers[1].held.len() == 1
         w.release_backwards(0)
         w.release_backwards(1)
         w.client.show(w.servers[1].host, "build", .None, .None, w.now, mut w.effects)

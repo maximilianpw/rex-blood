@@ -346,7 +346,8 @@ because they need the config first.
 
 See [decision 3](decisions/0003-keymap-precedence.md). Every host has its own keymap, asked for when it
 connects and whenever a server says its config changed. Until it is there, and when a server says nothing for
-8 seconds, rex-blood's own shortcuts work alone.
+8 seconds, rex-blood's own shortcuts work alone. Once a host has a keymap, that one stays when the server refuses a later
+request, answers something that can't be read or takes longer, and the person hears of it (`Client.go_without`).
 
 `ctrl+t` is the key that types a t, and `ctrl+[KeyT]` the one where a US keyboard has it (`Key.Place`). A press says
 both, and matches either. A window can't ask what is on a key, so `rex.keys.Layout` learns it from each press
@@ -357,7 +358,8 @@ those from rex-blood's config are in a layer of their own, `rex.keys.SEARCH_LAYE
 
 For a host that isn't trusted (`Host.is_trusted`), `rex.keys.hold_back` first takes out what `Command.reach` says goes
 too far. `rex.keys.put_on_top` puts the person's own layers above whatever a server answered. A request to this
-computer's server for another host (`Step.Local`) carries that host's shortcuts, with the actions of blocks veiled.
+computer's server for another host (`Step.Local`) carries that host's shortcuts, with the actions of blocks veiled. It
+waits for that server's answer about itself (`Client.join`), which says whose a function is that both computers have.
 
 A server works on several requests at once and goes by the one it finishes last, which can be any of them. So when two
 requests for a keymap were open at a server at a time, or one carried another host's shortcuts, `ask_for_own_keymap_last`
@@ -373,7 +375,9 @@ Each server gets the shortcuts of rex-blood's config and complains about all it 
 that action or mode. Rex's problems have no codes, so `Client.on_keymap` tells these apart by their text, as Rex 1.0.1
 writes it. By its text it also knows a mode that the config of this computer declares and binds nothing in. If a later Rex
 writes them in another way, there can be a false alarm among the problems, and such a mode can be stricter on another host
-than this computer's config says. What this computer's server says about another host's shortcuts gets that host's name and
+than this computer's config says. By it, too, `take_by_name` finds out that this computer's config takes a shortcut away by
+the name of a block's action, which its server saw only veiled. When that removal also took a shortcut of this computer's own,
+Rex says nothing, and the other host's stays. What this computer's server says about another host's shortcuts gets that host's name and
 line back, and so does what rex-blood itself can't use of them (`part_of_host`).
 
 ## Actions, status and notifications
