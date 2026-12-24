@@ -233,7 +233,7 @@ palette = 1=#d06070
   an imported one with its name, and both count instead of one that comes with rex-blood.
 - rex-blood reads a file again when it changes. It reads at most 200 of them, each up to 64 KiB.
 - A line that can't be used is left out, and Diagnostics names it. Settings that aren't about colours are
-  ignored, so a whole Ghostty config works, too.
+  ignored, so a whole Ghostty config works, too. So are colours 16 to 255 of its palette.
 
 To take back an imported theme, delete its file.
 
@@ -308,9 +308,9 @@ When keys are bound in several places, the first of these wins:
 
 ### Changing a setting with a shortcut
 
-The official actions called `client.setting` change a setting from a shortcut, the command palette, `rex do` or
-Lua, for every setting that has a counterpart here. They change it for good, as Settings does. One that
-`config.toml` sets stays as it is, and rex-blood says so.
+The official actions called `client.setting` change a setting from a shortcut, `rex do` or Lua, for nearly every
+setting that has a counterpart here. The command palette has those that need no number or text. They change it for
+good, as Settings does. One that `config.toml` sets stays as it is, and rex-blood says so.
 
 ```toml
 [[shortcuts.bindings]]
