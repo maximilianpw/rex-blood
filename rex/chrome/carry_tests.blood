@@ -12,6 +12,11 @@ priv fn a_length(mut t: std.Tape, most: u64) -> f32 {
     match t.pick(6) { 0 => 0.0, 1 => t.pick(4).to_f32() / 4.0, _ => t.pick(most).to_f32() }
 }
 
+priv fn holds(area: rex.model.Area, part: rex.model.Area) -> bool {
+    part.w >= 0.0 && part.h >= 0.0 && part.x >= area.x && part.y >= area.y && part.right() <= area.right()
+        && part.bottom() <= area.bottom()
+}
+
 test "a carried pane lands at one place or none, wherever the pointer is, and never on itself" {
     verify.property(seed: 7700, trials: 6000) { mut t =>
         let scene = full_scene()
@@ -29,7 +34,9 @@ test "a carried pane lands at one place or none, wherever the pointer is, and ne
         }
         let carried = 200 + t.pick(5)
         let edges: [f32; 5] = [0.0, 0.25, 0.5, 0.75, 0.999]
-        let (x, y): (f32, f32) = if scene.panes.is_empty() || t.pick(4) == 0 { (t.pick(1700).to_f32() - 100.0, t.pick(1100).to_f32() - 100.0) } else {
+        let (x, y): (f32, f32) = if scene.panes.is_empty() || t.pick(4) == 0 {
+            (t.pick(1700).to_f32() - 100.0, t.pick(1100).to_f32() - 100.0)
+        } else {
             let area = scene.panes[t.pick(scene.panes.len())].area
             (area.x + area.w * edges[t.pick(5)], area.y + area.h * edges[t.pick(5)])
         }
@@ -43,8 +50,7 @@ test "a carried pane lands at one place or none, wherever the pointer is, and ne
                 let .Some(i) = pane_at(scene, x, y) else { return false }
                 let area = scene.panes[i].area
                 let half = half_of(area, side)
-                let inside = half.w >= 0.0 && half.h >= 0.0 && half.x >= area.x && half.y >= area.y && half.right() <= area.right() && half.bottom() <= area.bottom()
-                scene.panes[i].id == id && id != carried && inside && half.contains(x, y)
+                scene.panes[i].id == id && id != carried && holds(area, half) && half.contains(x, y)
             }
         }
     }
@@ -55,12 +61,13 @@ test "the outer quarters of a pane stand for a split there, its middle for chang
     scene.panes.truncate(2)
     let a = scene.panes[0].area
     let spots: Vec<(f32, f32, Landing)> = [
-        (0.1, 0.5, .Beside { pane: 200, side: .Left }), (0.9, 0.5, .Beside { pane: 200, side: .Right }), (0.5, 0.1, .Beside { pane: 200, side: .Up })
-        (0.5, 0.9, .Beside { pane: 200, side: .Down }), (0.1, 0.05, .Beside { pane: 200, side: .Up }), (0.05, 0.1, .Beside { pane: 200, side: .Left })
+        (0.1, 0.5, .Beside { pane: 200, side: .Left }), (0.9, 0.5, .Beside { pane: 200, side: .Right })
+        (0.5, 0.1, .Beside { pane: 200, side: .Up }), (0.5, 0.9, .Beside { pane: 200, side: .Down })
+        (0.1, 0.05, .Beside { pane: 200, side: .Up }), (0.05, 0.1, .Beside { pane: 200, side: .Left })
         (0.5, 0.3, .Swap { pane: 200 }), (0.26, 0.74, .Swap { pane: 200 })
     ]
     for (across, down, landing) in spots { assert landing_at(scene, 201, a.x + a.w * across, a.y + a.h * down) == .Some(landing) }
-    assert landing_at(scene, 200, a.x + 10.0, a.y + a.h / 2.0) is .None && landing_at(scene, 200, a.x + a.w / 2.0, a.y + a.h / 2.0) is .None
+    for x in [a.x + 10.0, a.x + a.w / 2.0] { assert landing_at(scene, 200, x, a.y + a.h / 2.0) is .None }
     assert half_of(a, .Right).right() == a.right() && half_of(a, .Down).bottom() == a.bottom()
 }
 
@@ -84,8 +91,6 @@ test "nothing lands under a dialog or a notice" {
     assert landing_at(scene, 200, notice.x + 10.0, notice.y + 10.0) is .None
 }
 
-priv fn tab_id(id: u64, on_top: bool) -> ui.Id { if on_top { top_tab_id(id) } else { side_row_id(id) } }
-
 test "a carried pane goes to another tab of the session on show, and that tab says so" {
     provide { ui.WindowHost } {
         for on_top in [false, true] {
@@ -102,10 +107,10 @@ test "a carried pane goes to another tab of the session on show, and that tab sa
             assert !takes_pane(rig.app.scene, first + 3)
             rig.app.scene.carry(200, .Some(.Tab { tab: first + 3 }))
             assert takes_pane(rig.app.scene, first + 3) && !takes_pane(rig.app.scene, shown)
-            if on_top { rig.app.scene.bar = .Some(Bar { link: .Offline, ..rig.app.scene.bar ?? return }) } else if rig.app.scene.sidebar is .Some(bar) {
-                let away = bar.clone()
-                away.hosts[0].link = .Offline
-                rig.app.scene.sidebar = .Some(away)
+            if on_top {
+                rig.app.scene.change_bar { mut bar => bar.link = .Offline }
+            } else {
+                rig.app.scene.change_sidebar { mut bar => bar.hosts[0].link = .Offline }
             }
             let row = rig.place(tab_id(first + 3, on_top))
             assert landing_at(rig.app.scene, 200, row.x + 20.0, row.y + 12.0) is .None
@@ -115,15 +120,11 @@ test "a carried pane goes to another tab of the session on show, and that tab sa
 
 test "a session that isn't on show takes no pane" {
     let scene = carrying_scene()
-    let found = scene.sidebar.clone()
-    assert found is .Some(_)
-    if found is .Some(shown) {
-        let bar = shown.clone()
-        bar.hosts[0].sessions[1].tabs = [a_tab(110, "elsewhere")]
-        let y = [place.y for place in side_places(scene, bar, side_list_top(scene, bar)) if id_of_row(bar, place.row) == .Some(110)][0]
-        scene.sidebar = .Some(bar)
-        assert landing_at(scene, 200, 100.0, y + 10.0) is .None
-    }
+    scene.change_sidebar { mut bar => bar.hosts[0].sessions[1].tabs = [a_tab(110, "elsewhere")] }
+    let Some(bar) = scene.sidebar else { assert false; return }
+    let places = side_places(scene, bar, side_list_top(scene, bar))
+    let Some(row) = places.find({ place => id_of_row(bar, place.row) == .Some(110) }) else { assert false; return }
+    assert landing_at(scene, 200, 100.0, row.y + 10.0) is .None
 }
 
 test "the picture shows where a carried pane lands, and draws the pane itself faint" {
