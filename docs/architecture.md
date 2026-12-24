@@ -110,9 +110,9 @@ What we make of it:
 - A connection gives its place back without the host's close too: 5 seconds after both directions have ended, or
   120 while the host is still taking what was sent. The client then closes with 1000 itself.
 - A program here that has said all it wanted may still wait for its answer, and to the poller one that has closed
-  altogether looks the same. Only what is sent to it tells: the kernel answers with a reset. So once its direction has
-  ended, TCP keepalive asks every 10 seconds. A program that has closed is noticed after 60 to 80 seconds, since
-  its kernel answers for it for the first 60. One that was reset is noticed at once.
+  altogether looks the same. Only what is sent to it tells: the kernel answers with a reset. So TCP keepalive asks every
+  10 seconds. A program that has closed is noticed after 60 to 80 seconds, since its kernel answers for it for the first
+  60. One that was reset is noticed at once. What it had said before it ended still goes to a host that is slow to take it.
 - When the host's connection is lost, the connections are reset. The listener stays, and who connects waits
   there until the host is back with a new block. A forward that wasn't ready yet is given up, and the window says so.
 - `com.superlogical.terminal.ports` tells of one terminal only. The chooser asks up to 100 terminals of the
@@ -139,8 +139,8 @@ reply is dropped.
 
 Copy mode, Find and a drag know rows by number. `Screen.lost_rows` tells how far the numbers moved up because rows
 left the history. `vt.Terminal.renumbered` counts what gives every number another row: the other screen, a reset,
-another width. The first two end copy mode and a drag, also when a program is back within one piece of output. After
-all three Find hides its marks until it has searched again.
+another width. The first two end copy mode and a drag, also when a program is back within one piece of output, and so
+does a terminal that the server sends anew. After all of them Find hides its marks until it has searched again.
 
 History out of sight is compressed while nothing happens, and reading one cell of a compressed page unpacks all of
 it. What reads more than a few cells there has to unpack the history first, as `Screen.steered` and
@@ -148,7 +148,8 @@ it. What reads more than a few cells there has to unpack the history first, as `
 
 An address is shown to a person through `rex.screen.shown_address`, in the line below a terminal and in the question
 before an unusual link. The host that will be asked is always in it, and what stands before an `@` is left out unless
-it is a plain user name.
+it is a plain user name. The questions before a file is opened or fetched show its path through
+`shown_path_in_lines`, which keeps the end of the file's name.
 
 ## What is on show
 
@@ -252,6 +253,11 @@ both, and matches either. A window can't ask what is on a key, so `rex.keys.Layo
 A server knows no shortcuts that work only while Find is open, but it says which layer each one came from. So
 those from `config.toml` are in a layer of their own, `rex.keys.SEARCH_LAYER`.
 
+For a host that isn't trusted (`Host.is_trusted`), `rex.keys.hold_back` first takes out what `Command.reach` says goes
+too far. `rex.keys.put_on_top` puts the person's own layers above whatever a server answered. A request to this
+computer's server for another host (`Step.Local`) carries that host's shortcuts, with the actions of blocks veiled. When
+none of those is open any more, `ask_for_own_keymap_last` leaves the server with this computer's own.
+
 `Client.bindings` lists the shortcuts that a press can really run where the focus is. It finds out by pressing
 each one's keys, on its own and in the whole keymap, so it can't disagree with the matcher. A shortcut in
 `config.toml` for an action that neither rex-blood nor any connected server has is a problem with its line, once
@@ -263,7 +269,10 @@ all of them have said what they have.
   otherwise on the session's host. Only this computer's server may reach other hosts through the window, and it
   may from a session here too. "This computer's server" is one that is reached over a socket file.
 - What an action asks for afterwards happens in the pane it was started in. When that has gone or the person
-  has turned elsewhere, it is left out, and a message says so.
+  has turned elsewhere, it is left out, and a message says so. For a host that isn't trusted, `Client.may_follow` lets
+  through only what stays in its sessions.
+- `url_clicked` counts as the person's click once for each press in that pane (`Client.touched`). Any other becomes a
+  question in `rex.app.offer_link`.
 - An action that was chosen in the palette runs on the host that was on show then, in the session last shown there,
   also when another host is on show by the time its arguments are typed. One about a pane is refused then.
 - Every server counts the questions of its scripts for itself, so a question is known by its host and its ID.
