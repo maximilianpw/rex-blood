@@ -199,7 +199,8 @@ remote_control = true
 - Two hosts can't have the same address.
 - `remote_control = true` lets that server and its other clients run actions in this one, such as closing a
   tab. It is off unless you turn it on, because it trusts everyone who can use that server. While it is off
-  and a program there tries, a message in the window says so.
+  and a program there tries, a message in the window says so. That server's own `init.lua` can then do less here
+  too: see [What another host's config can't do](#what-another-hosts-config-cant-do).
 - This computer's own server is always there. You don't list it, and `client.remote_control` is the setting
   for it. It is on, because whoever can use that server's socket can already run programs as you. A server
   given with `--server` or `REX_SERVER` that isn't a socket file counts as another host: to let its programs
@@ -305,6 +306,29 @@ When keys are bound in several places, the first of these wins:
 - Within `config.toml` the later of two bindings with the same keys wins. While Find is open, those with
   `when = "searching"` come before all others.
 - A removal in `config.toml` takes the keys from all the others.
+
+### What another host's config can't do
+
+Whoever runs a server elsewhere writes its `init.lua`. Unless the host is listed with `remote_control = true`, that
+file reaches the sessions of its own host and not much more:
+
+| What it wants | From a shortcut | After an action of its own |
+|---|---|---|
+| Something with its own sessions, tabs and panes | yes | yes, while one of its sessions is on show |
+| Paste, open an address, change a setting, import a theme from a file | no | no |
+| Anything else in the window, such as going to another host's session, opening a window, choosing a theme or closing one | only with Ctrl, Alt or Super, a function key, or in a key mode | no |
+
+- A key that you write with or that moves the cursor therefore never does something outside that host's sessions.
+- Diagnostics names each shortcut that was left out. A message says what was left out of an action.
+  One answer can have at most 32 things done.
+- To have such a shortcut all the same, bind it in this computer's `config.toml` or `init.lua`, which may do anything.
+- A shortcut there that names an action of this computer's `init.lua` runs the host's own action of that name.
+- Of one server, 500 shortcuts count, with at most 5 keys each.
+
+A link that a program says you clicked opens at once only within 2 seconds after you pressed a key or a button in its
+pane. Otherwise you see the whole address and decide. A file that you open from another computer is saved under the name
+you agreed to. If opening it could start a program, as with `.desktop`, `.AppImage`, `.sh` or `.jar`, rex-blood says where
+it lies and leaves the rest to you.
 
 ### Changing a setting with a shortcut
 

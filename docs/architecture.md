@@ -237,6 +237,11 @@ both, and matches either. A window can't ask what is on a key, so `rex.keys.Layo
 A server knows no shortcuts that work only while Find is open, but it says which layer each one came from. So
 those from `config.toml` are in a layer of their own, `rex.keys.SEARCH_LAYER`.
 
+For a host that isn't trusted (`Host.is_trusted`), `rex.keys.hold_back` first takes out what `Command.reach` says goes
+too far. `rex.keys.put_on_top` puts the person's own layers above whatever a server answered. A request to this
+computer's server for another host (`Step.Local`) carries that host's shortcuts, with the actions of blocks veiled. When
+none of those is open any more, `ask_for_own_keymap_last` leaves the server with this computer's own.
+
 `Client.bindings` lists the shortcuts that a press can really run where the focus is. It finds out by pressing
 each one's keys, on its own and in the whole keymap, so it can't disagree with the matcher. A shortcut in
 `config.toml` for an action that neither rex-blood nor any connected server has is a problem with its line, once
@@ -248,7 +253,12 @@ all of them have said what they have.
   otherwise on the session's host. Only this computer's server may reach other hosts through the window, and it
   may from a session here too. "This computer's server" is one that is reached over a socket file.
 - What an action asks for afterwards happens in the pane it was started in. When that has gone or the person
-  has turned elsewhere, it is left out, and a message says so.
+  has turned elsewhere, it is left out, and a message says so. For a host that isn't trusted, `Client.may_follow` lets
+  through only what stays in its sessions.
+- Servers choose the IDs of their questions, so the panels know a question by its host and that ID
+  (`rex.app.question_id`). A question of the window's own has a host that no connection can have.
+- `url_clicked` counts as the person's click once for each press in that pane (`Client.touched`). Any other becomes a
+  question in `rex.app.offer_link`.
 - Other programs may run actions in the window (`rex -C LABEL do ACTION`) when they are clients of this
   computer's own server ([decision 12](decisions/0012-remote-control.md)), and those of another host only with
   `remote_control` at that host. Being refused shows in the window, once a minute per host. The answer comes after a check that the pane and the session they name are there and that the action can run.
