@@ -267,3 +267,119 @@ test "problems with shortcuts name where they are" {
         assert w.client.config_path() == "/etc/rex/init.lua"
     }
 }
+
+/// The keys of the shortcuts in force, each with what it does.
+priv fn World.caps(w: World) -> Vec<str> {
+    let ours = rex.keys.linux_defaults().name
+    ["${std.text.join(binding.keys, ">")} ${binding.action}" for binding in w.client.bindings() if binding.source != ours]
+}
+
+test "the shortcuts on show are those that a press can run" {
+    provide { rex.link.Rex.Memory } {
+        let keymap = a_keymap([])
+        keymap.bindings = [
+            a_binding("f5", "client.tab.new", "{}", .None)
+            // Another shortcut has these keys already.
+            a_binding("f5", "pane.zoom", "{}", .None)
+            a_binding("ctrl+k", "pane.clear", "{}", .None)
+            a_binding("ctrl+k>x", "tidy", "{}", .None)
+            // Nobody has this action, these arguments mean nothing and no such key exists.
+            a_binding("f7", "dance", "{}", .None)
+            a_binding("f8", "pane.resize", "{\"direction\":\"in\"}", .None)
+            a_binding("hyper+nothing", "pane.zoom", "{}", .None)
+            // These count at their own time.
+            a_binding("ctrl+g", "client.find.next", "{\"when\":\"searching\"}", .None)
+            a_binding("f5", "pane.resize", "{\"direction\":\"right\"}", .Some("resize"))
+            a_binding("ctrl+l", "client.key.forward", "{}", .None)
+            a_binding("ctrl+b>t", "tidy", "{}", .None)
+            a_binding("ctrl+b>t", "tidy", "{}", .None)
+        ]
+        let w = world_of_keys(keymap)
+        assert w.caps() == [
+            "f5 client.tab.new"
+            "ctrl+k pane.clear"
+            "ctrl+g client.find.next"
+            "f5 pane.resize"
+            "ctrl+l client.key.forward"
+            "ctrl+b>t tidy"
+        ]
+    }
+}
+
+test "the shortcuts on show are those of where the focus is" {
+    provide { rex.link.Rex.Memory } {
+        let w = two_configs()
+        assert w.caps().contains("ctrl+b>t tidy") && w.caps().contains("f6 greet")
+        w.client.show(w.servers[0].host, "work", .None, .None, w.now, mut w.effects)
+        w.run()
+        assert !w.caps().contains("ctrl+b>t tidy") && w.caps().contains("f6 greet")
+    }
+}
+
+test "a shortcut that the config takes away or gives to something else isn't on show" {
+    provide { rex.link.Rex.Memory } {
+        let mine = setup(["desk"])
+        let w = world_with(mine.clone())
+        assert w.client.bindings().any({ binding => binding.keys == ["ctrl+shift+t"] && binding.action == "client.tab.new" })
+        assert w.client.bindings().any({ binding => binding.keys == ["ctrl+,"] && binding.action == "client.settings" })
+        mine.config.shortcuts.removals = [rex.wire.Removal { keys: ["ctrl+shift+t"], mode: .None }]
+        mine.config.shortcuts.bindings = [rex.config.Shortcut { binding: rex.wire.Binding { keys: ["ctrl+,"], action: "pane.zoom", source: "config.toml:4" }, when: .Always }]
+        w.client.configure(mine, w.now, mut w.effects)
+        assert !w.client.bindings().any({ binding => binding.keys == ["ctrl+shift+t"] })
+        assert [binding.action.clone() for binding in w.client.bindings() if binding.keys == ["ctrl+,"]] == ["pane.zoom"]
+        assert w.caps() == ["ctrl+, pane.zoom"]
+    }
+}
+
+/// With shortcuts of its own on the lines 4 and 8.
+priv fn world_with_mistakes() -> World needs { rex.link.Rex, rex.link.RexControl } {
+    let mine = setup(["desk", "forge"])
+    mine.config.shortcuts.bindings = [
+        rex.config.Shortcut { binding: rex.wire.Binding { keys: ["ctrl+k"], action: "tidyy", source: "config.toml:4" }, when: .Always }
+        rex.config.Shortcut { binding: rex.wire.Binding { keys: ["f6"], action: "tidy", source: "config.toml:8" }, when: .Always }
+        rex.config.Shortcut { binding: rex.wire.Binding { keys: ["f7"], action: "pane.minimize_layer", source: "config.toml:12" }, when: .Always }
+    ]
+    world_with(mine)
+}
+
+priv fn World.problems(w: World) -> Vec<str> { ["${problem.source}: ${problem.message}" for problem in w.client.diagnostics()] }
+
+/// The server's shortcuts, with what a real one says about ours.
+priv fn with_warnings(keymap: rex.wire.Keymap, warnings: Vec<(str, str)>) -> rex.wire.Keymap {
+    let next = keymap.clone()
+    next.diagnostics = [
+        rex.wire.Diagnostic { severity: .Warning, message: "unknown action \"${warning.1}\"", source: "config.toml", key: warning.0.clone() }
+        for warning in warnings
+    ]
+    next
+}
+
+test "a shortcut of ours for an action that nobody has is told once, with its line" {
+    provide { rex.link.Rex.Memory } {
+        let w = world_with_mistakes()
+        assert w.problems().is_empty()
+        let tidyless = a_keymap([])
+        tidyless.actions = []
+        w.servers[0].keymap = with_warnings(tidyless, [("ctrl+k", "tidyy"), ("f6", "tidy")])
+        w.servers[1].keymap = with_warnings(a_keymap([]), [("ctrl+k", "tidyy")])
+        w.servers[1].slow = ["client.keymap"]
+        let sessions: Vec<rex.wire.View> = two_panes()
+        w.start(0, sessions)
+        w.start(1, sessions)
+        assert w.problems() == []
+        w.release(1)
+        assert w.problems() == ["config.toml:4: No command and no connected Rex server has an action called “tidyy”, so this shortcut does nothing."]
+    }
+}
+
+test "another problem that a server has with a shortcut of ours says its line too" {
+    provide { rex.link.Rex.Memory } {
+        let w = world_with_mistakes()
+        let keymap = a_keymap([])
+        keymap.actions.push(rex.wire.ActionInfo { name: "tidyy", title: "Tidyy", kind: .Lua })
+        keymap.diagnostics = [rex.wire.Diagnostic { severity: .Warning, message: "the key is taken by the desktop", source: "config.toml", key: "f6" }]
+        w.servers[0].keymap = keymap
+        w.start(0, two_panes())
+        assert w.problems() == ["config.toml:8: the key is taken by the desktop"]
+    }
+}

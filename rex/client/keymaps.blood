@@ -8,6 +8,8 @@ priv const OWN_LAYER: str = "config.toml"
 /// The shortcuts for the sessions of one host. See docs/decisions/0003-keymap-precedence.md.
 struct Keys {
     table: Option<rex.keys.Table> = .None
+    /// The bindings of `keymap` that a press can run.
+    in_force: Vec<rex.wire.Binding> = []
     keymap: Option<rex.wire.Keymap> = .None
     /// What the host itself made of them, before this computer's server did.
     base: Option<rex.wire.Keymap> = .None
@@ -48,8 +50,63 @@ priv fn while_searching(args: str) -> str {
     if value.is_object() && value.len() > 0 { "${inner[0..inner.len() - 1]},$more}" } else { "{$more}" }
 }
 
-fn local_table(config: rex.config.Config) -> rex.keys.Table {
-    rex.keys.Table.build(rex.keys.resolve_locally(default_layers(config)[..], own_layers(config)[..]))
+fn local_keymap(config: rex.config.Config) -> rex.wire.Keymap { rex.keys.resolve_locally(default_layers(config)[..], own_layers(config)[..]) }
+
+/// The shortcuts that work where the focus is, in the order to try them. One that is off, that another
+/// one takes the keys from or whose action nobody has isn't among them.
+pub fn Client.bindings(c: Client) -> Vec<rex.wire.Binding> {
+    if c.current is .Some(id) && c.host_at(id) is .Some(i) && c.hosts[i].keys.table is .Some(_) { return c.hosts[i].keys.in_force.clone() }
+    c.local_in_force.clone()
+}
+
+/// The bindings that do what they say when their keys are pressed.
+fn in_force(keymap: rex.wire.Keymap, table: rex.keys.Table) -> Vec<rex.wire.Binding> {
+    let found: Vec<rex.wire.Binding> = []
+    for binding in keymap.bindings {
+        let twice = found.any { held => held.keys == binding.keys && held.mode == binding.mode && held.action == binding.action && held.args == binding.args }
+        if !twice && fires(binding, keymap, table) { found.push(binding.clone()) }
+    }
+    found
+}
+
+/// Whether the whole keymap makes of the keys what the binding alone does.
+priv fn fires(binding: rex.wire.Binding, keymap: rex.wire.Keymap, table: rex.keys.Table) -> bool {
+    let chords: Vec<rex.keys.Chord> = []
+    for key in binding.keys {
+        let chord = try rex.keys.Chord.parse(key)
+        if chord is .Ok(known) { chords.push(known) } else { return false }
+    }
+    let empty = rex.wire.Keymap {
+        bindings: []
+        actions: [action.clone() for action in keymap.actions if action.name == binding.action]
+        modes: [mode.clone() for mode in keymap.modes if binding.mode is .Some(name) && name == mode.name]
+        diagnostics: []
+        config_path: ""
+        config_hash: ""
+        instance_id: ""
+    }
+    let without = rex.keys.Table.build(empty)
+    let alone = rex.keys.Table.build(rex.wire.Keymap { bindings: [binding.clone()], ..empty })
+    for searching in [false, true] {
+        let does = outcome_of(chords, binding.mode, alone, searching)
+        let nothing = binding.action != "client.key.forward" && does == outcome_of(chords, binding.mode, without, searching)
+        if does is .Some(_) && !nothing && does == outcome_of(chords, binding.mode, table, searching) { return true }
+    }
+    false
+}
+
+/// What the last of these keys does. `.None` when an earlier one does something already.
+priv fn outcome_of(chords: Vec<rex.keys.Chord>, mode: Option<str>, table: rex.keys.Table, searching: bool) -> Option<rex.keys.Outcome> {
+    let matcher = rex.keys.Matcher.new()
+    if mode is .Some(name) {
+        matcher.enter(table, name, false) catch { rex.keys.UnknownMode { .. } => return .None }
+    }
+    let last: Option<rex.keys.Outcome> = .None
+    for chord in chords {
+        if last is .Some(before) && before != .Pending { return .None }
+        last = .Some(matcher.press(table, rex.keys.Press.from_chord(chord), rex.keys.Context { searching }, { _command => true }))
+    }
+    last
 }
 
 /// The shortcuts in force for the host on show.
@@ -142,7 +199,9 @@ priv fn Client.use_keymap(mut c: Client, i: u64, keymap: rex.wire.Keymap) {
     if c.hosts[i].keys.keymap is .Some(held) && held == keymap { return }
     // A mode may be gone, and half a sequence means nothing in another keymap.
     if c.current == .Some(c.hosts[i].id) { c.matcher.reset() }
-    c.hosts[i].keys.table = .Some(rex.keys.Table.build(keymap))
+    let table = rex.keys.Table.build(keymap)
+    c.hosts[i].keys.in_force = in_force(keymap, table)
+    c.hosts[i].keys.table = .Some(move table)
     c.hosts[i].keys.keymap = .Some(keymap.clone())
     c.dirty = true
 }
@@ -207,16 +266,29 @@ pub fn Client.key_state(c: Client) -> Option<KeyState> {
 pub fn Client.diagnostics(c: Client) -> Vec<rex.wire.Diagnostic> {
     let found: Vec<rex.wire.Diagnostic> = []
     for host in c.hosts {
-        if host.keys.keymap is .Some(keymap) { for problem in keymap.diagnostics { add_problem(mut found, host, problem) } }
-        if host.keys.table is .Some(table) { for problem in table.diagnostics { add_problem(mut found, host, problem) } }
+        if host.keys.keymap is .Some(keymap) { for problem in keymap.diagnostics { c.add_problem(mut found, host, problem) } }
+        if host.keys.table is .Some(table) { for problem in table.diagnostics { c.add_problem(mut found, host, problem) } }
     }
     if found.is_empty() { found = c.local_keys.diagnostics.clone() }
+    for binding in c.unknown_bindings() {
+        found.push(rex.wire.Diagnostic {
+            severity: .Warning
+            message: "No command and no connected Rex server has an action called “${rex.model.clean_text(binding.action, 80)}”, so this shortcut does nothing."
+            source: binding.source.clone()
+            key: std.text.join(binding.keys, " ")
+        })
+    }
     found
 }
 
-/// A file on another computer is named with that computer.
-priv fn add_problem(mut found: Vec<rex.wire.Diagnostic>, host: Host, problem: rex.wire.Diagnostic) {
+/// A file on another computer is named with that computer, and our own with the line.
+priv fn Client.add_problem(c: Client, mut found: Vec<rex.wire.Diagnostic>, host: Host, problem: rex.wire.Diagnostic) {
     let source = rex.model.clean_text(problem.source, 200)
+    if source == OWN_LAYER && c.own_binding(problem.key) is .Some(binding) {
+        // Each server says so of an action that it doesn't have. Whether anybody has it is told once.
+        if c.is_missing_somewhere(binding.action) { return }
+        source = binding.source.clone()
+    }
     let named = rex.wire.Diagnostic {
         severity: problem.severity
         message: rex.model.clean_text(problem.message, 400)
@@ -224,6 +296,28 @@ priv fn add_problem(mut found: Vec<rex.wire.Diagnostic>, host: Host, problem: re
         key: rex.model.clean_text(problem.key, 60)
     }
     if !found.contains(named) { found.push(named) }
+}
+
+priv fn Client.own_binding(c: Client, key: str) -> Option<rex.wire.Binding> {
+    let at = c.config.shortcuts.bindings.find_index { shortcut => std.text.join(shortcut.binding.keys, " ") == key }
+    .Some(c.config.shortcuts.bindings[at?].binding.clone())
+}
+
+priv fn is_command(action: str) -> bool { rex.keys.is_alias(action) || rex.keys.catalogue().any({ known => known.name == action }) }
+
+priv fn Client.is_missing_somewhere(c: Client, action: str) -> bool {
+    !is_command(action) && c.hosts.any({ host => host.keys.base is .Some(base) && !base.actions.any({ known => known.name == action }) })
+}
+
+/// Our own shortcuts for actions that nobody has, once every server that is connected has said what it has.
+priv fn Client.unknown_bindings(c: Client) -> Vec<rex.wire.Binding> {
+    if c.hosts.any({ host => host.is_online() && host.keys.base is .None && !host.keys.alone }) { return [] }
+    if !c.hosts.any({ host => host.keys.base is .Some(_) }) { return [] }
+    [
+        shortcut.binding.clone()
+        for shortcut in c.config.shortcuts.bindings
+        if !is_command(shortcut.binding.action) && !c.hosts.any({ host => host.keys.base is .Some(base) && base.actions.any({ known => known.name == shortcut.binding.action }) })
+    ]
 }
 
 /// The configuration file of the server on show, or empty until it has said.
