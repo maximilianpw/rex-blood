@@ -128,7 +128,12 @@ priv struct FarHost {
     port: u16,
     lines: Vec<FarLine>,
     blocks: Vec<str>,
+    /// Those of `blocks` that nobody owns.
+    lost: Vec<str>,
+    keys: Vec<(str, str)>,
     made: u64,
+    /// `session.new_block` makes the block, but the answer doesn't get through.
+    loses_answers: bool,
     /// `data.connect` isn't answered.
     gives_no_tickets: bool,
     was_said_goodbye: bool,
@@ -141,7 +146,7 @@ priv fn FarHost.open() -> FarHost needs { std.sys.Net } fails { std.sys.IoError 
     let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
     let _ = (try std.sys.Net.set_nonblocking(listener, true)).is_ok()
     let port = try { std.sys.Net.local_port(listener)? } catch { std.sys.IoError { .. } => 0 }
-    FarHost { listener: move listener, port, lines: Vec.new(), blocks: Vec.new(), made: 0, gives_no_tickets: false, was_said_goodbye: false }
+    FarHost { listener: move listener, port, lines: Vec.new(), blocks: Vec.new(), lost: Vec.new(), keys: Vec.new(), made: 0, loses_answers: false, gives_no_tickets: false, was_said_goodbye: false }
 }
 
 priv fn FarHost.release(move h: FarHost) needs { std.sys.Net } {
@@ -207,12 +212,19 @@ priv fn FarHost.on_text(mut h: FarHost, i: u64, text: str) {
             let .Some(options) = payload.get_view("options") else { assert false; return }
             assert text_at(options, "host") == "localhost"
             let to = match options.get_view("port") { .Some(port) => port.as_u64() ?? 0, .None => 0 }
-            h.made += 1
-            h.blocks.push("$to/${h.made}")
-            "\"payload\":{\"block_id\":\"$to/${h.made}\",\"revision\":1}"
+            let key = text_at(payload, "idempotency_key")
+            // For a key it knows, Rex answers with the block it made before and doesn't change its owner.
+            let made = match h.keys.find({ known => known.0 == key }) { .Some(known) => known.1.clone(), .None => "$to/${h.made + 1}" }
+            if !h.blocks.contains(made) {
+                h.made += 1
+                h.blocks.push(made.clone())
+                if !key.is_empty() { h.keys.push((key, made.clone())) }
+            }
+            if h.loses_answers { return }
+            "\"payload\":{\"block_id\":\"$made\",\"revision\":1}"
         }
         "session.list_blocks" => {
-            let list = ["{\"block_id\":\"$block\",\"label\":\"rex-blood 127.0.0.1:1\",\"flavor\":\"com.superlogical.tunnel.dial\"${if block == "1/lost" { "" } else { ",\"owner\":\"client:1\"" }}}" for block in h.blocks]
+            let list = ["{\"block_id\":\"$block\",\"label\":\"rex-blood 127.0.0.1:1\",\"flavor\":\"com.superlogical.tunnel.dial\"${if h.lost.contains(block) { "" } else { ",\"owner\":\"client:1\"" }}}" for block in h.blocks]
             "\"payload\":{\"blocks\":[${std.text.join(list, ",")}]}"
         }
         "block.close" => {
@@ -554,6 +566,25 @@ test "a forward comes back with its host on the same port, and what it carried e
     }
 }
 
+test "a tunnel whose making was cut off is replaced, and the forward stays" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.os.Libc } {
+        let b = Bench.open()?
+        defer b.release()
+        b.far.loses_answers = true
+        b.worker.take_order(.Command { host: FIRST, command: .Forward { forward: ForwardId { raw: 1 }, session: "session:one", port: 1 } }, b.now)
+        b.run(200)
+        assert b.far.blocks == ["1/1"]
+        b.far.lost.push("1/1")
+        b.far.loses_answers = false
+        std.sys.Net.shutdown_write(b.far.lines[0].fd)?
+        b.far.lines[0].is_dead = true
+        b.run(5)
+        b.now += SECOND
+        b.run(200)
+        assert b.far.blocks == ["1/2"] && b.heard.len() == 1 && b.heard[0] is .Ready { .. }
+    }
+}
+
 priv fn is_refused(port: u16) -> bool needs { std.sys.Net } {
     try {
         std.sys.Net.close_quiet(std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?)
@@ -607,6 +638,7 @@ test "what a killed rex-blood left on the host is closed" {
         let b = Bench.open()?
         defer b.release()
         b.far.blocks.push("1/lost")
+        b.far.lost.push("1/lost")
         let _ = b.forward(1, 1)
         b.run(20)
         assert b.far.blocks == ["1/1"]
