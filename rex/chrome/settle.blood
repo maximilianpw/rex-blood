@@ -10,6 +10,9 @@ pub struct Memory {
     priv page: Option<u64> = .None
     /// The row of the settings that the keyboard is on.
     priv focused: u64 = 0
+    /// When to look for that row again, or 0, and how often it wasn't there.
+    priv look_again: u64 = 0
+    priv looked: u32 = 0
     priv pick: Pick = Pick {}
     priv hover: Hover = Hover {}
     /// When the spinners take their next step, or 0 when none is in sight.
@@ -24,7 +27,7 @@ pub fn Memory.new() -> Memory { Memory {} }
 /// it does.
 pub fn Memory.deadline(memory: Memory) -> Option<u64> {
     let first = hover_deadline(memory.hover)
-    for at in [memory.next_turn, memory.peek.at] {
+    for at in [memory.next_turn, memory.peek.at, memory.look_again] {
         if at != 0 { first = .Some(std.num.min(at, first ?? at)) }
     }
     first
@@ -35,6 +38,7 @@ pub fn Memory.put_off(mut memory: Memory, until: u64) {
     memory.hover = Hover {}
     if memory.next_turn != 0 { memory.next_turn = std.num.max(memory.next_turn, until) }
     if memory.peek.at != 0 { memory.peek.at = std.num.max(memory.peek.at, until) }
+    if memory.look_again != 0 { memory.look_again = std.num.max(memory.look_again, until) }
 }
 
 /// What the pointer chose in the text being edited since the last call. Ask after every event.
@@ -54,7 +58,7 @@ pub fn settle(mut memory: Memory, mut scene: Scene, mut w: ui.Scene<Intent>, now
     let moved = reveal_in_sidebar(mut memory, scene, mut w)
     if reveal_in_popup(mut memory, scene, mut w) { moved = true }
     if first_page(mut memory, scene, mut w) { moved = true }
-    if reveal_setting(mut memory, scene, mut w) { moved = true }
+    if reveal_setting(mut memory, scene, mut w, now) { moved = true }
     let dragged = dragged_now(scene, w)
     if dragged != scene.dragged {
         scene.dragged = dragged
@@ -154,16 +158,17 @@ priv fn popup_id() -> ui.Id { root_id().child("overlay").child("popup") }
 priv fn list_rows_id() -> ui.Id { popup_id().child("list").child("place").child("rows") }
 priv fn menu_rows_id() -> ui.Id { popup_id().child("menu").child("rows") }
 priv fn settings_id() -> ui.Id { root_id().child("overlay").child("place").child("settings") }
-priv fn settings_page_id() -> ui.Id { settings_id().child("content").child("page") }
+/// Each page has an ID of its own, so that a row is only found once its page has been drawn.
+priv fn settings_page_id(page: u64) -> ui.Id { settings_id().index(page).child("page") }
 priv fn settings_pages_id() -> ui.Id { settings_id().child("nav").child("pages") }
 
 priv fn scrolled_now(scene: Scene, w: ui.Scene<Intent>) -> Scrolled {
-    let settings = scene.overlay is .Settings(_)
+    let page: Option<u64> = if scene.overlay is .Settings(settings) { .Some(settings.page) } else { .None }
     Scrolled {
         sidebar: if scene.sidebar is .Some(_) { w.scroll_of(side_list_id()) } else { 0.0 }
         rows: match scene.overlay { .List(_) => w.scroll_of(list_rows_id()), .Menu(_) => w.scroll_of(menu_rows_id()), _ => 0.0 }
-        pages: if settings { w.scroll_of(settings_pages_id()) } else { 0.0 }
-        page: if settings { w.scroll_of(settings_page_id()) } else { 0.0 }
+        pages: if page is .Some(_) { w.scroll_of(settings_pages_id()) } else { 0.0 }
+        page: if page is .Some(at) { w.scroll_of(settings_page_id(at)) } else { 0.0 }
         field: match edited(scene) { .Some(text) => shift_of(text, w), .None => 0.0 }
     }
 }
@@ -272,20 +277,22 @@ priv fn first_page(mut memory: Memory, scene: Scene, mut w: ui.Scene<Intent>) ->
     let page: Option<u64> = if scene.overlay is .Settings(settings) { .Some(settings.page) } else { .None }
     if page == memory.page { return false }
     memory.page = page
-    let id = settings_page_id()
+    // What a search found has the same ID on its page.
+    memory.focused = 0
+    let id = settings_page_id(page ?? return false)
     w.eph.scroll_by(id, -w.scroll_of(id), 0.0, w.now_ns)
 }
 
 /// The row that the keyboard is on comes into sight, with a little of what is around it.
-priv fn reveal_setting(mut memory: Memory, scene: Scene, mut w: ui.Scene<Intent>) -> bool {
+priv fn reveal_setting(mut memory: Memory, scene: Scene, mut w: ui.Scene<Intent>, now: u64) -> bool {
+    memory.look_again = 0
     let .Settings(settings) = scene.overlay else {
         memory.focused = 0
         return false
     }
     if settings.focused == memory.focused { return false }
-    memory.focused = settings.focused
-    let page = settings_page_id()
-    let .Some(view) = w.rect_of(page) else { return false }
+    let page = settings_page_id(settings.page)
+    let view = w.rect_of(page) ?? ui.Rect.zero()
     let end = view.y + view.h
     let found: Option<ui.Rect> = .None
     for i in 0..settings.sections.len() {
@@ -295,6 +302,14 @@ priv fn reveal_setting(mut memory: Memory, scene: Scene, mut w: ui.Scene<Intent>
             end = area.y + area.h
         }
     }
+    let is_there = settings.sections.any { section => section.rows.any({ row => row.id == settings.focused }) }
+    if found is .None && is_there && memory.looked < LOOKS {
+        memory.looked += 1
+        memory.look_again = now + LOOK_TIME
+        return false
+    }
+    memory.looked = 0
+    memory.focused = settings.focused
     let .Some(area) = found else { return false }
     let offset = w.scroll_of(page)
     let by = if area.y - FOCUS_MARGIN < view.y {
@@ -308,6 +323,9 @@ priv fn reveal_setting(mut memory: Memory, scene: Scene, mut w: ui.Scene<Intent>
 }
 
 priv const FOCUS_MARGIN: f32 = 36.0
+/// A page that opens with the keyboard on a row has to be drawn before the row has a place.
+priv const LOOK_TIME: u64 = 10_000_000
+priv const LOOKS: u32 = 20
 
 /// What is being dragged and what it would land in front of. It is in front of itself as long as it would
 /// stay where it is.
