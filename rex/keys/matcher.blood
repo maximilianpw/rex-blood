@@ -82,7 +82,7 @@ pub fn Matcher.enter(mut m: Matcher, table: Table, name: str, once: bool) fails 
 /// Leaves the mode entered last.
 pub fn Matcher.exit(mut m: Matcher) {
     m.pending.clear()
-    let _ = m.modes.pop() catch { NotFound { .. } => return }
+    let _ = m.modes.try_pop()
 }
 
 pub fn Matcher.exit_all(mut m: Matcher) {
@@ -113,16 +113,22 @@ pub fn Matcher.pending_keys(m: Matcher) -> Vec<str> { [struck.chord.label() for 
 /// Whether the person asked what can follow the unfinished sequence.
 pub fn Matcher.is_asked_for_hints(m: Matcher) -> bool { m.shows_hints && !m.pending.is_empty() }
 
-/// The active modes to look in, newest first, down to the first exclusive one.
-priv fn Matcher.levels(m: Matcher, table: Table) -> Vec<u64> {
-    let levels: Vec<u64> = []
+/// Where to look for a shortcut, in this order: the active modes, newest first, and then outside any
+/// mode (`.None`). An exclusive mode is the last.
+priv fn Matcher.levels(m: Matcher, table: Table) -> Vec<Option<u64>> {
+    let levels: Vec<Option<u64>> = []
     let level = m.modes.len()
     while level > 0 {
         level = level - 1
-        levels.push(level)
-        if table.is_exclusive(m.modes[level].name) { break }
+        levels.push(.Some(level))
+        if table.is_exclusive(m.modes[level].name) { return levels }
     }
+    levels.push(.None)
     levels
+}
+
+priv fn Matcher.mode_at(m: Matcher, level: Option<u64>) -> Option<str> {
+    if level is .Some(at) { .Some(m.modes[at].name.clone()) } else { .None }
 }
 
 /// Whether an active mode swallows the keys it doesn't bind.
@@ -153,33 +159,20 @@ priv fn Matcher.find(m: Matcher, table: Table, context: Context, can: |Command| 
     let depth = m.pending.len()
     let idle = false
     for level in m.levels(table) {
-        let name = m.modes[level].name
+        let mode = m.mode_at(level)
         for i in 0..table.entries.len() {
             let entry = table.entries[i]
-            if !(entry.mode is .Some(mode) && mode == name && begins_with(entry.chords, m.pending)) { continue }
+            if entry.binding.mode != mode || !begins_with(entry.chords, m.pending) { continue }
             match standing_of(entry, depth, context, { command => can(command) }) {
-                .Ready => return .Some(.Shortcut { index: i, level: .Some(level) }),
+                .Ready => return .Some(.Shortcut { index: i, level }),
                 .Idle => idle = true,
                 .Elsewhere => {}
             }
         }
+        let .Some(active) = level else { continue }
         // A blocked sequence blocks only its last key. The keys before it may lead elsewhere.
-        if mode_rules(table, name) is .Some(rules) && blocks(rules, m.pending) {
-            return .Some(.Blocked)
-        }
-        if m.pending.len() == 1 && m.pending[0].chord == (Chord { key: .Escape }) {
-            return .Some(.Leave { level })
-        }
-    }
-    if m.is_exclusive(table) { return .None }
-    for i in 0..table.entries.len() {
-        let entry = table.entries[i]
-        if entry.mode is .Some(_) || !begins_with(entry.chords, m.pending) { continue }
-        match standing_of(entry, depth, context, { command => can(command) }) {
-            .Ready => return .Some(.Shortcut { index: i, level: .None }),
-            .Idle => idle = true,
-            .Elsewhere => {}
-        }
+        if mode_rules(table, m.modes[active].name) is .Some(rules) && blocks(rules, m.pending) { return .Some(.Blocked) }
+        if depth == 1 && m.pending[0].chord == (Chord { key: .Escape }) { return .Some(.Leave { level: active }) }
     }
     if idle && (depth > 1 || is_window_chord(m.pending[0].chord)) { .Some(.Blocked) } else { .None }
 }
@@ -210,7 +203,7 @@ pub fn Matcher.press(
 priv fn Matcher.release(mut m: Matcher, press: Press) -> Outcome {
     let .Some(physical) = press.physical else { return .Consumed }
     let .Some(i) = m.held.find_index { name => name == physical.name } else { return .Consumed }
-    let _ = m.held.remove(i) catch { NotFound { .. } => return .Consumed }
+    let _ = m.held.try_remove(i)
     .Forward { prefix: [] }
 }
 
@@ -251,7 +244,7 @@ priv fn Matcher.decide(
         },
         .Some(.Leave { level }) => {
             m.pending.clear()
-            let _ = m.modes.remove(level) catch { NotFound { .. } => return .Consumed }
+            let _ = m.modes.try_remove(level)
             .Consumed
         },
         .Some(.Shortcut { index, level }) => {
@@ -275,13 +268,13 @@ priv fn Matcher.decide(
             })
             match entry.effect {
                 .Perform { command } => .Perform { command: command.clone() },
-                .Forward => .Forward { prefix: entry.keys.slice(0, depth - 1) },
+                .Forward => .Forward { prefix: entry.binding.keys.slice(0, depth - 1) },
                 .Invoke { kind } => .Invoke {
-                    action: entry.action.clone(),
+                    action: entry.binding.action.clone(),
                     args: entry.args.clone(),
                     kind,
-                    keys: entry.keys.clone(),
-                    mode: entry.mode.clone(),
+                    keys: entry.binding.keys.clone(),
+                    mode: entry.binding.mode.clone(),
                 },
             }
         },
@@ -293,7 +286,7 @@ priv fn Matcher.decide(
 priv fn Matcher.leave_once(mut m: Matcher, level: Option<u64>, effect: Effect) -> bool {
     let .Some(at) = level else { return false }
     if !m.modes[at].once || effect is .Perform { command: .ExitMode | .ExitAllModes } { return false }
-    let _ = m.modes.remove(at) catch { NotFound { .. } => return false }
+    let _ = m.modes.try_remove(at)
     true
 }
 
@@ -303,21 +296,20 @@ pub fn Matcher.hints(m: Matcher, table: Table) -> Vec<Hint> {
     let seen: Vec<Chord> = []
     let depth = m.pending.len()
     let levels = m.levels(table)
-    if depth == 0 { levels.truncate(1) }
+    if depth == 0 {
+        if m.modes.is_empty() { return hints }
+        levels.truncate(1)
+    }
     for level in levels {
-        let name = m.modes[level].name
+        let mode = m.mode_at(level)
         for entry in table.entries {
-            if entry.mode is .Some(mode) && mode == name { add_hint(table, entry, m.pending, mut seen, mut hints) }
+            if entry.binding.mode == mode { add_hint(table, entry, m.pending, mut seen, mut hints) }
         }
-        if mode_rules(table, name) is .Some(rules) {
+        if mode is .Some(name) && mode_rules(table, name) is .Some(rules) {
             for keys in rules.blocked {
                 if keys.len() == depth + 1 && begins_with(keys, m.pending) { seen.push(table.layout.typed(keys[depth])) }
             }
         }
-    }
-    if depth == 0 || m.is_exclusive(table) { return hints }
-    for entry in table.entries {
-        if entry.mode.is_none() { add_hint(table, entry, m.pending, mut seen, mut hints) }
     }
     hints
 }
@@ -332,7 +324,7 @@ priv fn add_hint(table: Table, entry: Entry, pressed: [Struck], mut seen: Vec<Ch
     let next = if entry.chords.len() > depth + 1 {
         HintNext.Continues
     } else {
-        HintNext.Runs { action: entry.action.clone(), args: entry.args.clone(), title: entry.title.clone() }
+        HintNext.Runs { action: entry.binding.action.clone(), args: entry.args.clone(), title: entry.title.clone() }
     }
     hints.push(Hint { key: chord.label(), next })
 }

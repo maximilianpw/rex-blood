@@ -21,13 +21,11 @@ priv enum Effect {
 
 /// A shortcut that can be pressed and does something here.
 priv struct Entry {
-    /// As the server spelled them, which is how it wants them back.
-    keys: Vec<str>
+    /// As the server gave it, which is how it wants the keys back.
+    binding: rex.wire.Binding
     chords: Vec<Chord>
-    mode: Option<str>
-    action: str
+    /// Those of `binding` without a `when` that says when the shortcut works.
     args: str
-    /// What it does, as people read it.
     title: str
     repeats: bool
     /// Leaves its keys alone unless Find is open.
@@ -149,10 +147,8 @@ fn Table.add(mut table: Table, binding: rex.wire.Binding, actions: Map<str, rex.
     let args = if in_arguments { without_when(binding.args) } else { binding.args.clone() }
     match read_effect(binding.action, args, actions) {
         .Usable { effect, title, repeats } => table.entries.push(Entry {
-            keys: binding.keys.clone(),
+            binding: binding.clone(),
             chords,
-            mode: binding.mode.clone(),
-            action: binding.action.clone(),
             args,
             title,
             repeats,
@@ -231,7 +227,7 @@ priv fn Table.starts_with(table: Table, chords: [Chord], start: [Chord]) -> bool
 fn Table.first_from(table: Table, mode: Option<str>, start: [Chord], searching: bool) -> Option<u64> {
     for i in 0..table.entries.len() {
         let entry = table.entries[i]
-        if entry.mode == mode && table.starts_with(entry.chords, start) && (searching || !entry.while_searching) { return .Some(i) }
+        if entry.binding.mode == mode && table.starts_with(entry.chords, start) && (searching || !entry.while_searching) { return .Some(i) }
     }
     .None
 }
@@ -243,12 +239,19 @@ fn Table.can_fire(table: Table, index: u64) -> bool {
     for pressed in 1..=count {
         // Escape cancels a sequence that has begun.
         if pressed > 1 && entry.chords[pressed - 1].key == .Escape { return false }
-        let .Some(first) = table.first_from(entry.mode, entry.chords.view_of()[0..pressed], entry.while_searching) else { return false }
+        let .Some(first) = table.first_from(entry.binding.mode, entry.chords.view_of()[0..pressed], entry.while_searching) else { return false }
         if pressed == count { return first == index }
         if table.entries[first].chords.len() == pressed { return false }
     }
     false
 }
+
+/// The shortcuts that can run when their keys are pressed, in the order to try them.
+pub fn Table.usable_bindings(table: Table) -> Vec<rex.wire.Binding> {
+    [table.entries[i].binding.clone() for i in 0..table.entries.len() if table.can_fire(i)]
+}
+
+pub fn in_force(_keymap: rex.wire.Keymap, table: Table) -> Vec<rex.wire.Binding> { table.usable_bindings() }
 
 priv fn same_json(a: str, b: str) -> bool {
     let left = std.json.Value.parse(args_text(a)) catch { std.json.Bad { .. } => return false }
@@ -263,14 +266,14 @@ pub fn Table.shortcut_for(table: Table, action: str, args_json: Option<str>) -> 
     let wanted = Command.parse(action, given)
     for i in 0..table.entries.len() {
         let entry = table.entries[i]
-        if entry.mode.is_some() { continue }
+        if entry.binding.mode.is_some() { continue }
         let same = match entry.effect {
             .Perform { command } => match wanted {
                 .Some(want) => command == want,
-                .None => args_json.is_none() && entry.action == action,
+                .None => args_json.is_none() && entry.binding.action == action,
             },
             .Forward => wanted is .Some(.ForwardKey),
-            .Invoke { .. } => entry.action == action && (args_json.is_none() || same_json(entry.args, given)),
+            .Invoke { .. } => entry.binding.action == action && (args_json.is_none() || same_json(entry.args, given)),
         }
         if same && table.can_fire(i) { return .Some(label_keys(entry.chords, table.layout)) }
     }
@@ -318,20 +321,22 @@ priv fn Resolver.warn(mut r: Resolver, message: str, source: str, key: str) {
     })
 }
 
+/// Whether a removal takes a shortcut away: the one with its keys, or without keys all those of its mode.
+pub fn removes(removal: rex.wire.Removal, binding: rex.wire.Binding) -> bool {
+    if binding.mode != removal.mode || removal.action is .Some(action) && action != binding.action { return false }
+    if removal.keys.is_empty() { removal.mode.is_some() } else { standard_keys(removal.keys) == standard_keys(binding.keys) }
+}
+
 priv fn Resolver.remove(mut r: Resolver, removal: rex.wire.Removal, source: str, is_default: bool) {
-    let keys = standard_keys(removal.keys)
-    if keys.is_empty() {
-        if removal.mode is .Some(name) && removal.action.is_none() {
-            r.bindings.retain { binding => binding.mode != removal.mode }
-            r.modes.retain { mode => mode.name != name }
-        }
+    // Rex's server lets a removal with a mode and an action but no keys be.
+    if removal.keys.is_empty() && removal.action.is_some() { return }
+    let before = r.bindings.len()
+    r.bindings.retain { binding => !removes(removal, binding) }
+    if removal.keys.is_empty() {
+        r.modes.retain { mode => Option.Some(mode.name.clone()) != removal.mode }
         return
     }
-    let before = r.bindings.len()
-    r.bindings.retain { binding =>
-        binding.keys != keys || binding.mode != removal.mode
-            || removal.action.is_some() && removal.action != Option.Some(binding.action.clone())
-    }
+    let keys = standard_keys(removal.keys)
     if removal.mode is .Some(name) && removal.action.is_none() {
         let at = r.mode_index(name)
         if !r.modes[at].blocked.contains(keys) { r.modes[at].blocked.push(keys) }
