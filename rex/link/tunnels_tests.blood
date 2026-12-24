@@ -195,8 +195,8 @@ priv fn Bench.open() -> Bench needs { std.sys.Net, std.sys.Poll, std.sys.Random,
         fail std.sys.io_of(std.os.EMFILE, "")
     }
     let port = far.port
-    let b = Bench { worker: Worker.new(me()), poller: move poller, far: move far, now: SECOND, buffer: std.bytes.Bytes.new(), ready: Vec.new(), heard: Vec.new() }
-    b.worker.take_order(.Open { host: FIRST, endpoint: .Tcp { host: "127.0.0.1", port }, preferred: .None }, b.now)
+    let b = Bench { worker: Worker { identity: me() }, poller: move poller, far: move far, now: SECOND, buffer: std.bytes.Bytes.new(), ready: Vec.new(), heard: Vec.new() }
+    b.worker.take_order(.Open { host: FIRST, endpoint: .Tcp { host: "127.0.0.1", port }, preferred_session: .None }, b.now)
     b
 }
 
@@ -273,7 +273,7 @@ priv fn Caller.step(mut c: Caller, mut buffer: std.bytes.Bytes) needs { std.sys.
     match read_some(c.fd, mut buffer) {
         .Bytes { count: 0 } => c.end = .Some("done"),
         .Bytes { .. } => c.heard.push_bytes(buffer.view_of()),
-        .Later => {}
+        .WouldBlock => {}
         .Broken { .. } => c.end = .Some("reset"),
     }
 }
@@ -304,7 +304,7 @@ test "two forwards carry what programs say at once, and an answer comes after th
         assert second.heard == two && second.end == .Some("done")
         assert third.heard == std.bytes.of_str("700000") && third.end == .Some("done")
         b.run(5)
-        assert b.worker.hosts[0].tunnels.count() == 0
+        assert b.worker.hosts[0].tunnels.connections.len() == 0
     }
 }
 
@@ -356,11 +356,11 @@ test "a program that goes away ends its connection on the host" {
         defer b.release()
         let caller = call_port(b.forward(1, 5), b"", false)?
         b.run(30)
-        assert b.worker.hosts[0].tunnels.count() == 1
+        assert b.worker.hosts[0].tunnels.connections.len() == 1
         // It has unread bytes, so the kernel resets the connection.
         caller.release()
         b.run(30)
-        assert b.worker.hosts[0].tunnels.count() == 0
+        assert b.worker.hosts[0].tunnels.connections.len() == 0
         assert b.far.lines[1].is_dead
     }
 }
@@ -378,9 +378,9 @@ test "a connection keeps no place once both sides have said all they wanted, and
         assert b.worker.hosts[0].tunnels.places() == 0 && b.worker.hosts[0].tunnels.deadline() == b.now + END_TIME
         // Its program may not have read that yet, although its kernel has it.
         b.pass_ends()
-        assert b.worker.hosts[0].tunnels.count() == 1 && !b.far.lines[1].is_dead
+        assert b.worker.hosts[0].tunnels.connections.len() == 1 && !b.far.lines[1].is_dead
         for _ in 0u64..2 { b.pass_ends() }
-        assert b.worker.hosts[0].tunnels.count() == 0 && b.far.lines[1].end.was_closed == .Some(1000)
+        assert b.worker.hosts[0].tunnels.connections.len() == 0 && b.far.lines[1].end.was_closed == .Some(1000)
 
         // This one's host doesn't even take what the program said.
         let talker = call_port(port, b"", false)?
@@ -397,13 +397,13 @@ test "a connection keeps no place once both sides have said all they wanted, and
         b.run(5)
         let since = b.now
         for _ in 0u64..200 {
-            if b.worker.hosts[0].tunnels.count() == 0 { break }
+            if b.worker.hosts[0].tunnels.connections.len() == 0 { break }
             since = if b.worker.hosts[0].tunnels.connections[0].stage is .Leaving { since: still_since, .. } { still_since } else { 0 }
             b.now += END_TIME
             b.run(2)
         }
         assert since > 0 && b.now == since + SLOW_END_TIME
-        assert b.worker.hosts[0].tunnels.count() == 0
+        assert b.worker.hosts[0].tunnels.connections.len() == 0
     }
 }
 
@@ -435,14 +435,14 @@ test "a program that is gone keeps no place, and its host may end in its own tim
         assert b.worker.hosts[0].tunnels.places() == 1
         // Its program may still be reading, and Rex drops what it hasn't read when the connection goes.
         b.pass_ends()
-        assert b.worker.hosts[0].tunnels.count() == 3 && b.far.lines.all({ line => !line.is_dead })
+        assert b.worker.hosts[0].tunnels.connections.len() == 3 && b.far.lines.all({ line => !line.is_dead })
         b.far.lines[2].end.say(2, [])
         b.far.lines[2].end.close(1000)
         b.run(10)
-        assert b.worker.hosts[0].tunnels.count() == 2
+        assert b.worker.hosts[0].tunnels.connections.len() == 2
         for _ in 0u64..3 { b.pass_ends() }
         waits.step(mut buffer)
-        assert waits.end is .None && b.worker.hosts[0].tunnels.count() == 1 && b.worker.hosts[0].tunnels.places() == 1
+        assert waits.end is .None && b.worker.hosts[0].tunnels.connections.len() == 1 && b.worker.hosts[0].tunnels.places() == 1
     }
 }
 
@@ -467,7 +467,7 @@ test "a program that is gone is noticed without the kernel's word for it too, on
         }
         assert is_probed && b.worker.hosts[0].tunnels.places() == 0
         b.pass_ends()
-        assert b.worker.hosts[0].tunnels.count() == 1 && !b.far.lines[1].is_dead
+        assert b.worker.hosts[0].tunnels.connections.len() == 1 && !b.far.lines[1].is_dead
     }
 }
 
@@ -514,10 +514,10 @@ test "a host that speaks to a program that is gone may still read what that had 
         b.run_with(50, mut caller)
         caller.release()
         b.run(200)
-        assert b.worker.hosts[0].tunnels.places() == 0 && b.worker.hosts[0].tunnels.count() == 1 && !b.far.lines[1].is_dead
+        assert b.worker.hosts[0].tunnels.places() == 0 && b.worker.hosts[0].tunnels.connections.len() == 1 && !b.far.lines[1].is_dead
         assert b.far.lines[1].end.got == b"question".to_vec() && b.far.lines[1].end.is_ended
         for _ in 0u64..3 { b.pass_ends() }
-        assert b.worker.hosts[0].tunnels.count() == 0 && b.far.lines[1].is_dead
+        assert b.worker.hosts[0].tunnels.connections.len() == 0 && b.far.lines[1].is_dead
     }
 }
 
@@ -546,7 +546,7 @@ test "no more than 128 connections go on after their end here, and the one that 
         b.run(5)
         b.now += END_TIME
         b.run(5)
-        assert b.worker.hosts[0].tunnels.count() == MAX_LEAVING && b.worker.hosts[0].tunnels.places() == 0
+        assert b.worker.hosts[0].tunnels.connections.len() == MAX_LEAVING && b.worker.hosts[0].tunnels.places() == 0
         // Only the first one's host still had something to take, and does now.
         b.far.lines[1].is_dead = false
         b.run(50)
@@ -557,7 +557,7 @@ test "no more than 128 connections go on after their end here, and the one that 
         b.run(5)
         assert b.far.lines.len() == MAX_LEAVING + 2 && b.far.lines[2].end.was_closed == .Some(1000)
         for i in 1u64..b.far.lines.len() { assert b.far.lines[i].is_dead == (i == 2) }
-        assert b.worker.hosts[0].tunnels.count() == MAX_LEAVING && b.worker.hosts[0].tunnels.places() == 0
+        assert b.worker.hosts[0].tunnels.connections.len() == MAX_LEAVING && b.worker.hosts[0].tunnels.places() == 0
     }
 }
 
@@ -593,8 +593,8 @@ test "a slow host still gets all that a program said before it closed" {
                 b.now += LOOK_EVERY
                 b.run(5)
             }
-            assert b.worker.hosts[0].tunnels.places() == 0 && b.worker.hosts[0].tunnels.count() == 1
-            assert b.worker.hosts[0].tunnels.connections[0].relay.has_local_ended() == (more == 0)
+            assert b.worker.hosts[0].tunnels.places() == 0 && b.worker.hosts[0].tunnels.connections.len() == 1
+            assert b.worker.hosts[0].tunnels.connections[0].relay.local_ended == (more == 0)
             let began = b.now
             for _ in 0u64..5000 {
                 if b.far.lines[line].end.got.len() == said { break }
@@ -609,7 +609,7 @@ test "a slow host still gets all that a program said before it closed" {
             b.far.lines[line].end.say(2, [])
             b.far.lines[line].end.close(1000)
             b.run(10)
-            assert b.worker.hosts[0].tunnels.count() == 0
+            assert b.worker.hosts[0].tunnels.connections.len() == 0
         }
     }
 }
@@ -642,7 +642,7 @@ test "a slow host behind a socket file gets all that a program said in small pie
         b.run(5)
         assert b.worker.hosts[0].tunnels.places() == 0
         let began = b.now
-        while b.far.lines[1].end.got.len() < 20_000 && b.worker.hosts[0].tunnels.count() == 1 {
+        while b.far.lines[1].end.got.len() < 20_000 && b.worker.hosts[0].tunnels.connections.len() == 1 {
             b.now += END_TIME
             b.step()
             buffer.clear()
@@ -652,13 +652,13 @@ test "a slow host behind a socket file gets all that a program said in small pie
         assert b.far.lines[1].end.got.len() == 20_000 && b.now > began + 2 * SLOW_END_TIME
         // Nothing more happens, except that it wants to know whether anybody is there.
         let ended = b.now
-        while b.worker.hosts[0].tunnels.count() == 1 && b.now < ended + 2 * SLOW_END_TIME {
+        while b.worker.hosts[0].tunnels.connections.len() == 1 && b.now < ended + 2 * SLOW_END_TIME {
             let ping = http.ws_encode_frame(true, 9, b"", .None)
             assert std.sys.Net.send_vectored2(b.far.lines[1].fd, ping.view_of(), [])? > 0
             b.now += END_TIME
             b.run(3)
         }
-        assert b.worker.hosts[0].tunnels.count() == 0
+        assert b.worker.hosts[0].tunnels.connections.len() == 0
     }
 }
 
@@ -685,7 +685,7 @@ test "a host that asks for replies, takes none and goes away leaves nobody waiti
             std.sys.Net.close_quiet(move fd)
         }
         b.run_with(200, mut caller)
-        assert b.worker.hosts[0].tunnels.count() == 0 && caller.end == .Some("reset")
+        assert b.worker.hosts[0].tunnels.connections.len() == 0 && caller.end == .Some("reset")
     }
 }
 
@@ -722,7 +722,7 @@ test "a program that never answers holds up nobody, and one that isn't let in is
             b.step()
             silent.step(mut buffer)
         }
-        assert silent.end is .None && b.worker.hosts[0].tunnels.count() == 1
+        assert silent.end is .None && b.worker.hosts[0].tunnels.connections.len() == 1
         let talker = call_port(echo, b"hello", true)?
         defer talker.release()
         b.run_with(200, mut talker)
@@ -731,13 +731,13 @@ test "a program that never answers holds up nobody, and one that isn't let in is
         let stuck = call_port(echo, b"", false)?
         defer stuck.release()
         b.run(20)
-        assert b.worker.hosts[0].tunnels.count() == 2
+        assert b.worker.hosts[0].tunnels.connections.len() == 2
         for _ in 0u64..=OPEN_TIMEOUT / SECOND {
             b.now += SECOND
             b.run(3)
         }
         stuck.step(mut buffer)
-        assert stuck.end == .Some("reset") && b.worker.hosts[0].tunnels.count() == 1
+        assert stuck.end == .Some("reset") && b.worker.hosts[0].tunnels.connections.len() == 1
     }
 }
 
@@ -768,11 +768,11 @@ test "a program that takes nothing holds up neither the end of its forward nor t
         assert !b.worker.hosts[0].tunnels.connections[0].relay.for_program().is_empty()
         b.worker.take_order(.Command { host: FIRST, command: .StopForwarding { forward: ForwardId { raw: 1 } } }, b.now)
         b.run(10)
-        assert b.worker.hosts[0].tunnels.count() == 0
+        assert b.worker.hosts[0].tunnels.connections.len() == 0
         let stuck_too = call_port(b.forward(2, 5), b"", false)?
         defer stuck_too.release()
         b.run(1000)
-        assert b.worker.hosts[0].tunnels.count() == 1
+        assert b.worker.hosts[0].tunnels.connections.len() == 1
         b.worker.take_order(.Close { host: FIRST }, b.now)
         b.run(10)
         assert b.worker.hosts.is_empty()
@@ -811,11 +811,11 @@ test "no more than 256 connections are carried, and the next waits until one end
         defer { for caller in move callers { caller.release() } }
         for _ in 0u64..=MAX_CONNECTIONS { callers.push(call_port(port, b"", false)?) }
         b.run(20)
-        assert b.worker.hosts[0].tunnels.count() == MAX_CONNECTIONS
-        let before = b.worker.hosts[0].tunnels.next
+        assert b.worker.hosts[0].tunnels.connections.len() == MAX_CONNECTIONS
+        let before = b.worker.hosts[0].tunnels.next_number
         b.worker.hosts[0].tunnels.connections[7].relay.on_host_lost()
         b.run(5)
-        assert b.worker.hosts[0].tunnels.count() == MAX_CONNECTIONS && b.worker.hosts[0].tunnels.next > before
+        assert b.worker.hosts[0].tunnels.connections.len() == MAX_CONNECTIONS && b.worker.hosts[0].tunnels.next_number > before
     }
 }
 
@@ -825,7 +825,7 @@ test "the forwards of two hosts share the 256 connections" {
         defer b.release()
         b.far.gives_no_tickets = true
         let second = HostId { raw: FIRST.raw + 1 }
-        b.worker.take_order(.Open { host: second, endpoint: .Tcp { host: "127.0.0.1", port: b.far.port }, preferred: .None }, b.now)
+        b.worker.take_order(.Open { host: second, endpoint: .Tcp { host: "127.0.0.1", port: b.far.port }, preferred_session: .None }, b.now)
         let one = b.forward(1, 1)
         b.worker.take_order(.Command { host: second, command: .Forward { forward: ForwardId { raw: 2 }, session: "session:one", port: 1 } }, b.now)
         b.run(200)
@@ -838,7 +838,7 @@ test "the forwards of two hosts share the 256 connections" {
             callers.push(call_port(two, b"", false)?)
         }
         b.run(20)
-        assert b.worker.hosts[0].tunnels.count() + b.worker.hosts[1].tunnels.count() == MAX_CONNECTIONS
+        assert b.worker.hosts[0].tunnels.connections.len() + b.worker.hosts[1].tunnels.connections.len() == MAX_CONNECTIONS
     }
 }
 
@@ -1001,7 +1001,7 @@ test "whatever happens to forwards, their programs and the host, nothing of them
                     2 | 3 | 4 => {
                         let count = b.worker.hosts[0].tunnels.forwards.len()
                         if count > 0 {
-                            let port = b.worker.hosts[0].tunnels.forwards[below(mut rng, count)].listens_at
+                            let port = b.worker.hosts[0].tunnels.forwards[below(mut rng, count)].local_port
                             let says = some_bytes(below(mut rng, 100_000), mut rng)
                             let caller: Option<Caller> = try { .Some(call_port(port, says, below(mut rng, 2) == 0)?) } catch { std.sys.IoError { .. } => .None }
                             if move caller is .Some(caller) { callers.push(move caller) }
@@ -1034,11 +1034,11 @@ test "whatever happens to forwards, their programs and the host, nothing of them
             for caller in move std.mem.replace(mut callers, Vec.new()) { caller.release() }
             // The kernel can take 200 ms to bring the last of what a program said.
             for i in 1u64..2000 {
-                if b.worker.hosts[0].tunnels.count() == 0 { break }
+                if b.worker.hosts[0].tunnels.connections.len() == 0 { break }
                 if i % 100 == 0 { b.now += 3 * END_TIME }
                 b.step()
             }
-            assert b.worker.hosts[0].tunnels.count() == 0
+            assert b.worker.hosts[0].tunnels.connections.len() == 0
             b.worker.take_order(.Close { host: FIRST }, b.now)
             b.run(10)
             b.now += 2 * SECOND

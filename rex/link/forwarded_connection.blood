@@ -1,0 +1,143 @@
+namespace rex.link
+
+/// A connection that came in on a forwarded port, and the data socket that carries it.
+struct ForwardedConnection {
+    number: u64,
+    forward: ForwardId,
+    program: std.os.Fd,
+    program_watched: u8 = 0,
+    stage: Stage = .Open,
+    host: Option<std.os.Fd> = .None,
+    host_watched: u8 = 0,
+    is_connected: bool = false,
+    dial_at: Option<u64> = .None,
+    open_by: u64,
+    /// When to look again whether the program is still there, or whether the host takes what it said.
+    look_at: u64 = 0,
+    relay: Relay = Relay {},
+}
+
+@derive(Copy, Eq)
+priv enum Stage {
+    Open,
+    /// The program was told that the host won't say more.
+    ProgramToldEnd,
+    /// The program has closed after it had said all, or it has heard all too. The host still takes what it said, but others get
+    /// the place. At `since` that much of it was left here and in the kernel, and it hasn't become less since then.
+    Leaving { since: u64, left: (u64, u64) },
+}
+
+// The last two bits of a poller's token.
+priv const LISTENER: u64 = 0
+priv const PROGRAM: u64 = 1
+priv const HOST: u64 = 2
+/// Tells the tunnels' sockets from a machine's in the lower half of a poller's token.
+priv const TUNNEL_SOCKETS: u64 = 1 << 31
+priv const REDIAL_EVERY: u64 = SECOND / 20
+/// How long a host may take to close once both sides have said all they wanted.
+priv const END_TIME: u64 = 5 * SECOND
+/// How long it may take nothing while it hasn't got all of that.
+priv const SLOW_END_TIME: u64 = 120 * SECOND
+
+fn token_of(opening: u64, number: u64, end: u64) -> std.sys.Token {
+    std.sys.Token { raw: (opening << 32) | TUNNEL_SOCKETS | (number << 2) | end }
+}
+
+fn ForwardedConnection.release(move c: ForwardedConnection) needs { std.sys.Net } {
+    let ForwardedConnection { program, host, .. } = move c
+    std.sys.Net.close_quiet(move program)
+    if move host is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+}
+
+/// Whether the program could be gone without a word, because it has said all or isn't read.
+fn ForwardedConnection.may_be_deserted(c: ForwardedConnection) -> bool { c.relay.is_live() && !c.relay.hears_program() && !c.is_leaving() }
+
+fn ForwardedConnection.is_leaving(c: ForwardedConnection) -> bool { c.stage is .Leaving { .. } }
+
+/// Whether it is over, and the program has all that came before.
+fn ForwardedConnection.is_done(c: ForwardedConnection) -> bool { c.relay.is_over() && c.relay.for_program().is_empty() }
+
+fn ForwardedConnection.dial(mut c: ForwardedConnection, endpoint: rex.wire.Endpoint, address: Option<std.sys.SocketAddr>, now: u64)
+    needs { std.sys.Net, std.os.Libc }
+{
+    c.dial_at = .None
+    if c.relay.is_over() { return }
+    match move start_connecting(endpoint, address) {
+        .Ok(.Connected { fd }) => c.set_host(move fd, true),
+        .Ok(.InProgress { fd }) => c.set_host(move fd, false),
+        // Many connect at once, and the server's queue is full.
+        .Err(code) => if code == std.os.EAGAIN { c.dial_at = .Some(now + REDIAL_EVERY) } else { c.relay.on_host_lost() }
+    }
+}
+
+priv fn ForwardedConnection.set_host(mut c: ForwardedConnection, move fd: std.os.Fd, is_connected: bool) needs { std.sys.Net } {
+    if move std.mem.replace(mut c.host, .Some(move fd)) is .Some(before) { std.sys.Net.close_quiet(move before) }
+    c.is_connected = is_connected
+}
+
+/// Returns how much came.
+fn ForwardedConnection.hear_host(mut c: ForwardedConnection, mut buffer: std.bytes.Bytes, mut rng: std.rand.Rng) -> u64
+    needs { std.sys.Net }
+{
+    let .Some(fd) = c.host else { return 0 }
+    if !c.is_connected {
+        c.is_connected = (try std.sys.Net.connect_finish(fd)).is_ok()
+        if !c.is_connected { c.relay.on_host_lost() }
+        return 0
+    }
+    if !c.relay.hears_host() { return 0 }
+    match read_some(fd, mut buffer) {
+        .Bytes { count: 0 } | .Broken { .. } => c.relay.on_host_lost(),
+        .Bytes { count } => {
+            c.relay.on_host(buffer.view_of(), mut rng)
+            return count
+        }
+        .WouldBlock => {}
+    }
+    0
+}
+
+fn ForwardedConnection.write_to_host(mut c: ForwardedConnection) needs { std.sys.Net } {
+    let .Some(fd) = c.host else { return }
+    while c.is_connected && !c.relay.for_host().is_empty() {
+        match write_some(fd, c.relay.for_host()) {
+            .Bytes { count } => c.relay.host_took(count),
+            .WouldBlock => return,
+            .Broken { .. } => c.relay.on_host_write_failed(),
+        }
+    }
+}
+
+/// Goes without the host's close once the host has taken nothing more for long. That it has all doesn't count: a program there
+/// may not have read it yet, and Rex drops that with the connection.
+fn ForwardedConnection.close_when_stuck(mut c: ForwardedConnection, mut rng: std.rand.Rng, now: u64) needs { std.os.Libc } {
+    if !c.is_leaving() || now < c.look_at { return }
+    c.look_at = now + END_TIME
+    c.look_for_progress(now)
+    if c.stage is .Leaving { since, .. } && now >= since + SLOW_END_TIME { c.relay.close(mut rng) }
+}
+
+fn ForwardedConnection.look_for_progress(mut c: ForwardedConnection, now: u64) needs { std.os.Libc } {
+    let still = c.left_for_host()
+    if c.stage is .Leaving { left, .. } && still < left { c.stage = .Leaving { since: now, left: still } }
+}
+
+/// How much of what the program said is still here, and how much memory the kernel holds for the host. For a socket file that
+/// is more than what is in it, so only that it shrinks says something. Replies to pings make it grow, but they don't bring it
+/// below where it was.
+fn ForwardedConnection.left_for_host(c: ForwardedConnection) -> (u64, u64) needs { std.os.Libc } {
+    (c.relay.unsent_payload, match c.host { .Some(fd) => held_by_kernel(fd), .None => 0 })
+}
+
+fn ForwardedConnection.watch(mut c: ForwardedConnection, mut poller: std.sys.Poller, opening: u64) needs { std.sys.Poll } {
+    let program = interest(c.relay.hears_program(), !c.relay.for_program().is_empty())
+    let host = if c.is_connected { interest(c.relay.hears_host(), !c.relay.for_host().is_empty()) } else { WRITES }
+    c.watch_for(mut poller, opening, if program == 0 { ONLY_ITS_END } else { program }, host)
+}
+
+fn ForwardedConnection.watch_for(mut c: ForwardedConnection, mut poller: std.sys.Poller, opening: u64, program: u8, host: u8)
+    needs { std.sys.Poll }
+{
+    c.program_watched = watch_fd(mut poller, c.program, token_of(opening, c.number, PROGRAM), c.program_watched, program)
+    if c.host is .Some(fd) { c.host_watched = watch_fd(mut poller, fd, token_of(opening, c.number, HOST), c.host_watched, host) }
+}

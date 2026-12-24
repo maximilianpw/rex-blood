@@ -1,27 +1,26 @@
 namespace rex.link
 
-/// What the program's own thread, `work` and `help` pass to each other.
 priv struct Mailbox {
-    orders: Vec<Order>,
-    jobs: Vec<Job>,
-    events: Vec<Event>,
-    /// Terminal contents and output waiting in `events`, by pane.
-    unread: Vec<(PaneId, u64)>,
+    orders: Vec<Order> = [],
+    jobs: Vec<Job> = [],
+    events: Vec<Event> = [],
+    /// How many bytes of terminal contents and output wait in `events`, by pane.
+    unread: Vec<(PaneId, u64)> = [],
     /// The doorbell rang and nobody drained since.
-    rung: bool,
+    rung: bool = false,
     /// A pane has so much unread output that its socket isn't read.
-    choked: bool,
-    helpers: u64,
-    looking_up: u64,
-    decoding: u64,
-    closing: bool,
+    choked: bool = false,
+    helpers: u64 = 0,
+    looking_up: u64 = 0,
+    decoding: u64 = 0,
+    closing: bool = false,
     poller: Option<std.sys.Poller>,
     /// Where the servers are that are online now, except those behind a socket file.
-    reached: Vec<(rex.wire.Endpoint, std.sys.SocketAddr)>,
+    online: Vec<(rex.wire.Endpoint, std.sys.SocketAddr)> = [],
 }
 
 priv enum Order {
-    Open { host: HostId, endpoint: rex.wire.Endpoint, preferred: Option<str> },
+    Open { host: HostId, endpoint: rex.wire.Endpoint, preferred_session: Option<str> },
     Close { host: HostId },
     Command { host: HostId, command: Command },
     Found { name: str, found: Result<Vec<str>, str> },
@@ -43,11 +42,11 @@ pub fn Bridge.open() -> Bridge needs { std.sys.Poll } fails { std.sys.IoError } 
     let poller = std.sys.Poll.open()?
     errdefer { let _ = (try std.sys.Poll.close(mut poller)).is_ok() }
     let waker = poller.waker(WAKE)?
-    let mailbox = Mailbox {
-        orders: Vec.new(), jobs: Vec.new(), events: Vec.new(), unread: Vec.new(), rung: false, choked: false
-        helpers: 0, looking_up: 0, decoding: 0, closing: false, poller: .Some(move poller), reached: Vec.new()
+    Bridge {
+        mailbox: std.sync.Shared.new_mutex(Mailbox { poller: .Some(move poller) })
+        waker: move waker
+        job_bell: std.sync.Shared.new(std.sync.Channel.unbounded<()>())
     }
-    Bridge { mailbox: std.sync.Shared.new_mutex(move mailbox), waker: move waker, job_bell: std.sync.Shared.new(std.sync.Channel.unbounded<()>()) }
 }
 
 pub fn Bridge.share(b: Bridge) -> Bridge {
@@ -76,7 +75,7 @@ pub fn Bridge.is_busy(b: Bridge) -> bool {
 /// The address that the server at `endpoint` answers on. Nothing unless it is online, and for a socket file.
 pub fn Bridge.address_of(b: Bridge, endpoint: rex.wire.Endpoint) -> Option<std.sys.SocketAddr> {
     std.sync.Shared.with_mutex(b.mailbox) { mut mail =>
-        for (known, address) in mail.reached { if known == endpoint { return .Some(address) } }
+        for (known, address) in mail.online { if known == endpoint { return .Some(address) } }
         .None
     }
 }
@@ -86,17 +85,15 @@ fn Bridge.order(b: Bridge, move order: Order) {
     b.waker.wake()
 }
 
-/// Hosts reached over real sockets, by the threads that run `work` and `help` on the same bridge.
 pub layer Rex.Live(bridge: Bridge): Rex {
     fn open(host: HostId, endpoint: rex.wire.Endpoint, preferred_session: Option<str>) {
-        bridge.order(.Open { host, endpoint: endpoint.clone(), preferred: preferred_session.clone() })
+        bridge.order(.Open { host, endpoint: endpoint.clone(), preferred_session: preferred_session.clone() })
     }
     fn close(host: HostId) { bridge.order(.Close { host }) }
     fn send(host: HostId, move command: Command) { bridge.order(.Command { host, command: move command }) }
     fn drain(mut events: Vec<Event>) {
         let was_choked = std.sync.Shared.with_mutex(bridge.mailbox) { mut mail =>
-            let fresh = std.mem.replace(mut mail.events, Vec.new())
-            for event in move fresh { events.push(move event) }
+            events.append_move(std.mem.take(mut mail.events))
             mail.unread.clear()
             mail.rung = false
             std.mem.replace(mut mail.choked, false)

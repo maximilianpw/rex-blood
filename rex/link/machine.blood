@@ -2,142 +2,49 @@ namespace rex.link
 
 /// One host's connections, as a state machine that never touches a socket.
 ///
-/// The caller opens the sockets in `dials`, closes the ones in `closes`, passes in what happens to
-/// them, writes out what `unsent` holds and has the snapshots in `undecoded` decoded.
-pub struct Machine {
-    priv host: HostId,
-    priv address: str,
-    priv identity: Identity,
-    priv preferred: Option<str>,
-    priv rng: std.rand.Rng,
-    priv next_socket: u64,
-    priv next_request: u64,
-    priv next_attempt: u64,
-    priv control: Control,
+/// `Host` opens the sockets in `dials`, closes the ones in `closes`, passes in what happens to them, writes out what `unsent`
+/// holds and has the snapshots in `undecoded` decoded.
+struct Machine {
+    host: HostId,
+    host_header: str,
+    identity: Identity,
+    preferred_session: Option<str>,
+    rng: std.rand.Rng,
+    next_socket: u64,
+    next_request: u64,
+    next_attempt: u64,
+    control: Control,
     /// Which run of the server the last bootstrap was from.
-    priv instance: Option<str>,
-    priv panes: Vec<Pane>,
+    instance: Option<str>,
+    panes: Vec<Pane>,
     /// In the order they were sent.
-    priv calls: Vec<InFlight>,
+    calls: Vec<Call>,
     /// When the server last finished a request that waited for a person.
-    priv person_at: u64,
-    /// Sessions this client has attached to, which it needs before it may stream their terminals.
-    priv attached: Vec<str>,
-    /// Events that came before the answer to `session.bootstrap`.
-    priv early: Vec<(u64, rex.wire.Event)>,
-    priv leaving: Vec<Leaving>,
-    pub dials: Vec<u64>,
-    pub closes: Vec<u64>,
-    /// Which of `closes` hold requests that were given up, and must not send them any more.
-    pub resets: Vec<u64>,
-    /// Control sockets on which a Rex server introduced itself.
-    pub good: Vec<u64>,
-    /// Control sockets that were given up before one did.
-    pub bad: Vec<u64>,
-    pub undecoded: Vec<Undecoded>,
-    pub events: Vec<Event>,
+    person_answered_at: u64,
+    /// The server streams only terminals of sessions that this client has attached to.
+    attached_sessions: Vec<str>,
+    /// By number, those from before the answer to `session.bootstrap`.
+    early_events: Vec<(u64, rex.wire.Event)>,
+    leaving: Vec<Leaving>,
+    dials: Vec<u64>,
+    closes: Vec<Close>,
+    /// Control sockets, and whether a Rex server introduced itself there.
+    verdicts: Vec<(u64, bool)>,
+    undecoded: Vec<Undecoded>,
+    events: Vec<Event>,
 }
 
-/// A snapshot to decode. What comes of it goes to `Machine.on_decoded`.
-pub struct Undecoded { pane: PaneId, attempt: u64, snapshot: Vec<u8> }
+@derive(Copy)
+struct Close { socket: u64, discards_unsent: bool }
 
-priv struct Control {
-    phase: ControlPhase,
-    socket: u64,
-    ws: http.WsClient,
-    incoming: MessageDeadline,
-    /// Secret. Lets a new connection go on as the same client.
-    token: Option<str>,
-    failures: u32,
-    max_message: u64,
-    /// The newest request that the server has read for sure, because it answered it or a ping behind it.
-    read_to: u64,
-    /// The newest request with a ping behind it.
-    pinged_after: u64,
-}
+struct Undecoded { pane: PaneId, attempt: u64, snapshot: Vec<u8> }
 
-@derive(Copy, Eq, Show)
-priv enum ControlPhase {
-    Waiting { retry_at: u64 },
-    Dialing { until: u64 },
-    Greeting { until: u64 },
-    Bootstrapping { until: u64 },
-    Online { pulse: Pulse },
-    Stopped,
-}
+/// The last words for a socket nobody needs any more.
+priv struct Leaving { socket: u64, bytes: Vec<u8>, until: u64 }
 
 /// When a socket was last heard, and whether it was pinged since.
 @derive(Copy, Eq, Show)
-pub struct Pulse { heard_at: u64, pinged: bool }
-
-priv struct Pane {
-    id: PaneId,
-    /// Which try at a stream this is, of all panes. What was asked for an earlier one is ignored.
-    attempt: u64,
-    session: str,
-    block: str,
-    phase: PanePhase,
-    socket: u64,
-    ws: http.WsClient,
-    incoming: MessageDeadline,
-    ticket: Option<rex.wire.Ticket>,
-    mark: Option<rex.wire.StreamMark>,
-    /// Bytes of the stream taken so far, its own messages included.
-    received: u64,
-    stream: rex.wire.TerminalStream,
-    /// How long the server keeps the stream for `RetryResume`.
-    resume_until: u64,
-    /// How much of the stream was there when a message in it didn't finish.
-    stuck_at: Option<u64>,
-    /// How often in a row it had to start over, and how often of those the server was to blame.
-    restarts: u32,
-    refusals: u32,
-    contents: Contents,
-    /// What the stream brought since the snapshot, while `contents` are on their way.
-    later: Vec<PaneEvent>,
-    /// How many bytes of the stream `later` stands for.
-    later_len: u64,
-}
-
-@derive(Copy, Eq, Show)
-priv enum PanePhase {
-    /// Until the control connection can ask for a ticket.
-    Idle,
-    AwaitingSession,
-    AwaitingTicket,
-    RetryTicket { at: u64 },
-    /// `resuming` when the socket goes on with the stream in `mark`.
-    Dialing { until: u64, resuming: bool },
-    Greeting { until: u64, resuming: bool },
-    /// Without a `pulse`, the window has so much left to read that the socket isn't read.
-    Live { pulse: Option<Pulse> },
-    RetryResume { at: u64 },
-    Ended,
-}
-
-/// How the window gets to know what the terminal showed when the stream began.
-priv enum Contents {
-    Missing,
-    /// The snapshot is in `Machine.undecoded`, or with whoever took it from there.
-    Decoding,
-    /// Asked for as text, because the snapshot couldn't be read. The server keeps the rest under `id`.
-    Fetching { vt: Vec<u8>, id: Option<u64> },
-    Shown,
-}
-
-priv struct InFlight { id: u64, purpose: Purpose, sent_at: u64, waits_for_person: bool }
-
-@derive(Eq, Show)
-priv enum Purpose {
-    Caller { id: u64 },
-    Bootstrap,
-    AttachSession { session: str },
-    Ticket { pane: PaneId, attempt: u64 },
-    Contents { pane: PaneId, attempt: u64 },
-}
-
-/// The last words for a socket nobody needs any more.
-priv struct Leaving { socket: u64, bytes: Vec<u8>, sent: u64, until: u64 }
+struct Pulse { heard_at: u64, pinged: bool }
 
 priv const SECOND: u64 = 1_000_000_000
 priv const DIAL_TIMEOUT: u64 = 10 * SECOND
@@ -145,65 +52,43 @@ priv const REPLY_TIMEOUT: u64 = 8 * SECOND
 priv const LEAVE_TIMEOUT: u64 = SECOND
 priv const PING_AFTER: u64 = 10 * SECOND
 priv const DEAD_AFTER: u64 = 20 * SECOND
-priv const ANSWER_TIMEOUT: u64 = 60 * SECOND
-priv const RESUME_EVERY: u64 = SECOND / 2
-/// How often in a row a server may fail to stream a terminal.
-priv const MAX_REFUSALS: u32 = 6
-priv const CONTENTS_PART: u64 = 262_144
-priv const MAX_UNSENT: u64 = 8_388_608
-/// How many requests the server may owe an answer before callers have to wait.
-priv const MAX_CALLS: u64 = 4096
+priv const MAX_MESSAGE: u64 = 16_777_216
 /// How much a pane's window may have left to read before its socket has to wait.
 priv const MAX_UNREAD: u64 = 2_097_152
-priv const MAX_FRAME: u64 = 16_777_216
-priv const CONTROL_PROTOCOL: str = "rex.control.v1"
 
-/// `address` is what goes into the HTTP `Host` header.
-pub fn Machine.new(host: HostId, address: str, identity: Identity, preferred: Option<str>, seed: u64) -> Machine {
+fn Machine.new(host: HostId, host_header: str, identity: Identity, preferred_session: Option<str>, seed: u64) -> Machine {
     Machine {
         host
-        address: address.clone()
+        host_header: host_header.clone()
         identity: identity.clone()
-        preferred: preferred.clone()
+        preferred_session: preferred_session.clone()
         rng: std.rand.seeded(seed)
         next_socket: 1
         next_request: 1
         next_attempt: 1
-        control: Control {
-            phase: .Waiting { retry_at: 0 }
-            socket: 0
-            ws: http.WsClient.closed()
-            incoming: MessageDeadline {}
-            token: .None
-            failures: 0
-            max_message: 65536
-            read_to: 0
-            pinged_after: 0
-        }
+        control: Control {}
         instance: .None
         panes: Vec.new()
         calls: Vec.new()
-        person_at: 0
-        attached: Vec.new()
-        early: Vec.new()
+        person_answered_at: 0
+        attached_sessions: Vec.new()
+        early_events: Vec.new()
         leaving: Vec.new()
         dials: Vec.new()
         closes: Vec.new()
-        resets: Vec.new()
-        good: Vec.new()
-        bad: Vec.new()
+        verdicts: Vec.new()
         undecoded: Vec.new()
         events: Vec.new()
     }
 }
 
-pub fn Machine.command(mut m: Machine, move command: Command, now: u64) {
+fn Machine.command(mut m: Machine, move command: Command, now: u64) {
     match move command {
         .Call { id, request } => m.call(id, request, now),
         .Input { pane, id, request } => if m.is_live(pane) { m.call(id, request, now) } else { m.answer(id, .Err(.NotSent)) },
         .Attach { pane, session, block } => m.attach(pane, session, block, now),
         .Detach { pane } => m.detach(pane, now),
-        // `Tunnels` does these.
+        // `Host` leaves these to `Tunnels`.
         .Forward { .. } | .StopForwarding { .. } => {}
         .Reconnect => match m.control.phase {
             .Online { .. } => {}
@@ -217,126 +102,86 @@ pub fn Machine.command(mut m: Machine, move command: Command, now: u64) {
 }
 
 /// Says goodbye on every socket. The machine is of no use after this but for `unsent`.
-pub fn Machine.leave(mut m: Machine, now: u64) {
-    while m.panes.len() > 0 { m.detach(m.panes[0].id, now) }
-    if m.control.ws.phase() is .Open {
-        let _ = said_goodbye(mut m.control.ws, m.mask())
-        m.leaving.push(Leaving { socket: m.control.socket, bytes: m.control.ws.tx_view().to_vec(), sent: 0, until: now + LEAVE_TIMEOUT })
-    } else { m.close_socket(m.control.socket) }
+fn Machine.leave(mut m: Machine, now: u64) {
+    while !m.panes.is_empty() { m.detach(m.panes[0].id, now) }
+    m.say_goodbye(m.control.socket, std.mem.replace(mut m.control.ws, http.WsClient.closed()), now)
     m.fail_calls()
     m.control.phase = .Stopped
     m.control.socket = 0
 }
 
-/// Whether every goodbye is out.
-pub fn Machine.has_left(m: Machine) -> bool { m.leaving.is_empty() }
+fn Machine.has_left(m: Machine) -> bool { m.leaving.is_empty() }
 
-pub fn Machine.unsent(m: Machine, socket: u64) -> [u8] from { m } {
+/// A close frame is all the server needs to drop this client at once.
+fn Machine.say_goodbye(mut m: Machine, socket: u64, move ws: http.WsClient, now: u64) {
+    if !(ws.phase() is .Open) {
+        m.close_socket(socket, false)
+        return
+    }
+    let _ = (try ws.close(http.WsClose.normal(), next_mask(mut m.rng))).is_ok()
+    m.leaving.push(Leaving { socket, bytes: ws.tx_view().to_vec(), until: now + LEAVE_TIMEOUT })
+}
+
+fn Machine.unsent(m: Machine, socket: u64) -> [u8] from { m } {
     if socket == m.control.socket { return m.control.ws.tx_view() }
-    for i in 0u64..m.panes.len() {
-        if m.panes[i].socket == socket { return m.panes[i].ws.tx_view() }
-    }
-    for i in 0u64..m.leaving.len() {
-        if m.leaving[i].socket == socket { return m.leaving[i].bytes[m.leaving[i].sent..] }
-    }
+    if m.pane_on(socket) is .Some(i) { return m.panes[i].ws.tx_view() }
+    if m.leaving_on(socket) is .Some(i) { return m.leaving[i].bytes }
     []
 }
 
-pub fn Machine.sent(mut m: Machine, socket: u64, count: u64) {
-    if socket == m.control.socket {
-        m.control.ws.consume_tx(count)
-        return
-    }
-    if m.pane_on(socket) is .Some(i) {
-        m.panes[i].ws.consume_tx(count)
-        return
-    }
-    for i in 0u64..m.leaving.len() {
-        if m.leaving[i].socket != socket { continue }
-        m.leaving[i].sent += count
-        if m.leaving[i].sent == m.leaving[i].bytes.len() {
-            m.closes.push(socket)
-            let _ = m.leaving.try_remove(i)
-        }
-        return
+fn Machine.sent(mut m: Machine, socket: u64, count: u64) {
+    if socket == m.control.socket { m.control.ws.consume_tx(count) }
+    else if m.pane_on(socket) is .Some(i) { m.panes[i].ws.consume_tx(count) }
+    else if m.leaving_on(socket) is .Some(i) {
+        m.leaving[i].bytes.consume(count)
+        if m.leaving[i].bytes.is_empty() { m.finish_leaving(i) }
     }
 }
 
+priv fn Machine.leaving_on(m: Machine, socket: u64) -> Option<u64> { m.leaving.find_index { l => l.socket == socket } }
+
+priv fn Machine.finish_leaving(mut m: Machine, i: u64) {
+    m.closes.push(Close { socket: m.leaving[i].socket, discards_unsent: false })
+    let _ = m.leaving.try_remove(i)
+}
+
 /// Takes in how much of each pane's output the window hasn't read yet, before `on_tick`.
-pub fn Machine.on_unread(mut m: Machine, unread: Vec<(PaneId, u64)>, now: u64) {
+fn Machine.on_unread(mut m: Machine, unread: Vec<(PaneId, u64)>, now: u64) {
     for i in 0u64..m.panes.len() {
-        let .Live { pulse } = m.panes[i].phase else { continue }
+        let .Live { mark, pulse } = m.panes[i].phase else { continue }
         let waiting = m.panes[i].later_len
         for (pane, count) in unread { if pane == m.panes[i].id { waiting += count } }
-        if waiting >= MAX_UNREAD { m.panes[i].phase = .Live { pulse: .None } }
+        if waiting >= MAX_UNREAD { m.panes[i].phase = .Live { mark, pulse: .None } }
         else if pulse is .None {
-            m.panes[i].phase = .Live { pulse: .Some(Pulse.new(now)) }
+            m.panes[i].phase = .Live { mark, pulse: .Some(Pulse.new(now)) }
             m.panes[i].incoming.expect_again(m.panes[i].contents is .Missing, now)
         }
     }
 }
 
 /// Whether to take what `socket` brings. If not, leaving it there slows the terminal's program down.
-pub fn Machine.reads(m: Machine, socket: u64) -> bool {
-    match m.pane_on(socket) { .Some(i) => !(m.panes[i].phase is .Live { pulse: .None }), .None => true }
+fn Machine.reads(m: Machine, socket: u64) -> bool {
+    match m.pane_on(socket) { .Some(i) => !(m.panes[i].phase is .Live { pulse: .None, .. }), .None => true }
 }
 
-pub fn Machine.on_open(mut m: Machine, socket: u64, now: u64) {
-    if socket == m.control.socket {
-        m.control.ws = m.websocket("/api/control", CONTROL_PROTOCOL)
-        m.control.incoming = MessageDeadline {}
-        m.control.phase = .Greeting { until: now + REPLY_TIMEOUT }
-        return
-    }
-    let .Some(i) = m.pane_on(socket) else { return }
-    let .Dialing { resuming, .. } = m.panes[i].phase else { return }
-    m.panes[i].ws = m.websocket("/api/data", rex.wire.TERMINAL_PROTOCOL)
-    m.panes[i].incoming = MessageDeadline {}
-    m.panes[i].phase = .Greeting { until: now + REPLY_TIMEOUT, resuming }
+fn Machine.on_open(mut m: Machine, socket: u64, now: u64) {
+    if socket == m.control.socket { m.on_control_open(now) } else if m.pane_on(socket) is .Some(i) { m.on_pane_open(i, now) }
 }
 
-pub fn Machine.on_bytes(mut m: Machine, socket: u64, bytes: [u8], now: u64) {
-    let seen: Vec<http.WsEvent> = Vec.new()
-    if socket == m.control.socket {
-        if m.control.phase is .Online { .. } { m.control.phase = .Online { pulse: Pulse.new(now) } }
-        m.control.incoming.take(bytes)
-        let broken: Option<http.WsError> = try { m.control.ws.receive(bytes, mut seen)?; .None } catch { e => .Some(e) }
-        while m.control.ws.has_pending_reply() { let _ = m.control.ws.encode_next_reply(m.mask()) }
-        for event in move seen {
-            if m.control.socket != socket { return }
-            m.on_control(move event, now)
-        }
-        if m.control.socket != socket { return }
-        if broken is .Some(e) { m.lose_control(broken_socket(e), now) } else { m.control.incoming.expect(false, now) }
-        return
-    }
-    let .Some(i) = m.pane_on(socket) else { return }
-    if m.panes[i].phase is .Live { pulse: .Some(_) } { m.panes[i].phase = .Live { pulse: .Some(Pulse.new(now)) } }
-    m.panes[i].incoming.take(bytes)
-    let broken: Option<http.WsError> = try { m.panes[i].ws.receive(bytes, mut seen)?; .None } catch { e => .Some(e) }
-    while m.panes[i].ws.has_pending_reply() { let _ = m.panes[i].ws.encode_next_reply(m.mask()) }
-    for event in move seen {
-        let .Some(at) = m.pane_on(socket) else { return }
-        m.on_data(at, move event, now)
-    }
-    let .Some(at) = m.pane_on(socket) else { return }
-    if broken is .Some(_) { m.restart(at, "", now) } else { m.panes[at].incoming.expect(m.panes[at].contents is .Missing, now) }
+fn Machine.on_bytes(mut m: Machine, socket: u64, bytes: [u8], now: u64) {
+    if socket == m.control.socket { m.on_control_bytes(bytes, now) }
+    else if m.pane_on(socket) is .Some(i) { m.on_pane_bytes(i, bytes, now) }
 }
 
 /// The socket broke or never opened, and is in `closes` now. `why` is a sentence to show, or empty.
-pub fn Machine.on_closed(mut m: Machine, socket: u64, why: str, now: u64) {
-    if socket == m.control.socket {
-        m.lose_control(if why.is_empty() { "The connection was lost." } else { why }, now)
-    } else if m.pane_on(socket) is .Some(i) {
-        m.interrupt(i, now)
-    } else if m.leaving.any({ l => l.socket == socket }) {
-        m.leaving.retain({ l => l.socket != socket })
-        m.closes.push(socket)
-    }
+fn Machine.on_closed(mut m: Machine, socket: u64, why: str, now: u64) {
+    if socket == m.control.socket { m.lose_control(if why.is_empty() { "The connection was lost." } else { why }, now) }
+    else if m.pane_on(socket) is .Some(i) { m.interrupt(i, now) }
+    else if m.leaving_on(socket) is .Some(i) { m.finish_leaving(i) }
 }
 
 /// When `on_tick` next has something to do.
-pub fn Machine.deadline(m: Machine) -> Option<u64> {
+fn Machine.deadline(m: Machine) -> Option<u64> {
     let next = m.control_deadline()
     for pane in m.panes { next = std.num.min(next, pane.deadline()) }
     if m.next_lapse() is .Some((_, at)) { next = std.num.min(next, at) }
@@ -344,111 +189,17 @@ pub fn Machine.deadline(m: Machine) -> Option<u64> {
     if next == std.u64.MAX { .None } else { .Some(next) }
 }
 
-pub fn Machine.on_tick(mut m: Machine, now: u64) {
+fn Machine.on_tick(mut m: Machine, now: u64) {
     if now >= m.control_deadline() { m.on_control_due(now) }
-    while m.next_lapse() is .Some((i, at)) {
-        if now < at { break }
-        m.lapse(i, now)
-    }
+    while m.next_lapse() is .Some((i, at)) && now >= at { m.lapse(i, now) }
     for i in 0u64..m.panes.len() { if now >= m.panes[i].deadline() { m.on_pane_due(i, now) } }
-    for l in m.leaving { if now >= l.until { m.closes.push(l.socket) } }
-    m.leaving.retain({ l => now < l.until })
-}
-
-priv fn Machine.control_deadline(m: Machine) -> u64 {
-    let arrival = m.control.incoming.deadline()
-    match m.control.phase {
-        .Waiting { retry_at } => retry_at,
-        .Dialing { until } | .Greeting { until } => until,
-        // The answer can be long. Once it is coming, it has the time that every message has.
-        .Bootstrapping { until } => std.num.max(until, arrival ?? 0),
-        .Online { pulse } => std.num.min(std.num.min(pulse.deadline(), arrival ?? std.u64.MAX), m.next_probe() ?? std.u64.MAX),
-        .Stopped => std.u64.MAX,
-    }
-}
-
-priv fn Machine.on_control_due(mut m: Machine, now: u64) {
-    match m.control.phase {
-        .Waiting { .. } => m.dial_control(now),
-        .Dialing { .. } => m.lose_control("The host didn't answer.", now),
-        .Greeting { .. } | .Bootstrapping { .. } => m.lose_control("The Rex server didn't answer.", now),
-        .Online { pulse } => {
-            let is_late = now >= (m.control.incoming.deadline() ?? std.u64.MAX)
-            if is_late || pulse.pinged && now >= pulse.deadline() { m.lose_control("The host stopped answering.", now) } else {
-                m.control.phase = .Online { pulse: Pulse { pinged: true, ..pulse } }
-                m.probe(now)
-            }
-        }
-        .Stopped => {}
-    }
-}
-
-priv fn Pane.deadline(p: Pane) -> u64 {
-    match p.phase {
-        .RetryTicket { at } | .RetryResume { at } => at,
-        .Dialing { until, .. } | .Greeting { until, .. } => until,
-        .Live { pulse: .Some(pulse) } => std.num.min(pulse.deadline(), p.incoming.deadline() ?? std.u64.MAX),
-        .Idle | .AwaitingSession | .AwaitingTicket | .Live { pulse: .None } | .Ended => std.u64.MAX,
-    }
-}
-
-priv fn Machine.on_pane_due(mut m: Machine, i: u64, now: u64) {
-    match m.panes[i].phase {
-        .RetryTicket { .. } => m.ask_ticket(i, now),
-        .RetryResume { .. } => m.dial_pane(i, true, now),
-        .Dialing { .. } | .Greeting { .. } => m.interrupt(i, now),
-        .Live { pulse: .Some(pulse) } => {
-            if now >= (m.panes[i].incoming.deadline() ?? std.u64.MAX) { m.on_stuck(i, now) }
-            else if pulse.pinged { m.interrupt(i, now) } else {
-                m.panes[i].phase = .Live { pulse: .Some(Pulse { pinged: true, ..pulse }) }
-                let sent: Result<(), http.WsError> = try { .Ok(m.panes[i].ws.send_ping([], m.mask())?) } catch { e => .Err(e) }
-                if sent is .Err(_) { m.interrupt(i, now) }
-            }
-        }
-        .Idle | .AwaitingSession | .AwaitingTicket | .Live { pulse: .None } | .Ended => {}
-    }
+    while m.leaving.find_index({ l => now >= l.until }) is .Some(i) { m.finish_leaving(i) }
 }
 
 fn Pulse.new(now: u64) -> Pulse { Pulse { heard_at: now, pinged: false } }
 
 /// When the silence asks for a ping or, after one, means the socket is dead.
 fn Pulse.deadline(pulse: Pulse) -> u64 { pulse.heard_at + if pulse.pinged { DEAD_AFTER } else { PING_AFTER } }
-
-fn Machine.pane_on(m: Machine, socket: u64) -> Option<u64> {
-    if socket == 0 { return .None }
-    for i in 0u64..m.panes.len() { if m.panes[i].socket == socket { return .Some(i) } }
-    .None
-}
-
-fn Machine.pane(m: Machine, id: PaneId) -> Option<u64> {
-    for i in 0u64..m.panes.len() { if m.panes[i].id == id { return .Some(i) } }
-    .None
-}
-
-/// The pane, unless it has given up on try `attempt`.
-fn Machine.pane_at(m: Machine, id: PaneId, attempt: u64) -> Option<u64> {
-    for i in 0u64..m.panes.len() { if m.panes[i].id == id && m.panes[i].attempt == attempt { return .Some(i) } }
-    .None
-}
-
-fn Machine.mask(mut m: Machine) -> [u8; 4] {
-    let n = m.rng.next()
-    [(n & 0xFF).to_u8(), ((n >> 8) & 0xFF).to_u8(), ((n >> 16) & 0xFF).to_u8(), ((n >> 24) & 0xFF).to_u8()]
-}
-
-fn Machine.websocket(mut m: Machine, target: str, protocol: str) -> http.WsClient {
-    let nonce: [u8; 16] = [0u8; 16]
-    for i in 0u64..16 { nonce[i] = (m.rng.next() & 0xFF).to_u8() }
-    let config = http.WsClientConfig { max_frame_bytes: MAX_FRAME, max_message_bytes: MAX_FRAME }
-    let ws: Result<http.WsClient, http.WsError> = try { .Ok(http.WsClient.connect(m.address, target, nonce, [], .Some(protocol.clone()), config)?) } catch { e => .Err(e) }
-    // It fails only for a host name with a control character in it, which `Endpoint.parse` refuses.
-    match move ws { .Ok(ws) => move ws, .Err(_) => http.WsClient.closed() }
-}
-
-/// A close frame is all the server needs to drop this client at once.
-priv fn said_goodbye(mut ws: http.WsClient, mask: [u8; 4]) -> Result<(), http.WsError> {
-    try { .Ok(ws.close(http.WsClose.normal(), mask)?) } catch { e => .Err(e) }
-}
 
 fn Machine.open_socket(mut m: Machine) -> u64 {
     let socket = m.next_socket
@@ -457,22 +208,16 @@ fn Machine.open_socket(mut m: Machine) -> u64 {
     socket
 }
 
-fn Machine.close_socket(mut m: Machine, socket: u64) {
+fn Machine.close_socket(mut m: Machine, socket: u64, discards_unsent: bool) {
     if socket == 0 { return }
-    // One that was never opened needs no closing.
-    let waiting = m.dials.len()
-    m.dials.retain({ s => s != socket })
-    if m.dials.len() == waiting { m.closes.push(socket) }
+    if m.dials.find_index({ s => s == socket }) is .Some(i) { let _ = m.dials.try_remove(i) } else {
+        m.closes.push(Close { socket, discards_unsent })
+    }
 }
 
 fn Machine.emit(mut m: Machine, state: HostState) { m.events.push(.Host { host: m.host, state: state.clone() }) }
 
-priv fn broken_socket(e: http.WsError) -> str {
-    match e {
-        .BadUpgrade { status, .. } => if status == 403 {
-            "The Rex server doesn't let this user in."
-        } else { "There is no Rex server at this address." },
-        .BadAcceptKey | .BadHeader { .. } | .HeaderTooLarge { .. } => "There is no Rex server at this address.",
-        _ => "The Rex server sent something rex-blood can't read.",
-    }
+fn Machine.open_ws(mut m: Machine, target: str, protocol: str) -> http.WsClient {
+    // `Endpoint.parse` refuses the host names it fails for.
+    open_websocket(m.host_header, target, protocol, MAX_MESSAGE, mut m.rng) ?? http.WsClient.closed()
 }

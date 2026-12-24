@@ -1,18 +1,16 @@
 namespace rex.link
 
-/// What is on its way over a WebSocket, and by when it must be there.
+/// By when the message that is coming in over a WebSocket must be there.
 ///
-/// A message that has begun has 20 seconds to arrive, and a terminal's first contents have 30. Every 16 KiB
-/// that come give it all of that time again: a slow line may take long over something big, but a server that
-/// sends a byte now and then can't keep anyone waiting.
-pub struct MessageDeadline {
+/// Every 16 KiB that come give it all of its time again: a slow line may take long over something big, but a server that sends a
+/// byte now and then can't keep anyone waiting.
+struct MessageDeadline {
     count: u64 = 0
     /// How much of the empty line that ends the HTTP response came last.
     blank: u64 = 0
-    /// The first bytes of the frame that is coming in, which say how long it is.
     head: [u8; 10] = [0u8; 10]
     head_len: u64 = 0
-    left: u64 = 0
+    payload_left: u64 = 0
     /// Where the unfinished message began. Pings can come between its frames.
     start: Option<u64> = .None
     is_split: bool = false
@@ -26,68 +24,67 @@ priv const MESSAGE_TIME: u64 = 20 * SECOND
 priv const CONTENTS_TIME: u64 = 30 * SECOND
 priv const PIECE: u64 = 16_384
 priv const HEAD_END: str = "\r\n\r\n"
-priv const CONTROL_FRAME: u8 = 8
+priv const FIRST_CONTROL_OPCODE: u8 = 8
 
-fn MessageDeadline.take(mut c: MessageDeadline, bytes: [u8]) {
+fn MessageDeadline.take(mut d: MessageDeadline, bytes: [u8]) {
     let at: u64 = 0
     while at < bytes.len() {
-        if c.blank < HEAD_END.len() {
-            c.blank = if bytes[at] == HEAD_END.byte(c.blank) { c.blank + 1 } else if bytes[at] == '\r' { 1 } else { 0 }
+        if d.blank < HEAD_END.len() {
+            d.blank = if bytes[at] == HEAD_END.byte(d.blank) { d.blank + 1 } else if bytes[at] == '\r' { 1 } else { 0 }
             at += 1
             continue
         }
-        if c.left > 0 {
-            let some = std.num.min(c.left, bytes.len() - at)
-            c.left -= some
+        if d.payload_left > 0 {
+            let some = std.num.min(d.payload_left, bytes.len() - at)
+            d.payload_left -= some
             at += some
         } else {
-            if c.start is .None { c.start = .Some(c.count + at) }
-            c.head[c.head_len] = bytes[at]
-            c.head_len += 1
+            if d.start is .None { d.start = .Some(d.count + at) }
+            d.head[d.head_len] = bytes[at]
+            d.head_len += 1
             at += 1
-            let .Some(length) = c.frame_length() else { continue }
-            c.left = length
+            d.payload_left = d.payload_length() ?? continue
         }
-        if c.left == 0 { c.end_frame() }
+        if d.payload_left == 0 { d.end_frame() }
     }
-    c.count += bytes.len()
+    d.count += bytes.len()
 }
 
 /// Nothing while the start of the frame isn't complete.
-priv fn MessageDeadline.frame_length(c: MessageDeadline) -> Option<u64> {
-    if c.head_len < 2 { return .None }
-    let short = c.head[1] & 0x7F
+priv fn MessageDeadline.payload_length(d: MessageDeadline) -> Option<u64> {
+    if d.head_len < 2 { return .None }
+    let short = d.head[1] & 0x7F
     let size: u64 = match short { 126 => 4, 127 => 10, _ => return .Some(short.to_u64()) }
-    if c.head_len < size { return .None }
+    if d.head_len < size { return .None }
     let length: u64 = 0
-    for i in 2..size { length = (length << 8) | c.head[i].to_u64() }
+    for i in 2..size { length = (length << 8) | d.head[i].to_u64() }
     .Some(length)
 }
 
-priv fn MessageDeadline.end_frame(mut c: MessageDeadline) {
-    let is_last = c.head[0] & 0x80 != 0
-    if c.head[0] & 0x0F < CONTROL_FRAME { c.is_split = !is_last }
-    if !c.is_split { c.start = .None }
-    c.head_len = 0
+priv fn MessageDeadline.end_frame(mut d: MessageDeadline) {
+    let is_last = d.head[0] & 0x80 != 0
+    if d.head[0] & 0x0F < FIRST_CONTROL_OPCODE { d.is_split = !is_last }
+    if !d.is_split { d.start = .None }
+    d.head_len = 0
 }
 
 /// Sets the time for what isn't complete yet, once `take` has seen all there is.
-fn MessageDeadline.expect(mut c: MessageDeadline, awaits_contents: bool, now: u64) {
+fn MessageDeadline.expect(mut d: MessageDeadline, awaits_contents: bool, now: u64) {
     let (start, time): (u64, u64) = if awaits_contents { (0, CONTENTS_TIME) } else {
-        let .Some(start) = c.start else {
-            c.due = .None
+        let .Some(start) = d.start else {
+            d.due = .None
             return
         }
         (start, MESSAGE_TIME)
     }
-    if c.due is .Some(due) && due.start == start && c.count - due.counted < PIECE { return }
-    c.due = .Some(Due { start, until: now + time, counted: c.count })
+    if d.due is .Some(due) && due.start == start && d.count - due.counted < PIECE { return }
+    d.due = .Some(Due { start, until: now + time, counted: d.count })
 }
 
 /// Counts anew after a time in which nobody read the socket.
-fn MessageDeadline.expect_again(mut c: MessageDeadline, awaits_contents: bool, now: u64) {
-    c.due = .None
-    c.expect(awaits_contents, now)
+fn MessageDeadline.expect_again(mut d: MessageDeadline, awaits_contents: bool, now: u64) {
+    d.due = .None
+    d.expect(awaits_contents, now)
 }
 
-fn MessageDeadline.deadline(c: MessageDeadline) -> Option<u64> { match c.due { .Some(due) => .Some(due.until), .None => .None } }
+fn MessageDeadline.deadline(d: MessageDeadline) -> Option<u64> { match d.due { .Some(due) => .Some(due.until), .None => .None } }

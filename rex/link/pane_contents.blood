@@ -1,0 +1,126 @@
+namespace rex.link
+
+/// How the window gets to know what the terminal showed when the stream began.
+priv enum Contents {
+    Missing,
+    /// The snapshot is in `Machine.undecoded`, or with whoever took it from there.
+    Decoding,
+    /// Asked for as text, because the snapshot couldn't be read. The server keeps the rest under `id`.
+    Fetching { vt: Vec<u8>, id: Option<u64> },
+    Shown,
+}
+
+priv const CONTENTS_PART: u64 = 262_144
+
+fn Machine.forget_contents(mut m: Machine, i: u64) {
+    m.panes[i].stream = rex.wire.TerminalStream.new(0)
+    m.panes[i].contents = .Missing
+    m.panes[i].later.clear()
+    m.panes[i].later_len = 0
+}
+
+fn Machine.on_stream(mut m: Machine, i: u64, bytes: Vec<u8>, now: u64) {
+    m.panes[i].received += bytes.len()
+    let parts: Vec<rex.wire.StreamPart> = Vec.new()
+    let broken: Option<str> = try { m.panes[i].stream.push(bytes, mut parts)?; .None } catch {
+        rex.wire.Malformed { why } => .Some(why)
+        rex.wire.SnapshotTooLarge {} => {
+            m.end(i, "This terminal holds more text and pictures than rex-blood can show.")
+            return
+        }
+    }
+    for part in move parts {
+        match move part {
+            .Snapshot(snapshot) => {
+                m.panes[i].contents = .Decoding
+                m.undecoded.push(Undecoded { pane: m.panes[i].id, attempt: m.panes[i].attempt, snapshot: move snapshot })
+            }
+            .Output(output) => m.follow(i, .Output(move output)),
+            .Resized(size) => m.follow(i, .Resized(size)),
+            .Exited { code } => m.follow(i, .Exited { code }),
+        }
+    }
+    if m.panes[i].contents is .Decoding | .Fetching { .. } { m.panes[i].later_len += bytes.len() }
+    if broken is .Some(why) { m.restart(i, why, now) }
+}
+
+/// Reports what the stream brought, after the contents it changes.
+fn Machine.follow(mut m: Machine, i: u64, move event: PaneEvent) {
+    if m.panes[i].contents is .Shown { m.report(m.panes[i].id, move event) } else { m.panes[i].later.push(move event) }
+}
+
+/// What came of the `Undecoded` of try `attempt`.
+fn Machine.on_decoded(mut m: Machine, pane: PaneId, attempt: u64, move decoded: Result<rex.native.Restored, rex.native.Rejected>, now: u64) {
+    let .Some(i) = m.pane_at(pane, attempt) else { return }
+    match move decoded {
+        .Ok(restored) => {
+            let rex.native.Restored { cols, rows, vt, unfinished, whole } = move restored
+            vt.push_bytes(unfinished)
+            m.show(i, .Restored { cols, rows, vt: move vt, exact: whole })
+        }
+        .Err(_) => m.fetch(i, .None, Vec.new(), now),
+    }
+}
+
+/// Asks for the contents as text, from where `vt` ends.
+priv fn Machine.fetch(mut m: Machine, i: u64, id: Option<u64>, move vt: Vec<u8>, now: u64) {
+    if !(m.control.phase is .Online { .. }) {
+        m.restart(i, "", now)
+        return
+    }
+    let request = match id {
+        .Some(rest) => rex.wire.ask.blob_read(m.panes[i].session, m.panes[i].block, rest, vt.len(), CONTENTS_PART),
+        .None => rex.wire.ask.format_vt(m.panes[i].session, m.panes[i].block, CONTENTS_PART),
+    }
+    m.panes[i].contents = .Fetching { vt: move vt, id }
+    m.ask(.Contents { pane: m.panes[i].id, attempt: m.panes[i].attempt }, request, now)
+}
+
+fn Machine.on_contents(mut m: Machine, i: u64, result: Result<std.json.Value, rex.wire.ServerError>, now: u64) {
+    let .Fetching { vt, id } = std.mem.replace(mut m.panes[i].contents, .Missing) else { return }
+    let .Ok(value) = result else {
+        m.restart(i, "The Rex server couldn't show this terminal's contents.", now)
+        return
+    }
+    let (text, rest): (str, Option<u64>) = try {
+        if id is .None {
+            let first = rex.wire.read_text(value)?
+            (first.content, first.id)
+        } else {
+            let part = rex.wire.read_blob(value)?
+            (part.data, if part.eof { .None } else { .Some(part.id) })
+        }
+    } catch {
+        rex.wire.Malformed { why } => {
+            m.restart(i, why, now)
+            return
+        }
+    }
+    vt.push_str(text)
+    if rest is .None {
+        let (cols, rows) = first_size(m.panes[i].later)
+        m.show(i, .Restored { cols, rows, vt: move vt, exact: false })
+    } else if vt.len() >= rex.native.MAX_VT {
+        m.end(i, "This terminal holds more text than rex-blood can show.")
+    } else {
+        m.fetch(i, rest, move vt, now)
+    }
+}
+
+/// The size of the grid before anything in `later`: the server sends it right after the snapshot.
+priv fn first_size(later: Vec<PaneEvent>) -> (u16, u16) {
+    for event in later { if event is .Resized(size) { return (size.cols, size.rows) } }
+    (80, 24)
+}
+
+/// Gives the window the contents and all that came after them.
+priv fn Machine.show(mut m: Machine, i: u64, move restored: PaneEvent) {
+    let pane = m.panes[i].id
+    m.panes[i].restarts = 0
+    m.panes[i].refusals = 0
+    m.panes[i].contents = .Shown
+    m.report(pane, move restored)
+    for event in move std.mem.take(mut m.panes[i].later) { m.report(pane, move event) }
+    m.panes[i].later_len = 0
+    if !(m.panes[i].phase is .Live { .. } | .Ended) { m.report(pane, .Interrupted) }
+}

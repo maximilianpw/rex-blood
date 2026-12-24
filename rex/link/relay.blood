@@ -1,28 +1,26 @@
 namespace rex.link
 
-/// One connection of a program on this computer, carried to a port of a host over a data socket of its own. It never
-/// touches a socket: whoever holds the program's and the host's moves the bytes between them and this.
+/// One connection of a program on this computer, carried to a port of a host over a data socket of its own. It never touches a
+/// socket: whoever holds the program's and the host's moves the bytes between them and this.
 struct Relay {
-    priv ws: http.WsClient,
-    priv phase: RelayPhase,
-    priv ticket: Option<rex.wire.Ticket>,
+    ws: http.WsClient = http.WsClient.closed(),
+    phase: RelayPhase = .AwaitingTicket,
     /// What the host sent. The program has taken all before `taken`.
-    priv held: Vec<u8>,
-    priv taken: u64,
+    held: Vec<u8> = [],
+    taken: u64 = 0,
     /// The program has nothing more to say, and the host was told.
-    priv local_ended: bool,
-    /// The host has nothing more to say.
-    priv remote_ended: bool,
+    local_ended: bool = false,
+    remote_ended: bool = false,
     /// The host's socket takes nothing any more, but what the host had said may still be there to read.
-    priv host_write_failed: bool,
+    host_write_failed: bool = false,
     /// How much of `for_host` there is up to the last that the program said. Replies to pings can follow it.
-    priv unsent_payload: u64,
+    unsent_payload: u64 = 0,
 }
 
-@derive(Copy, Eq, Show)
+@derive(Copy)
 priv enum RelayPhase {
-    /// Until there is a ticket.
-    Waiting,
+    AwaitingTicket,
+    Opening { ticket: rex.wire.Ticket },
     Greeting,
     Live,
     /// The host's socket is of no use any more. `clean` when both sides had said all they wanted.
@@ -34,43 +32,27 @@ priv const MAX_HELD: u64 = 262_144
 /// Rex sends 32 KiB at a time.
 priv const MAX_BYTES_MESSAGE: u64 = 1_048_576
 
-fn Relay.new() -> Relay {
-    Relay { ws: http.WsClient.closed(), phase: .Waiting, ticket: .None, held: Vec.new(), taken: 0, local_ended: false, remote_ended: false, host_write_failed: false, unsent_payload: 0 }
-}
-
-/// A data socket is about to open. `address` is what goes into the HTTP `Host` header.
-fn Relay.open(mut r: Relay, address: str, ticket: rex.wire.Ticket, mut rng: std.rand.Rng) {
-    if !r.is_waiting() { return }
-    let nonce: [u8; 16] = [0u8; 16]
-    for i in 0u64..16 { nonce[i] = (rng.next() & 0xFF).to_u8() }
-    let config = http.WsClientConfig { max_frame_bytes: MAX_BYTES_MESSAGE, max_message_bytes: MAX_BYTES_MESSAGE }
-    let ws: Result<http.WsClient, http.WsError> = try { .Ok(http.WsClient.connect(address, "/api/data", nonce, [], .Some(rex.wire.BYTES_PROTOCOL), config)?) } catch { e => .Err(e) }
-    match move ws {
-        .Ok(ws) => {
+/// A data socket is about to open.
+fn Relay.open(mut r: Relay, host_header: str, ticket: rex.wire.Ticket, mut rng: std.rand.Rng) {
+    if !(r.phase is .AwaitingTicket) { return }
+    match open_websocket(host_header, "/api/data", rex.wire.BYTES_PROTOCOL, MAX_BYTES_MESSAGE, mut rng) {
+        .Some(ws) => {
             r.ws = move ws
-            r.ticket = .Some(ticket)
-            r.phase = .Greeting
+            r.phase = .Opening { ticket }
         }
-        .Err(_) => r.on_host_lost(),
+        .None => r.on_host_lost(),
     }
 }
 
-priv fn next_mask(mut rng: std.rand.Rng) -> [u8; 4] {
-    let n = rng.next()
-    [(n & 0xFF).to_u8(), ((n >> 8) & 0xFF).to_u8(), ((n >> 16) & 0xFF).to_u8(), ((n >> 24) & 0xFF).to_u8()]
-}
-
-/// What the host's socket brought.
 fn Relay.on_host(mut r: Relay, bytes: [u8], mut rng: std.rand.Rng) {
     let seen: Vec<http.WsEvent> = Vec.new()
-    let broken: Option<http.WsError> = try { r.ws.receive(bytes, mut seen)?; .None } catch { e => .Some(e) }
-    while r.ws.has_pending_reply() { let _ = r.ws.encode_next_reply(next_mask(mut rng)) }
+    let broken = receive(mut r.ws, bytes, mut seen, mut rng)
     if r.host_write_failed { r.on_host_write_failed() }
     for event in move seen { r.on_event(move event, mut rng) }
     if broken is .Some(_) { r.on_host_lost() }
 }
 
-/// The host's socket took nothing and won't again. What waits for it is dropped, so that it can't keep the rest from being read.
+/// What waits for the host is dropped, so that it can't keep the rest from being read.
 fn Relay.on_host_write_failed(mut r: Relay) {
     r.host_write_failed = true
     r.host_took(r.for_host().len())
@@ -82,17 +64,14 @@ priv fn Relay.on_event(mut r: Relay, move event: http.WsEvent, mut rng: std.rand
     if r.is_over() { return }
     match move event {
         .Opened { protocol } => {
-            let .Some(ticket) = r.ticket else { return }
-            r.ticket = .None
+            let .Opening { ticket } = r.phase else { return }
+            r.phase = .Greeting
             if protocol != .Some(rex.wire.BYTES_PROTOCOL) || !r.say(ticket.hello(), mut rng) { r.on_host_lost() }
         }
         .Message(.Binary(bytes)) => match r.phase {
-            .Greeting => {
-                let greeting: Option<rex.wire.Greeting> = try { .Some(rex.wire.Greeting.read(bytes)?) } catch { rex.wire.Malformed { .. } => .None }
-                if greeting is .Some(.Welcome(_)) { r.phase = .Live } else { r.on_host_lost() }
-            }
+            .Greeting => if (try rex.wire.Greeting.read(bytes)) is .Ok(.Welcome(_)) { r.phase = .Live } else { r.on_host_lost() }
             .Live => if bytes.is_empty() { r.remote_ended = true } else if !r.remote_ended { r.held.push_bytes(bytes) }
-            .Waiting | .Over { .. } => {}
+            .AwaitingTicket | .Opening { .. } | .Over { .. } => {}
         },
         .Message(.Text(_)) | .Ping(_) | .Pong(_) => {}
         .Closed(.Clean(.Status { code: 1000, .. })) => {
@@ -104,14 +83,14 @@ priv fn Relay.on_event(mut r: Relay, move event: http.WsEvent, mut rng: std.rand
 }
 
 priv fn Relay.say(mut r: Relay, message: [u8], mut rng: std.rand.Rng) -> bool {
-    let sent: Result<(), http.WsError> = try { .Ok(r.ws.send_binary(message, next_mask(mut rng))?) } catch { e => .Err(e) }
+    let sent = try r.ws.send_binary(message, next_mask(mut rng))
     r.unsent_payload = r.for_host().len()
-    sent is .Ok(_)
+    sent.is_ok()
 }
 
 /// What the program on this computer said. Nothing at all means that it won't say more.
 fn Relay.on_program(mut r: Relay, bytes: [u8], mut rng: std.rand.Rng) {
-    if !(r.phase is .Live) || r.local_ended { return }
+    if !r.is_live() || r.local_ended { return }
     let at = 0u64
     while at < bytes.len() {
         let end = std.num.min(at + rex.wire.BYTES_MESSAGE, bytes.len())
@@ -125,15 +104,22 @@ fn Relay.on_program(mut r: Relay, bytes: [u8], mut rng: std.rand.Rng) {
     }
 }
 
-/// Says goodbye to the host. What it still sends isn't read.
+/// Goes without the host's close. It is clean when the host has taken all there was.
+fn Relay.close(mut r: Relay, mut rng: std.rand.Rng) {
+    if r.is_over() { return }
+    let clean = r.has_ended() && r.for_host().is_empty()
+    let _ = (try r.ws.close(.Status { code: http.WS_CLOSE_NORMAL, reason: "" }, next_mask(mut rng))).is_ok()
+    r.phase = .Over { clean }
+}
+
+/// Breaks off with the host. The program still gets what the host had said.
 fn Relay.abort(mut r: Relay, mut rng: std.rand.Rng) {
     if r.is_over() { return }
     let _ = (try r.ws.close(.Status { code: http.WS_CLOSE_GOING_AWAY, reason: "" }, next_mask(mut rng))).is_ok()
-    r.on_host_lost()
+    r.phase = .Over { clean: false }
 }
 
-/// Leaves without waiting for a program that is gone or takes its time. If something waited for it, it isn't told that it
-/// got everything.
+/// Breaks off with both. If something waited for the program, it isn't told that it got everything.
 fn Relay.abort_and_drop(mut r: Relay, mut rng: std.rand.Rng) {
     r.abort(mut rng)
     if r.for_program().is_empty() { return }
@@ -148,27 +134,12 @@ fn Relay.drop_answer(mut r: Relay) {
     r.taken = 0
 }
 
-fn Relay.has_local_ended(r: Relay) -> bool { r.local_ended }
-
-/// Whether both sides have said all they wanted and the program has it all, so that the host has only to close.
-fn Relay.has_ended(r: Relay) -> bool { r.phase is .Live && r.local_ended && r.has_delivered_all() }
-
-/// Goes without the host's close. It is clean when the host has taken all there was.
-fn Relay.close(mut r: Relay, mut rng: std.rand.Rng) {
-    if r.is_over() { return }
-    let clean = r.has_ended() && r.for_host().is_empty()
-    let _ = (try r.ws.close(.Status { code: http.WS_CLOSE_NORMAL, reason: "" }, next_mask(mut rng))).is_ok()
-    r.phase = .Over { clean }
-}
-
 fn Relay.for_host(r: Relay) -> [u8] from { r } { r.ws.tx_view() }
 
 fn Relay.host_took(mut r: Relay, count: u64) {
     r.ws.consume_tx(count)
-    r.unsent_payload -= std.num.min(count, r.unsent_payload)
+    r.unsent_payload = r.unsent_payload.saturating_sub(count)
 }
-
-fn Relay.unsent_payload(r: Relay) -> u64 { r.unsent_payload }
 
 fn Relay.for_program(r: Relay) -> [u8] from { r } { r.held[r.taken..] }
 
@@ -177,28 +148,26 @@ fn Relay.program_took(mut r: Relay, count: u64) {
     let left = r.held.len() - r.taken
     if left == 0 {
         // Most connections are idle most of the time, so they keep no room for what they carried.
-        r.held = Vec.new()
-        r.taken = 0
+        r.drop_answer()
     } else if r.taken >= left {
-        r.held.copy_within(0, r.taken, left)
-        r.held.truncate(left)
+        r.held.consume(r.taken)
         r.taken = 0
     }
 }
 
-/// Whether to read the host's socket. If not, the host has to wait. What the program says never fills `for_host` twice
-/// over, but replies to pings do.
+/// Whether to read the host's socket. What the program says never fills `for_host` twice over, but replies to pings do.
 fn Relay.hears_host(r: Relay) -> bool { !r.is_over() && r.for_program().len() < MAX_HELD && r.for_host().len() < 2 * MAX_HELD }
 
-/// Whether to read the program's socket. If not, the program has to wait.
-fn Relay.hears_program(r: Relay) -> bool { r.phase is .Live && !r.local_ended && !r.host_write_failed && r.for_host().len() < MAX_HELD }
+/// Whether to read the program's socket.
+fn Relay.hears_program(r: Relay) -> bool { r.is_live() && !r.local_ended && !r.host_write_failed && r.for_host().len() < MAX_HELD }
 
 /// Whether the program has got all there is, and can be told so.
 fn Relay.has_delivered_all(r: Relay) -> bool { r.remote_ended && r.for_program().is_empty() }
 
-fn Relay.is_waiting(r: Relay) -> bool { r.phase is .Waiting }
+/// Whether both sides have said all they wanted and the program has it all, so that the host has only to close.
+fn Relay.has_ended(r: Relay) -> bool { r.is_live() && r.local_ended && r.has_delivered_all() }
 
-fn Relay.is_greeting(r: Relay) -> bool { r.phase is .Greeting }
+fn Relay.is_opening(r: Relay) -> bool { r.phase is .AwaitingTicket | .Opening { .. } | .Greeting }
 
 fn Relay.is_live(r: Relay) -> bool { r.phase is .Live }
 

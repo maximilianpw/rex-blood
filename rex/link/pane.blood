@@ -1,60 +1,114 @@
 namespace rex.link
 
+struct Pane {
+    id: PaneId,
+    /// Which try at a stream this is, of all panes. What was asked for an earlier one is ignored.
+    attempt: u64,
+    session: str,
+    block: str,
+    phase: PanePhase = .Idle,
+    socket: u64 = 0,
+    ws: http.WsClient = http.WsClient.closed(),
+    incoming: MessageDeadline = MessageDeadline {},
+    /// Bytes of the stream taken so far, its own messages included.
+    received: u64 = 0,
+    stream: rex.wire.TerminalStream = rex.wire.TerminalStream.new(0),
+    /// `received` when a message didn't finish.
+    stuck_at: Option<u64> = .None,
+    /// How often in a row it had to start over, and how often of those the server was to blame.
+    restarts: u32 = 0,
+    refusals: u32 = 0,
+    contents: Contents = .Missing,
+    /// What the stream brought since the snapshot, while `contents` are on their way, and how many of its bytes that stands for.
+    later: Vec<PaneEvent> = [],
+    later_len: u64 = 0,
+}
+
+@derive(Copy)
+priv enum PanePhase {
+    /// Until the control connection can ask for a ticket.
+    Idle,
+    AwaitingSession,
+    AwaitingTicket,
+    RetryTicket { at: u64 },
+    Dialing { until: u64, opening: Opening },
+    Greeting { until: u64, opening: Opening },
+    /// Without a `pulse`, the window has so much left to read that the socket isn't read.
+    Live { mark: rex.wire.StreamMark, pulse: Option<Pulse> },
+    RetryResume { at: u64, mark: rex.wire.StreamMark, give_up_at: u64 },
+    Ended,
+}
+
+/// What a socket begins with.
+@derive(Copy)
+priv enum Opening {
+    New(rex.wire.Ticket),
+    Resume { mark: rex.wire.StreamMark, give_up_at: u64 },
+}
+
+priv const RESUME_EVERY: u64 = SECOND / 2
+priv const MAX_REFUSALS: u32 = 6
+
 fn Machine.attach(mut m: Machine, id: PaneId, session: str, block: str, now: u64) {
     if m.pane(id) is .Some(i) {
         if !(m.panes[i].phase is .Ended) { return }
         let _ = m.panes.try_remove(i)
     }
-    m.panes.push(Pane {
-        id
-        attempt: m.new_attempt()
-        session: session.clone()
-        block: block.clone()
-        phase: .Idle
-        socket: 0
-        ws: http.WsClient.closed()
-        incoming: MessageDeadline {}
-        ticket: .None
-        mark: .None
-        received: 0
-        resume_until: 0
-        stuck_at: .None
-        stream: rex.wire.TerminalStream.new(0)
-        restarts: 0
-        refusals: 0
-        contents: .Missing
-        later: Vec.new()
-        later_len: 0
-    })
+    m.panes.push(Pane { id, attempt: m.new_attempt(), session: session.clone(), block: block.clone() })
     m.report(id, .Attaching)
     if m.control.phase is .Online { .. } { m.ask_ticket(m.panes.len() - 1, now) }
 }
 
 fn Machine.detach(mut m: Machine, id: PaneId, now: u64) {
-    let .Some(i) = m.pane(id) else { return }
-    if m.panes[i].ws.phase() is .Open {
-        let _ = said_goodbye(mut m.panes[i].ws, m.mask())
-        m.leaving.push(Leaving { socket: m.panes[i].socket, bytes: m.panes[i].ws.tx_view().to_vec(), sent: 0, until: now + LEAVE_TIMEOUT })
-    } else { m.close_socket(m.panes[i].socket) }
-    let _ = m.panes.try_remove(i)
+    let .Some(Pane { socket, ws, .. }) = m.panes.try_remove(m.pane(id) ?? return) else { return }
+    m.say_goodbye(socket, move ws, now)
 }
 
 /// Whether a person who acts on this pane sees what they act on, and what comes of it.
 fn Machine.is_live(m: Machine, id: PaneId) -> bool {
-    match m.pane(id) {
-        .Some(i) => m.panes[i].phase is .Live { .. } && m.panes[i].contents is .Shown,
-        .None => false,
-    }
+    m.panes.any({ p => p.id == id && p.phase is .Live { .. } && p.contents is .Shown })
 }
 
-fn Machine.new_attempt(mut m: Machine) -> u64 {
+fn Machine.pane(m: Machine, id: PaneId) -> Option<u64> { m.panes.find_index { p => p.id == id } }
+
+/// The pane, unless it has given up on try `attempt`.
+fn Machine.pane_at(m: Machine, id: PaneId, attempt: u64) -> Option<u64> { m.panes.find_index { p => p.id == id && p.attempt == attempt } }
+
+fn Machine.pane_on(m: Machine, socket: u64) -> Option<u64> {
+    if socket == 0 { .None } else { m.panes.find_index { p => p.socket == socket } }
+}
+
+priv fn Machine.new_attempt(mut m: Machine) -> u64 {
     let attempt = m.next_attempt
     m.next_attempt += 1
     attempt
 }
 
-fn Machine.report(mut m: Machine, pane: PaneId, move event: PaneEvent) {
-    m.events.push(.Pane { pane, event: move event })
+fn Machine.report(mut m: Machine, pane: PaneId, move event: PaneEvent) { m.events.push(.Pane { pane, event: move event }) }
+
+fn Pane.deadline(p: Pane) -> u64 {
+    match p.phase {
+        .RetryTicket { at } | .RetryResume { at, .. } => at,
+        .Dialing { until, .. } | .Greeting { until, .. } => until,
+        .Live { pulse: .Some(pulse), .. } => std.num.min(pulse.deadline(), p.incoming.deadline() ?? std.u64.MAX),
+        .Idle | .AwaitingSession | .AwaitingTicket | .Live { pulse: .None, .. } | .Ended => std.u64.MAX,
+    }
+}
+
+fn Machine.on_pane_due(mut m: Machine, i: u64, now: u64) {
+    match m.panes[i].phase {
+        .RetryTicket { .. } => m.ask_ticket(i, now),
+        .RetryResume { mark, give_up_at, .. } => m.dial_pane(i, .Resume { mark, give_up_at }, now),
+        .Dialing { .. } | .Greeting { .. } => m.interrupt(i, now),
+        .Live { mark, pulse: .Some(pulse) } => {
+            if now >= (m.panes[i].incoming.deadline() ?? std.u64.MAX) { m.on_stuck(i, now) }
+            else if pulse.pinged { m.interrupt(i, now) } else {
+                m.panes[i].phase = .Live { mark, pulse: .Some(Pulse { pinged: true, ..pulse }) }
+                if (try m.panes[i].ws.send_ping([], next_mask(mut m.rng))).is_err() { m.interrupt(i, now) }
+            }
+        }
+        .Idle | .AwaitingSession | .AwaitingTicket | .Live { pulse: .None, .. } | .Ended => {}
+    }
 }
 
 /// Asks for a ticket, and for the session first when this client hasn't attached to it yet.
@@ -64,16 +118,14 @@ fn Machine.ask_ticket(mut m: Machine, i: u64, now: u64) {
         return
     }
     let session = m.panes[i].session.clone()
-    if m.attached.contains(session) {
+    if m.attached_sessions.contains(session) {
         m.panes[i].phase = .AwaitingTicket
         let request = rex.wire.ask.data_connect(session, m.panes[i].block)
         m.ask(.Ticket { pane: m.panes[i].id, attempt: m.panes[i].attempt }, request, now)
         return
     }
     m.panes[i].phase = .AwaitingSession
-    for call in m.calls {
-        if call.purpose is .AttachSession { session: other } && other == session { return }
-    }
+    if m.calls.any({ call => call.purpose is .AttachSession { session: other } && other == session }) { return }
     m.ask(.AttachSession { session: session.clone() }, rex.wire.ask.attach_session(session), now)
 }
 
@@ -86,8 +138,7 @@ fn Machine.on_ticket(mut m: Machine, i: u64, result: Result<std.json.Value, rex.
                     return
                 }
             }
-            m.panes[i].ticket = .Some(ticket)
-            m.dial_pane(i, false, now)
+            m.dial_pane(i, .New(ticket), now)
         }
         .Err(e) => {
             // This is how it says that it no longer counts this client as attached.
@@ -102,43 +153,108 @@ fn Machine.refuse(mut m: Machine, i: u64, e: rex.wire.ServerError, now: u64) {
     if e.status == 404 { m.end(i, "") } else { m.restart(i, e.message, now) }
 }
 
-fn Machine.dial_pane(mut m: Machine, i: u64, resuming: bool, now: u64) {
+priv fn Machine.dial_pane(mut m: Machine, i: u64, opening: Opening, now: u64) {
     m.panes[i].socket = m.open_socket()
-    m.panes[i].phase = .Dialing { until: now + DIAL_TIMEOUT, resuming }
+    m.panes[i].phase = .Dialing { until: now + DIAL_TIMEOUT, opening }
 }
 
-fn Machine.hang_up(mut m: Machine, i: u64) {
-    m.close_socket(m.panes[i].socket)
-    m.panes[i].socket = 0
-    m.panes[i].ws = http.WsClient.closed()
+fn Machine.on_pane_open(mut m: Machine, i: u64, now: u64) {
+    let .Dialing { opening, .. } = m.panes[i].phase else { return }
+    m.panes[i].ws = m.open_ws("/api/data", rex.wire.TERMINAL_PROTOCOL)
+    m.panes[i].incoming = MessageDeadline {}
+    m.panes[i].phase = .Greeting { until: now + REPLY_TIMEOUT, opening }
+}
+
+fn Machine.on_pane_bytes(mut m: Machine, i: u64, bytes: [u8], now: u64) {
+    let socket = m.panes[i].socket
+    if m.panes[i].phase is .Live { mark, pulse: .Some(_) } { m.panes[i].phase = .Live { mark, pulse: .Some(Pulse.new(now)) } }
+    m.panes[i].incoming.take(bytes)
+    let seen: Vec<http.WsEvent> = Vec.new()
+    let broken = receive(mut m.panes[i].ws, bytes, mut seen, mut m.rng)
+    for event in move seen {
+        if m.panes[i].socket != socket { return }
+        m.on_pane_event(i, move event, now)
+    }
+    if m.panes[i].socket != socket { return }
+    if broken is .Some(_) { m.restart(i, "", now) } else { m.panes[i].incoming.expect(m.panes[i].contents is .Missing, now) }
+}
+
+priv fn Machine.on_pane_event(mut m: Machine, i: u64, move event: http.WsEvent, now: u64) {
+    match move event {
+        .Opened { protocol } => {
+            let .Greeting { opening, .. } = m.panes[i].phase else { return }
+            if protocol != .Some(rex.wire.TERMINAL_PROTOCOL) {
+                m.restart(i, "The Rex server doesn't stream terminals the way rex-blood expects.", now)
+                return
+            }
+            let hello = match opening { .New(ticket) => ticket.hello(), .Resume { mark, .. } => mark.resume(m.panes[i].received) }
+            if (try m.panes[i].ws.send_binary(hello, next_mask(mut m.rng))).is_err() { m.restart(i, "", now) }
+        }
+        .Message(.Binary(bytes)) => match m.panes[i].phase {
+            .Greeting { opening, .. } => m.on_greeting(i, bytes, opening, now),
+            .Live { .. } => m.on_stream(i, bytes, now),
+            _ => {}
+        },
+        .Message(.Text(_)) | .Ping(_) | .Pong(_) => {}
+        .Closed(.Abnormal) => m.interrupt(i, now),
+        .Closed(.Clean(close)) => {
+            let (code, reason): (u16, str) = match close { .Status { code, reason } => (code, reason.clone()), .NoStatus => (1005, "") }
+            match code {
+                1000 | 4000 => m.end(i, ""),
+                1001 if reason.contains("keepalive") => m.interrupt(i, now),
+                1008 if m.panes[i].phase is .Live { .. } => m.end(i, "This pane has no terminal to show."),
+                _ => m.restart(i, "", now),
+            }
+        }
+    }
+}
+
+priv fn Machine.on_greeting(mut m: Machine, i: u64, message: Vec<u8>, opening: Opening, now: u64) {
+    let greeting = try { rex.wire.Greeting.read(message)? } catch {
+        rex.wire.Malformed { why } => {
+            m.restart(i, why, now)
+            return
+        }
+    }
+    match (greeting, opening) {
+        (.Welcome(mark), .New(_)) => {
+            m.panes[i].received = 0
+            m.panes[i].stream = rex.wire.TerminalStream.new(mark.nonce)
+            m.panes[i].phase = .Live { mark, pulse: .Some(Pulse.new(now)) }
+        }
+        (.Welcome(mark), .Resume { mark: before, .. }) if mark.nonce == before.nonce => {
+            if m.panes[i].contents is .Shown { m.report(m.panes[i].id, .Resumed) }
+            m.panes[i].phase = .Live { mark, pulse: .Some(Pulse.new(now)) }
+        }
+        (.Rejected(_), .New(_)) => m.restart(i, "The Rex server turned the terminal's stream away.", now),
+        (.Rejected(.AlreadyConnected), .Resume { .. }) => m.interrupt(i, now),
+        (_, .Resume { .. }) => m.restart(i, "", now),
+    }
 }
 
 /// The socket is gone. Goes on with the stream when the server still has it.
 fn Machine.interrupt(mut m: Machine, i: u64, now: u64) {
-    let (give_up, was_live): (u64, bool) = match m.panes[i].phase {
-        .Live { .. } => match m.panes[i].mark {
-            .Some(mark) => (now + mark.keep_ms.to_u64() * 1_000_000, true),
-            .None => (0, true),
-        },
-        .Dialing { resuming: true, .. } | .Greeting { resuming: true, .. } => (m.panes[i].resume_until, false),
-        _ => (0, false),
+    let (at, mark, give_up_at) = match m.panes[i].phase {
+        // The first try is at once: most drops are over by then.
+        .Live { mark, .. } => (now, mark, now + mark.keep_ms.to_u64() * 1_000_000),
+        .Dialing { opening: .Resume { mark, give_up_at }, .. } | .Greeting { opening: .Resume { mark, give_up_at }, .. } =>
+            (now + RESUME_EVERY, mark, give_up_at),
+        _ => {
+            m.restart(i, "", now)
+            return
+        }
     }
-    if now + RESUME_EVERY >= give_up {
+    if now + RESUME_EVERY >= give_up_at {
         m.restart(i, "", now)
         return
     }
+    if m.panes[i].phase is .Live { .. } && m.panes[i].contents is .Shown { m.report(m.panes[i].id, .Interrupted) }
     m.hang_up(i)
-    if was_live {
-        m.panes[i].resume_until = give_up
-        if m.panes[i].contents is .Shown { m.report(m.panes[i].id, .Interrupted) }
-    }
-    // The first try is at once: most drops are over by then.
-    let at = if was_live { now } else { now + RESUME_EVERY }
-    m.panes[i].phase = .RetryResume { at }
+    m.panes[i].phase = .RetryResume { at, mark, give_up_at }
 }
 
 /// The contents or a message didn't come in time, though the server is alive.
-fn Machine.on_stuck(mut m: Machine, i: u64, now: u64) {
+priv fn Machine.on_stuck(mut m: Machine, i: u64, now: u64) {
     // When going on with the stream has brought nothing, only a new one can help.
     if m.panes[i].contents is .Missing || m.panes[i].stuck_at == .Some(m.panes[i].received) {
         m.restart(i, "", now)
@@ -158,17 +274,8 @@ fn Machine.start_over(mut m: Machine, i: u64) {
     m.report(m.panes[i].id, .Attaching)
 }
 
-fn Machine.forget_stream(mut m: Machine, i: u64) {
-    m.hang_up(i)
-    m.panes[i].attempt = m.new_attempt()
-    m.panes[i].mark = .None
-    m.panes[i].ticket = .None
-    m.panes[i].stuck_at = .None
-    m.forget_contents(i)
-}
-
-/// Gives up on this stream and asks for a new one, from the contents on. `why` says what the server
-/// did wrong; when the network is to blame it is empty, and there is no limit to the tries.
+/// Gives up on this stream and asks for a new one, from the contents on. `why` says what the server did wrong; when the network
+/// is to blame it is empty, and there is no limit to the tries.
 fn Machine.restart(mut m: Machine, i: u64, why: str, now: u64) {
     m.forget_stream(i)
     if !why.is_empty() {
@@ -184,6 +291,13 @@ fn Machine.restart(mut m: Machine, i: u64, why: str, now: u64) {
     m.report(m.panes[i].id, .Attaching)
 }
 
+priv fn Machine.forget_stream(mut m: Machine, i: u64) {
+    m.hang_up(i)
+    m.panes[i].attempt = m.new_attempt()
+    m.panes[i].stuck_at = .None
+    m.forget_contents(i)
+}
+
 /// Nothing more comes. What came before is still shown first, when only its decoding is missing.
 fn Machine.end(mut m: Machine, i: u64, why: str) {
     m.hang_up(i)
@@ -194,189 +308,8 @@ fn Machine.end(mut m: Machine, i: u64, why: str) {
     }
 }
 
-fn Machine.forget_contents(mut m: Machine, i: u64) {
-    m.panes[i].stream = rex.wire.TerminalStream.new(0)
-    m.panes[i].contents = .Missing
-    m.panes[i].later.clear()
-    m.panes[i].later_len = 0
-}
-
-fn Machine.on_data(mut m: Machine, i: u64, move event: http.WsEvent, now: u64) {
-    match move event {
-        .Opened { protocol } => {
-            let .Greeting { resuming, .. } = m.panes[i].phase else { return }
-            let first = match (resuming, m.panes[i].mark, m.panes[i].ticket) {
-                (true, .Some(mark), _) => mark.resume(m.panes[i].received),
-                (false, _, .Some(ticket)) => ticket.hello(),
-                _ => {
-                    m.restart(i, "", now)
-                    return
-                }
-            }
-            if protocol != .Some(rex.wire.TERMINAL_PROTOCOL) {
-                m.restart(i, "The Rex server doesn't stream terminals the way rex-blood expects.", now)
-                return
-            }
-            m.panes[i].ticket = .None
-            let sent: Result<(), http.WsError> = try { .Ok(m.panes[i].ws.send_binary(first, m.mask())?) } catch { e => .Err(e) }
-            if sent is .Err(_) { m.restart(i, "", now) }
-        }
-        .Message(.Binary(bytes)) => match m.panes[i].phase {
-            .Greeting { resuming, .. } => m.on_greeting(i, bytes, resuming, now),
-            .Live { .. } => m.on_stream(i, bytes, now),
-            _ => {}
-        },
-        .Message(.Text(_)) | .Ping(_) | .Pong(_) => {}
-        .Closed(.Abnormal) => m.interrupt(i, now),
-        .Closed(.Clean(close)) => {
-            let (code, reason): (u16, str) = match close { .Status { code, reason } => (code, reason.clone()), .NoStatus => (1005, "") }
-            match code {
-                1000 | 4000 => m.end(i, ""),
-                1001 => if reason.contains("keepalive") { m.interrupt(i, now) } else { m.restart(i, "", now) },
-                1008 => if m.panes[i].phase is .Live { .. } { m.end(i, "This pane has no terminal to show.") } else { m.restart(i, "", now) },
-                _ => m.restart(i, "", now),
-            }
-        }
-    }
-}
-
-fn Machine.on_greeting(mut m: Machine, i: u64, message: Vec<u8>, resuming: bool, now: u64) {
-    let greeting = try { rex.wire.Greeting.read(message)? } catch {
-        rex.wire.Malformed { why } => {
-            m.restart(i, why, now)
-            return
-        }
-    }
-    match greeting {
-        .Welcome(mark) => {
-            if resuming {
-                if m.panes[i].mark is .Some(before) && before.nonce != mark.nonce {
-                    m.restart(i, "", now)
-                    return
-                }
-                if m.panes[i].contents is .Shown { m.report(m.panes[i].id, .Resumed) }
-            } else {
-                m.panes[i].received = 0
-                m.panes[i].stream = rex.wire.TerminalStream.new(mark.nonce)
-            }
-            m.panes[i].mark = .Some(mark)
-            m.panes[i].phase = .Live { pulse: .Some(Pulse.new(now)) }
-        }
-        .Rejected(why) => if resuming && why is .AlreadyConnected { m.interrupt(i, now) } else {
-            m.restart(i, if resuming { "" } else { "The Rex server turned the terminal's stream away." }, now)
-        },
-    }
-}
-
-fn Machine.on_stream(mut m: Machine, i: u64, bytes: Vec<u8>, now: u64) {
-    m.panes[i].received += bytes.len()
-    let parts: Vec<rex.wire.StreamPart> = Vec.new()
-    let broken: Option<str> = try { m.panes[i].stream.push(bytes, mut parts)?; .None } catch {
-        rex.wire.Malformed { why } => .Some(why)
-        rex.wire.SnapshotTooLarge {} => {
-            m.end(i, "This terminal holds more text and pictures than rex-blood can show.")
-            return
-        }
-    }
-    for part in move parts {
-        match move part {
-            .Snapshot(snapshot) => {
-                m.panes[i].contents = .Decoding
-                m.undecoded.push(Undecoded { pane: m.panes[i].id, attempt: m.panes[i].attempt, snapshot: move snapshot })
-            }
-            .Output(output) => m.follow(i, .Output(move output)),
-            .Resized(size) => m.follow(i, .Resized(size)),
-            .Exited { code } => m.follow(i, .Exited { code }),
-        }
-    }
-    if m.panes[i].contents is .Decoding | .Fetching { .. } { m.panes[i].later_len += bytes.len() }
-    if broken is .Some(why) { m.restart(i, why, now) }
-}
-
-/// Reports what the stream brought, after the contents it changes.
-fn Machine.follow(mut m: Machine, i: u64, move event: PaneEvent) {
-    if m.panes[i].contents is .Shown { m.report(m.panes[i].id, move event) } else { m.panes[i].later.push(move event) }
-}
-
-/// What came of `Undecoded` for try `attempt`.
-pub fn Machine.on_decoded(
-    mut m: Machine,
-    pane: PaneId,
-    attempt: u64,
-    move decoded: Result<rex.native.Restored, rex.native.Rejected>,
-    now: u64,
-) {
-    let .Some(i) = m.pane_at(pane, attempt) else { return }
-    match move decoded {
-        .Ok(restored) => {
-            let rex.native.Restored { cols, rows, vt, unfinished, whole } = move restored
-            vt.push_bytes(unfinished)
-            m.show(i, .Restored { cols, rows, vt: move vt, exact: whole })
-        }
-        .Err(_) => m.fetch(i, .None, Vec.new(), now),
-    }
-}
-
-/// Asks for the contents as text, from where `vt` ends.
-fn Machine.fetch(mut m: Machine, i: u64, id: Option<u64>, move vt: Vec<u8>, now: u64) {
-    if !(m.control.phase is .Online { .. }) {
-        m.restart(i, "", now)
-        return
-    }
-    let request = match id {
-        .Some(rest) => rex.wire.ask.blob_read(m.panes[i].session, m.panes[i].block, rest, vt.len(), CONTENTS_PART),
-        .None => rex.wire.ask.format_vt(m.panes[i].session, m.panes[i].block, CONTENTS_PART),
-    }
-    m.panes[i].contents = .Fetching { vt: move vt, id }
-    m.ask(.Contents { pane: m.panes[i].id, attempt: m.panes[i].attempt }, request, now)
-}
-
-fn Machine.on_contents(mut m: Machine, i: u64, result: Result<std.json.Value, rex.wire.ServerError>, now: u64) {
-    let .Fetching { vt, id } = std.mem.replace(mut m.panes[i].contents, .Missing) else { return }
-    let .Ok(value) = result else {
-        m.restart(i, "The Rex server couldn't show this terminal's contents.", now)
-        return
-    }
-    let (text, rest): (str, Option<u64>) = try {
-        if id is .None {
-            let first = rex.wire.read_text(value)?
-            (first.content, first.id)
-        } else {
-            let part = rex.wire.read_blob(value)?
-            (part.data, if part.eof { .None } else { .Some(part.id) })
-        }
-    } catch {
-        rex.wire.Malformed { why } => {
-            m.restart(i, why, now)
-            return
-        }
-    }
-    vt.push_str(text)
-    if rest is .None {
-        let (cols, rows) = first_size(m.panes[i].later)
-        m.show(i, .Restored { cols, rows, vt: move vt, exact: false })
-    } else if vt.len() >= rex.native.MAX_VT {
-        m.end(i, "This terminal holds more text than rex-blood can show.")
-    } else {
-        m.fetch(i, rest, move vt, now)
-    }
-}
-
-/// The size of the grid before anything in `later`: the server sends it right after the snapshot.
-priv fn first_size(later: Vec<PaneEvent>) -> (u16, u16) {
-    for event in later { if event is .Resized(size) { return (size.cols, size.rows) } }
-    (80, 24)
-}
-
-/// Gives the window the contents and all that came after them.
-fn Machine.show(mut m: Machine, i: u64, move restored: PaneEvent) {
-    let pane = m.panes[i].id
-    m.panes[i].restarts = 0
-    m.panes[i].refusals = 0
-    m.panes[i].contents = .Shown
-    m.report(pane, move restored)
-    let later = std.mem.replace(mut m.panes[i].later, Vec.new())
-    for event in move later { m.report(pane, move event) }
-    m.panes[i].later_len = 0
-    if !(m.panes[i].phase is .Live { .. } | .Ended) { m.report(pane, .Interrupted) }
+priv fn Machine.hang_up(mut m: Machine, i: u64) {
+    m.close_socket(m.panes[i].socket, false)
+    m.panes[i].socket = 0
+    m.panes[i].ws = http.WsClient.closed()
 }
