@@ -13,7 +13,7 @@ enum Panel {
     Arguments(ArgumentsPanel)
 }
 
-struct ConfirmPanel { confirm: rex.client.Confirm, then: Does }
+struct ConfirmPanel { confirm: rex.client.Confirm, then: Request }
 
 enum Next {
     Stay
@@ -37,7 +37,7 @@ priv fn Panels.top(p: Panels) -> Option<view Panel> from { p } { p.stack.get_vie
 
 pub fn Panels.is_about_pane(p: Panels) -> bool {
     match p.top() {
-        .Some(.Menu(menu)) => menu.about is .Pane { .. },
+        .Some(.Menu(menu)) => menu.target is .Pane { .. },
         .Some(.Confirm(asking)) => asking.then == .Run(.ClosePane),
         .Some(.Entry(entry)) => entry.purpose is .Rename { what: .Pane(_), .. },
         .Some(.Folders(_) | .Ports(_)) => true,
@@ -67,25 +67,27 @@ pub fn Panels.overlay(p: Panels, facts: Facts) -> rex.chrome.Overlay {
 }
 
 /// Asking for what is on top already closes it.
-pub fn Panels.open(mut p: Panels, command: rex.keys.Command, facts: Facts, mut does: Vec<Does>) -> bool {
-    let asks: Vec<Does> = []
+pub fn Panels.open(mut p: Panels, command: rex.keys.Command, facts: Facts, mut requests: Vec<Request>) -> bool {
+    let asks: Vec<Request> = []
     let .Some(panel) = panel_for(command, facts, mut asks) else { return false }
-    if p.show(move panel, facts, mut does) { does.append_move(asks) }
+    if p.show(move panel, facts, mut requests) { requests.append_move(asks) }
     true
 }
 
-pub fn Panels.choose_theme(mut p: Panels, text: str, meant: Vec<str>, facts: Facts, mut does: Vec<Does>) {
-    p.make_way(facts, mut does)
+pub fn Panels.choose_theme(mut p: Panels, text: str, meant: Vec<str>, facts: Facts, mut requests: Vec<Request>) {
+    p.make_way(facts, mut requests)
     let themes = ThemePanel.new(theme_in_use(facts), facts)
-    themes.search(text, meant, mut does)
+    themes.search(text, meant, mut requests)
     p.stack.push(.Themes(move themes))
 }
 
-pub fn Panels.folder_read(mut p: Panels, ask: rex.client.FolderAsk, result: Result<rex.wire.Folder, str>, mut does: Vec<Does>) {
+pub fn Panels.folder_read(
+    mut p: Panels, ask: rex.client.FolderAsk, result: Result<rex.wire.Folder, str>, mut requests: Vec<Request>
+) {
     let .Some(at) = p.stack.find_index({ open => open is .Folders(folders) && folders.waiting == .Some(ask.clone()) }) else { return }
     if p.stack.try_remove(at) is .Some(.Folders(it)) {
         let folders = it
-        folders.answered(ask, result, mut does)
+        folders.answered(ask, result, mut requests)
         p.stack.insert(at, .Folders(move folders)) ?? ()
     }
 }
@@ -100,27 +102,27 @@ pub fn Panels.ports_read(mut p: Panels, pane: rex.link.PaneId, result: Result<re
     true
 }
 
-priv fn Panels.show(mut p: Panels, move panel: Panel, facts: Facts, mut does: Vec<Does>) -> bool {
+priv fn Panels.show(mut p: Panels, move panel: Panel, facts: Facts, mut requests: Vec<Request>) -> bool {
     p.close_menus()
     let at = p.stack.find_index { open => same_panel(open, panel) }
     if at is .Some(i) && i + 1 == p.stack.len() {
-        if p.stack.try_pop() is .Some(open) { dismiss(open, mut does) }
+        if p.stack.try_pop() is .Some(open) { dismiss(open, mut requests) }
         return false
     }
     let before: Option<Panel> = if at is .Some(i) { p.stack.try_remove(i) } else { .None }
-    p.make_way(facts, mut does)
+    p.make_way(facts, mut requests)
     let is_new = before is .None
     p.stack.push(before ?? panel)
     is_new
 }
 
-pub fn Panels.make_way(mut p: Panels, facts: Facts, mut does: Vec<Does>) {
+pub fn Panels.make_way(mut p: Panels, facts: Facts, mut requests: Vec<Request>) {
     for panel in move std.mem.take(mut p.stack) {
-        if is_script_question(panel, facts) { p.stack.push(move panel) } else { dismiss(panel, mut does) }
+        if is_script_question(panel, facts) { p.stack.push(move panel) } else { dismiss(panel, mut requests) }
     }
 }
 
-priv fn panel_for(command: rex.keys.Command, facts: Facts, mut does: Vec<Does>) -> Option<Panel> {
+priv fn panel_for(command: rex.keys.Command, facts: Facts, mut requests: Vec<Request>) -> Option<Panel> {
     let panel: Panel = match command {
         .GoToAnything => .List(ListPanel { kind: .GoToAnything }),
         .TogglePalette => .List(ListPanel { kind: .Palette }),
@@ -134,8 +136,8 @@ priv fn panel_for(command: rex.keys.Command, facts: Facts, mut does: Vec<Does>) 
             .List(ListPanel { kind: .SendTab { host, session: session.clone(), window: window.clone() } })
         },
         .StopForwarding => .List(ListPanel { kind: .Forwards }),
-        .GoToDirectory | .InsertPath => .Folders(FolderPanel.new(facts.pane?.id, command == .InsertPath, facts, mut does)),
-        .ForwardPort => .Ports(PortPanel.new(facts.pane?.id, facts, mut does)),
+        .GoToDirectory | .InsertPath => .Folders(FolderPanel.new(facts.pane?.id, command == .InsertPath, facts, mut requests)),
+        .ForwardPort => .Ports(PortPanel.new(facts.pane?.id, facts, mut requests)),
         .ChooseTheme { name: .None } => .Themes(ThemePanel.new(theme_in_use(facts), facts)),
         .OpenSettings => .Settings(SettingsPanel {}),
         .EditShortcuts => .Settings(SettingsPanel { page: .Shortcuts }),
@@ -171,20 +173,20 @@ priv fn same_panel(a: Panel, b: Panel) -> bool {
     }
 }
 
-pub fn Panels.open_menu(mut p: Panels, about: About, x: f32, y: f32, facts: Facts) {
+pub fn Panels.open_menu(mut p: Panels, target: MenuTarget, x: f32, y: f32, facts: Facts) {
     p.close_menus()
     let closes: Option<rex.client.Closing> = if pane_closer(facts) is .Some(row) { row.closes.clone() } else { .None }
-    let menu = MenuPanel { about: about.clone(), x, y, closes }
+    let menu = MenuPanel { target: target.clone(), x, y, closes }
     if !menu.items(facts).is_empty() { p.stack.push(.Menu(move menu)) }
 }
 
-pub fn Panels.confirm(mut p: Panels, confirm: rex.client.Confirm, then: Does) {
+pub fn Panels.confirm(mut p: Panels, confirm: rex.client.Confirm, then: Request) {
     p.close_menus()
     p.stack.retain { open => !(open is .Confirm(asking) && asking.then == then) }
     p.stack.push(.Confirm(ConfirmPanel { confirm: confirm.clone(), then: then.clone() }))
 }
 
-pub fn Panels.confirming(p: Panels) -> Option<(rex.client.Confirm, Does)> {
+pub fn Panels.confirming(p: Panels) -> Option<(rex.client.Confirm, Request)> {
     let .Some(.Confirm(asking)) = p.top() else { return .None }
     .Some((asking.confirm.clone(), asking.then.clone()))
 }
@@ -213,7 +215,7 @@ pub fn Panels.ask(mut p: Panels, host: rex.link.HostId, prompt: rex.wire.Prompt,
     p.stack.insert(at, question_panel(host, prompt, asker)) ?? ()
 }
 
-pub fn Panels.ended(mut p: Panels, host: rex.link.HostId, call_id: str) -> Option<str> {
+pub fn Panels.question_ended(mut p: Panels, host: rex.link.HostId, call_id: str) -> Option<str> {
     let at = p.stack.find_index({ open => question_id(open) == .Some((host, call_id.clone())) })?
     match p.stack.try_remove(at)? {
         .Question(question) => .Some(question.title),
@@ -235,22 +237,22 @@ priv fn is_script_question(panel: Panel, facts: Facts) -> bool {
     question_id(panel) is .Some((host, _)) && host_row(facts, host) is .Some(_)
 }
 
-pub fn Panels.close_all(mut p: Panels, mut does: Vec<Does>) {
-    while p.stack.try_pop() is .Some(panel) { dismiss(panel, mut does) }
+pub fn Panels.close_all(mut p: Panels, mut requests: Vec<Request>) {
+    while p.stack.try_pop() is .Some(panel) { dismiss(panel, mut requests) }
 }
 
-priv fn dismiss(panel: Panel, mut does: Vec<Does>) {
-    if question_id(panel) is .Some((host, call_id)) { does.push(.Answer { host, call_id, answer: .Cancelled }) }
-    if panel is .Themes(themes) && themes.tried.is_some() { does.push(.TryTheme(.None)) }
+priv fn dismiss(panel: Panel, mut requests: Vec<Request>) {
+    if question_id(panel) is .Some((host, call_id)) { requests.push(.Answer { host, call_id, answer: .Cancelled }) }
+    if panel is .Themes(themes) && themes.tried.is_some() { requests.push(.TryTheme(.None)) }
 }
 
 priv fn Panels.close_menus(mut p: Panels) { p.stack.retain { open => !(open is .Menu(_)) } }
 
 /// False when the window has to run the command of this key. A panel uses every key but the shortcuts of commands that
 /// make sense over it.
-pub fn Panels.press(mut p: Panels, press: rex.keys.Press, facts: Facts, mut does: Vec<Does>) -> bool {
+pub fn Panels.press(mut p: Panels, press: rex.keys.Press, facts: Facts, mut requests: Vec<Request>) -> bool {
     if p.stack.is_empty() { return false }
-    if p.listen(press, facts, mut does) { return true }
+    if p.listen(press, facts, mut requests) { return true }
     let stroke = read_stroke(press)
     if stroke == .Dismiss && p.clear_search() { return true }
     if stroke == .Other {
@@ -261,13 +263,13 @@ pub fn Panels.press(mut p: Panels, press: rex.keys.Press, facts: Facts, mut does
             .Some(.SelectAll) => stroke = .Edit { key: .SelectAll, mods: rex.chrome.EditMods {} },
             .Some(command) => {
                 let asks = asks_which_host(command, facts)
-                if asks && !press.repeat { p.make_way(facts, mut does) }
+                if asks && !press.repeat { p.make_way(facts, mut requests) }
                 if asks || makes_sense_over(command, facts) { return false }
             },
             .None => {},
         }
     }
-    p.handle(.Stroke(move stroke), facts, mut does)
+    p.handle(.Stroke(move stroke), facts, mut requests)
     true
 }
 
@@ -277,9 +279,9 @@ priv fn Panels.clear_search(mut p: Panels) -> bool {
     true
 }
 
-priv fn Panels.listen(mut p: Panels, press: rex.keys.Press, facts: Facts, mut does: Vec<Does>) -> bool {
+priv fn Panels.listen(mut p: Panels, press: rex.keys.Press, facts: Facts, mut requests: Vec<Request>) -> bool {
     if !(p.top() is .Some(.Settings(settings)) && settings.listens()) { return false }
-    if !press.repeat { p.change_settings { mut settings => settings.shortcuts.press(press.chord(), facts, mut does) } }
+    if !press.repeat { p.change_settings { mut settings => settings.shortcuts.press(press.chord(), facts, mut requests) } }
     true
 }
 
@@ -292,7 +294,7 @@ priv fn Panels.change_settings(mut p: Panels, change: (mut SettingsPanel) -> ())
 }
 
 priv fn makes_sense_over(command: rex.keys.Command, facts: Facts) -> bool {
-    let asks: Vec<Does> = []
+    let asks: Vec<Request> = []
     command is .ToggleFullscreen | .InsertFile || panel_for(command, facts, mut asks) is .Some(_)
 }
 
@@ -304,34 +306,34 @@ priv fn asks_which_host(command: rex.keys.Command, facts: Facts) -> bool {
     }
 }
 
-pub fn Panels.paste(mut p: Panels, text: str, facts: Facts, mut does: Vec<Does>) {
-    p.handle(.Paste(text.clone()), facts, mut does)
+pub fn Panels.paste(mut p: Panels, text: str, facts: Facts, mut requests: Vec<Request>) {
+    p.handle(.Paste(text.clone()), facts, mut requests)
 }
 
-pub fn Panels.pick_text(mut p: Panels, picked: rex.chrome.Picked, facts: Facts, mut does: Vec<Does>) {
-    p.handle(.Select(picked), facts, mut does)
+pub fn Panels.pick_text(mut p: Panels, picked: rex.chrome.Picked, facts: Facts, mut requests: Vec<Request>) {
+    p.handle(.Select(picked), facts, mut requests)
 }
 
-pub fn Panels.on(mut p: Panels, intent: rex.chrome.Intent, facts: Facts, mut does: Vec<Does>) {
+pub fn Panels.on_intent(mut p: Panels, intent: rex.chrome.Intent, facts: Facts, mut requests: Vec<Request>) {
     match intent {
-        .Row { id } => p.handle(.Row { id }, facts, mut does),
-        .Hover { id } => p.handle(.Hover { id }, facts, mut does),
-        .Page { index } => p.handle(.Page { index }, facts, mut does),
-        .Change { id, to } => p.handle(.Change { id, to }, facts, mut does),
-        .SearchSettings => p.handle(.SearchSettings, facts, mut does),
-        .Accept => p.handle(.Stroke(.Accept), facts, mut does),
-        .Dismiss => p.handle(.Stroke(.Dismiss), facts, mut does),
+        .Row { id } => p.handle(.Row { id }, facts, mut requests),
+        .Hover { id } => p.handle(.Hover { id }, facts, mut requests),
+        .Page { index } => p.handle(.Page { index }, facts, mut requests),
+        .Change { id, to } => p.handle(.Change { id, to }, facts, mut requests),
+        .SearchSettings => p.handle(.SearchSettings, facts, mut requests),
+        .Accept => p.handle(.Stroke(.Accept), facts, mut requests),
+        .Dismiss => p.handle(.Stroke(.Dismiss), facts, mut requests),
         _ => {},
     }
 }
 
-priv fn Panels.handle(mut p: Panels, input: Input, facts: Facts, mut does: Vec<Does>) {
+priv fn Panels.handle(mut p: Panels, input: Input, facts: Facts, mut requests: Vec<Request>) {
     let .Some(top) = p.stack.try_pop() else { return }
     if input == .Stroke(.Dismiss) {
-        dismiss(top, mut does)
+        dismiss(top, mut requests)
         return
     }
-    let (panel, next) = handled(move top, input, facts, mut p.recent, mut does)
+    let (panel, next) = handled(move top, input, facts, mut p.recent, mut requests)
     match move next {
         .Stay => p.stack.push(move panel),
         .Close => {},
@@ -343,20 +345,20 @@ priv fn Panels.handle(mut p: Panels, input: Input, facts: Facts, mut does: Vec<D
     }
 }
 
-priv fn handled(move panel: Panel, by: Input, facts: Facts, mut recent: Vec<str>, mut does: Vec<Does>) -> (Panel, Next) {
+priv fn handled(move panel: Panel, by: Input, facts: Facts, mut recent: Vec<str>, mut requests: Vec<Request>) -> (Panel, Next) {
     match move panel {
-        .List(it) => changed(move it, { move x => .List(move x) }, { mut x => x.handle(by, facts, mut recent, mut does) }),
-        .Folders(it) => changed(move it, { move x => .Folders(move x) }, { mut x => x.handle(by, mut does) }),
-        .Ports(it) => changed(move it, { move x => .Ports(move x) }, { mut x => x.handle(by, facts, mut does) }),
-        .Themes(it) => changed(move it, { move x => .Themes(move x) }, { mut x => x.handle(by, facts, mut does) }),
-        .Question(it) => changed(move it, { move x => .Question(move x) }, { mut x => x.handle(by, mut does) }),
-        .Menu(it) => changed(move it, { move x => .Menu(move x) }, { mut x => x.handle(by, facts, mut does) }),
-        .Settings(it) => changed(move it, { move x => .Settings(move x) }, { mut x => x.handle(by, facts, mut does) }),
-        .Entry(it) => changed(move it, { move x => .Entry(move x) }, { mut x => x.handle(by, facts, mut does) }),
-        .Arguments(it) => changed(move it, { move x => .Arguments(move x) }, { mut x => x.handle(by, mut does) }),
+        .List(it) => changed(move it, { move x => .List(move x) }, { mut x => x.handle(by, facts, mut recent, mut requests) }),
+        .Folders(it) => changed(move it, { move x => .Folders(move x) }, { mut x => x.handle(by, mut requests) }),
+        .Ports(it) => changed(move it, { move x => .Ports(move x) }, { mut x => x.handle(by, facts, mut requests) }),
+        .Themes(it) => changed(move it, { move x => .Themes(move x) }, { mut x => x.handle(by, facts, mut requests) }),
+        .Question(it) => changed(move it, { move x => .Question(move x) }, { mut x => x.handle(by, mut requests) }),
+        .Menu(it) => changed(move it, { move x => .Menu(move x) }, { mut x => x.handle(by, facts, mut requests) }),
+        .Settings(it) => changed(move it, { move x => .Settings(move x) }, { mut x => x.handle(by, facts, mut requests) }),
+        .Entry(it) => changed(move it, { move x => .Entry(move x) }, { mut x => x.handle(by, facts, mut requests) }),
+        .Arguments(it) => changed(move it, { move x => .Arguments(move x) }, { mut x => x.handle(by, mut requests) }),
         .Confirm(asking) => {
             if by != .Stroke(.Accept) { return (.Confirm(move asking), .Stay) }
-            does.push(.Confirmed(asking.then.clone()))
+            requests.push(.Confirmed(asking.then.clone()))
             (.Confirm(move asking), .Close)
         },
     }
