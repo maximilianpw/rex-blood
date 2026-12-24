@@ -1,0 +1,132 @@
+namespace rex.model
+
+const MIN_PANE: f32 = 48.0
+
+priv const MIN_RATIO: f64 = 0.05
+priv const MAX_RATIO: f64 = 0.95
+priv const SAME_RATIO: f64 = 0.000001
+
+@derive(Eq, Show)
+pub struct Resize {
+    pub direction: rex.wire.Direction
+    pub before_block: str
+    pub after_block: str
+    pub ratio: f64
+}
+
+pub fn drag_ratio(divider: Divider, x: f32, y: f32) -> f64 {
+    let whole = divider.span.span(divider.direction)
+    let gap = divider.line.span(divider.direction).len()
+    let room = (whole.len() - gap).to_f64()
+    let at = match divider.direction { .Horizontal => x, .Vertical => y }
+    let asked = ((at - whole.from).to_f64() - gap.to_f64() / 2.0) / room
+    let ratio = if room > 0.0 && std.f64.is_finite(asked) { asked } else { sound_ratio(divider.ratio) }
+    let least = if room > 0.0 { std.f64.clamp(MIN_PANE.to_f64() / room, MIN_RATIO, 0.5) } else { MIN_RATIO }
+    std.f64.clamp(ratio, least, 1.0 - least)
+}
+
+pub fn resize_step(tab: rex.wire.Tab, block_id: str, toward: Toward, amount_percent: f64) -> Option<Resize> {
+    if !std.f64.is_finite(amount_percent) || amount_percent <= 0.0 || block_over_tab(tab).is_some() { return .None }
+    let hidden: Option<u64> = if block_over_tiled_layer(tab).is_some() { tiled_layer(tab) } else { .None }
+    for i in 0..tab.layers.len() {
+        let layer = tab.layers[i]
+        if layer.minimized || hidden == .Some(i) { continue }
+        let .Some(root) = layer.layout else { continue }
+        let .Some(borders) = borders_beside(root, block_id, toward.direction()) else { continue }
+        return match move borders {
+            BordersBeside { after: .Some(border), .. } => stepped(move border, toward, amount_percent / 100.0)
+            BordersBeside { before: .Some(border), .. } => stepped(move border, toward, amount_percent / 100.0)
+            BordersBeside { .. } => .None
+        }
+    }
+    .None
+}
+
+priv fn stepped(move border: Resize, toward: Toward, amount: f64) -> Option<Resize> {
+    let way = match toward { .Left | .Up => -1.0, .Right | .Down => 1.0 }
+    // Whole hundredths of a percent, so repeated steps don't gather rounding noise.
+    let asked = std.f64.round((border.ratio + way * amount) * 10000.0) / 10000.0
+    let ratio = std.f64.clamp(asked, MIN_RATIO, MAX_RATIO)
+    if (ratio - border.ratio) * way <= SAME_RATIO { return .None }
+    border.ratio = ratio
+    .Some(border)
+}
+
+priv struct BordersBeside { before: Option<Resize> = .None, after: Option<Resize> = .None }
+
+priv fn borders_beside(node: rex.wire.Node, block_id: str, direction: rex.wire.Direction) -> Option<BordersBeside> {
+    match node {
+        .Leaf { block_id: id } => if id == block_id { .Some(BordersBeside {}) } else { .None }
+        .Split { direction: way, ratio, before, after, .. } => {
+            if borders_beside(before.view(), block_id, direction) is .Some(found) {
+                if way == direction && found.after is .None {
+                    found.after = .Some(resize_of(direction, before.view(), after.view(), sound_ratio(ratio)))
+                }
+                return .Some(found)
+            }
+            if borders_beside(after.view(), block_id, direction) is .Some(found) {
+                if way == direction && found.before is .None {
+                    found.before = .Some(resize_of(direction, before.view(), after.view(), sound_ratio(ratio)))
+                }
+                return .Some(found)
+            }
+            .None
+        }
+    }
+}
+
+priv fn resize_of(direction: rex.wire.Direction, before: rex.wire.Node, after: rex.wire.Node, ratio: f64) -> Resize {
+    Resize { direction, before_block: last_leaf(before), after_block: first_leaf(after), ratio }
+}
+
+/// Borders already in place are left out, because the server announces every call as a change.
+pub fn balance(tab: rex.wire.Tab) -> Vec<Resize> {
+    [border.to_even.clone() for border in split_borders(tab) if !border.is_even()]
+}
+
+/// A border that wasn't even before was put where it is, and one of a new split that isn't in the middle was asked for
+/// like that, so these stay.
+pub fn keep_even(before: rex.wire.Tab, after: rex.wire.Tab) -> Vec<Resize> {
+    let was = split_borders(before)
+    let now = split_borders(after)
+    if now.len() == was.len() && now.all({ border => was.any({ old => old.split_id == border.split_id }) }) { return [] }
+    let out: Vec<Resize> = []
+    for border in move now {
+        let is_free = match was.find({ old => old.split_id == border.split_id }) {
+            .Some(old) => old.is_even()
+            .None => std.f64.abs(border.ratio - 0.5) <= SAME_RATIO
+        }
+        if is_free && !border.is_even() { out.push(border.to_even) }
+    }
+    out
+}
+
+priv struct SplitBorder { split_id: str, ratio: f64, to_even: Resize }
+
+priv fn SplitBorder.is_even(border: SplitBorder) -> bool { std.f64.abs(border.to_even.ratio - border.ratio) <= SAME_RATIO }
+
+priv fn split_borders(tab: rex.wire.Tab) -> Vec<SplitBorder> {
+    let out: Vec<SplitBorder> = []
+    for layer in tab.layers {
+        if !layer.minimized && layer.layout is .Some(root) { add_split_borders(root, mut out) }
+    }
+    out
+}
+
+priv fn add_split_borders(node: rex.wire.Node, mut out: Vec<SplitBorder>) {
+    let .Split { split_id, direction, ratio, before, after } = node else { return }
+    let first = lanes(before.view(), direction).to_f64()
+    let even = first / (first + lanes(after.view(), direction).to_f64())
+    out.push(SplitBorder { split_id: split_id.clone(), ratio, to_even: resize_of(direction, before.view(), after.view(), even) })
+    add_split_borders(before.view(), mut out)
+    add_split_borders(after.view(), mut out)
+}
+
+priv fn lanes(node: rex.wire.Node, direction: rex.wire.Direction) -> u64 {
+    match node {
+        .Split { direction: way, before, after, .. } if way == direction => {
+            lanes(before.view(), direction) + lanes(after.view(), direction)
+        }
+        .Split { .. } | .Leaf { .. } => 1
+    }
+}

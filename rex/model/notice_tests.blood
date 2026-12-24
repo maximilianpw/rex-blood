@@ -1,0 +1,99 @@
+namespace rex.model
+
+test "a change is news only when both it and the state it uncovers are live" {
+    let pane = after_read(PaneStatus.new(), [record("old", .Error), blocked("ask", .Question)])
+    assert announced(pane, after_event(pane, .StatusRemoved { ids: ["ask"] }, true)) == ""
+    let mixed = after_event(PaneStatus.new(), .StatusChanged(record("old", .Error)), true)
+    mixed = after_event(mixed, .StatusChanged(blocked("ask", .Question)), true)
+    assert announced(mixed, after_event(mixed, .StatusRemoved { ids: ["ask"] }, true)) == "Error"
+    assert announced(mixed, after_event(mixed, .StatusRemoved { ids: ["ask"] }, false)) == ""
+    let ran = after_read(PaneStatus.new(), [record("old", .Done), record("run", .Working)])
+    assert announced(ran, after_event(ran, .StatusRemoved { ids: ["run"] }, true)) == "Done"
+}
+
+test "what is announced" {
+    let idle = PaneStatus.new()
+    let working = after_event(idle, .StatusChanged(record("", .Working)), true)
+    let asking = after_event(idle, .StatusChanged(blocked("", .Permission)), true)
+    let failed = after_event(idle, .StatusChanged(record("", .Error)), true)
+    let done = after_event(working, .StatusChanged(record("", .Done)), true)
+    let rows: Vec<(PaneStatus, rex.wire.BlockEvent, str)> = [
+        (idle.clone(), .StatusChanged(blocked("", .Permission)), "Needs approval")
+        (working.clone(), .StatusChanged(blocked("", .Question)), "Question")
+        (working.clone(), .StatusChanged(blocked("", .Auth)), "Needs sign-in")
+        (done.clone(), .StatusChanged(blocked("", .Unstated)), "Needs input")
+        (working.clone(), .StatusChanged(record("", .Error)), "Error")
+        (working.clone(), .StatusChanged(record("", .Done)), "Done")
+        (working.clone(), .StatusChanged(record("", .Idle)), "Done")
+        (asking.clone(), .StatusRemoved { ids: [""] }, "Done")
+        (idle.clone(), .StatusChanged(record("", .Done)), "Done")
+        (idle.clone(), .StatusChanged(record("", .Working)), "Working")
+        (idle.clone(), .StatusChanged(record("", .Idle)), "")
+        (failed.clone(), .StatusRemoved { ids: [""] }, "")
+        (done.clone(), .StatusRemoved { ids: [""] }, "")
+        (done.clone(), .StatusChanged(record("", .Done)), "")
+        (asking.clone(), .StatusChanged(blocked("", .Question)), "")
+        (working.clone(), .StatusChanged(rex.wire.StatusRecord { progress: .Some(60), ..record("", .Working) }), "")
+        (working.clone(), .Progress { state: .Failed, percent: .None }, "")
+        (working.clone(), .Bell, "")
+        (working.clone(), .Notification { title: "hello", body: "there" }, "")
+        (working.clone(), .ChildExited { exit_code: 1 }, "")
+    ]
+    for (before, event, want) in rows { assert announced(before, after_event(before, event, true)) == want }
+}
+
+test "nothing is announced when seen, muted or switched off" {
+    let idle = PaneStatus.new()
+    let working = after_event(idle, .StatusChanged(record("", .Working)), true)
+    let after: Vec<PaneStatus> = [
+        after_event(working, .StatusChanged(blocked("", .Auth)), true)
+        after_event(working, .StatusChanged(record("", .Error)), true)
+        after_event(working, .StatusChanged(record("", .Done)), true)
+    ]
+    let on = Switches {}
+    let off = [Switches { blocked: false }, Switches { error: false }, Switches { done: false }]
+    for i in 0..after.len() {
+        assert notice(working, after[i], origin(), .Away, on).is_some()
+        assert notice(working, after[i], origin(), .Looking, on) is .None
+        assert notice(working, after[i], origin(), .Muted, on) is .None
+        for j in 0..off.len() {
+            assert notice(working, after[i], origin(), .Away, off[j]).is_some() == (i != j)
+        }
+    }
+    assert notice(idle, working, origin(), .Away, on) is .None
+}
+
+test "a second program that blocks in a blocked tab is announced" {
+    let book = StatusBook.new()
+    let tab = tab_of(["a", "b"])
+    book.apply("a", .StatusChanged(blocked("", .Permission)), true)
+    let before = book.pane("b")
+    book.apply("b", .StatusChanged(blocked("", .Question)), true)
+    assert book.tab(tab, false).state == .Blocked
+    assert announced(before, book.pane("b")) == "Question"
+}
+
+test "a notice names the program, what it says and where it is" {
+    let working = after_event(PaneStatus.new(), .StatusChanged(rex.wire.StatusRecord { app: "agent", ..record("", .Working) }), true)
+    let asking = after_event(working, .StatusChanged(rex.wire.StatusRecord { app: "agent", message: "Run\nit?", ..blocked("", .Permission) }), true)
+    assert told(working, asking) == .Some(Notice { word: .Some(.NeedsApproval), summary: "agent · Needs approval", body: "Run it?\nnotes · work · studio" })
+    let shell = after_event(working, .ProgramChanged { name: "zsh" }, true)
+    assert told(shell, after_event(shell, .StatusRemoved { ids: [""] }, true)) is .Some(notice) && notice.summary == "agent · Done" && notice.body == "notes · work · studio"
+    let nameless = after_event(PaneStatus.new(), .StatusChanged(record("", .Error)), true)
+    assert told(PaneStatus.new(), nameless) is .Some(notice) && notice.summary == "notes · Error" && notice.body == "work · studio"
+    let here = Origin { tab: "notes", session: "work" }
+    assert notice(working, asking, here, .Away, Switches {}) is .Some(notice) && notice.body == "Run it?\nnotes · work"
+    let alike = Origin { tab: "work", session: "work" }
+    assert notice(working, asking, alike, .Away, Switches {}) is .Some(notice) && notice.body == "Run it?\nwork"
+}
+
+test "a program's own message passes on unless seen, muted, switched off or empty" {
+    let on = Switches {}
+    let sent = message_notice("Build", "all\u{7} good", origin(), .Away, on)
+    assert sent == .Some(Notice { word: .None, summary: "Build", body: "all good\nnotes · work · studio" })
+    assert message_notice("", "ready", origin(), .Away, on) is .Some(notice) && notice.summary == "notes"
+    assert message_notice("Build", "", origin(), .Looking, on) is .None
+    assert message_notice("Build", "", origin(), .Muted, on) is .None
+    assert message_notice("Build", "", origin(), .Away, Switches { messages: false }) is .None
+    assert message_notice("\u{200b}", " ", origin(), .Away, on) is .None
+}
