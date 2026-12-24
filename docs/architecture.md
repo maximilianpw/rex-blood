@@ -264,8 +264,8 @@ all of them have said what they have.
 
 ## Files
 
-A pasted image, and files that are pasted, dropped or chosen, go to the host of the pane, which types their paths
-there. `rex.app` (`transfers.blood`) asks for a ticket when the worker is ready for the next file, since one lasts
+A terminal on this computer gets the paths of files that are pasted, dropped or chosen. A pasted image, and files for a
+terminal on another host, go to that host, which types their paths there. `rex.app` (`transfers.blood`) asks for a ticket when the worker is ready for the next file, since one lasts
 60 seconds, and `rex.transfer` carries the bytes. A transfer remembers its terminal by its `Spot`, because a pane can be
 given up or its tab moved to another session before the last file has gone.
 
