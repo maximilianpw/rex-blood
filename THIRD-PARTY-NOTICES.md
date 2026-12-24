@@ -16,8 +16,11 @@ rex-blood is unofficial. Rex belongs to its owners, who have no part in this pro
 ## Compiled into the program
 
 - Blood's standard library and packages (MIT, © 2026 Anomaly), with the works listed in Blood's own
-  `THIRD-PARTY-NOTICES.md` and `UNICODE-LICENSE.txt`. They aren't in this repository. `nix run .#vendor`
-  copies them from <https://github.com/anomalyco/blood>.
+  `THIRD-PARTY-NOTICES.md` and `UNICODE-LICENSE.txt`. They come from <https://github.com/anomalyco/blood>, and
+  this repository has only the lines around our changes, in `patches/`.
+- C code for Wayland protocols, which `wayland-scanner` makes during the build from
+  <https://gitlab.freedesktop.org/wayland/wayland-protocols> (MIT). Each file begins with its authors and the
+  licence.
 
 ## Installed with it
 
