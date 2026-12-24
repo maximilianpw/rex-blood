@@ -1,0 +1,107 @@
+namespace rex.screen
+
+/// Finds the link under the pointer in what is on the screen, while Ctrl is held.
+fn Screen.look_for_link(mut s: Screen) {
+    let next = s.link_at_pointer()
+    if s.mouse.link == next { return }
+    s.mouse.link = move next
+    s.dirty = true
+}
+
+priv fn Screen.link_at_pointer(mut s: Screen) -> Option<ui.terminal.HoverLink> {
+    let .Some((x, y)) = s.mouse.at else { return .None }
+    let mods = s.mouse.mods
+    if !mods.ctrl || (s.is_tracked() && !mods.shift) || (s.mouse.drag is .Some(_)) { return .None }
+    s.find_link(x, y)
+}
+
+/// What the link at a point leads to, whatever keys are held.
+pub fn Screen.link_at(mut s: Screen, x: f32, y: f32) -> Option<ui.terminal.LinkTarget> {
+    let .Some(link) = s.find_link(x, y) else { return .None }
+    .Some(link.target.clone())
+}
+
+priv fn Screen.find_link(mut s: Screen, x: f32, y: f32) -> Option<ui.terminal.HoverLink> {
+    if s.find_part_at(x, y) is .Some(_) { return .None }
+    let (col, row) = s.cell_at(x, y)
+    if row >= s.pane.snap.rows.len() { return .None }
+    // A program can name a link by any scheme. The window asks before it opens an unusual one.
+    for span in s.pane.snap.rows[row].links {
+        if col >= span.start_col && col < span.end_col {
+            return .Some(ui.terminal.HoverLink { row, start_col: span.start_col, end_col: span.end_col, target: .Url(span.uri.clone()) })
+        }
+    }
+    // Shift keeps the terminal from taking this for a move that the program should hear of.
+    let actions: Vec<ui.terminal.PaneAction> = []
+    s.pane.handle_input(.PointerMove { col, row, x_pt: x, y_pt: y, mods: vt.KeyMods { shift: true, ..vt.KeyMods.none() } }, 0, mut actions)
+    std.mem.replace(mut s.pane.hover, Option.None)
+}
+
+/// Longer than any line that is wide enough to show it.
+priv const MAX_TARGET: u64 = 4096
+
+/// Where a link leads, for the person to read before they click. A program can put anything in it, so
+/// what is invisible or turns the text around is left out.
+priv fn target_text(target: ui.terminal.LinkTarget) -> str {
+    match target {
+        .Url(address) => rex.model.clean_text(address, MAX_TARGET),
+        .File { path, line, col } => {
+            let place = if line is .Some(line) { if col is .Some(col) { ":$line:$col" } else { ":$line" } } else { "" }
+            "${rex.model.clean_text(path, MAX_TARGET)}$place"
+        }
+    }
+}
+
+fn columns_of(text: str) -> u64 {
+    let cols: u64 = 0
+    for c in text.chars() { cols += std.text.char_width(c) }
+    cols
+}
+
+/// Text in at most `cols` columns. More is kept of its start than of its end, because the start of an
+/// address names the computer.
+fn cut_middle(text: str, cols: u64) -> str {
+    if columns_of(text) <= cols { return text.clone() }
+    if cols == 0 { return "" }
+    let chars: Vec<std.text.Char> = [c for c in text.chars()]
+    let out = ""
+    let used: u64 = 0
+    for c in chars {
+        let width = std.text.char_width(c)
+        if used + width > cols - 1 - (cols - 1) / 3 { break }
+        std.text.push_char(mut out, c)
+        used += width
+    }
+    out.push("…")
+    let from = chars.len()
+    while from > 0 && used + std.text.char_width(chars[from - 1]) < cols {
+        from -= 1
+        used += std.text.char_width(chars[from])
+    }
+    while from < chars.len() && std.text.char_width(chars[from]) == 0 { from += 1 }
+    for c in chars[from..] { std.text.push_char(mut out, c) }
+    out
+}
+
+struct LinkLine { area: rex.model.Area, text: str }
+
+const LINE_TEXT: f32 = 12.0
+const LINE_PAD: f32 = 8.0
+priv const LINE_HEIGHT: f32 = 22.0
+priv const LINE_MARGIN: f32 = 4.0
+/// The fewest columns that say anything about an address.
+priv const LINE_LEAST: u64 = 8
+
+/// Shows where the link under the pointer leads, at the bottom of the terminal, or at its top when the
+/// link itself is at the bottom. `letter` is the width of one letter of it.
+fn Screen.link_line(s: Screen, letter: f32) -> Option<LinkLine> {
+    let .Some(link) = s.mouse.link else { return .None }
+    let m = s.pane.metrics
+    let (width, height) = s.body_size()
+    let room = width - 2.0 * (LINE_MARGIN + LINE_PAD)
+    if letter <= 0.0 || room < letter * LINE_LEAST.to_f32() { return .None }
+    let text = cut_middle(target_text(link.target), (room / letter).to_u64())
+    let low = height - LINE_HEIGHT - LINE_MARGIN
+    let y = if m.pad_y + (link.row + 1).to_f32() * m.cell_h > low { LINE_MARGIN } else { low }
+    .Some(LinkLine { area: rex.model.Area { x: LINE_MARGIN, y, w: columns_of(text).to_f32() * letter + 2.0 * LINE_PAD, h: LINE_HEIGHT }, text })
+}

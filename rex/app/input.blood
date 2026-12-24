@@ -21,6 +21,7 @@ pub fn App.hear(mut a: App, event: ui.engine.HostEvent, text: str, now: u64) -> 
         ui.engine.EV_FOCUS | ui.engine.EV_BLUR => a.set_active(event.kind == ui.engine.EV_FOCUS, now),
         ui.engine.EV_MOVE | ui.engine.EV_DOWN | ui.engine.EV_UP => return a.point(event, now),
         ui.engine.EV_SCROLL => return a.scroll(event, now),
+        ui.engine.EV_MODS => a.hold_mods(mods_of(event), now),
         ui.engine.EV_PREEDIT => if a.focused_terminal() is .Some(i) && !a.panels.is_open() && !a.terminals[i].screen.is_searching() {
             a.terminals[i].screen.compose(text, text.len())
             a.stale = true
@@ -150,6 +151,7 @@ priv fn App.point(mut a: App, event: ui.engine.HostEvent, now: u64) -> Heard nee
     let x = event.a.to_f32() / 16.0
     let y = event.b.to_f32() / 16.0
     let before = a.divider_under()
+    let left = a.terminal_under()
     a.pointer = .Some((x, y))
     let button = button_of(event)
     if event.kind == ui.engine.EV_UP { return a.let_go(button, x, y, event, now) }
@@ -157,7 +159,7 @@ priv fn App.point(mut a: App, event: ui.engine.HostEvent, now: u64) -> Heard nee
         .Chrome => return .Chrome,
         .Terminal(pane) => {
             let (px, py) = a.within(pane, x, y)
-            a.point_in(pane, .Moved { x: px, y: py }, event, now)
+            a.point_in(pane, .Moved { x: px, y: py }, mods_of(event), now)
             return .Done
         }
         .Divider(divider) => {
@@ -177,6 +179,7 @@ priv fn App.point(mut a: App, event: ui.engine.HostEvent, now: u64) -> Heard nee
     let covered = rex.chrome.covers(a.picture, x, y)
     let was_over = a.over_chrome
     a.over_chrome = covered
+    if left is .Some(pane) && a.terminal_under() != left { a.point_in(pane, .Left, mods_of(event), now) }
     if event.kind == ui.engine.EV_DOWN { return a.take_hold(button, x, y, event, now) }
     if covered || was_over {
         if a.picture.dividers.len() > 0 { a.stale = true }
@@ -185,18 +188,32 @@ priv fn App.point(mut a: App, event: ui.engine.HostEvent, now: u64) -> Heard nee
     if a.divider_under() != before { a.stale = true }
     if a.pane_at(x, y) is .Some(pane) {
         let (px, py) = a.within(pane, x, y)
-        a.point_in(pane, .Moved { x: px, y: py }, event, now)
+        a.point_in(pane, .Moved { x: px, y: py }, mods_of(event), now)
         if a.config.panes.focus_follows_mouse && a.client.focused_pane() != .Some(pane) && a.active { a.focus(pane, now) }
     }
     .Done
 }
 
-priv fn App.point_in(mut a: App, pane: rex.link.PaneId, pointer: rex.screen.Pointer, event: ui.engine.HostEvent, now: u64)
+/// The pane whose terminal the pointer was over when it last moved.
+priv fn App.terminal_under(a: App) -> Option<rex.link.PaneId> {
+    let (x, y) = a.pointer?
+    if a.over_chrome { .None } else { a.pane_at(x, y) }
+}
+
+/// Ctrl shows links, and Shift selects text where a program follows the mouse, also while the pointer rests.
+priv fn App.hold_mods(mut a: App, mods: rex.keys.Mods, now: u64) needs { rex.link.Rex, rex.desktop.Desktop } {
+    let under: Option<rex.link.PaneId> = match a.grip { .Terminal(pane) => .Some(pane), .None => a.terminal_under(), _ => .None }
+    let (.Some(pane), .Some((x, y))) = (under, a.pointer) else { return }
+    let (px, py) = a.within(pane, x, y)
+    a.point_in(pane, if a.panels.is_open() { .Left } else { .Moved { x: px, y: py } }, mods, now)
+}
+
+priv fn App.point_in(mut a: App, pane: rex.link.PaneId, pointer: rex.screen.Pointer, mods: rex.keys.Mods, now: u64)
     needs { rex.link.Rex, rex.desktop.Desktop }
 {
     let .Some(i) = a.terminal_at(pane) else { return }
     let acts: Vec<rex.screen.Act> = []
-    a.terminals[i].screen.pointer(pointer, mods_of(event), now, mut acts)
+    a.terminals[i].screen.pointer(pointer, mods, now, mut acts)
     a.act(pane, move acts, now)
 }
 
@@ -232,14 +249,18 @@ priv fn App.take_hold(mut a: App, button: rex.screen.Button, x: f32, y: f32, eve
     let .Some(i) = a.terminal_at(pane) else { return .Done }
     if button == .Right && !a.terminals[i].screen.wants_mouse(mods) {
         let selection = a.terminals[i].screen.has_selection()
+        let (px, py) = a.within(pane, x, y)
+        // A path is on the pane's computer, so it is no address that this one could open.
+        let link: Option<str> = if a.terminals[i].screen.link_at(px, py) is .Some(.Url(address)) { .Some(address.clone()) } else { .None }
+        a.point_in(pane, .Left, mods, now)
         let facts = a.facts_now()
-        a.panels.open_menu(.Pane { selection, link: .None }, x, y, facts)
+        a.panels.open_menu(.Pane { selection, link }, x, y, facts)
         a.stale = true
         return .Done
     }
     a.grip = .Terminal(pane)
     let (px, py) = a.within(pane, x, y)
-    a.point_in(pane, .Pressed { button, x: px, y: py }, event, now)
+    a.point_in(pane, .Pressed { button, x: px, y: py }, mods, now)
     .Done
 }
 
@@ -251,7 +272,7 @@ priv fn App.let_go(mut a: App, button: rex.screen.Button, x: f32, y: f32, event:
     match grip {
         .Terminal(pane) => {
             let (px, py) = a.within(pane, x, y)
-            a.point_in(pane, .Released { button, x: px, y: py }, event, now)
+            a.point_in(pane, .Released { button, x: px, y: py }, mods_of(event), now)
             .Done
         }
         .Divider(_) | .Layer { .. } => {
@@ -267,7 +288,7 @@ priv fn App.scroll(mut a: App, event: ui.engine.HostEvent, now: u64) -> Heard ne
     if rex.chrome.covers(a.picture, x, y) { return .Chrome }
     let .Some(pane) = a.pane_at(x, y) else { return .Done }
     let (px, py) = a.within(pane, x, y)
-    a.point_in(pane, wheel_of(event, px, py), event, now)
+    a.point_in(pane, wheel_of(event, px, py), mods_of(event), now)
     .Done
 }
 
