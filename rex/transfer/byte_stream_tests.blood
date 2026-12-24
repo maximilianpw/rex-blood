@@ -1,0 +1,139 @@
+namespace rex.transfer
+
+priv fn a_stream(sends: bool, seed: u64) -> ByteStream {
+    ByteStream { host_header: "localhost", ticket: rex.wire.Ticket { bytes: [9u8; 16] }, sends, rng: std.rand.seeded(seed) }
+}
+
+/// False when nothing could move.
+priv fn pass(mut s: ByteStream, mut server: FakeServer, most: u64, now: u64, mut file: Vec<u8>) -> bool {
+    let up = s.unsent()[..std.num.min(s.unsent().len(), most)].to_vec()
+    s.sent(up.len(), now)
+    if !up.is_empty() { server.hear(up) }
+    server.give(most)
+    let down = server.to_client[..std.num.min(server.to_client.len(), most)].to_vec()
+    server.to_client.consume(down.len())
+    if !down.is_empty() { s.on_bytes(down, now, mut file) }
+    !up.is_empty() || !down.is_empty()
+}
+
+priv fn carry(mut s: ByteStream, mut server: FakeServer, whole: [u8], stop: u64, mut t: std.Tape) {
+    let nothing: Vec<u8> = []
+    s.on_open(0)
+    for _ in 0u64..100_000 {
+        if s.is_over() || s.file_bytes > stop { return }
+        if s.has_room() {
+            let piece = std.num.min(whole.len() - s.file_bytes, t.uint_span(1, MAX_PIECE))
+            if piece == 0 { s.finish(0) } else { s.put(whole[s.file_bytes..s.file_bytes + piece]) }
+        }
+        let most = t.uint_span(1, if t.draw<bool>() { 90 } else { 200_000 })
+        if !pass(mut s, mut server, most, 0, mut nothing) && !s.has_room() { return }
+    }
+}
+
+test "a file arrives whole however the network cuts it" {
+    verify.property(seed: 1801, trials: 200) { mut t =>
+        let whole = some_bytes([0u64, 1, 125, 65_535, 65_536, 65_537, 300_000][t.pick(7)])
+        let server = FakeServer.wants(whole.len())
+        let s = a_stream(true, t.draw<u64>())
+        carry(mut s, mut server, whole, std.u64.MAX, mut t)
+        s.phase == .Done && s.file_bytes == whole.len()
+            && server.complete && server.received == whole && server.longest <= MAX_PIECE
+    }
+}
+
+test "a file that is given up part of the way is never complete for the server" {
+    verify.property(seed: 1802, trials: 200) { mut t =>
+        let whole = some_bytes(t.uint_span(1, 300_000))
+        let server = FakeServer.wants(whole.len())
+        let s = a_stream(true, t.draw<u64>())
+        carry(mut s, mut server, whole, t.pick(whole.len()), mut t)
+        let nothing: Vec<u8> = []
+        s.on_closed("Cancelled.")
+        while pass(mut s, mut server, 100_000, 0, mut nothing) {}
+        !server.complete && s.phase == .Failed { why: "Cancelled." }
+    }
+}
+
+test "a file that comes in is whole however the network cuts it" {
+    verify.property(seed: 1803, trials: 200) { mut t =>
+        let whole = some_bytes([0u64, 1, 32_768, 200_000][t.pick(4)])
+        let server = FakeServer.offers(whole)
+        let s = a_stream(false, t.draw<u64>())
+        let file: Vec<u8> = []
+        s.on_open(0)
+        while !s.is_over() && pass(mut s, mut server, t.uint_span(1, if t.draw<bool>() { 300 } else { 40_000 }), 0, mut file) {}
+        s.phase == .Done && file == whole && s.file_bytes == whole.len()
+    }
+}
+
+test "every way a server can end a transfer early is a sentence" {
+    for (fault, why) in [
+        (Fault.Rejects, "The Rex server turned the transfer away."), (Fault.SpeaksOther, UNREADABLE), (Fault.Babbles, UNREADABLE)
+        (Fault.LosesTerminal, "The terminal was closed.")
+    ] {
+        for sends in [true, false] {
+            let server = if sends { FakeServer.wants(100_000) } else { FakeServer.offers(some_bytes(100_000)) }
+            server.fault = fault
+            let s = a_stream(sends, 1)
+            let file: Vec<u8> = []
+            s.on_open(0)
+            for _ in 0u64..20 {
+                if s.has_room() { s.put(some_bytes(1000)) }
+                let _ = pass(mut s, mut server, 100_000, 0, mut file)
+            }
+            assert s.phase == .Failed { why: why.clone() }
+        }
+    }
+}
+
+test "a server that takes fewer bytes than were sent is believed" {
+    let server = FakeServer.wants(10)
+    let s = a_stream(true, 1)
+    let file: Vec<u8> = []
+    s.on_open(0)
+    while !s.has_room() { let _ = pass(mut s, mut server, 100_000, 0, mut file) }
+    s.put(some_bytes(9))
+    s.finish(0)
+    while pass(mut s, mut server, 100_000, 0, mut file) {}
+    assert s.phase == .Failed { why: "The Rex server ended the transfer." }
+}
+
+test "a server that stops answering isn't waited for without end" {
+    let silent = FakeServer.wants(10)
+    silent.fault = .IsSilent
+    let s = a_stream(true, 1)
+    let file: Vec<u8> = []
+    s.on_open(5)
+    let _ = pass(mut s, mut silent, 100_000, 5, mut file)
+    assert s.deadline() == .Some(5 + 10 * SECOND)
+    s.on_tick(4 + 10 * SECOND)
+    assert !s.is_over()
+    s.on_tick(5 + 10 * SECOND)
+    assert s.phase == .Failed { why: "The Rex server didn't answer." }
+
+    let slow = FakeServer.wants(1_000_000)
+    s = a_stream(true, 1)
+    s.on_open(0)
+    while !s.has_room() { let _ = pass(mut s, mut slow, 100_000, 0, mut file) }
+    while s.has_room() { s.put(some_bytes(MAX_PIECE)) }
+    for n in 1u64..10 {
+        let _ = pass(mut s, mut slow, 1, n * 29 * SECOND, mut file)
+        s.on_tick(n * 29 * SECOND)
+        assert !s.is_over()
+    }
+    s.on_tick((9 * 29 + 30) * SECOND)
+    assert s.phase == .Failed { why: "The host stopped answering." }
+
+    let forgets = FakeServer.wants(9)
+    forgets.fault = .Forgets
+    s = a_stream(true, 1)
+    s.on_open(0)
+    while !s.has_room() { let _ = pass(mut s, mut forgets, 100_000, 0, mut file) }
+    s.put(some_bytes(9))
+    s.finish(0)
+    while pass(mut s, mut forgets, 100_000, 0, mut file) {}
+    s.on_tick(119 * SECOND)
+    assert !s.is_over()
+    s.on_tick(120 * SECOND)
+    assert s.phase == .Failed { why: "The host stopped answering." }
+}

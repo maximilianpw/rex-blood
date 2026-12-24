@@ -12,7 +12,6 @@ test "only the newest word on how far a transfer is waits to be drained" {
 
 priv layer Bell.Waking(waker: std.sys.Waker): Bell { fn ring() { waker.wake() } }
 
-/// Waits at most ten seconds for something other than how far a transfer is.
 priv fn next_event(mut poller: std.sys.Poller) -> Event needs { Carrier, std.sys.Poll } fails { std.sys.IoError } {
     let events: Vec<Event> = []
     let ready: Vec<std.sys.PollEvent> = []
@@ -23,27 +22,30 @@ priv fn next_event(mut poller: std.sys.Poller) -> Event needs { Carrier, std.sys
     }
 }
 
-/// Takes one file of `whole`'s size, gives `whole`, and then gives it again but never says that it was all.
-priv fn play(folder: str, whole: Vec<u8>, over: std.sync.Shared<std.sync.Atomic<bool>>) -> Vec<Depot>
+priv fn play(folder: str, whole: Vec<u8>, over: std.sync.Shared<std.sync.Atomic<bool>>) -> Vec<FakeServer>
     needs { std.sys.Net, std.sys.Clock, std.os.Libc }
 {
-    let forgets = Depot.offers(whole)
-    forgets.mood = .Forgets
-    let place = try { Place.open(folder, [Depot.wants(whole.len()), Depot.offers(whole), move forgets])? } catch { _ => { assert false; return [] } }
+    let forgets = FakeServer.offers(whole)
+    forgets.fault = .Forgets
+    let .Ok(place) = move try Place.open(folder, [FakeServer.wants(whole.len()), FakeServer.offers(whole), move forgets]) else {
+        assert false
+        return []
+    }
     while !over.with({ o => o.load(.Acquire) }) {
         place.serve()
         std.sys.Clock.sleep(std.time.millis(1))
     }
-    let depots = place.depots.clone()
+    let servers = place.servers.clone()
     place.close()
-    depots
+    servers
+}
+
+priv fn receive(id: u64, endpoint: rex.wire.Endpoint, folder: str, name: str) -> Order {
+    .Receive { id, endpoint: endpoint.clone(), ticket: TICKET_TEXT, folder: folder.clone(), name: name.clone() }
 }
 
 test "the worker carries files over real sockets, tells how far it is and leaves nothing half-finished" {
-    provide {
-        std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live
-        NoAddress, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks
-    } {
+    provide { ThisComputer, NoAddress, std.tasks.Tasks = std.tasks.PoolTasks } {
         let folder = std.r#test.TempDir.with_prefix("rex-transfer")?
         defer std.r#test.TempDir.close_quiet(move folder)
         let whole = some_bytes(5_000_000)
@@ -68,12 +70,12 @@ test "the worker carries files over real sockets, tells how far it is and leaves
                     while !is_there("$place/rex.sock") { std.sys.Clock.sleep(std.time.millis(1)) }
                     Carrier.ask(.Open { id: 1, files: [.Path("$place/a")] })
                     assert (try next_event(mut poller)) == .Ok(.Ready { id: 1, files: [Named { name: "a", size: whole.len() }] })
-                    Carrier.ask(.Send { id: 1, at: 0, endpoint: endpoint.clone(), ticket: "AQIDBAUGBwgJCgsMDQ4PEA" })
+                    Carrier.ask(.Send { id: 1, at: 0, endpoint: endpoint.clone(), ticket: TICKET_TEXT })
                     assert (try next_event(mut poller)) == .Ok(.Sent { id: 1, at: 0 })
                     Carrier.ask(.Cancel { id: 1 })
-                    Carrier.ask(.Receive { id: 2, endpoint: endpoint.clone(), ticket: "AQIDBAUGBwgJCgsMDQ4PEA", folder: into.clone(), name: "b" })
+                    Carrier.ask(receive(2, endpoint, into, "b"))
                     assert (try next_event(mut poller)) == .Ok(.Received { id: 2, path: "$into/b" })
-                    Carrier.ask(.Receive { id: 3, endpoint: endpoint.clone(), ticket: "AQIDBAUGBwgJCgsMDQ4PEA", folder: into.clone(), name: "c" })
+                    Carrier.ask(receive(3, endpoint, into, "c"))
                     let heard: Vec<Event> = []
                     while !heard.any({ event => event is .Moved { id: 3, .. } }) {
                         std.sys.Clock.sleep(std.time.millis(1))
@@ -93,7 +95,7 @@ test "the worker carries files over real sockets, tells how far it is and leaves
 }
 
 test "an end that can't wait for the worker removes a file that is seen before it is whole, and no other" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.os.Libc, NoAddress } {
+    provide { ThisComputer, NoAddress } {
         let folder = std.r#test.TempDir.with_prefix("rex-transfer")?
         defer std.r#test.TempDir.close_quiet(move folder)
         let place = Place.open(folder.path(), [])?
@@ -102,16 +104,15 @@ test "an end that can't wait for the worker removes a file that is seen before i
             let bridge = Bridge.open()?
             defer bridge.release()
             let (into, elsewhere) = (folder.join("$was_told_first/Downloads")?, folder.join("$was_told_first/Elsewhere")?)
-            let hauls: Vec<Haul> = [Haul.new(1, 1)]
-            hauls[0].receive(into, "b", place.endpoint(), TICKET_TEXT, 7, place.now, mut place.events)
-            hauls[0].save_as_on_nfs(into)
-            if was_told_first { let _ = hand_over(bridge, hauls, []) }
+            let transfers: Vec<Transfer> = [place.receive(1, into, "b")]
+            transfers[0].save_as_on_nfs(into)
+            if was_told_first { let _ = hand_over(bridge, transfers, []) }
             let changed = try replace_folder(into, elsewhere)
-            if !was_told_first { let _ = hand_over(bridge, hauls, []) }
+            if !was_told_first { let _ = hand_over(bridge, transfers, []) }
             let before = is_there("$elsewhere/b")
             bridge.remove_unfinished()
             let after = is_there("$elsewhere/b")
-            for haul in move hauls { haul.release() }
+            for transfer in move transfers { transfer.release() }
             assert changed.is_ok() && before && after == was_told_first
             assert is_there("$into/b")
         }
@@ -119,10 +120,7 @@ test "an end that can't wait for the worker removes a file that is seen before i
 }
 
 test "a pipe that nobody gets to is closed, and so is the poller when there is no thread" {
-    provide {
-        std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live
-        NoAddress, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks
-    } {
+    provide { ThisComputer, NoAddress, std.tasks.Tasks = std.tasks.PoolTasks } {
         let folder = std.r#test.TempDir.with_prefix("rex-transfer")?
         defer std.r#test.TempDir.close_quiet(move folder)
         let place = Place.open(folder.path(), [])?
@@ -137,12 +135,11 @@ test "a pipe that nobody gets to is closed, and so is the poller when there is n
             defer std.sys.Net.close_quiet(move late)
             provide { Bell.Waking(bridge.waker), Carrier.Live(bridge) } {
                 Carrier.ask(.Open { id: 1, files: [.Path("/none.txt"), .Pipe { fd: one, name: "pasted-image.png" }] })
-                // The window closes before the worker looks.
                 bridge.close()
                 if has_thread {
                     scope {
                         let worker = fork { work(bridge.share(), caller) }
-                        // Joining at once could run it here.
+                        // Joining at once could run it on this thread.
                         while !bridge.has_left() { std.sys.Clock.sleep(std.time.millis(1)) }
                         worker.join_ok()
                     }

@@ -1,0 +1,94 @@
+namespace rex.transfer
+
+struct FakeServer {
+    from_client: Vec<u8> = []
+    to_client: Vec<u8> = []
+    fault: Fault = .None
+    expected_size: u64 = 0
+    offered: Option<Vec<u8>> = .None
+    upgraded: bool = false
+    greeted: bool = false
+    given: u64 = 0
+    received: Vec<u8> = []
+    longest: u64 = 0
+    complete: bool = false
+    closed: bool = false
+}
+
+@derive(Eq, Copy)
+enum Fault { None, Rejects, SpeaksOther, IsSilent, Forgets, Babbles, LosesTerminal }
+
+fn FakeServer.wants(size: u64) -> FakeServer { FakeServer { expected_size: size } }
+fn FakeServer.offers(bytes: [u8]) -> FakeServer { FakeServer { offered: .Some(bytes.to_vec()) } }
+
+fn FakeServer.tell(mut s: FakeServer, opcode: u8, payload: [u8]) {
+    s.to_client.push_bytes(http.ws_encode_frame(true, opcode, payload, .None).view_of())
+}
+
+fn FakeServer.close_with(mut s: FakeServer, code: u16) {
+    s.tell(8, [(code >> 8).to_u8(), (code & 0xFF).to_u8()])
+    s.closed = true
+}
+
+fn FakeServer.hear(mut s: FakeServer, bytes: [u8]) {
+    s.from_client.push_bytes(bytes)
+    if s.fault == .IsSilent { return }
+    if !s.upgraded {
+        let head = str.from_utf8_lossy(s.from_client)
+        let end = head.find("\r\n\r\n") ?? return
+        let key_at = (head.find("Sec-WebSocket-Key: ") ?? 0) + 19
+        let accepted = http.websocket_accept_key(head[key_at..key_at + 24])
+        let protocol = if s.fault == .SpeaksOther { "rex.terminal.v3" } else { "rex.data.bytes.v1" }
+        s.upgraded = true
+        s.from_client.consume(end + 4)
+        s.to_client.push_str("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n")
+        s.to_client.push_str("Sec-Websocket-Accept: $accepted\r\nSec-Websocket-Protocol: $protocol\r\n\r\n")
+    }
+    while !s.closed && http.ws_decode_frame(s.from_client, 1_000_000) is .Frame { frame, consumed } {
+        s.from_client.consume(consumed)
+        if frame.opcode == 2 { s.on_message(frame.payload) }
+    }
+}
+
+priv fn FakeServer.on_message(mut s: FakeServer, message: Vec<u8>) {
+    if !s.greeted {
+        assert message.len() == 17 && message[0] == 1
+        s.greeted = true
+        if s.fault == .Rejects {
+            s.tell(2, [0x82u8, 1])
+            s.close_with(1008)
+            return
+        }
+        s.tell(2, [0x81u8, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0x60, 0xea, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0])
+        return
+    }
+    s.longest = std.num.max(s.longest, message.len())
+    if message.is_empty() {
+        s.complete = s.received.len() == s.expected_size
+        if s.fault != .Forgets { s.close_with(if s.complete { 1000 } else { 4006 }) }
+        return
+    }
+    s.received.push_bytes(message)
+    if s.fault == .Babbles { s.to_client.push_bytes([0xF1u8, 3, 7, 7, 7]) }
+    if s.fault == .LosesTerminal { s.close_with(4000) }
+}
+
+fn FakeServer.give(mut s: FakeServer, most: u64) {
+    if !s.greeted || s.closed { return }
+    let .Some(bytes) = s.offered else { return }
+    let piece = bytes[s.given..std.num.min(bytes.len(), s.given + most)].to_vec()
+    if s.fault == .Forgets && piece.is_empty() { return }
+    s.given += piece.len()
+    if s.fault == .LosesTerminal { s.close_with(4000) }
+    else if s.fault == .Babbles { s.to_client.push_bytes([0xF1u8, 3, 7, 7, 7]) }
+    else {
+        s.tell(2, piece)
+        if piece.is_empty() { s.close_with(1000) }
+    }
+}
+
+fn FakeServer.flush(mut s: FakeServer, socket: std.os.Fd) needs { std.sys.Net } {
+    s.to_client.consume(std.sys.Net.send_vectored2(socket, s.to_client, []) ?? 0)
+}
+
+fn some_bytes(count: u64) -> Vec<u8> { [((n * 31 + n / 251) & 0xFF).to_u8() for n in 0..count] }

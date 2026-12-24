@@ -1,0 +1,134 @@
+namespace rex.transfer
+
+/// A `rex.data.bytes.v1` stream that carries one file one way. It never touches a socket.
+struct ByteStream {
+    host_header: str
+    ticket: rex.wire.Ticket
+    sends: bool
+    ws: http.WsClient = http.WsClient.closed()
+    rng: std.rand.Rng
+    phase: BytePhase = .Dialing
+    moved_at: u64 = 0
+    file_bytes: u64 = 0
+}
+
+@derive(Eq, Show)
+enum BytePhase {
+    Dialing
+    Greeting { until: u64 }
+    Open
+    AllSent { until: u64 }
+    AllReceived { until: u64 }
+    Done
+    Failed { why: str }
+}
+
+/// The server closes a socket that brings a longer message.
+const MAX_PIECE: u64 = 65536
+priv const MAX_UNSENT: u64 = 131_072
+const UNREADABLE: str = "The Rex server sent something rex-blood can't read."
+priv const MAX_MESSAGE: u64 = 1_048_576
+const SECOND: u64 = 1_000_000_000
+priv const GREETING_TIME: u64 = 10 * SECOND
+priv const STALL_TIME: u64 = 30 * SECOND
+/// What the kernel took may need this long to get over a slow line.
+priv const END_TIME: u64 = 120 * SECOND
+
+fn ByteStream.is_over(s: ByteStream) -> bool { s.phase is .Done | .Failed { .. } }
+
+fn ByteStream.on_open(mut s: ByteStream, now: u64) {
+    match rex.link.open_websocket(s.host_header, "/api/data", rex.wire.BYTES_PROTOCOL, MAX_MESSAGE, mut s.rng) {
+        .Some(ws) => {
+            s.ws = move ws
+            s.phase = .Greeting { until: now + GREETING_TIME }
+        }
+        .None => s.fail_with("The address of the host can't be used.")
+    }
+}
+
+fn ByteStream.unsent(s: ByteStream) -> [u8] from { s } { s.ws.tx_view() }
+
+fn ByteStream.sent(mut s: ByteStream, count: u64, now: u64) {
+    s.ws.consume_tx(count)
+    if s.sends && count > 0 { s.moved_at = now }
+}
+
+/// On a slow line this goes on long after the last `sent`.
+fn ByteStream.on_arrived(mut s: ByteStream, now: u64) {
+    s.moved_at = now
+    if s.phase is .AllSent { .. } { s.phase = .AllSent { until: now + END_TIME } }
+}
+
+fn ByteStream.has_room(s: ByteStream) -> bool { s.sends && s.phase == .Open && s.unsent().len() < MAX_UNSENT }
+
+fn ByteStream.put(mut s: ByteStream, piece: [u8]) {
+    if piece.is_empty() || !(s.phase is .Open) { return }
+    s.say(piece)
+    s.file_bytes += piece.len()
+}
+
+fn ByteStream.finish(mut s: ByteStream, now: u64) {
+    if !(s.phase is .Open) { return }
+    // An empty message says that the file is complete.
+    s.say([])
+    if s.phase is .Open { s.phase = .AllSent { until: now + END_TIME } }
+}
+
+fn ByteStream.on_bytes(mut s: ByteStream, bytes: [u8], now: u64, mut file: Vec<u8>) {
+    if s.is_over() { return }
+    let seen: Vec<http.WsEvent> = []
+    let broken = rex.link.receive(mut s.ws, bytes, mut seen, mut s.rng)
+    for event in move seen { if !s.is_over() { s.on_event(move event, now, mut file) } }
+    if broken is .Some(_) && !s.is_over() { s.fail_with(UNREADABLE) }
+}
+
+fn ByteStream.on_closed(mut s: ByteStream, why: str) {
+    if !s.is_over() { s.fail_with(if why.is_empty() { "The connection was lost." } else { why }) }
+}
+
+/// Also undoes `Done`: the server has sent all of the file, but it can't be kept here.
+fn ByteStream.spoil(mut s: ByteStream, why: str) { if !(s.phase is .Failed { .. }) { s.fail_with(why) } }
+
+fn ByteStream.deadline(s: ByteStream) -> Option<u64> {
+    match s.phase {
+        .Greeting { until } | .AllSent { until } | .AllReceived { until } => .Some(until)
+        .Open => .Some(s.moved_at + STALL_TIME)
+        .Dialing | .Done | .Failed { .. } => .None
+    }
+}
+
+fn ByteStream.on_tick(mut s: ByteStream, now: u64) {
+    if s.deadline() is .Some(at) && now >= at {
+        s.fail_with(if s.phase is .Greeting { .. } { "The Rex server didn't answer." } else { "The host stopped answering." })
+    }
+}
+
+priv fn ByteStream.fail_with(mut s: ByteStream, why: str) { s.phase = .Failed { why: why.clone() } }
+
+priv fn ByteStream.say(mut s: ByteStream, message: [u8]) {
+    if (try s.ws.send_binary(message, rex.link.next_mask(mut s.rng))).is_err() { s.fail_with("The connection was lost.") }
+}
+
+priv fn ByteStream.on_event(mut s: ByteStream, move event: http.WsEvent, now: u64, mut file: Vec<u8>) {
+    match move event {
+        .Opened { protocol } => if protocol == .Some(rex.wire.BYTES_PROTOCOL) { s.say(s.ticket.hello()) } else {
+            s.fail_with(UNREADABLE)
+        }
+        .Message(.Binary(bytes)) => match s.phase {
+            .Greeting { .. } => if (try rex.wire.Greeting.read(bytes)) is .Ok(.Welcome(_)) {
+                s.phase = .Open
+                s.moved_at = now
+            } else { s.fail_with("The Rex server turned the transfer away.") }
+            .Open if !s.sends => if bytes.is_empty() { s.phase = .AllReceived { until: now + GREETING_TIME } } else {
+                s.file_bytes += bytes.len()
+                s.moved_at = now
+                file.push_bytes(bytes)
+            }
+            _ => {}
+        }
+        .Message(.Text(_)) | .Ping(_) | .Pong(_) => {}
+        .Closed(.Clean(.Status { code: 1000, .. })) if s.phase is .AllSent { .. } | .AllReceived { .. } => s.phase = .Done
+        .Closed(.Clean(.Status { code: 4000, .. })) => s.fail_with("The terminal was closed.")
+        .Closed(_) => s.fail_with("The Rex server ended the transfer.")
+    }
+}

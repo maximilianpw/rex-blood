@@ -1,0 +1,80 @@
+namespace rex.transfer
+
+priv struct Mailbox {
+    orders: Vec<Order> = []
+    events: Vec<Event> = []
+    rung: bool = false
+    closing: bool = false
+    left: bool = false
+    unfinished: Vec<Unfinished> = []
+    poller: Option<std.sys.Poller>
+}
+
+priv struct Unfinished { path: str, file: std.sys.FileId }
+
+// Linear like its parts. Saying so would stop it from crossing to another thread (Blood 0.0.19).
+pub struct Bridge {
+    priv mailbox: std.sync.Shared<std.sync.Mutex<Mailbox>>
+    priv waker: std.sys.Waker
+}
+
+const WAKE: std.sys.Token = std.sys.Token { raw: 0 }
+
+pub fn Bridge.open() -> Bridge needs { std.sys.Poll } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    errdefer { let _ = (try std.sys.Poll.close(mut poller)).is_ok() }
+    let waker = poller.waker(WAKE)?
+    Bridge { mailbox: std.sync.Shared.new_mutex(Mailbox { poller: .Some(move poller) }), waker: move waker }
+}
+
+pub fn Bridge.share(b: Bridge) -> Bridge { Bridge { mailbox: b.mailbox.share(), waker: b.waker.share() } }
+
+pub fn Bridge.release(move b: Bridge) {
+    let Bridge { mailbox, waker } = move b
+    std.sync.Shared.release_mutex(move mailbox)
+    std.sys.Waker.release(move waker)
+}
+
+pub fn Bridge.close(b: Bridge) {
+    std.sync.Shared.with_mutex(b.mailbox) { mut mail => mail.closing = true }
+    b.waker.wake()
+}
+
+pub fn Bridge.has_left(b: Bridge) -> bool { std.sync.Shared.with_mutex(b.mailbox) { mut mail => mail.left } }
+
+pub fn Bridge.remove_unfinished(b: Bridge) needs { std.sys.Fs } {
+    let unfinished = std.sync.Shared.with_mutex(b.mailbox) { mut mail => std.mem.take(mut mail.unfinished) }
+    for Unfinished { path, file } in unfinished {
+        let now = try { std.sys.Fs.stat(path)?.file_id() } catch { std.sys.IoError { .. } => .None }
+        if now == .Some(file) { let _ = (try std.sys.Fs.remove(path)).is_ok() }
+    }
+}
+
+fn Bridge.leave(b: Bridge) needs { std.sys.Fs } {
+    let orders = std.sync.Shared.with_mutex(b.mailbox) { mut mail =>
+        mail.left = true
+        std.mem.take(mut mail.orders)
+    }
+    for order in orders { order.close_pipes() }
+}
+
+priv fn Order.close_pipes(order: Order) needs { std.sys.Fs } {
+    let .Open { files, .. } = order else { return }
+    for file in files { if file is .Pipe { fd, .. } { std.sys.Fs.close_quiet(std.os.from_raw(fd)) } }
+}
+
+pub layer Carrier.Live(bridge: Bridge): Carrier needs { std.sys.Fs } {
+    fn ask(move order: Order) {
+        let taken = std.sync.Shared.with_mutex(bridge.mailbox) { mut mail =>
+            if !mail.left { mail.orders.push(order.clone()) }
+            !mail.left
+        }
+        if taken { bridge.waker.wake() } else { order.close_pipes() }
+    }
+    fn drain(mut events: Vec<Event>) {
+        std.sync.Shared.with_mutex(bridge.mailbox) { mut mail =>
+            events.append_move(std.mem.take(mut mail.events))
+            mail.rung = false
+        }
+    }
+}

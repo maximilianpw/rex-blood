@@ -1,62 +1,167 @@
 namespace rex.transfer
 
-/// Moves files over connections of its own. Nothing here waits: what comes of an order comes with `drain`.
-pub service Carrier {
-    fn ask(move order: Order);
-    /// What happened since the last call, in order, added to `events`.
-    fn drain(mut events: Vec<Event>);
+struct Transfer {
+    id: u64
+    number: u64
+    files: Vec<OutgoingFile> = []
+    // One at most. What is in an `Option` can't be changed in place (Blood 0.0.19).
+    pipes: Vec<Pipe> = []
+    connections: Vec<Connection> = []
+    over: bool = false
 }
 
-/// Tells the thread that calls `Carrier.drain` that there is something to drain.
-pub shareable service Bell { fn ring(); }
+const PIPE_TIME: u64 = 10 * SECOND
 
-/// Knows where a connection to a host works, so that a transfer needs no look-up of its own.
-pub shareable service Addresses {
-    /// Nothing while there is no connection to `endpoint`.
-    fn address_of(endpoint: rex.wire.Endpoint) -> Option<std.sys.SocketAddr>;
+fn Transfer.release(move t: Transfer) needs { std.sys.Fs, std.sys.Net, std.os.Libc } {
+    let Transfer { files, pipes, connections, .. } = move t
+    for file in move files { file.release() }
+    for pipe in move pipes { pipe.release() }
+    for connection in move connections { connection.release() }
 }
 
-/// The caller chooses the `id` of a transfer. After `Event.Received`, `Event.Failed` or `Cancel` nothing more is known of it.
-@derive(Eq, Show)
-pub enum Order {
-    /// Opens the files to send, for `Event.Ready`.
-    Open { id: u64, files: Vec<Source> }
-    /// Sends file number `at` of those. One at a time.
-    Send { id: u64, at: u64, endpoint: rex.wire.Endpoint, ticket: str }
-    /// Receives a file into `folder`, under a name like `name` that nothing there has.
-    Receive { id: u64, endpoint: rex.wire.Endpoint, ticket: str, folder: str, name: str }
-    /// Stops at once, removes what came in, and lets the server have no more of what went out. Every transfer that sends
-    /// ends with this.
-    Cancel { id: u64 }
+fn Transfer.open(mut t: Transfer, sources: Vec<Source>, now: u64, mut events: Vec<Event>) needs { std.sys.Fs } {
+    for source in sources {
+        match source {
+            .Path(path) => if !t.over {
+                match open_file(path) {
+                    .Ok(file) => t.files.push(move file)
+                    .Err(why) => t.fail_with(why, mut events)
+                }
+            }
+            .Pipe { fd, name } => {
+                if t.pipes.try_pop() is .Some(old) { old.release() }
+                t.pipes.push(Pipe { fd: std.os.from_raw(fd), name: name.clone(), until: now + PIPE_TIME })
+            }
+        }
+    }
+    t.say_ready(mut events)
 }
 
-@derive(Eq, Show)
-pub enum Source {
-    Path(str)
-    /// The reading end, in non-blocking mode, of a pipe that another program fills. The carrier closes it.
-    Pipe { fd: i32, name: str }
+fn Transfer.read_pipe(mut t: Transfer, mut buffer: std.bytes.Bytes, mut events: Vec<Event>) needs { std.sys.Fs } {
+    if t.pipes.is_empty() { return }
+    let .Some(end) = t.pipes[0].read(mut buffer) else { return }
+    let .Some(Pipe { fd, name, bytes, .. }) = t.pipes.try_pop() else { return }
+    std.sys.Fs.close_quiet(move fd)
+    match end {
+        .Ok(_) => {
+            t.files.push(OutgoingFile { name, size: bytes.len(), content: .Bytes(move bytes) })
+            t.say_ready(mut events)
+        }
+        .Err(why) => t.fail_with(why, mut events)
+    }
 }
 
-@derive(Eq, Show)
-pub struct Named {
-    pub name: str
-    pub size: u64
+priv fn Transfer.say_ready(t: Transfer, mut events: Vec<Event>) {
+    if t.over || !t.pipes.is_empty() { return }
+    events.push(.Ready { id: t.id, files: [Named { name: file.name.clone(), size: file.size } for file in t.files] })
 }
 
-@derive(Eq, Show)
-pub enum Event {
-    /// What `Order.Open` opened, in the same order.
-    Ready { id: u64, files: Vec<Named> }
-    /// How much of the file on its way has gone, a few times a second.
-    Moved { id: u64, bytes: u64 }
-    /// The server has the whole file.
-    Sent { id: u64, at: u64 }
-    /// The whole file is at `path`.
-    Received { id: u64, path: str }
-    /// `why` is a sentence that names the file when it is to blame.
-    Failed { id: u64, why: str }
+fn Transfer.send(mut t: Transfer, at: u64, endpoint: rex.wire.Endpoint, ticket: str, seed: u64, now: u64, mut events: Vec<Event>)
+    needs { Addresses, std.sys.Fs, std.sys.Net, std.os.Libc }
+{
+    if t.over || at >= t.files.len() { return }
+    t.connect(endpoint, ticket, .Up { at }, seed, now, mut events)
 }
 
-/// More doesn't come out of a pipe.
-pub const MOST_PIPED: u64 = 67_108_864
-pub const MOST_RECEIVED: u64 = 2_147_483_648
+fn Transfer.receive(
+    mut t: Transfer,
+    folder: str,
+    name: str,
+    endpoint: rex.wire.Endpoint,
+    ticket: str,
+    seed: u64,
+    now: u64,
+    mut events: Vec<Event>,
+) needs { Addresses, std.sys.Fs, std.sys.Net, std.os.Libc } {
+    match IncomingFile.create(folder, safe_name(name)) {
+        .Ok(file) => t.connect(endpoint, ticket, .Down(move file), seed, now, mut events)
+        .Err(why) => t.fail_with(why, mut events)
+    }
+}
+
+priv fn Transfer.connect(
+    mut t: Transfer,
+    endpoint: rex.wire.Endpoint,
+    ticket_text: str,
+    move direction: Direction,
+    seed: u64,
+    now: u64,
+    mut events: Vec<Event>,
+) needs { Addresses, std.sys.Fs, std.sys.Net, std.os.Libc } {
+    let .Ok(ticket) = try rex.wire.Ticket.parse(ticket_text) else {
+        if move direction is .Down(file) { file.release(false) }
+        t.fail_with(UNREADABLE, mut events)
+        return
+    }
+    let sends = direction is .Up { .. }
+    let stream = ByteStream { host_header: endpoint.host_header(), ticket, sends, rng: std.rand.seeded(seed) }
+    if t.connections.try_pop() is .Some(old) { old.release() }
+    t.connections.push(Connection {
+        endpoint: endpoint.clone()
+        stream: move stream
+        direction: move direction
+        ask_address_at: now
+        connect_by: now + DIAL_TIME
+        reported_at: now
+    })
+    t.advance(now, mut events)
+}
+
+fn Transfer.on_ready(mut t: Transfer, event: std.sys.PollEvent, now: u64, mut buffer: std.bytes.Bytes, mut events: Vec<Event>)
+    needs { Addresses, std.sys.Fs, std.sys.Net, std.os.Libc }
+{
+    if t.over { return }
+    t.read_pipe(mut buffer, mut events)
+    if t.connections.is_empty() { return }
+    t.connections[0].on_ready(event, now, mut buffer)
+    t.advance(now, mut events)
+}
+
+fn Transfer.advance(mut t: Transfer, now: u64, mut events: Vec<Event>) needs { Addresses, std.sys.Fs, std.sys.Net, std.os.Libc } {
+    if t.over { return }
+    if !t.pipes.is_empty() && now >= t.pipes[0].until {
+        t.fail_with("The program that filled the clipboard doesn't answer.", mut events)
+        return
+    }
+    if t.connections.is_empty() { return }
+    t.connections[0].stream.on_tick(now)
+    t.connections[0].connect(now)
+    if t.connections[0].is_connected { t.connections[0].pump(t.files, now) }
+    match t.connections[0].stream.phase.clone() {
+        .Done => t.finish(mut events)
+        .Failed { why } => t.fail_with(why, mut events)
+        _ => if t.connections[0].progress(now) is .Some(bytes) { events.push(.Moved { id: t.id, bytes }) }
+    }
+}
+
+priv fn Transfer.finish(mut t: Transfer, mut events: Vec<Event>) needs { std.sys.Fs, std.sys.Net, std.os.Libc } {
+    let .Some(connection) = t.connections.try_pop() else { return }
+    match connection.direction {
+        .Up { at } => events.push(.Sent { id: t.id, at })
+        .Down(file) => match file.save() {
+            .Ok(path) => {
+                t.over = true
+                events.push(.Received { id: t.id, path })
+            }
+            .Err(why) => t.fail_with(why, mut events)
+        }
+    }
+    connection.release()
+}
+
+priv fn Transfer.fail_with(mut t: Transfer, why: str, mut events: Vec<Event>) {
+    if t.over { return }
+    t.over = true
+    events.push(.Failed { id: t.id, why: why.clone() })
+}
+
+fn Transfer.deadline(t: Transfer) -> Option<u64> {
+    if !t.connections.is_empty() { return t.connections[0].deadline() }
+    if t.pipes.is_empty() { .None } else { .Some(t.pipes[0].until) }
+}
+
+fn Transfer.watch(mut t: Transfer, mut poller: std.sys.Poller) needs { std.sys.Poll } {
+    let token = std.sys.Token { raw: t.number }
+    for pipe in mut t.pipes { pipe.watched = rex.link.watch_fd(mut poller, pipe.fd, token, pipe.watched, rex.link.READS) }
+    for connection in mut t.connections { connection.watch(mut poller, token) }
+}

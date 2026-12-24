@@ -1,0 +1,179 @@
+namespace rex.transfer
+
+struct Connection {
+    endpoint: rex.wire.Endpoint
+    stream: ByteStream
+    direction: Direction
+    fd: Option<std.os.Fd> = .None
+    is_connected: bool = false
+    ask_address_at: u64
+    connect_by: u64
+    watched: u8 = 0
+    reported: u64 = 0
+    reported_at: u64
+}
+
+enum Direction {
+    Up { at: u64 }
+    Down(IncomingFile)
+}
+
+priv const MAX_PER_TURN: u64 = 1_048_576
+const READ_SIZE: u64 = 65536
+const REPORT_EVERY: u64 = SECOND / 5
+const DIAL_TIME: u64 = 8 * SECOND
+const ASK_EVERY: u64 = SECOND / 10
+
+fn Connection.release(move c: Connection) needs { std.sys.Fs, std.sys.Net, std.os.Libc } {
+    let Connection { fd, direction, stream, .. } = move c
+    let is_done = stream.phase == .Done
+    if move fd is .Some(open) {
+        // What the kernel still holds could complete a file that nobody wants any more.
+        if !is_done { rex.link.discard_unsent(open) }
+        std.sys.Net.close_quiet(move open)
+    }
+    if move direction is .Down(file) { file.release(is_done) }
+}
+
+fn Connection.connect(mut c: Connection, now: u64) needs { Addresses, std.sys.Net, std.os.Libc } {
+    if c.is_connected || c.stream.is_over() { return }
+    if now >= c.connect_by {
+        c.stream.on_closed(rex.link.UNREACHABLE)
+        return
+    }
+    if c.fd is .Some(_) || now < c.ask_address_at { return }
+    c.ask_address_at = now + ASK_EVERY
+    let address: Option<std.sys.SocketAddr> = .None
+    if c.endpoint is .Tcp { .. } {
+        address = Addresses.address_of(c.endpoint)
+        if address is .None { return }
+    }
+    match move rex.link.start_connecting(c.endpoint, address) {
+        .Ok(.Connected { fd }) => {
+            c.set_socket(move fd)
+            c.on_connected(now)
+        }
+        .Ok(.InProgress { fd }) => {
+            c.set_socket(move fd)
+            c.connect_by = now + DIAL_TIME
+        }
+        .Err(_) => c.stream.on_closed(if c.endpoint is .Unix { .. } { "Rex isn't running there." } else { rex.link.UNREACHABLE })
+    }
+}
+
+priv fn Connection.set_socket(mut c: Connection, move fd: std.os.Fd) needs { std.sys.Net } {
+    if std.mem.replace(mut c.fd, .Some(move fd)) is .Some(old) { std.sys.Net.close_quiet(move old) }
+}
+
+priv fn Connection.on_connected(mut c: Connection, now: u64) {
+    c.is_connected = true
+    c.stream.on_open(now)
+}
+
+fn Connection.on_ready(mut c: Connection, event: std.sys.PollEvent, now: u64, mut buffer: std.bytes.Bytes)
+    needs { std.sys.Fs, std.sys.Net }
+{
+    if c.is_connected {
+        if event.readable || event.hangup || event.error { c.read(mut buffer, now) }
+        return
+    }
+    let .Some(fd) = c.fd else { return }
+    if (try std.sys.Net.connect_finish(fd)).is_ok() { c.on_connected(now) } else { c.stream.on_closed(rex.link.UNREACHABLE) }
+}
+
+priv fn Connection.read(mut c: Connection, mut buffer: std.bytes.Bytes, now: u64) needs { std.sys.Fs, std.sys.Net } {
+    let read = 0u64
+    while read < MAX_PER_TURN && !c.stream.is_over() {
+        buffer.clear()
+        let got: Result<u64, std.sys.IoError> = match c.fd {
+            .Some(fd) => try std.sys.Net.recv_upto(fd, mut buffer, READ_SIZE)
+            .None => return
+        }
+        match got {
+            .Ok(count) if count > 0 => {
+                read += count
+                let came: Vec<u8> = Vec.new()
+                c.stream.on_bytes(buffer.view_of(), now, mut came)
+                c.save(came)
+            }
+            .Err(e) if e.kind == .WouldBlock => return
+            .Ok(_) | .Err(_) => c.stream.on_closed("")
+        }
+    }
+}
+
+priv fn Connection.save(mut c: Connection, bytes: [u8]) needs { std.sys.Fs } {
+    if bytes.is_empty() { return }
+    let .Down(file) = c.direction else { return }
+    if c.stream.file_bytes > MOST_RECEIVED { c.stream.spoil("${file.name} is bigger than 2 GiB.") }
+    else if (try std.sys.Fs.write_all(file.fd, bytes)).is_err() {
+        c.stream.spoil("${file.name} can't be saved. The disk may be full.")
+    }
+}
+
+fn Connection.pump(mut c: Connection, files: Vec<OutgoingFile>, now: u64) needs { std.sys.Fs, std.sys.Net } {
+    let moved = 0u64
+    while moved < MAX_PER_TURN && !c.stream.is_over() {
+        if c.direction is .Up { at } && c.stream.has_room() { c.stream.feed(files[at], now) }
+        if c.stream.is_over() || c.stream.unsent().is_empty() { return }
+        let took = match c.fd {
+            .Some(fd) => std.sys.Net.send_vectored2(fd, c.stream.unsent(), []) ?? 0
+            .None => 0
+        }
+        if took == 0 { return }
+        c.stream.sent(took, now)
+        moved += took
+    }
+}
+
+priv fn ByteStream.feed(mut s: ByteStream, file: OutgoingFile, now: u64) needs { std.sys.Fs } {
+    let left = file.size - s.file_bytes
+    let piece = std.num.min(left, MAX_PIECE)
+    match file.content {
+        .Bytes(bytes) => if left > 0 { s.put(bytes[s.file_bytes..s.file_bytes + piece]) } else { s.finish(now) }
+        .File(fd) => {
+            let shown = rex.model.clean_text(file.name, 80)
+            let read = std.bytes.Bytes.new()
+            let got: Option<u64> = try {
+                .Some(if piece > 0 { std.sys.Fs.read_at(fd, s.file_bytes, piece, mut read)? } else { 0 })
+            } catch {
+                std.sys.IoError { kind: .UnexpectedEof, .. } => .Some(0)
+                std.sys.IoError { .. } => .None
+            }
+            let size = if left > 0 { file.size } else { std.sys.Fs.size(fd) ?? 0 }
+            if got is .None { s.on_closed("$shown can't be read.") }
+            else if got != .Some(piece) || size != file.size { s.on_closed("$shown changed while it was read.") }
+            else if left > 0 { s.put(read.view_of()) } else { s.finish(now) }
+        }
+    }
+}
+
+fn Connection.progress(mut c: Connection, now: u64) -> Option<u64> needs { std.os.Libc } {
+    if c.stream.file_bytes == c.reported || now < c.reported_at + REPORT_EVERY { return .None }
+    c.reported_at = now
+    let arrived = c.arrived()
+    if arrived <= c.reported { return .None }
+    c.reported = arrived
+    c.stream.on_arrived(now)
+    .Some(arrived)
+}
+
+/// The kernel alone can hold megabytes that a slow host has yet to get.
+priv fn Connection.arrived(c: Connection) -> u64 needs { std.os.Libc } {
+    if c.direction is .Down(_) { return c.stream.file_bytes }
+    let held = match c.fd { .Some(fd) => rex.link.held_by_kernel(fd), .None => 0 }
+    c.stream.file_bytes.saturating_sub(c.stream.unsent().len() + held)
+}
+
+fn Connection.deadline(c: Connection) -> Option<u64> {
+    let next: Option<u64> = if c.is_connected { c.stream.deadline() }
+        else if c.fd is .Some(_) { .Some(c.connect_by) }
+        else { .Some(c.ask_address_at) }
+    if c.stream.file_bytes == c.reported { next } else { .Some(std.num.min(next ?? std.u64.MAX, c.reported_at + REPORT_EVERY)) }
+}
+
+fn Connection.watch(mut c: Connection, mut poller: std.sys.Poller, token: std.sys.Token) needs { std.sys.Poll } {
+    let writes = !c.stream.unsent().is_empty() || c.stream.has_room()
+    let wants = if !c.is_connected { rex.link.WRITES } else if writes { rex.link.READS | rex.link.WRITES } else { rex.link.READS }
+    if c.fd is .Some(fd) { c.watched = rex.link.watch_fd(mut poller, fd, token, c.watched, wants) }
+}

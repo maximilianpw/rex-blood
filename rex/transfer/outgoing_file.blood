@@ -1,0 +1,57 @@
+namespace rex.transfer
+
+struct OutgoingFile { name: str, size: u64, content: Content }
+
+enum Content { File(std.os.Fd), Bytes(Vec<u8>) }
+
+struct Pipe { fd: std.os.Fd, name: str, bytes: Vec<u8> = [], watched: u8 = 0, until: u64 }
+
+fn OutgoingFile.release(move f: OutgoingFile) needs { std.sys.Fs } {
+    let OutgoingFile { content, .. } = move f
+    if move content is .File(fd) { std.sys.Fs.close_quiet(move fd) }
+}
+
+fn Pipe.release(move p: Pipe) needs { std.sys.Fs } {
+    let Pipe { fd, .. } = move p
+    std.sys.Fs.close_quiet(move fd)
+}
+
+fn open_file(path: str) -> Result<OutgoingFile, str> needs { std.sys.Fs } {
+    let name = leaf(path)
+    let shown = rex.model.clean_text(name, 80)
+    // A pipe or a device could keep the thread waiting.
+    let opened: Result<std.os.Fd, str> = try { .Ok(std.sys.Fs.open(path, .ReadNonBlock)?) } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .Err("$shown doesn't exist.")
+        std.sys.IoError { kind: .Denied, .. } => .Err("$shown can't be read by this user.")
+        std.sys.IoError { .. } => .Err("$shown can't be read.")
+    }
+    match move opened {
+        .Err(why) => .Err(why)
+        .Ok(fd) => {
+            let found: Option<std.sys.Stat> = try std.sys.Fs.stat_fd(fd)
+            let why = match found {
+                .Some(stat) if stat.kind == .File => return .Ok(OutgoingFile { name, size: stat.len, content: .File(move fd) })
+                .Some(stat) if stat.kind == .Dir => "$shown is a folder. Only files can be sent."
+                .Some(_) => "$shown isn't an ordinary file."
+                .None => "$shown can't be read."
+            }
+            std.sys.Fs.close_quiet(move fd)
+            .Err(why)
+        }
+    }
+}
+
+fn Pipe.read(mut p: Pipe, mut buffer: std.bytes.Bytes) -> Option<Result<(), str>> needs { std.sys.Fs } {
+    for _ in 0u64..64 {
+        buffer.clear()
+        let read: Result<u64, std.sys.IoError> = try std.sys.Fs.read_some_max(p.fd, mut buffer, READ_SIZE)
+        match read {
+            .Ok(0) => return .Some(if p.bytes.is_empty() { .Err("The clipboard is empty.") } else { .Ok(()) })
+            .Ok(_) => p.bytes.push_bytes(buffer.view_of())
+            .Err(e) if e.kind == .WouldBlock => return .None
+            .Err(_) => return .Some(.Err("The clipboard couldn't be read."))
+        }
+        if p.bytes.len() > MOST_PIPED { return .Some(.Err("What is on the clipboard is bigger than 64 MiB.")) }
+    }
+    .None
+}
