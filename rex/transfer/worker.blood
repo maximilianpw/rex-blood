@@ -1,7 +1,7 @@
 namespace rex.transfer
 
 /// What the worker thread and `Carrier.Live` pass to each other.
-priv struct Desk {
+priv struct Mailbox {
     orders: Vec<Order>
     events: Vec<Event>
     /// The bell rang and nobody drained since.
@@ -19,7 +19,7 @@ priv struct Unfinished { path: str, file: std.sys.FileId }
 /// Joins `Carrier.Live` to the thread behind it, `work`.
 // Its parts are linear, so it is too. Saying so would stop it from crossing to another thread (Blood 0.0.19).
 pub struct Bridge {
-    priv desk: std.sync.Shared<std.sync.Mutex<Vec<Desk>>>
+    priv mailbox: std.sync.Shared<std.sync.Mutex<Mailbox>>
     priv waker: std.sys.Waker
 }
 
@@ -29,31 +29,32 @@ pub fn Bridge.open() -> Bridge needs { std.sys.Poll } fails { std.sys.IoError } 
     let poller = std.sys.Poll.open()?
     errdefer { let _ = (try std.sys.Poll.close(mut poller)).is_ok() }
     let waker = poller.waker(WAKE)?
-    let desks: Vec<Desk> = Vec.with_capacity(1)
-    desks.push(Desk { orders: Vec.new(), events: Vec.new(), rung: false, closing: false, left: false, unfinished: Vec.new(), poller: .Some(move poller) })
-    Bridge { desk: std.sync.Shared.new_mutex(move desks), waker: move waker }
+    let mailbox = Mailbox {
+        orders: Vec.new(), events: Vec.new(), rung: false, closing: false, left: false, unfinished: Vec.new(), poller: .Some(move poller)
+    }
+    Bridge { mailbox: std.sync.Shared.new_mutex(move mailbox), waker: move waker }
 }
 
-pub fn Bridge.share(b: Bridge) -> Bridge { Bridge { desk: b.desk.share(), waker: b.waker.share() } }
+pub fn Bridge.share(b: Bridge) -> Bridge { Bridge { mailbox: b.mailbox.share(), waker: b.waker.share() } }
 
 pub fn Bridge.release(move b: Bridge) {
-    let Bridge { desk, waker } = move b
-    std.sync.Shared.release_mutex(move desk)
+    let Bridge { mailbox, waker } = move b
+    std.sync.Shared.release_mutex(move mailbox)
     std.sys.Waker.release(move waker)
 }
 
 /// Tells the worker to give up every transfer and leave.
 pub fn Bridge.close(b: Bridge) {
-    std.sync.Shared.with_mutex(b.desk) { mut d => d[0].closing = true }
+    std.sync.Shared.with_mutex(b.mailbox) { mut mail => mail.closing = true }
     b.waker.wake()
 }
 
 /// Whether nothing half-finished is left. It can take long when a disk hangs.
-pub fn Bridge.has_left(b: Bridge) -> bool { std.sync.Shared.with_mutex(b.desk) { mut d => d[0].left } }
+pub fn Bridge.has_left(b: Bridge) -> bool { std.sync.Shared.with_mutex(b.mailbox) { mut mail => mail.left } }
 
 /// Removes the files that are still coming in, for a program that ends before `has_left`.
 pub fn Bridge.remove_unfinished(b: Bridge) needs { std.sys.Fs } {
-    let seen = std.sync.Shared.with_mutex(b.desk) { mut d => std.mem.take(mut d[0].unfinished) }
+    let seen = std.sync.Shared.with_mutex(b.mailbox) { mut mail => std.mem.take(mut mail.unfinished) }
     for Unfinished { path, file } in seen {
         let now = try { std.sys.Fs.stat(path)?.file_id() } catch { std.sys.IoError { .. } => .None }
         if now == .Some(file) { let _ = (try std.sys.Fs.remove(path)).is_ok() }
@@ -62,9 +63,9 @@ pub fn Bridge.remove_unfinished(b: Bridge) needs { std.sys.Fs } {
 
 /// Takes no more orders, and closes the pipes of those that nobody got to.
 priv fn Bridge.leave(b: Bridge) needs { std.sys.Fs } {
-    let orders = std.sync.Shared.with_mutex(b.desk) { mut d =>
-        d[0].left = true
-        std.mem.take(mut d[0].orders)
+    let orders = std.sync.Shared.with_mutex(b.mailbox) { mut mail =>
+        mail.left = true
+        std.mem.take(mut mail.orders)
     }
     for order in orders { order.close_pipes() }
 }
@@ -77,17 +78,17 @@ priv fn Order.close_pipes(order: Order) needs { std.sys.Fs } {
 /// Files over real sockets, by the thread that runs `work` on the same bridge.
 pub layer Carrier.Live(bridge: Bridge): Carrier needs { std.sys.Fs } {
     fn ask(move order: Order) {
-        let taken = std.sync.Shared.with_mutex(bridge.desk) { mut d =>
-            if !d[0].left { d[0].orders.push(order.clone()) }
-            !d[0].left
+        let taken = std.sync.Shared.with_mutex(bridge.mailbox) { mut mail =>
+            if !mail.left { mail.orders.push(order.clone()) }
+            !mail.left
         }
         if taken { bridge.waker.wake() } else { order.close_pipes() }
     }
     fn drain(mut events: Vec<Event>) {
-        std.sync.Shared.with_mutex(bridge.desk) { mut d =>
-            let fresh = std.mem.replace(mut d[0].events, Vec.new())
+        std.sync.Shared.with_mutex(bridge.mailbox) { mut mail =>
+            let fresh = std.mem.replace(mut mail.events, Vec.new())
             for event in move fresh { events.push(move event) }
-            d[0].rung = false
+            mail.rung = false
         }
     }
 }
@@ -100,7 +101,7 @@ pub fn work(move bridge: Bridge, caller: u64)
     needs { Bell, Addresses, std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc }
 {
     defer Bridge.release(move bridge)
-    let taken = std.sync.Shared.with_mutex(bridge.desk) { mut d => std.mem.replace(mut d[0].poller, .None) }
+    let taken = std.sync.Shared.with_mutex(bridge.mailbox) { mut mail => std.mem.replace(mut mail.poller, .None) }
     let .Some(poller) = move taken else { return }
     if std.perf.thread_id() == caller {
         bridge.leave()
@@ -113,9 +114,9 @@ pub fn work(move bridge: Bridge, caller: u64)
     let buffer = std.bytes.Bytes.with_capacity(65536)
     loop {
         let orders: Vec<Order> = Vec.new()
-        let closing = std.sync.Shared.with_mutex(bridge.desk) { mut d =>
-            if !d[0].closing { orders = std.mem.take(mut d[0].orders) }
-            d[0].closing
+        let closing = std.sync.Shared.with_mutex(bridge.mailbox) { mut mail =>
+            if !mail.closing { orders = std.mem.take(mut mail.orders) }
+            mail.closing
         }
         if closing { break }
         let events: Vec<Event> = Vec.new()
@@ -194,11 +195,11 @@ priv fn hand_over(bridge: Bridge, hauls: Vec<Haul>, move events: Vec<Event>) -> 
             if id is .Some(known) { unfinished.push(Unfinished { path: now, file: known }) }
         }
     }
-    std.sync.Shared.with_mutex(bridge.desk) { mut d =>
-        d[0].unfinished = unfinished
+    std.sync.Shared.with_mutex(bridge.mailbox) { mut mail =>
+        mail.unfinished = unfinished
         if events.is_empty() { return false }
-        for event in move events { add_event(mut d[0].events, move event) }
-        !std.mem.replace(mut d[0].rung, true)
+        for event in move events { add_event(mut mail.events, move event) }
+        !std.mem.replace(mut mail.rung, true)
     }
 }
 
