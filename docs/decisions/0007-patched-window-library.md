@@ -11,4 +11,4 @@ full screen, the primary selection, input methods, and drawing screens with many
 **Why.** Each patch is small, does one thing, and is written so that it can be offered to Blood. A host of our
 own would be far more code to keep, and the drawing would still come from `ui`. `nix flake check` applies them
 to the pinned version, so a patch that no longer fits fails there and not on someone's desktop. They are
-tested on Wayland with sway. On X11 they only compile.
+tested on Wayland with Sway and Hyprland. On X11 they were only tried briefly, without a window manager.
