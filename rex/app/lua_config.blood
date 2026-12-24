@@ -2,11 +2,11 @@ namespace rex.app
 
 /// A file that was read for the config or looked for, as it was found.
 @derive(Eq, Show)
-struct Seen { path: str, found: Contents }
+struct LuaFile { path: str, found: FileContents }
 
 struct LuaConfig {
     /// The config itself, then what it asked for.
-    files: Vec<Seen>
+    files: Vec<LuaFile>
     outcome: LuaOutcome
 }
 
@@ -35,7 +35,7 @@ fn LuaConfig.read(path: str) -> LuaConfig needs { std.sys.Fs, rex.native.LuaSys 
 }
 
 priv fn LuaConfig.read_once(path: str) -> LuaConfig needs { std.sys.Fs, rex.native.LuaSys } {
-    let files: Vec<Seen> = [Seen { path: path.clone(), found: contents(path) }]
+    let files: Vec<LuaFile> = [LuaFile { path: path.clone(), found: read_file(path) }]
     if files[0].found is .Missing { return LuaConfig { files, outcome: .Missing } }
     let outcome: LuaOutcome = try { .Ran(run_with(mut files)?) } catch { CannotRun { why } => .Failed { why } }
     LuaConfig { files, outcome }
@@ -43,7 +43,7 @@ priv fn LuaConfig.read_once(path: str) -> LuaConfig needs { std.sys.Fs, rex.nati
 
 priv struct CannotRun { why: str }
 
-priv fn run_with(mut files: Vec<Seen>) -> rex.config.LuaRun needs { std.sys.Fs, rex.native.LuaSys } fails { CannotRun } {
+priv fn run_with(mut files: Vec<LuaFile>) -> rex.config.LuaRun needs { std.sys.Fs, rex.native.LuaSys } fails { CannotRun } {
     let path = files[0].path.clone()
     let name = rex.config.spoken_file(path)
     if files[0].found is .Unreadable { why } { fail CannotRun { why: why.clone() } }
@@ -57,14 +57,14 @@ priv fn run_with(mut files: Vec<Seen>) -> rex.config.LuaRun needs { std.sys.Fs, 
         }
         // What isn't UTF-8 in a name comes back changed.
         if files.any({ seen => seen.path == wanted }) { fail CannotRun { why: "$name asks for a file with a name that isn't text." } }
-        files.push(Seen { path: wanted.clone(), found: contents(wanted) })
+        files.push(LuaFile { path: wanted.clone(), found: read_file(wanted) })
         if files.len() > MOST_CONFIG_FILES || size_of(files) > MAX_FILE {
             fail CannotRun { why: "$name asks for too much. All its files together can have 4 MiB, and it can look for $MOST_CONFIG_FILES." }
         }
     }
 }
 
-priv fn Seen.for_lua(seen: Seen) -> rex.native.LuaFile {
+priv fn LuaFile.for_lua(seen: LuaFile) -> rex.native.LuaFile {
     rex.native.LuaFile {
         path: seen.path.clone()
         text: match seen.found {
@@ -75,7 +75,7 @@ priv fn Seen.for_lua(seen: Seen) -> rex.native.LuaFile {
     }
 }
 
-priv fn size_of(files: Vec<Seen>) -> u64 {
+priv fn size_of(files: Vec<LuaFile>) -> u64 {
     let size: u64 = 0
     for seen in files { if seen.found is .Text(text) { size += text.len() } }
     size
@@ -90,7 +90,7 @@ fn LuaConfig.notes(config: LuaConfig) -> Vec<str> {
 fn LuaConfig.path(config: LuaConfig) -> str { config.files[0].path.clone() }
 
 /// Whether what it was made from is still there and the same.
-fn LuaConfig.is_fresh(config: LuaConfig) -> bool needs { std.sys.Fs } { config.files.all { seen => contents(seen.path) == seen.found } }
+fn LuaConfig.is_fresh(config: LuaConfig) -> bool needs { std.sys.Fs } { config.files.all { seen => read_file(seen.path) == seen.found } }
 
 /// Runs a config in Lua away from the window.
 service LuaRunner {
@@ -114,7 +114,7 @@ priv const UNPRINTED: u64 = 4
 ///
 /// `caller` is the thread that forked this. When no other thread could be had, `fork` runs its work on the caller, where this
 /// would never end, so it closes `wanted` and returns.
-fn run_configs(wanted: std.sync.Channel<str>, done: std.sync.Channel<LuaConfig>, host: u64, caller: u64)
+fn run_lua_configs(wanted: std.sync.Channel<str>, done: std.sync.Channel<LuaConfig>, host: u64, caller: u64)
     needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, rex.native.LuaSys, rex.native.WindowWakeSys }
 {
     defer done.close()
@@ -189,13 +189,13 @@ fn Files.start_run(mut f: Files, path: str, mut app: App, asked: bool, now: u64)
 fn Files.is_running(f: Files) -> bool { f.lua_thread is .Running { .. } }
 
 /// Takes what came of the config that ran beside the window.
-fn Files.follow_run(mut f: Files, mut app: App, now: u64) needs { std.sys.Fs, LuaRunner, rex.link.Rex, rex.desktop.Desktop } {
+fn Files.finish_run(mut f: Files, mut app: App, now: u64) needs { std.sys.Fs, LuaRunner, rex.link.Rex, rex.desktop.Desktop } {
     let .Running { awaited, .. } = f.lua_thread else { return }
     let .Some(config) = LuaRunner.finished() else { return }
     f.lua_thread = .Idle
     // config.toml may have come meanwhile.
-    if !(Current.find(f.paths) is .Lua { .. }) { return }
+    if !(ConfigFound.find(f.paths) is .Lua { .. }) { return }
     if awaited == .NextRun { return f.start_run(config.path(), mut app, true, now) }
     let is_new = f.use_source(.Lua(config), mut app, now)
-    if awaited == .ThisRun { f.answer(is_new, mut app, now) }
+    if awaited == .ThisRun { f.say_reload_result(is_new, mut app, now) }
 }

@@ -1,40 +1,40 @@
 namespace rex.app
 
 test "a signal that is ignored from the start doesn't end the window, as with nohup or in the background" {
-    assert ending_signals([]) == [.Int, .Term, .Hup]
-    assert ending_signals([.Hup]) == [.Int, .Term]
-    assert ending_signals([.Usr1, .Int]) == [.Term, .Hup]
-    assert ending_signals([.Hup, .Term, .Int, .Quit]).is_empty()
+    assert signals_to_watch([]) == [.Int, .Term, .Hup]
+    assert signals_to_watch([.Hup]) == [.Int, .Term]
+    assert signals_to_watch([.Usr1, .Int]) == [.Term, .Hup]
+    assert signals_to_watch([.Hup, .Term, .Int, .Quit]).is_empty()
 }
 
 /// A pipe in place of a `signalfd`. What `heed_signals` makes of `signal`, how the window stands after that, and whether it
 /// said that it waits.
-priv fn heed_one(signal: std.sys.Signal, before: Stand, patience: u64, caller: u64 = 0) -> (Option<u8>, Stand, bool)
+priv fn watch_one(signal: std.sys.Signal, before: CloseSignal, patience: u64, caller: u64 = 0) -> (Option<u8>, CloseSignal, bool)
     needs { rex.native.WindowWakeSys, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.ProcSys, std.os.Libc }
 {
-    let stand = std.sync.Shared.new_mutex(before)
-    defer std.sync.Shared.release_mutex(move stand)
+    let close_signal = std.sync.Shared.new_mutex(before)
+    defer std.sync.Shared.release_mutex(move close_signal)
     let ends = std.sys.PipePair { read: -1, write: -1 }
     let _ = (try std.sys.ProcSys.pipe(mut ends)).is_ok()
     let (from, to) = (std.os.from_raw(ends.read), std.os.from_raw(ends.write))
     let info: [u8; 128] = [0u8; 128]
     info[0] = signal.number().to_u8()
     let _ = (try std.sys.Fs.write_all(to, info)).is_ok()
-    let heeded = std.sync.Channel.unbounded<()>()
-    defer std.sync.Channel.release(move heeded)
-    let status = (try heed_signals(from.borrow().raw_fd(), heeded, caller, stand, patience)).ok() ?? .None
+    let watching = std.sync.Channel.unbounded<()>()
+    defer std.sync.Channel.release(move watching)
+    let status = (try watch_signals(from.borrow().raw_fd(), watching, caller, close_signal, patience)).ok() ?? .None
     std.sys.Fs.close_quiet(move from)
     std.sys.Fs.close_quiet(move to)
-    (status, std.sync.Shared.with_mutex(stand) { mut s => s }, (try heeded.recv()).is_ok())
+    (status, std.sync.Shared.with_mutex(close_signal) { mut s => s }, (try watching.recv()).is_ok())
 }
 
 test "a signal ends the program at once before there is a window, and later one that takes no notice" {
     provide { rex.native.WindowWakeSys, std.sys.Poll.Live, std.sys.SystemFs, std.sys.Clock.Live, std.sys.ProcSys, std.os.Libc } {
         let began = std.sys.Clock.now()
-        assert heed_one(.Term, .Opening, 60 * SECOND) == (.Some(143), .Asked, true)
+        assert watch_one(.Term, .NoWindowYet, 60 * SECOND) == (.Some(143), .Received, true)
         assert std.sys.Clock.now() < began + 30 * SECOND
         let later = std.sys.Clock.now()
-        assert heed_one(.Hup, .Open { host: 0 }, SECOND / 5) == (.Some(129), .Asked, true)
+        assert watch_one(.Hup, .WindowOpen { host: 0 }, SECOND / 5) == (.Some(129), .Received, true)
         assert std.sys.Clock.now() >= later + SECOND / 5
     }
 }
@@ -46,7 +46,7 @@ priv layer NoPoller: std.sys.Poll needs { std.sys.Poll } {
 
 test "the window hears that nobody waits for signals when there is no thread or no poller for it" {
     provide { rex.native.WindowWakeSys, std.sys.Poll.Live, std.sys.SystemFs, std.sys.Clock.Live, std.sys.ProcSys, std.os.Libc } {
-        assert heed_one(.Term, .Opening, 60 * SECOND, std.perf.thread_id()) == (.None, .Opening, false)
-        provide { NoPoller } { assert heed_one(.Term, .Opening, 60 * SECOND) == (.None, .Opening, false) }
+        assert watch_one(.Term, .NoWindowYet, 60 * SECOND, std.perf.thread_id()) == (.None, .NoWindowYet, false)
+        provide { NoPoller } { assert watch_one(.Term, .NoWindowYet, 60 * SECOND) == (.None, .NoWindowYet, false) }
     }
 }

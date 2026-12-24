@@ -27,32 +27,32 @@ fn run_window(server: Option<rex.wire.Endpoint>, move files: Files, app_id: str,
     }
     fails { std.sys.IoError }
 {
-    let stand = std.sync.Shared.new_mutex(Stand.Opening)
-    defer std.sync.Shared.release_mutex(move stand)
-    let ending = ending_signals(provide { std.sys.ProcSys } { ignored_signals() })
-    if ending.is_empty() { return show_window(stand, server, move files, app_id, options)? }
+    let close_signal = std.sync.Shared.new_mutex(CloseSignal.NoWindowYet)
+    defer std.sync.Shared.release_mutex(move close_signal)
+    let ending = signals_to_watch(provide { std.sys.ProcSys } { ignored_signals() })
+    if ending.is_empty() { return show_window(close_signal, server, move files, app_id, options)? }
     // The threads that start later, the graphics driver's among them, leave these signals to the watcher.
     let signals = std.sys.Signals.open(ending)?
     defer { let _ = (try std.sys.Signals.close(move signals)).is_ok() }
     let raw = if std.sys.Signals.poll_fd(signals) is .Some(fd) { fd.raw_fd() } else { -1 }
-    let heeded = std.sync.Channel.unbounded<()>()
-    defer std.sync.Channel.release(move heeded)
+    let watching = std.sync.Channel.unbounded<()>()
+    defer std.sync.Channel.release(move watching)
     let caller = std.perf.thread_id()
     scope {
-        let heeding = fork { if (try heed_signals(raw, heeded, caller, stand, END_WAIT)) is .Ok(.Some(status)) { std.os.exit(status) } }
+        let watcher = fork { if (try watch_signals(raw, watching, caller, close_signal, END_WAIT)) is .Ok(.Some(status)) { std.os.exit(status) } }
         // Nothing else would get a thread either, and the window would never be connected.
-        if (try heeded.recv()).is_err() {
-            heeding.cancel()
+        if (try watching.recv()).is_err() {
+            watcher.cancel()
             std.sys.Stdio.eprintln("rex-blood can't start, because this computer has no threads or file descriptors left for it.")
             return 1
         }
-        let status = try show_window(stand, server, move files, app_id, options)
-        heeding.cancel()
+        let status = try show_window(close_signal, server, move files, app_id, options)
+        watcher.cancel()
         status?
     }
 }
 
-priv fn show_window(stand: std.sync.Shared<std.sync.Mutex<Stand>>, server: Option<rex.wire.Endpoint>, move files: Files, app_id: str, options: Vec<str>) -> u8
+priv fn show_window(close_signal: std.sync.Shared<std.sync.Mutex<CloseSignal>>, server: Option<rex.wire.Endpoint>, move files: Files, app_id: str, options: Vec<str>) -> u8
     needs {
         rex.native.Snapshots, rex.native.LuaSys, rex.native.WindowWakeSys, ui.WindowHost, ui.LinuxHost, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Poll, std.sys.Net
         std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Process, std.os.Libc, std.tasks.Tasks
@@ -65,7 +65,7 @@ priv fn show_window(stand: std.sync.Shared<std.sync.Mutex<Stand>>, server: Optio
         return 1
     }
     defer window.close()
-    std.sync.Shared.with_mutex(stand) { mut s => s = .Open { host: window.host.host_handle() } }
+    std.sync.Shared.with_mutex(close_signal) { mut s => s = .WindowOpen { host: window.host.host_handle() } }
     if std.sys.Env.var_non_empty("XDG_ACTIVATION_TOKEN") is .Some(token) { let _ = window.host.activate(token) }
     let links = rex.link.Bridge.open()?
     defer links.release()
@@ -88,10 +88,10 @@ priv fn show_window(stand: std.sync.Shared<std.sync.Mutex<Stand>>, server: Optio
             let third = fork { rex.link.help(links.share(), caller) }
             let desktop = fork { rex.desktop.work(desk.share(), caller) }
             let transfers = fork { rex.transfer.work(carrier.share(), caller) }
-            let configs = fork { run_configs(wanted, done, host, caller) }
+            let configs = fork { run_lua_configs(wanted, done, host, caller) }
             provide {
                 rex.link.Rex.Live(links), rex.desktop.Desktop.Live(desk), rex.transfer.Carrier.Live(carrier), LuaRunner.Live(wanted, done)
-            } { live(mut window, mut files, stand, server) }
+            } { run_loop(mut window, mut files, close_signal, server) }
             links.close()
             desk.close()
             carrier.close()
@@ -114,18 +114,18 @@ priv fn show_window(stand: std.sync.Shared<std.sync.Mutex<Stand>>, server: Optio
     0
 }
 
-priv fn live(mut window: Window, mut files: Files, stand: std.sync.Shared<std.sync.Mutex<Stand>>, server: Option<rex.wire.Endpoint>)
+priv fn run_loop(mut window: Window, mut files: Files, close_signal: std.sync.Shared<std.sync.Mutex<CloseSignal>>, server: Option<rex.wire.Endpoint>)
     needs { ui.WindowHost, ui.LinuxHost, rex.link.Rex, rex.desktop.Desktop, rex.transfer.Carrier, LuaRunner, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio }
 {
     let config = files.config()
     let themes = files.theme_files.themes.clone()
-    let dark = config.appearance.mode != .System || is_desktop_dark()
-    let terminal_theme = terminal_theme_for(config, theme_for(config, dark, .None, themes), themes)
-    let (look, missing) = window.look(config.font, config, terminal_theme)
+    let desktop_dark = config.appearance.mode != .System || is_desktop_dark()
+    let terminal_theme = terminal_theme_for(config, theme_for(config, desktop_dark, .None, themes), themes)
+    let (look, missing) = window.bind_font(config.font, config, terminal_theme)
     let now = std.sys.Clock.now()
-    let start = Start {
-        config_file: files.parsed.clone(), state: files.state.clone(), themes, theme_problems: files.theme_files.problems.clone(), dark
-        width: window.plain.0, height: window.plain.1, server: server.clone(), info: files.info(), faces: window.faces, seed: a_seed()
+    let start = AppStart {
+        config_file: files.parsed.clone(), state: files.state.clone(), themes, theme_problems: files.theme_files.problems.clone(), desktop_dark
+        width: window.windowed_size.0, height: window.windowed_size.1, server: server.clone(), info: files.info(), faces: window.faces, seed: random_seed()
     }
     let app = App.new(move start, look, now)
     for why in [missing, files.state_problem.clone()] { if why is .Some(text) { app.say(text, .Warning, now) } }
@@ -134,9 +134,9 @@ priv fn live(mut window: Window, mut files: Files, stand: std.sync.Shared<std.sy
     let from_desktop: Vec<rex.desktop.Event> = []
     let from_carrier: Vec<rex.transfer.Event> = []
     while app.open {
-        let until = earliest(.Some(next_check), earliest(window.next_frame(app), earliest(window.scrolled.deadline(), app.deadline(std.sys.Clock.now())))) ?? next_check
-        let opens_at: Option<u64> = if window.opening is .Some((_, at)) { .Some(at) } else { .None }
-        window.listen(mut app, mut files, earliest(.Some(until), opens_at) ?? until)
+        let until = earliest(.Some(next_check), earliest(window.next_frame_at(app), earliest(window.chrome_memory.deadline(), app.deadline(std.sys.Clock.now())))) ?? next_check
+        let opens_at: Option<u64> = if window.pending_link is .Some((_, at)) { .Some(at) } else { .None }
+        window.handle_events(mut app, mut files, earliest(.Some(until), opens_at) ?? until)
         let now = std.sys.Clock.now()
         window.finish_opening(now)
         rex.link.Rex.drain(mut from_links)
@@ -146,24 +146,24 @@ priv fn live(mut window: Window, mut files: Files, stand: std.sync.Shared<std.sy
         rex.transfer.Carrier.drain(mut from_carrier)
         for event in move std.mem.take(mut from_carrier) { app.on_transfer(move event, now) }
         // `tick` tells programs what became of what they asked for, so that is done first.
-        window.run_errands(mut app, mut files, now)
+        window.run_requests(mut app, mut files, now)
         app.tick(now)
-        files.follow_run(mut app, now)
+        files.finish_run(mut app, now)
         if now >= next_check {
             next_check = now + FILE_CHECK
-            files.check(mut app, false, now)
+            files.check_for_changes(mut app, false, now)
         }
-        window.run_errands(mut app, mut files, now)
+        window.run_requests(mut app, mut files, now)
         window.present(mut app, now)
-        if std.sync.Shared.with_mutex(stand, { mut s => s is .Asked }) { app.open = false }
+        if std.sync.Shared.with_mutex(close_signal, { mut s => s is .Received }) { app.open = false }
     }
     app.leave()
     for terminal in mut app.terminals { terminal.screen.release(mut window.host) }
     // A window with a name of its own, such as a drop-down terminal, has a size that suits only itself.
-    if !window.options.contains("--app-id") && files.keep(app, window.plain) is .Some(why) { std.sys.Stdio.eprintln(why) }
+    if !window.options.contains("--app-id") && files.save_window_state(app, window.windowed_size) is .Some(why) { std.sys.Stdio.eprintln(why) }
 }
 
-fn a_seed() -> u64 needs { std.sys.Random, std.sys.Clock } {
+fn random_seed() -> u64 needs { std.sys.Random, std.sys.Clock } {
     let seed = std.sys.Clock.now()
     for byte in std.sys.Random.bytes(8) ?? [] { seed = (seed << 8) | byte.to_u64() }
     seed
@@ -177,43 +177,43 @@ priv fn is_desktop_dark() -> bool needs { rex.desktop.Desktop, std.sys.Clock } {
 }
 
 /// Does what only the window can do, in order.
-fn Window.run_errands(mut w: Window, mut app: App, mut files: Files, now: u64)
+fn Window.run_requests(mut w: Window, mut app: App, mut files: Files, now: u64)
     needs { ui.WindowHost, ui.LinuxHost, rex.link.Rex, rex.desktop.Desktop, rex.transfer.Carrier, LuaRunner, std.sys.Clock, std.sys.Fs }
 {
-    while !app.errands.is_empty() {
-        for errand in move std.mem.take(mut app.errands) {
-            match move errand {
+    while !app.window_requests.is_empty() {
+        for request in move std.mem.take(mut app.window_requests) {
+            match move request {
                 .SetClipboard(text) => { let _ = w.host.clipboard_write(text) }
-                .SetSelected(text) => { let _ = w.host.primary_write(text) }
+                .SetPrimarySelection(text) => { let _ = w.host.primary_write(text) }
                 .ReadClipboard => w.paste(mut app, now),
-                .ReadSelected => app.pasted(w.host.primary_read() ?? "", now),
+                .ReadPrimarySelection => app.paste(w.host.primary_read() ?? "", now),
                 .ReadForProgram { pane, question } => {
                     let text = if question.is_about_selected() { w.host.primary_read() } else { w.host.clipboard_read() }
-                    app.read_for_program(pane, question, text ?? "", now)
+                    app.answer_clipboard_reader(pane, question, text ?? "", now)
                 }
-                .Refont => {
+                .BindFont => {
                     let theme = terminal_theme_for(app.config, app.theme, app.themes)
-                    let (look, missing) = w.look(app.font(), app.config, theme)
-                    app.dress(look, now)
+                    let (look, missing) = w.bind_font(app.terminal_font(), app.config, theme)
+                    app.set_terminal_look(look, now)
                     if missing is .Some(why) { app.say(why, .Warning, now) }
                 }
-                .Retitle(title) => { let _ = w.host.set_title(title) }
+                .SetTitle(title) => { let _ = w.host.set_title(title) }
                 .ToggleFullscreen => w.host.set_fullscreen(!w.host.is_fullscreen()),
-                .Release(screen) => screen.release(mut w.host),
+                .ReleaseImages(screen) => screen.release(mut w.host),
                 .SaveState => if files.save(app.state) is .Some(why) { app.say(why, .Warning, now) }
-                .ReadConfig => files.check(mut app, true, now),
+                .ReadConfig => files.check_for_changes(mut app, true, now),
                 .ImportTheme(path) => files.import_theme(path, mut app, now),
-                .Carry(order) => rex.transfer.Carrier.ask(order),
-                .Fetch { pane, path } => app.fetch_file(pane, path, now),
-                .TakeDrop { pane, files: listed } => app.dropped(pane, w.host.take_drop() ?? "", listed, now),
-                .Open(address) => w.open_address(address, now),
-                .OpenFetched(path) => if holds_program(path) { app.say_unopened(path, now) } else { w.open_address(rex.transfer.address_of(path), now) }
+                .Transfer(order) => rex.transfer.Carrier.ask(order),
+                .DownloadFile { pane, path } => app.fetch_file(pane, path, now),
+                .ReadDrop { pane, files: listed } => app.take_drop(pane, w.host.take_drop() ?? "", listed, now),
+                .OpenAddress(address) => w.open_address(address, now),
+                .OpenDownload(path) => if is_program_file(path) { app.say_unopened(path, now) } else { w.open_address(rex.transfer.address_of(path), now) }
                 .OpenWindow => {
                     // The new window reads the state file to show what this one does, at the same size.
-                    if files.keep(app, w.plain) is .Some(why) { app.say(why, .Warning, now) }
-                    rex.desktop.Desktop.new_window(own_program(), w.options)
+                    if files.save_window_state(app, w.windowed_size) is .Some(why) { app.say(why, .Warning, now) }
+                    rex.desktop.Desktop.new_window(own_executable(), w.options)
                 }
-                .ComeForward(token) => { let _ = w.host.activate(token) }
+                .ActivateWindow(token) => { let _ = w.host.activate(token) }
             }
         }
     }
@@ -222,7 +222,7 @@ fn Window.run_errands(mut w: Window, mut app: App, mut files: Files, now: u64)
 priv const OWN_PROGRAM: str = "/proc/self/exe"
 
 /// The link itself still starts a program whose file has gone since, but under the name "exe".
-priv fn own_program() -> str needs { std.sys.Fs } {
+priv fn own_executable() -> str needs { std.sys.Fs } {
     let path = std.sys.Fs.read_link(OWN_PROGRAM) catch { std.sys.IoError { .. } => return OWN_PROGRAM.clone() }
     if std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false } { path } else { OWN_PROGRAM.clone() }
 }
@@ -230,32 +230,32 @@ priv fn own_program() -> str needs { std.sys.Fs } {
 /// Text goes to the terminal as it is. Files and an image go to the terminal's computer.
 priv fn Window.paste(mut w: Window, mut app: App, now: u64) needs { ui.WindowHost, ui.LinuxHost, rex.link.Rex, rex.desktop.Desktop } {
     let text = w.host.clipboard_read() ?? ""
-    if app.takes_files() is .Some(pane) {
+    if app.file_target() is .Some(pane) {
         let list = w.host.clipboard_files() ?? ""
         // File managers add the files' names as text. Those mean something only on this computer.
-        let as_text = !text.is_empty() && app.is_here(pane) && rex.transfer.listed_files(text) != rex.transfer.listed_files(list)
+        let as_text = !text.is_empty() && app.is_on_this_computer(pane) && rex.transfer.listed_files(text) != rex.transfer.listed_files(list)
         if !as_text && app.paste_files(pane, list, now) { return }
         if text.is_empty() && w.host.clipboard_image() is .Some(fd) { app.paste_image(pane, fd, now); return }
     }
-    app.pasted(text, now)
+    app.paste(text, now)
 }
 
 /// How long an address waits for a token.
 priv const TOKEN_WAIT: u64 = 200_000_000
 
 priv fn Window.open_address(mut w: Window, address: str, now: u64) needs { ui.LinuxHost, rex.desktop.Desktop } {
-    if w.opening is .Some((earlier, _)) { rex.desktop.Desktop.open(earlier, .None) }
-    if w.host.request_token() { w.opening = .Some((address.clone(), now + TOKEN_WAIT)) } else {
-        w.opening = .None
+    if w.pending_link is .Some((earlier, _)) { rex.desktop.Desktop.open(earlier, .None) }
+    if w.host.request_token() { w.pending_link = .Some((address.clone(), now + TOKEN_WAIT)) } else {
+        w.pending_link = .None
         rex.desktop.Desktop.open(address, .None)
     }
 }
 
 /// Opens the address that waits, once its token is there or has taken too long.
 priv fn Window.finish_opening(mut w: Window, now: u64) needs { ui.LinuxHost, rex.desktop.Desktop } {
-    let .Some((address, until)) = w.opening else { return }
+    let .Some((address, until)) = w.pending_link else { return }
     let token = w.host.take_token()
     if token is .None && now < until { return }
     rex.desktop.Desktop.open(address, token)
-    w.opening = .None
+    w.pending_link = .None
 }

@@ -2,16 +2,16 @@ namespace rex.app
 
 /// What a signal to end finds.
 @derive(Copy, Eq, Show)
-enum Stand {
+enum CloseSignal {
     /// There is nothing to save yet.
-    Opening,
-    Open { host: u64 },
-    Asked,
+    NoWindowYet,
+    WindowOpen { host: u64 },
+    Received,
 }
 
 /// The signals that end the window. One that is ignored from the start stays so: `nohup` has it ignore SIGHUP, and a shell
 /// SIGINT when it starts it in the background. A watcher would get those all the same.
-fn ending_signals(ignored: Vec<std.sys.Signal>) -> Vec<std.sys.Signal> {
+fn signals_to_watch(ignored: Vec<std.sys.Signal>) -> Vec<std.sys.Signal> {
     let ending: Vec<std.sys.Signal> = [.Int, .Term, .Hup]
     ending.retain { signal => !ignored.contains(signal) }
     ending
@@ -31,18 +31,18 @@ fn ignored_signals() -> Vec<std.sys.Signal> needs { std.sys.ProcSys } {
 /// is no window yet or it is still there after `patience`. Either can wait for a compositor that doesn't answer. It returns
 /// nothing once its scope is cancelled.
 ///
-/// It says on `heeded` that it waits, or closes that without a word when it can't. `caller` is the thread that forked this. When
+/// It says on `watching` that it waits, or closes that without a word when it can't. `caller` is the thread that forked this. When
 /// no other thread could be had, `fork` runs its work on the caller, where this would hold up the window.
-fn heed_signals(signals: i32, heeded: std.sync.Channel<()>, caller: u64, stand: std.sync.Shared<std.sync.Mutex<Stand>>, patience: u64) -> Option<u8>
+fn watch_signals(signals: i32, watching: std.sync.Channel<()>, caller: u64, close_signal: std.sync.Shared<std.sync.Mutex<CloseSignal>>, patience: u64) -> Option<u8>
     needs { rex.native.WindowWakeSys, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.os.Libc }
     fails { std.sys.IoError }
 {
-    defer heeded.close()
+    defer watching.close()
     if std.perf.thread_id() == caller { return .None }
     let poller = std.sys.Poll.open()?
     defer { let _ = (try std.sys.Poll.close(mut poller)).is_ok() }
     std.sys.Poll.register(mut poller, signals, std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
-    let _ = heeded.send(())
+    let _ = watching.send(())
     let ready: Vec<std.sys.PollEvent> = Vec.new()
     let last: Option<(u8, u64)> = .None
     while !std.tasks.scope_cancelled() {
@@ -51,8 +51,8 @@ fn heed_signals(signals: i32, heeded: std.sync.Channel<()>, caller: u64, stand: 
         let timeout: Option<u64> = if last is .Some((_, until)) { .Some(until - now) } else { .None }
         if std.sys.Poll.wait(mut poller, mut ready, timeout)? == 0 { continue }
         let status = 128 + signal_number(signals)
-        let found = std.sync.Shared.with_mutex(stand) { mut s => std.mem.replace(mut s, .Asked) }
-        let .Open { host } = found else { return .Some(status) }
+        let found = std.sync.Shared.with_mutex(close_signal) { mut s => std.mem.replace(mut s, .Received) }
+        let .WindowOpen { host } = found else { return .Some(status) }
         rex.native.wake_window(host)
         std.sys.Poll.deregister(mut poller, signals)?
         last = .Some((status, std.sys.Clock.now() + patience))

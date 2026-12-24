@@ -2,9 +2,9 @@ namespace rex.app
 
 /// Who an event is for besides the app.
 @derive(Copy, Eq, Show)
-pub enum Heard {
+pub enum EventTarget {
     /// The app has dealt with it.
-    Done
+    App
     /// Give it to the picture, which answers with intents.
     Chrome
 }
@@ -14,18 +14,18 @@ priv const LEAST_WIDTH: f32 = 240.0
 priv const LEAST_HEIGHT: f32 = 160.0
 
 /// Deals with one event of the window. `text` is what an input method composed.
-pub fn App.hear(mut a: App, event: ui.engine.HostEvent, text: str, now: u64) -> Heard needs { rex.link.Rex, rex.desktop.Desktop } {
+pub fn App.on_window_event(mut a: App, event: ui.engine.HostEvent, text: str, now: u64) -> EventTarget needs { rex.link.Rex, rex.desktop.Desktop } {
     match event.kind {
         ui.engine.EV_QUIT => a.open = false,
         ui.engine.EV_RESIZE => {
             a.width = std.num.max(event.a.to_f32() / 16.0, LEAST_WIDTH)
             a.height = std.num.max(event.b.to_f32() / 16.0, LEAST_HEIGHT)
-            a.restage(now)
+            a.update_stage(now)
         }
-        ui.engine.EV_FOCUS | ui.engine.EV_BLUR => a.set_active(event.kind == ui.engine.EV_FOCUS, now),
-        ui.engine.EV_MOVE | ui.engine.EV_DOWN | ui.engine.EV_UP => return a.point(event, now),
-        ui.engine.EV_SCROLL => return a.scroll(event, now),
-        ui.engine.EV_MODS => a.hold_mods(mods_of(event), now),
+        ui.engine.EV_FOCUS | ui.engine.EV_BLUR => a.set_window_active(event.kind == ui.engine.EV_FOCUS, now),
+        ui.engine.EV_MOVE | ui.engine.EV_DOWN | ui.engine.EV_UP => return a.on_pointer(event, now),
+        ui.engine.EV_SCROLL => return a.on_wheel(event, now),
+        ui.engine.EV_MODS => a.on_modifiers(mods_of(event), now),
         ui.engine.EV_PREEDIT => if a.panels.is_open() || a.filter is .Some(_) {
             a.composing = text.clone()
             a.stale = true
@@ -33,34 +33,34 @@ pub fn App.hear(mut a: App, event: ui.engine.HostEvent, text: str, now: u64) -> 
             a.terminals[i].screen.compose(text, text.len())
             a.stale = true
         }
-        ui.engine.EV_COMMIT => a.insert(text, now),
-        ui.engine.EV_DRAG => a.drag_over(event),
-        ui.engine.EV_DROP => a.let_drop(event),
+        ui.engine.EV_COMMIT => a.insert_composed(text, now),
+        ui.engine.EV_DRAG => a.on_external_drag(event),
+        ui.engine.EV_DROP => a.on_external_drop(event),
         // They belong to the window, also where a program follows the mouse.
-        ui.engine.EV_NAVIGATE => if !a.panels.is_open() { a.command(if event.mods == 0 { .GoBack } else { .GoForward }, now) }
-        _ => if press_of(event) is .Some(press) { a.press(press, now) },
+        ui.engine.EV_NAVIGATE => if !a.panels.is_open() { a.run_command(if event.mods == 0 { .GoBack } else { .GoForward }, now) }
+        _ => if press_of(event) is .Some(press) { a.on_key(press, now) },
     }
-    .Done
+    .App
 }
 
-priv fn App.set_active(mut a: App, active: bool, now: u64) needs { rex.link.Rex } {
+priv fn App.set_window_active(mut a: App, active: bool, now: u64) needs { rex.link.Rex } {
     a.active = active
     a.composing = ""
     a.client.set_focused(active, now)
-    if !active { let _ = a.stop_carrying() }
+    if !active { let _ = a.cancel_pane_drag() }
     a.stale = true
 }
 
 /// Only a pane that hears what is typed has a solid cursor.
-fn App.sync_focus(mut a: App, now: u64) {
+fn App.sync_cursors(mut a: App, now: u64) {
     let focused = a.client.focused_pane()
     let active = a.active && !a.panels.is_open() && a.filter is .None && (focused is .Some(pane) && a.client.is_live(pane))
     for terminal in mut a.terminals { terminal.screen.set_focused(active && focused == .Some(terminal.pane), now) }
 }
 
 /// Finished text from an input method.
-priv fn App.insert(mut a: App, text: str, now: u64) needs { rex.link.Rex, rex.desktop.Desktop } {
-    if a.keep_text(text, now) { return }
+priv fn App.insert_composed(mut a: App, text: str, now: u64) needs { rex.link.Rex, rex.desktop.Desktop } {
+    if a.insert_over_terminal(text, now) { return }
     if a.focused_terminal() is .Some(i) {
         a.terminals[i].screen.compose("", 0)
         a.terminals[i].screen.typed(now)
@@ -70,7 +70,7 @@ priv fn App.insert(mut a: App, text: str, now: u64) needs { rex.link.Rex, rex.de
 }
 
 /// Text is for what is open over the terminal, if anything is. False when it is for the program.
-priv fn App.keep_text(mut a: App, text: str, now: u64) -> bool needs { rex.link.Rex, rex.desktop.Desktop } {
+priv fn App.insert_over_terminal(mut a: App, text: str, now: u64) -> bool needs { rex.link.Rex, rex.desktop.Desktop } {
     a.stale = true
     a.composing = ""
     if a.panels.is_open() {
@@ -79,7 +79,7 @@ priv fn App.keep_text(mut a: App, text: str, now: u64) -> bool needs { rex.link.
         a.typed_over_question(now)
         return true
     }
-    if a.filter_text(text) { return true }
+    if a.insert_filter_text(text) { return true }
     let .Some(i) = a.focused_terminal() else { return false }
     if a.terminals[i].screen.is_searching() {
         a.terminals[i].screen.search_text(text)
@@ -89,10 +89,10 @@ priv fn App.keep_text(mut a: App, text: str, now: u64) -> bool needs { rex.link.
 }
 
 /// Decides who gets a key: what is open over the window, then copy mode, the shortcuts, Find and the terminal.
-priv fn App.press(mut a: App, press: rex.keys.Press, now: u64) needs { rex.link.Rex, rex.desktop.Desktop } {
+priv fn App.on_key(mut a: App, press: rex.keys.Press, now: u64) needs { rex.link.Rex, rex.desktop.Desktop } {
     a.stale = true
     a.client.learn_key(press)
-    if press.key == .Escape && !press.released && a.stop_carrying() { return }
+    if press.key == .Escape && !press.released && a.cancel_pane_drag() { return }
     let effects: Vec<rex.client.Effect> = []
     if a.panels.is_open() {
         // The key that opened a panel goes up while it is open, and the pane that got it wants to know.
@@ -109,13 +109,13 @@ priv fn App.press(mut a: App, press: rex.keys.Press, now: u64) needs { rex.link.
         a.carry_out(move effects, now)
         return
     }
-    if a.filter is .Some(_) { return a.filter_key(press, now) }
+    if a.filter is .Some(_) { return a.on_filter_key(press, now) }
     let at = a.focused_terminal()
     let searching = if at is .Some(i) { a.terminals[i].screen.is_searching() } else { false }
     let copying = if at is .Some(i) { a.terminals[i].screen.is_copying() } else { false }
     // A key mode or half a sequence is newer than copy mode, so the next key is meant for that.
     let first = !searching && a.client.key_state() is .None
-    if at is .Some(i) && first && a.copy_key(i, press, now) { return }
+    if at is .Some(i) && first && a.copy_mode_key(i, press, now) { return }
     let context = rex.keys.Context { searching, copy_mode: searching || copying, has_pane: a.client.focused_pane().is_some() }
     let pressed = a.client.press(press, context, now, mut effects)
     if at is .Some(i) {
@@ -123,20 +123,20 @@ priv fn App.press(mut a: App, press: rex.keys.Press, now: u64) needs { rex.link.
             .Sent => a.terminals[i].screen.typed(now),
             .CopyMode => if searching {
                 a.with_screen(i, now) { mut screen, mut acts => screen.search_key(press, now, mut acts) }
-            } else if !first { let _ = a.copy_key(i, press, now) }
+            } else if !first { let _ = a.copy_mode_key(i, press, now) }
             .Taken => {}
         }
     }
     a.carry_out(move effects, now)
 }
 
-priv fn App.copy_key(mut a: App, i: u64, press: rex.keys.Press, now: u64) -> bool needs { rex.link.Rex, rex.desktop.Desktop } {
+priv fn App.copy_mode_key(mut a: App, i: u64, press: rex.keys.Press, now: u64) -> bool needs { rex.link.Rex, rex.desktop.Desktop } {
     a.with_screen(i, now) { mut screen, mut acts => screen.copy_key(press, now, mut acts) }
 }
 
-/// The clipboard, after `Errand.ReadClipboard` or `Errand.ReadSelected`.
-pub fn App.pasted(mut a: App, text: str, now: u64) needs { rex.link.Rex, rex.desktop.Desktop } {
-    if text.is_empty() || a.keep_text(text, now) { return }
+/// The clipboard, after `WindowRequest.ReadClipboard` or `WindowRequest.ReadPrimarySelection`.
+pub fn App.paste(mut a: App, text: str, now: u64) needs { rex.link.Rex, rex.desktop.Desktop } {
+    if text.is_empty() || a.insert_over_terminal(text, now) { return }
     let .Some(pane) = a.client.focused_pane() else { return }
     let ready = text.clone()
     if a.terminal_at(pane) is .Some(i) {
@@ -147,18 +147,18 @@ pub fn App.pasted(mut a: App, text: str, now: u64) needs { rex.link.Rex, rex.des
 }
 
 /// The pointer chose a piece of the text that a panel edits.
-fn App.pick_text(mut a: App, picked: rex.chrome.Picked) {
-    if a.panels.is_open() { a.panels.pick_text(picked) } else { a.pick_filter_text(picked) }
+fn App.select_edited_text(mut a: App, picked: rex.chrome.Picked) {
+    if a.panels.is_open() { a.panels.pick_text(picked) } else { a.select_filter_text(picked) }
     a.stale = true
 }
 
 /// The terminal at a point.
 fn App.pane_at(a: App, x: f32, y: f32) -> Option<rex.link.PaneId> {
-    if a.ids.item(a.shown_at(x, y)?) is .Some(.Pane(id)) { .Some(id) } else { .None }
+    if a.ids.item(a.picture_pane_at(x, y)?) is .Some(.Pane(id)) { .Some(id) } else { .None }
 }
 
 /// The topmost pane at a point, as the picture numbers it.
-priv fn App.shown_at(a: App, x: f32, y: f32) -> Option<u64> {
+priv fn App.picture_pane_at(a: App, x: f32, y: f32) -> Option<u64> {
     for i in 0..a.picture.panes.len() {
         let pane = a.picture.panes[a.picture.panes.len() - 1 - i]
         if pane.area.contains(x, y) { return .Some(pane.id) }
@@ -167,7 +167,7 @@ priv fn App.shown_at(a: App, x: f32, y: f32) -> Option<u64> {
 }
 
 /// Whether the pointer was on a terminal's scrollbar when it last moved, which lies next to a border or an edge.
-fn App.is_on_thumb(a: App, x: f32, y: f32) -> bool {
+fn App.is_on_scrollbar(a: App, x: f32, y: f32) -> bool {
     a.pane_at(x, y) is .Some(pane) && a.terminal_at(pane) is .Some(i) && a.terminals[i].screen.is_on_thumb()
 }
 
@@ -176,95 +176,95 @@ fn App.shown_pane(a: App, pane: rex.link.PaneId) -> Option<rex.chrome.Pane> {
 }
 
 /// A point in the window as the terminal of `pane` counts it.
-priv fn App.within(a: App, pane: rex.link.PaneId, x: f32, y: f32) -> (f32, f32) {
+priv fn App.to_pane(a: App, pane: rex.link.PaneId, x: f32, y: f32) -> (f32, f32) {
     match a.shown_pane(pane) { .Some(shown) => (x - shown.body.x, y - shown.body.y), .None => (x, y) }
 }
 
-priv fn App.point(mut a: App, event: ui.engine.HostEvent, now: u64) -> Heard needs { rex.link.Rex, rex.desktop.Desktop } {
-    let heard = a.follow(event, now)
+priv fn App.on_pointer(mut a: App, event: ui.engine.HostEvent, now: u64) -> EventTarget needs { rex.link.Rex, rex.desktop.Desktop } {
+    let heard = a.move_pointer(event, now)
     let lit = a.picture.dividers.find_index({ divider => divider.hot == .Hovered })
-    if a.pane_pointed() != a.picture.pointed || a.divider_pointed() != lit { a.stale = true }
+    if a.pointed_pane() != a.picture.pointed || a.pointed_divider() != lit { a.stale = true }
     heard
 }
 
-priv fn App.follow(mut a: App, event: ui.engine.HostEvent, now: u64) -> Heard needs { rex.link.Rex, rex.desktop.Desktop } {
+priv fn App.move_pointer(mut a: App, event: ui.engine.HostEvent, now: u64) -> EventTarget needs { rex.link.Rex, rex.desktop.Desktop } {
     let x = event.a.to_f32() / 16.0
     let y = event.b.to_f32() / 16.0
     a.pointer = .Some((x, y))
     let button = button_of(event)
-    if event.kind == ui.engine.EV_UP { return a.let_go(button, x, y, event, now) }
-    match a.grip {
+    if event.kind == ui.engine.EV_UP { return a.on_button_up(button, x, y, event, now) }
+    match a.drag {
         .Chrome => return .Chrome,
         .Terminal(pane) => {
-            let (px, py) = a.within(pane, x, y)
-            a.point_in(pane, .Moved { x: px, y: py }, mods_of(event), now)
-            return .Done
+            let (px, py) = a.to_pane(pane, x, y)
+            a.send_pointer(pane, .Moved { x: px, y: py }, mods_of(event), now)
+            return .App
         }
         .Divider { split_id, .. } => {
             if a.client.placement().dividers.find({ divider => divider.split_id == split_id }) is .Some(divider) {
                 a.client.drag_divider(divider, rex.model.drag_ratio(divider, x, y), now)
                 a.stale = true
             }
-            return .Done
+            return .App
         }
         .Edge { layer_id, area, side, x: from_x, y: from_y } => {
-            a.client.place_layer(layer_id, a.fractions(rex.chrome.pulled(area, side, x - from_x, y - from_y, LEAST)), now)
+            a.client.place_layer(layer_id, a.stage_fractions(rex.chrome.pulled(area, side, x - from_x, y - from_y, LEAST)), now)
             a.stale = true
-            return .Done
+            return .App
         }
-        .Header { .. } => return a.move_header(x, y, now),
-        .Pane(_) => return a.carry_to(event.kind, x, y),
+        .Header { .. } => return a.drag_header(x, y, now),
+        .Pane(_) => return a.drag_pane_to(event.kind, x, y),
         .None => {}
     }
     let covered = rex.chrome.covers(a.picture, x, y)
-    let was_over = a.over_chrome
-    a.over_chrome = covered
-    let under = a.terminal_under()
+    let was_over = a.pointer_over_chrome
+    a.pointer_over_chrome = covered
+    let under = a.pointed_terminal()
     for pane in [terminal.pane for terminal in a.terminals if terminal.screen.is_pointed() && under != .Some(terminal.pane)] {
-        a.point_in(pane, .Left, mods_of(event), now)
+        a.send_pointer(pane, .Left, mods_of(event), now)
     }
-    if event.kind == ui.engine.EV_DOWN { return a.take_hold(button, x, y, event, now) }
+    if event.kind == ui.engine.EV_DOWN { return a.on_button_down(button, x, y, event, now) }
     if covered || was_over { return .Chrome }
     if a.pane_at(x, y) is .Some(pane) {
-        let (px, py) = a.within(pane, x, y)
-        a.point_in(pane, .Moved { x: px, y: py }, mods_of(event), now)
+        let (px, py) = a.to_pane(pane, x, y)
+        a.send_pointer(pane, .Moved { x: px, y: py }, mods_of(event), now)
         if a.config.panes.focus_follows_mouse && a.client.focused_pane() != .Some(pane) && a.active {
             a.with_client(now) { mut client, mut effects => client.hover(pane, now, mut effects) }
             a.stale = true
         }
     }
-    .Done
+    .App
 }
 
 /// A header that is held moves its layer. The chrome hears about it until then.
-priv fn App.move_header(mut a: App, x: f32, y: f32, now: u64) -> Heard needs { rex.link.Rex } {
-    let .Header { layer_id, area, x: from_x, y: from_y, moving } = std.mem.replace(mut a.grip, .None) else { return .Done }
+priv fn App.drag_header(mut a: App, x: f32, y: f32, now: u64) -> EventTarget needs { rex.link.Rex } {
+    let .Header { layer_id, area, x: from_x, y: from_y, moving } = std.mem.replace(mut a.drag, .None) else { return .App }
     let dx = x - from_x
     let dy = y - from_y
     let moves = moving || std.f32.max(std.f32.abs(dx), std.f32.abs(dy)) >= a.metrics.tabs.drag_slop
     if moves {
-        a.client.place_layer(layer_id, a.fractions(rex.model.Area { x: area.x + dx, y: area.y + dy, ..area }), now)
+        a.client.place_layer(layer_id, a.stage_fractions(rex.model.Area { x: area.x + dx, y: area.y + dy, ..area }), now)
         a.stale = true
     }
-    a.grip = .Header { layer_id, area, x: from_x, y: from_y, moving: moves }
-    if moves { .Done } else { .Chrome }
+    a.drag = .Header { layer_id, area, x: from_x, y: from_y, moving: moves }
+    if moves { .App } else { .Chrome }
 }
 
 /// The pane whose terminal the pointer was over when it last moved.
-priv fn App.terminal_under(a: App) -> Option<rex.link.PaneId> {
+priv fn App.pointed_terminal(a: App) -> Option<rex.link.PaneId> {
     let (x, y) = a.pointer?
-    if a.over_chrome { .None } else { a.pane_at(x, y) }
+    if a.pointer_over_chrome { .None } else { a.pane_at(x, y) }
 }
 
 /// Ctrl shows links, and Shift selects text where a program follows the mouse, also while the pointer rests.
-priv fn App.hold_mods(mut a: App, mods: rex.keys.Mods, now: u64) needs { rex.link.Rex, rex.desktop.Desktop } {
-    let under: Option<rex.link.PaneId> = match a.grip { .Terminal(pane) => .Some(pane), .None => a.terminal_under(), _ => .None }
+priv fn App.on_modifiers(mut a: App, mods: rex.keys.Mods, now: u64) needs { rex.link.Rex, rex.desktop.Desktop } {
+    let under: Option<rex.link.PaneId> = match a.drag { .Terminal(pane) => .Some(pane), .None => a.pointed_terminal(), _ => .None }
     let (.Some(pane), .Some((x, y))) = (under, a.pointer) else { return }
-    let (px, py) = a.within(pane, x, y)
-    a.point_in(pane, if a.panels.is_open() { .Left } else { .Moved { x: px, y: py } }, mods, now)
+    let (px, py) = a.to_pane(pane, x, y)
+    a.send_pointer(pane, if a.panels.is_open() { .Left } else { .Moved { x: px, y: py } }, mods, now)
 }
 
-priv fn App.point_in(mut a: App, pane: rex.link.PaneId, pointer: rex.screen.Pointer, mods: rex.keys.Mods, now: u64)
+priv fn App.send_pointer(mut a: App, pane: rex.link.PaneId, pointer: rex.screen.Pointer, mods: rex.keys.Mods, now: u64)
     needs { rex.link.Rex, rex.desktop.Desktop }
 {
     let .Some(i) = a.terminal_at(pane) else { return }
@@ -282,88 +282,88 @@ fn App.show(mut a: App, host: rex.link.HostId, session: str, window: Option<str>
     a.with_client(now) { mut client, mut effects => client.show(host, session, window, block, now, mut effects) }
 }
 
-priv fn App.take_hold(mut a: App, button: rex.screen.Button, x: f32, y: f32, event: ui.engine.HostEvent, now: u64) -> Heard
+priv fn App.on_button_down(mut a: App, button: rex.screen.Button, x: f32, y: f32, event: ui.engine.HostEvent, now: u64) -> EventTarget
     needs { rex.link.Rex, rex.desktop.Desktop }
 {
-    a.gripped_by = button
+    a.drag_button = button
     let again = a.filter_clicks.record(.Left, x, y, now) != .Single
     // The first click went to a row and ended the filter, so another row is there by now.
-    if again && a.pressed_in_filter && a.filter is .None { return .Done }
+    if again && a.pressed_in_filter && a.filter is .None { return .App }
     a.pressed_in_filter = false
     match rex.chrome.spot_at(a.picture, x, y) {
         .Chrome => {
             a.pressed_in_filter = a.filter is .Some(_)
-            a.grip = .Chrome
+            a.drag = .Chrome
             return .Chrome
         }
         .Header { id } => {
-            a.grip = if button == .Left && a.layer_of(id) is .Some((layer_id, area)) {
+            a.drag = if button == .Left && a.layer_around(id) is .Some((layer_id, area)) {
                 .Header { layer_id, area, x, y, moving: false }
-            } else if button == .Left { a.lift(id, x, y) } else { .Chrome }
-            if button != .Middle { a.pick_pane(id, now) }
+            } else if button == .Left { a.start_pane_drag(id, x, y) } else { .Chrome }
+            if button != .Middle { a.focus_picture_pane(id, now) }
             return .Chrome
         }
-        .Edge { id, side } if button == .Left && !a.is_on_thumb(x, y) => if a.layer_at(id) is .Some((layer_id, area)) {
-            a.grip = .Edge { layer_id, area, side, x, y }
-            return .Done
+        .Edge { id, side } if button == .Left && !a.is_on_scrollbar(x, y) => if a.floating_layer(id) is .Some((layer_id, area)) {
+            a.drag = .Edge { layer_id, area, side, x, y }
+            return .App
         }
-        .Divider { index } if button == .Left && !a.is_on_thumb(x, y) => if a.client.placement().dividers.get_cloned(index) is .Some(divider) {
+        .Divider { index } if button == .Left && !a.is_on_scrollbar(x, y) => if a.client.placement().dividers.get_cloned(index) is .Some(divider) {
             // After a double click a shaky hand would drag the split away from the middle again.
-            if a.divider_clicks.record(.Left, x, y, now) == .Double { a.client.drag_divider(divider, 0.5, now) } else { a.grip = .Divider { split_id: divider.split_id.clone(), direction: divider.direction } }
+            if a.divider_clicks.record(.Left, x, y, now) == .Double { a.client.drag_divider(divider, 0.5, now) } else { a.drag = .Divider { split_id: divider.split_id.clone(), direction: divider.direction } }
             a.stale = true
-            return .Done
+            return .App
         }
         _ => {}
     }
     let .Some(pane) = a.pane_at(x, y) else {
-        if button != .Middle && a.shown_at(x, y) is .Some(id) {
+        if button != .Middle && a.picture_pane_at(x, y) is .Some(id) {
             a.close_filter(now)
-            a.pick_pane(id, now)
+            a.focus_picture_pane(id, now)
         }
-        return .Done
+        return .App
     }
     let was_hidden = a.filter is .Some(_) && !a.config.sidebar.open
     a.close_filter(now)
     a.focus(pane, now)
     // The sidebar that the filter brought goes, so the terminal moves under the pointer.
-    if was_hidden { return .Done }
+    if was_hidden { return .App }
     let mods = mods_of(event)
-    let .Some(i) = a.terminal_at(pane) else { return .Done }
+    let .Some(i) = a.terminal_at(pane) else { return .App }
     if button == .Right && !a.terminals[i].screen.wants_mouse(mods) {
         let selection = a.terminals[i].screen.has_selection()
-        let (px, py) = a.within(pane, x, y)
+        let (px, py) = a.to_pane(pane, x, y)
         // A path is on the pane's computer, so it is no address that this one could open.
         let link: Option<str> = if a.terminals[i].screen.link_at(px, py) is .Some(.Url(address)) { .Some(address.clone()) } else { .None }
-        a.point_in(pane, .Left, mods, now)
+        a.send_pointer(pane, .Left, mods, now)
         let facts = a.facts_now()
         a.panels.open_menu(.Pane { selection, link }, x, y, facts)
         a.stale = true
-        return .Done
+        return .App
     }
-    a.grip = .Terminal(pane)
-    let (px, py) = a.within(pane, x, y)
-    a.point_in(pane, .Pressed { button, x: px, y: py }, mods, now)
-    .Done
+    a.drag = .Terminal(pane)
+    let (px, py) = a.to_pane(pane, x, y)
+    a.send_pointer(pane, .Pressed { button, x: px, y: py }, mods, now)
+    .App
 }
 
-priv fn App.let_go(mut a: App, button: rex.screen.Button, x: f32, y: f32, event: ui.engine.HostEvent, now: u64) -> Heard
+priv fn App.on_button_up(mut a: App, button: rex.screen.Button, x: f32, y: f32, event: ui.engine.HostEvent, now: u64) -> EventTarget
     needs { rex.link.Rex, rex.desktop.Desktop }
 {
-    if !(a.grip is .None) && button != a.gripped_by { return if a.grip is .Chrome | .Header { .. } | .Pane(_) { .Chrome } else { .Done } }
-    let grip = std.mem.replace(mut a.grip, .None)
-    a.over_chrome = rex.chrome.covers(a.picture, x, y)
+    if !(a.drag is .None) && button != a.drag_button { return if a.drag is .Chrome | .Header { .. } | .Pane(_) { .Chrome } else { .App } }
+    let grip = std.mem.replace(mut a.drag, .None)
+    a.pointer_over_chrome = rex.chrome.covers(a.picture, x, y)
     match grip {
         .Terminal(pane) => {
-            let (px, py) = a.within(pane, x, y)
-            a.point_in(pane, .Released { button, x: px, y: py }, mods_of(event), now)
-            .Done
+            let (px, py) = a.to_pane(pane, x, y)
+            a.send_pointer(pane, .Released { button, x: px, y: py }, mods_of(event), now)
+            .App
         }
         .Divider { .. } | .Edge { .. } => {
             a.stale = true
-            .Done
+            .App
         }
-        .Pane(lifted) => {
-            a.put_down(lifted, now)
+        .Pane(pane_drag) => {
+            a.drop_pane(pane_drag, now)
             .Chrome
         }
         // The chrome heard the press, so it has to hear the end of it.
@@ -371,43 +371,43 @@ priv fn App.let_go(mut a: App, button: rex.screen.Button, x: f32, y: f32, event:
     }
 }
 
-priv fn App.scroll(mut a: App, event: ui.engine.HostEvent, now: u64) -> Heard needs { rex.link.Rex, rex.desktop.Desktop } {
+priv fn App.on_wheel(mut a: App, event: ui.engine.HostEvent, now: u64) -> EventTarget needs { rex.link.Rex, rex.desktop.Desktop } {
     let (x, y) = a.pointer ?? (0.0, 0.0)
     if rex.chrome.covers(a.picture, x, y) {
         // A carried pane is over another tab then.
-        if a.grip is .Pane(_) { a.stale = true }
+        if a.drag is .Pane(_) { a.stale = true }
         return .Chrome
     }
-    let .Some(pane) = a.pane_at(x, y) else { return .Done }
-    let (px, py) = a.within(pane, x, y)
-    a.point_in(pane, wheel_of(event, px, py), mods_of(event), now)
-    .Done
+    let .Some(pane) = a.pane_at(x, y) else { return .App }
+    let (px, py) = a.to_pane(pane, x, y)
+    a.send_pointer(pane, wheel_of(event, px, py), mods_of(event), now)
+    .App
 }
 
 /// The smallest a floating layer gets by dragging, in points.
 priv const LEAST: f32 = 120.0
 
 /// A floating layer of the picture, and where it is.
-priv fn App.layer_at(a: App, id: u64) -> Option<(str, rex.model.Area)> {
+priv fn App.floating_layer(a: App, id: u64) -> Option<(str, rex.model.Area)> {
     let .Some(.Layer(layer_id)) = a.ids.item(id) else { return .None }
     for layer in a.picture.layers { if layer.id == id { return .Some((layer_id, layer.area)) } }
     .None
 }
 
 /// The floating layer that a pane of the picture is in.
-priv fn App.layer_of(a: App, pane: u64) -> Option<(str, rex.model.Area)> {
+priv fn App.layer_around(a: App, pane: u64) -> Option<(str, rex.model.Area)> {
     for shown in a.picture.panes {
         if shown.id != pane || !shown.floating { continue }
         for i in 0..a.picture.layers.len() {
             let layer = a.picture.layers[a.picture.layers.len() - 1 - i]
-            if layer.area.contains(shown.area.x, shown.area.y) { return a.layer_at(layer.id) }
+            if layer.area.contains(shown.area.x, shown.area.y) { return a.floating_layer(layer.id) }
         }
     }
     .None
 }
 
 /// Focuses a pane of the picture.
-fn App.pick_pane(mut a: App, id: u64, now: u64) needs { rex.link.Rex, rex.desktop.Desktop } {
+fn App.focus_picture_pane(mut a: App, id: u64, now: u64) needs { rex.link.Rex, rex.desktop.Desktop } {
     match a.ids.item(id) {
         .Some(.Pane(pane)) => if a.client.focused_pane() != .Some(pane) { a.focus(pane, now) }
         .Some(.Block { host, session, block }) => a.show(host, session, .None, .Some(block), now),
@@ -416,7 +416,7 @@ fn App.pick_pane(mut a: App, id: u64, now: u64) needs { rex.link.Rex, rex.deskto
 }
 
 /// An area of the window as shares of the space for the panes.
-priv fn App.fractions(a: App, area: rex.model.Area) -> rex.wire.Frac {
+priv fn App.stage_fractions(a: App, area: rex.model.Area) -> rex.wire.Frac {
     let stage = a.stage()
     let w = std.f32.max(stage.w, 1.0)
     let h = std.f32.max(stage.h, 1.0)
@@ -426,20 +426,20 @@ priv fn App.fractions(a: App, area: rex.model.Area) -> rex.wire.Frac {
 }
 
 /// The shape of the pointer over the terminals and what is between them. The picture looks after the rest.
-pub fn App.cursor(a: App) -> Option<ui.PointerCursor> {
-    match a.grip {
-        .Divider { direction, .. } => return .Some(across(direction)),
+pub fn App.pointer_shape(a: App) -> Option<ui.PointerCursor> {
+    match a.drag {
+        .Divider { direction, .. } => return .Some(divider_cursor(direction)),
         .Edge { side, .. } => return .Some(side.pointer()),
         .Header { moving: true, .. } => return .Some(.Pointer),
-        .Pane(lifted) => return if lifted.carried { .Some(.Pointer) } else { .None },
+        .Pane(pane_drag) => return if pane_drag.carried { .Some(.Pointer) } else { .None },
         .Header { .. } | .Chrome => return .None,
         .Terminal(_) | .None => {}
     }
     let (x, y) = a.pointer?
     match rex.chrome.spot_at(a.picture, x, y) {
         .Chrome | .Header { .. } => return .None
-        .Edge { side, .. } if !a.is_on_thumb(x, y) => return .Some(side.pointer())
-        .Divider { index } if !a.is_on_thumb(x, y) => return .Some(across(a.client.placement().dividers.get_cloned(index)?.direction))
+        .Edge { side, .. } if !a.is_on_scrollbar(x, y) => return .Some(side.pointer())
+        .Divider { index } if !a.is_on_scrollbar(x, y) => return .Some(divider_cursor(a.client.placement().dividers.get_cloned(index)?.direction))
         .Pane { .. } | .Edge { .. } | .Divider { .. } | .Nothing => {}
     }
     let pane = a.pane_at(x, y)?
@@ -447,10 +447,10 @@ pub fn App.cursor(a: App) -> Option<ui.PointerCursor> {
     .Some(a.terminals[i].screen.cursor_shape())
 }
 
-priv fn across(direction: rex.wire.Direction) -> ui.PointerCursor { if direction == .Horizontal { .ResizeEW } else { .ResizeNS } }
+priv fn divider_cursor(direction: rex.wire.Direction) -> ui.PointerCursor { if direction == .Horizontal { .ResizeEW } else { .ResizeNS } }
 
 /// Where an input method shows its own window: at the text cursor.
-pub fn App.caret(a: App) -> Option<rex.model.Area> {
+pub fn App.text_caret(a: App) -> Option<rex.model.Area> {
     if !a.active || a.panels.is_open() || a.filter is .Some(_) { return .None }
     let i = a.focused_terminal()?
     let caret = a.terminals[i].screen.caret()?

@@ -7,21 +7,21 @@ pub struct Window {
     events: buf<ui.engine.HostEvent> = std.buf.filled(MAX_EVENTS, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
     composed: buf<u8> = std.buf.filled(MAX_COMPOSED, 0u8)
     faces: rex.chrome.Faces
-    scrolled: rex.chrome.Memory = rex.chrome.Memory.new()
+    chrome_memory: rex.chrome.Memory = rex.chrome.Memory.new()
     /// The size when it last wasn't full screen.
-    plain: (f32, f32)
+    windowed_size: (f32, f32)
     /// What was said last about a font that isn't installed.
-    missing: Option<str> = .None
+    font_notice: Option<str> = .None
     /// What another window of this program is started with.
     options: Vec<str>
     cursor: ui.PointerCursor = .Default
     caret: Option<rex.model.Area> = .None
     presented_at: Option<u64> = .None
     /// An address that waits for the token with which its program can come to the front, but not past this time.
-    opening: Option<(str, u64)> = .None
+    pending_link: Option<(str, u64)> = .None
     /// When the compositor last had no frame of this window that it hadn't shown.
-    seen_at: u64 = 0
-    shown: bool = false
+    last_seen_at: u64 = 0
+    is_shown: bool = false
 }
 
 priv const MAX_EVENTS: u64 = 128
@@ -47,7 +47,7 @@ pub fn Window.open(width: f32, height: f32, dark: bool, app_id: str, move option
         host: move host
         scene: move scene
         faces
-        plain: (width, height)
+        windowed_size: (width, height)
         options
     })
 }
@@ -58,10 +58,10 @@ pub fn Window.close(mut w: Window) needs { ui.WindowHost } {
 }
 
 /// Binds and measures the font, with a sentence when it isn't the one asked for and that wasn't said last time.
-pub fn Window.look(mut w: Window, font: rex.config.Font, config: rex.config.Config, theme: rex.look.Theme) -> (rex.screen.Look, Option<str>)
+pub fn Window.bind_font(mut w: Window, font: rex.config.Font, config: rex.config.Config, theme: rex.look.Theme) -> (rex.screen.Look, Option<str>)
     needs { ui.WindowHost, ui.LinuxHost }
 {
-    let fonts = bind_fonts(mut w.host, font)
+    let fonts = bind_family_or_fallback(mut w.host, font)
     let opacity = config.appearance.background_opacity.to_f32()
     let look = rex.screen.Look {
         faces: fonts.faces
@@ -74,13 +74,13 @@ pub fn Window.look(mut w: Window, font: rex.config.Font, config: rex.config.Conf
         fill_padding: config.panes.fill_padding
         opacity: if w.host.set_transparent(opacity < 1.0) { opacity } else { 1.0 }
     }
-    if fonts.missing == w.missing { return (look, .None) }
-    w.missing = fonts.missing.clone()
+    if fonts.missing == w.font_notice { return (look, .None) }
+    w.font_notice = fonts.missing.clone()
     (look, fonts.missing)
 }
 
 /// Waits until something happens or `until` comes, then hands what the window heard to the app.
-fn Window.listen(mut w: Window, mut app: App, mut files: Files, until: u64)
+fn Window.handle_events(mut w: Window, mut app: App, mut files: Files, until: u64)
     needs { ui.WindowHost, ui.LinuxHost, rex.link.Rex, rex.desktop.Desktop, rex.transfer.Carrier, LuaRunner, std.sys.Clock, std.sys.Fs }
 {
     let now = std.sys.Clock.now()
@@ -91,31 +91,31 @@ fn Window.listen(mut w: Window, mut app: App, mut files: Files, until: u64)
         let event = w.events.get(i)
         let text = w.composed_text(event.kind)
         let scale = window_scale(w.host)
-        if event.kind == ui.engine.EV_RESIZE && scale != app.look.cells.scale_factor { app.errands.push(.Refont) }
-        w.hear(mut app, event, text, now)
-        if event.kind == ui.engine.EV_RESIZE && !w.host.is_fullscreen() { w.plain = (app.width, app.height) }
+        if event.kind == ui.engine.EV_RESIZE && scale != app.terminal_look.cells.scale_factor { app.window_requests.push(.BindFont) }
+        w.dispatch(mut app, event, text, now)
+        if event.kind == ui.engine.EV_RESIZE && !w.host.is_fullscreen() { w.windowed_size = (app.width, app.height) }
         // A paste goes to the pane and comes before the keys that it had when it was asked for.
-        w.run_errands(mut app, mut files, now)
+        w.run_requests(mut app, mut files, now)
     }
     if app.wants_fonts() {
         app.fonts = .Some(installed_fonts())
         app.stale = true
     }
-    if w.host.can_present() { w.seen_at = now }
-    if w.tick(mut app, now) || count > 0 { w.follow(app) }
+    if w.host.can_present() { w.last_seen_at = now }
+    if w.tick(mut app, now) || count > 0 { w.sync_cursor(app) }
 }
 
 /// Gives an event to the app, and to the picture when it has a part in it.
-fn Window.hear(mut w: Window, mut app: App, event: ui.engine.HostEvent, text: str, now: u64) needs { rex.link.Rex, rex.desktop.Desktop } {
-    if event.kind == ui.engine.EV_KEY || event.kind == ui.engine.EV_TEXT { w.scrolled.hush(mut app.picture, mut w.scene) }
-    if app.hear(event, text, now) == .Done && event.kind != ui.engine.EV_RESIZE { return }
+fn Window.dispatch(mut w: Window, mut app: App, event: ui.engine.HostEvent, text: str, now: u64) needs { rex.link.Rex, rex.desktop.Desktop } {
+    if event.kind == ui.engine.EV_KEY || event.kind == ui.engine.EV_TEXT { w.chrome_memory.hush(mut app.picture, mut w.scene) }
+    if app.on_window_event(event, text, now) == .App && event.kind != ui.engine.EV_RESIZE { return }
     let (x, y) = app.pointer ?? (0.0, 0.0)
     // It counts clicks by its own clock, which else stands still since the last frame.
     if event.kind == ui.engine.EV_DOWN { w.scene.input_with(mut app, .Tick { now_ns: now }, draw, take_intent) }
     if event.input(x, y) is .Some(input) { w.scene.input_with(mut app, input, draw, take_intent) }
     app.on_intents(now)
-    rex.chrome.settle(mut w.scrolled, mut app.picture, mut w.scene, now, mods_of(event).shift)
-    if w.scrolled.take_picked() is .Some(picked) { app.pick_text(picked) }
+    rex.chrome.settle(mut w.chrome_memory, mut app.picture, mut w.scene, now, mods_of(event).shift)
+    if w.chrome_memory.take_picked() is .Some(picked) { app.select_edited_text(picked) }
 }
 
 /// What the picture does by itself. True when a header came out or went away.
@@ -126,11 +126,11 @@ fn Window.tick(mut w: Window, mut app: App, now: u64) -> bool needs { rex.link.R
         w.scene.input_with(mut app, .Tick { now_ns: now }, draw, take_intent)
         app.on_intents(now)
     }
-    if w.scrolled.deadline() is .Some(at) && at <= now {
+    if w.chrome_memory.deadline() is .Some(at) && at <= now {
         // The picture stays as it is, so there is nothing to put together anew.
-        if now >= w.seen_at + IN_FLIGHT { w.scrolled.put_off(now + UNSEEN) } else { rex.chrome.settle(mut w.scrolled, mut app.picture, mut w.scene, now) }
+        if now >= w.last_seen_at + IN_FLIGHT { w.chrome_memory.put_off(now + UNSEEN) } else { rex.chrome.settle(mut w.chrome_memory, mut app.picture, mut w.scene, now) }
     }
-    let peeked = rex.chrome.peek(mut w.scrolled, mut app.picture, app.pointer, !(app.grip is .None), now)
+    let peeked = rex.chrome.peek(mut w.chrome_memory, mut app.picture, app.pointer, !(app.drag is .None), now)
     if peeked { w.scene.invalidate() }
     peeked
 }
@@ -157,8 +157,8 @@ priv fn take_intent(mut app: App, move intent: rex.chrome.Intent, move cmds: ui.
 }
 
 /// When the next frame is due.
-pub fn Window.next_frame(w: Window, app: App) -> Option<u64> {
-    let dirty = app.terminals.any { t => t.screen.is_dirty() && app.is_visible(t.id) }
+pub fn Window.next_frame_at(w: Window, app: App) -> Option<u64> {
+    let dirty = app.terminals.any { t => t.screen.is_dirty() && app.is_pane_shown(t.id) }
     if app.stale || dirty || w.scene.wants_frame() { .Some((w.presented_at ?? 0) + FRAME) } else { .None }
 }
 
@@ -167,12 +167,12 @@ pub fn Window.present(mut w: Window, mut app: App, now: u64) needs { ui.WindowHo
     let waiting = w.host.has_pending_submit()
     let stale = app.stale
     if stale {
-        app.compose(now)
-        rex.chrome.settle(mut w.scrolled, mut app.picture, mut w.scene, now)
+        app.update_picture(now)
+        rex.chrome.settle(mut w.chrome_memory, mut app.picture, mut w.scene, now)
     }
     let changed = stale
     for i in 0..app.terminals.len() {
-        if !app.is_visible(app.terminals[i].id) { continue }
+        if !app.is_pane_shown(app.terminals[i].id) { continue }
         app.terminals[i].screen.prepare(mut w.host)
         if app.terminals[i].screen.is_dirty() { changed = true }
     }
@@ -185,26 +185,26 @@ pub fn Window.present(mut w: Window, mut app: App, now: u64) needs { ui.WindowHo
     let kind = w.scene.step_host_with(app, mut w.host, draw)
     if stale {
         // Tabs on top have a place only once they are drawn.
-        rex.chrome.settle(mut w.scrolled, mut app.picture, mut w.scene, now)
-        if app.lands_elsewhere() { app.stale = true }
+        rex.chrome.settle(mut w.chrome_memory, mut app.picture, mut w.scene, now)
+        if app.has_new_landing() { app.stale = true }
     }
     if kind is .Idle && !waiting { return }
     // `next_frame` says when the next one is due, so the host need not wake up for it by itself.
     let _ = w.host.present(mut w.scene, kind, false)
     w.presented_at = .Some(now)
     if w.host.has_pending_submit() { return }
-    for i in 0..app.terminals.len() { if app.is_visible(app.terminals[i].id) { app.terminals[i].screen.presented() } }
-    if !w.shown { w.host.set_visible(true); w.shown = true }
-    w.follow(app)
+    for i in 0..app.terminals.len() { if app.is_pane_shown(app.terminals[i].id) { app.terminals[i].screen.presented() } }
+    if !w.is_shown { w.host.set_visible(true); w.is_shown = true }
+    w.sync_cursor(app)
 }
 
 /// Puts the pointer's shape and the input method where the app wants them.
-priv fn Window.follow(mut w: Window, app: App) needs { ui.WindowHost } {
+priv fn Window.sync_cursor(mut w: Window, app: App) needs { ui.WindowHost } {
     let (x, y) = app.pointer ?? (-1.0, -1.0)
-    let cursor = app.cursor() ?? rex.chrome.pointer(app.picture, w.scene, x, y)
+    let cursor = app.pointer_shape() ?? rex.chrome.pointer(app.picture, w.scene, x, y)
     if cursor != w.cursor && w.host.set_cursor(cursor) { w.cursor = cursor }
     let edited = rex.chrome.caret(app.picture, w.scene)
-    let caret: Option<rex.model.Area> = if !app.active { .None } else if edited.is_some() { edited } else { app.caret() }
+    let caret: Option<rex.model.Area> = if !app.active { .None } else if edited.is_some() { edited } else { app.text_caret() }
     if caret == w.caret { return }
     w.caret = caret
     let _ = w.host.set_ime_cursor(match caret {
