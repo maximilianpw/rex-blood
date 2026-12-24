@@ -1,0 +1,148 @@
+namespace rex.panels
+
+priv const FIRST_CATEGORIES: [str; 4] = ["Session", "Tab", "Pane", "Host"]
+priv const LAST_CATEGORIES: [str; 2] = ["View", "App"]
+
+/// The commands that can run now, those of the servers' own configs among them. Sessions and tabs
+/// join them once something is typed.
+fn palette_items(facts: Facts, recent: Vec<str>) -> Vec<Item> {
+    let items = [command_item(row) for row in facts.commands if row.command != .Some(.TogglePalette)]
+    let sections = section_order(items)
+    let ranks = Map.new()
+    for i in 0..sections.len() { ranks.insert(sections[i].clone(), i) }
+    items.sort_by { a, b =>
+        let by_section = (ranks.lookup(a.section) ?? 0).cmp(ranks.lookup(b.section) ?? 0)
+        if by_section != .Equal { by_section } else { a.destructive.cmp(b.destructive) }
+    }
+    let all: Vec<Item> = []
+    for key in recent {
+        if items.find_index({ item => item.key == key }) is .Some(at) && items.try_remove(at) is .Some(item) {
+            let first = item
+            first.section = "Recently used"
+            all.push(move first)
+        }
+    }
+    all.append_move(move items)
+    all.append_move(new_session_items(facts))
+    all.append_move(place_items(facts))
+    all
+}
+
+priv fn section_order(items: Vec<Item>) -> Vec<str> {
+    let order = [category.clone() for category in FIRST_CATEGORIES]
+    let last = [category.clone() for category in LAST_CATEGORIES]
+    for item in items {
+        if !order.contains(item.section) && !last.contains(item.section) { order.push(item.section.clone()) }
+    }
+    order.append_move(move last)
+    order
+}
+
+priv fn command_item(row: rex.client.CommandRow) -> Item {
+    let own = row.command.is_some()
+    let section = if !row.category.is_empty() { row.category.clone() } else if own { "App" } else { "Custom actions" }
+    Item {
+        key: "command:${row.action}:${row.args}",
+        section,
+        label: row.title.clone(),
+        detail: row.description.clone(),
+        keywords: "${row.keywords} ${row.description}",
+        icon: if row.command is .Some(command) { icon_of(command) } else { .Command },
+        keys: split_shortcut(row.shortcut),
+        destructive: row.destructive,
+        leads: .Do(if row.command is .Some(command) { .Run(command.clone()) } else { .Invoke { action: row.action.clone(), args: row.args.clone() } }),
+    }
+}
+
+/// `New Session` makes one on the host on show. These name the others.
+priv fn new_session_items(facts: Facts) -> Vec<Item> {
+    let shown = shown_host(facts)
+    [
+        Item {
+            key: "new-session:${row.host.raw}",
+            label: "New Session on ${row.name}",
+            icon: .Plus,
+            on_query: true,
+            leads: .Do(.NewSession { host: row.host }),
+        }
+        for row in facts.hosts if row.phase is .Online && shown != .Some(row.host)
+    ]
+}
+
+/// Every session and tab, to go to by name.
+fn place_items(facts: Facts) -> Vec<Item> {
+    let items: Vec<Item> = []
+    for host in facts.hosts {
+        for session in host.sessions {
+            items.push(Item {
+                key: "session:${host.host.raw}:${session.session}",
+                label: session.name.clone(),
+                detail: host_part(facts, host, "Session"),
+                keywords: host.name.clone(),
+                icon: .Session,
+                word: session.word,
+                on_query: true,
+                leads: .Do(.Show { host: host.host, session: session.session.clone(), window: .None }),
+            })
+            items.append_move(tab_items(facts, host, session))
+        }
+    }
+    items
+}
+
+fn tab_items(facts: Facts, host: rex.client.HostRow, session: rex.client.SessionRow) -> Vec<Item> {
+    [
+        Item {
+            key: "tab:${host.host.raw}:${session.session}:${tab.window}",
+            label: tab.name.clone(),
+            detail: host_part(facts, host, "Tab in ${session.name}"),
+            keywords: "${session.name} ${host.name}",
+            icon: .Terminal,
+            word: tab.word,
+            on_query: true,
+            leads: .Do(.Show { host: host.host, session: session.session.clone(), window: .Some(tab.window.clone()) }),
+        }
+        for tab in session.tabs
+    ]
+}
+
+/// `text`, and the host when there is more than one.
+fn host_part(facts: Facts, host: rex.client.HostRow, text: str) -> str {
+    if facts.hosts.len() > 1 { "$text · ${host.name}" } else { text.clone() }
+}
+
+fn shown_host(facts: Facts) -> Option<rex.link.HostId> {
+    match facts.shown {
+        .NoHosts => .None,
+        .NoSession { host } | .Session { host, .. } => .Some(host),
+    }
+}
+
+priv fn icon_of(command: rex.keys.Command) -> rex.chrome.Icon {
+    match command {
+        .NewSession | .NewTab => .Plus,
+        .SwitchSession | .SelectSession { .. } | .NextSession | .PreviousSession | .MoveTabToSession { .. } => .Session,
+        .RenameSession | .RenameTab | .RenamePane => .Pencil,
+        .CloseSession | .CloseTab | .ClosePane | .Close => .Close,
+        .RefreshSessions | .UndoClose | .GoBack | .GoForward | .ReloadConfig | .ResetFont => .Restore,
+        .NextTab | .PreviousTab | .GoToTab { .. } | .MoveTab { .. } | .MovePaneToTab | .MovePaneToNewTab => .Terminal,
+        .GoToNextActivity | .ToggleActivity => .Bell,
+        .SplitPane { side: .Down | .Up } => .SplitDown,
+        .SplitPane { side: .Right | .Left | .Auto } | .BalancePanes => .SplitRight,
+        .FloatPane | .NewFloatingPane => .Float,
+        .MinimizeFloatingPane => .Minimize,
+        .ZoomPane | .ToggleFullscreen => .Zoom,
+        .GoToDirectory | .InsertPath | .CopyConfigPath => .Folder,
+        .Copy | .Paste | .SelectAll | .EnterCopyMode | .ExitCopyMode => .Copy,
+        .OpenSearch | .NextMatch | .PreviousMatch | .CloseSearch => .Search,
+        .SwitchHost | .RemoveHost | .ReconnectHost { .. } | .AddHost => .Host,
+        .ToggleSidebar | .ToggleToolbar | .ToggleTabPlacement | .TogglePaneHeaders => .Sidebar,
+        .ChooseTheme { .. } => .Palette,
+        .OpenSettings => .Gear,
+        .OpenUrl { .. } => .Link,
+        .FocusPane { .. } | .FocusNextPane | .FocusPreviousPane | .MovePane { .. } | .ResizePane { .. } | .ClearPane
+            | .SendKey { .. } | .PreviousPrompt | .NextPrompt | .ScrollLines { .. } | .ScrollPages { .. } | .ScrollToTop
+            | .ScrollToBottom => .Terminal,
+        .IncreaseFont | .DecreaseFont | .TogglePalette | .EnterMode { .. } | .ExitMode | .ExitAllModes | .ForwardKey => .Command,
+    }
+}

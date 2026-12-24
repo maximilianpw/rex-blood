@@ -1,0 +1,108 @@
+namespace rex.panels
+
+@derive(Copy, Eq, Show)
+enum Motion { Up, Down, PageUp, PageDown, First, Last }
+
+/// What a key means to an open panel, before anyone looks at the shortcuts.
+@derive(Eq, Show)
+enum Stroke {
+    Move(Motion)
+    Accept
+    Dismiss
+    Tab { back: bool }
+    Edit { key: rex.chrome.EditKey, mods: rex.chrome.EditMods }
+    Type(str)
+    Copy
+    Cut
+    Paste
+    Other
+}
+
+/// What happens to the panel on top.
+@derive(Eq, Show)
+enum Input {
+    Stroke(Stroke)
+    Paste(str)
+    /// A click on a row.
+    Row { id: u64 }
+    Hover { id: u64 }
+    Page { index: u64 }
+    Change { id: u64, to: rex.chrome.Change }
+}
+
+priv const MAX_TYPED: u64 = 4096
+
+fn read_stroke(press: rex.keys.Press) -> Stroke {
+    let chord = press.chord()
+    let mods = chord.mods
+    if mods.alt || mods.cmd { return .Other }
+    let by = rex.chrome.EditMods { word: mods.ctrl, extend: mods.shift }
+    match chord.key {
+        .Up => .Move(.Up),
+        .Down => .Move(.Down),
+        .PageUp if !mods.ctrl => .Move(.PageUp),
+        .PageDown if !mods.ctrl => .Move(.PageDown),
+        .Home => if mods.ctrl { .Move(.First) } else { .Edit { key: .Home, mods: by } },
+        .End => if mods.ctrl { .Move(.Last) } else { .Edit { key: .End, mods: by } },
+        // A key held down must not go on to accept whatever its first press opened.
+        .Enter | .Escape | .Tab if press.repeat => .Other,
+        .Enter => .Accept,
+        .Escape => .Dismiss,
+        .Tab => .Tab { back: mods.shift },
+        .Left => .Edit { key: .Left, mods: by },
+        .Right => .Edit { key: .Right, mods: by },
+        .Backspace => .Edit { key: .Backspace, mods: rex.chrome.EditMods { word: mods.ctrl } },
+        .Delete => .Edit { key: .Delete, mods: rex.chrome.EditMods { word: mods.ctrl } },
+        .Insert if mods.shift && !mods.ctrl => .Paste,
+        .Insert if mods.ctrl && !mods.shift => .Copy,
+        .Space if !mods.ctrl => .Type(" "),
+        .Char(c) => if mods.ctrl { control_stroke(c, mods.shift) } else { .Type(typed(press)) },
+        _ => .Other,
+    }
+}
+
+priv fn control_stroke(c: u32, shift: bool) -> Stroke {
+    if shift { return .Other }
+    match c {
+        'n' | 'j' => .Move(.Down),
+        'p' | 'k' => .Move(.Up),
+        'a' => .Edit { key: .SelectAll, mods: rex.chrome.EditMods {} },
+        'u' => .Edit { key: .ClearToStart, mods: rex.chrome.EditMods {} },
+        'w' => .Edit { key: .DeleteWord, mods: rex.chrome.EditMods {} },
+        'c' => .Copy,
+        'x' => .Cut,
+        'v' => .Paste,
+        _ => .Other,
+    }
+}
+
+priv fn typed(press: rex.keys.Press) -> str {
+    if press.text.is_empty() { press.to_wire().text } else { press.text.clone() }
+}
+
+/// Carries out what edits a line of text. False when `stroke` is about something else.
+fn edit(mut field: rex.chrome.Field, stroke: Stroke, mut does: Vec<Does>) -> bool {
+    match stroke {
+        .Edit { key, mods } => {
+            let _ = field.edit(key, mods)
+        },
+        .Type(text) => insert(mut field, text),
+        .Copy | .Cut => {
+            let picked = field.selected_text()
+            if picked.is_empty() { return true }
+            does.push(.Copy(picked))
+            if stroke == .Cut { insert(mut field, "") }
+        },
+        // The clipboard is the window's. It answers with `Panels.paste`.
+        .Paste => does.push(.Run(.Paste)),
+        .Move(_) | .Accept | .Dismiss | .Tab { .. } | .Other => return false,
+    }
+    true
+}
+
+fn insert(mut field: rex.chrome.Field, text: str) {
+    let (from, to) = field.selection()
+    let room = MAX_TYPED - std.num.min(MAX_TYPED, field.text.len() - (to - from))
+    let end = std.text.floor_char_boundary(text, std.num.min(room, text.len()))
+    field.insert(text[..end].clone())
+}

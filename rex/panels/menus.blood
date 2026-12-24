@@ -1,0 +1,184 @@
+namespace rex.panels
+
+struct MenuPanel {
+    about: About
+    x: f32
+    y: f32
+    /// The selected row. Empty until a key or the pointer selects one.
+    key: str
+}
+
+fn MenuPanel.items(menu: MenuPanel, facts: Facts) -> Vec<Item> {
+    match menu.about {
+        .Host(host) => host_menu(facts, host),
+        .Session { host, session } => session_menu(facts, host, session),
+        .Tab { host, session, window } => tab_menu(facts, host, session, window),
+        .Pane { selection, link } => pane_menu(facts, selection, link),
+        .Sidebar => [
+            run_item(facts, "New Session", .NewSession),
+            run_item(facts, "New Tab", .NewTab),
+            run_item(facts, "Add Host…", .AddHost),
+            run_item(facts, if facts.config.tabs.position is .Sidebar { "Show Tabs on Top" } else { "Show Tabs in Sidebar" }, .ToggleTabPlacement),
+            run_item(facts, "Hide Sidebar", .ToggleSidebar),
+            run_item(facts, "Settings…", .OpenSettings),
+        ],
+    }
+}
+
+/// A command as a menu calls it, with its shortcut. It can be chosen while the palette has it.
+priv fn run_item(facts: Facts, label: str, move command: rex.keys.Command) -> Item {
+    let at = facts.commands.find_index { row => row.command == .Some(command.clone()) }
+    Item {
+        key: label.clone(),
+        label: label.clone(),
+        icon: icon_of(command),
+        keys: if at is .Some(i) { split_shortcut(facts.commands[i].shortcut) } else { [] },
+        destructive: at is .Some(i) && facts.commands[i].destructive,
+        enabled: at.is_some(),
+        leads: .Do(.Run(move command)),
+    }
+}
+
+priv fn does_item(label: str, icon: rex.chrome.Icon, enabled: bool, move does: Does) -> Item {
+    Item { key: label.clone(), label: label.clone(), icon, enabled, leads: .Do(move does) }
+}
+
+priv fn host_menu(facts: Facts, host: rex.link.HostId) -> Vec<Item> {
+    let .Some(row) = host_row(facts, host) else { return [] }
+    let online = row.phase is .Online
+    let items = [
+        does_item("New Session", .Plus, online, .NewSession { host }),
+        does_item("Reconnect", .Restore, !online && !(row.phase is .Connecting), .Reconnect { host }),
+    ]
+    if row.local { return items }
+    if facts.config.hosts.find_index({ known => known.name == row.name }) is .Some(at) {
+        items.push(does_item("Copy Address", .Copy, true, .Copy(facts.config.hosts[at].address.clone())))
+    }
+    items.push(Item {
+        key: "Remove Host…",
+        label: "Remove Host…",
+        detail: if in_file(facts, row) { "Set in config.toml" } else { "" },
+        icon: .Close,
+        destructive: true,
+        enabled: added_here(facts, row),
+        leads: removal(row),
+    })
+    items
+}
+
+priv fn session_menu(facts: Facts, host: rex.link.HostId, session: str) -> Vec<Item> {
+    let .Some(row) = host_row(facts, host) else { return [] }
+    if session_row(facts, host, session).is_none() { return [] }
+    let online = row.phase is .Online
+    let shown = is_shown(facts, host, session)
+    let items = [
+        does_item("Go to Session", .Session, !shown, .Show { host, session: session.clone(), window: .None }),
+        does_item("Rename Session…", .Pencil, online, .AskName(.Session { host, session: session.clone() })),
+    ]
+    if shown { items.push(run_item(facts, "New Tab", .NewTab)) }
+    items.push(does_item("New Session", .Plus, online, .NewSession { host }))
+    items.push(closing(facts, "Close Session", online, shown, .CloseSession, .CloseSession { host, session: session.clone() }))
+    items
+}
+
+/// Closes something. The shortcut is that of `command`, which closes what is on show.
+priv fn closing(facts: Facts, label: str, online: bool, shown: bool, move command: rex.keys.Command, move does: Does) -> Item {
+    let keys: Vec<str> = if shown { run_item(facts, label, move command).keys } else { [] }
+    Item { destructive: true, keys, ..does_item(label, .Close, online, move does) }
+}
+
+priv fn tab_menu(facts: Facts, host: rex.link.HostId, session: str, window: str) -> Vec<Item> {
+    let .Some(row) = host_row(facts, host) else { return [] }
+    let .Some(owner) = session_row(facts, host, session) else { return [] }
+    let .Some(at) = owner.tabs.find_index({ tab => tab.window == window }) else { return [] }
+    let online = row.phase is .Online
+    let shown = facts.shown == .Session { host, session: session.clone(), window: .Some(window.clone()) }
+    let count = owner.tabs.len()
+    let (back, forth) = if facts.config.tabs.position is .Sidebar { ("Move Up", "Move Down") } else { ("Move Left", "Move Right") }
+    let earlier: Option<str> = if at > 0 { .Some(owner.tabs[at - 1].window.clone()) } else { .None }
+    let later: Option<str> = if at + 2 < count { .Some(owner.tabs[at + 2].window.clone()) } else { .None }
+    [
+        does_item("Rename Tab…", .Pencil, online, .AskName(.Tab { host, session: session.clone(), window: window.clone() })),
+        does_item(back, .None, online && at > 0, .MoveTab { host, session: session.clone(), window: window.clone(), before: move earlier }),
+        does_item(forth, .None, online && at + 1 < count, .MoveTab { host, session: session.clone(), window: window.clone(), before: move later }),
+        Item {
+            key: "Move to Session…",
+            label: "Move to Session…",
+            icon: .Session,
+            enabled: online && row.sessions.len() > 1,
+            leads: .Pick(.SendTab { host, session: session.clone(), window: window.clone() }),
+        },
+        closing(facts, "Close Tab", online, shown, .CloseTab, .CloseTab { host, session: session.clone(), window: window.clone() }),
+    ]
+}
+
+priv fn pane_menu(facts: Facts, selection: bool, link: Option<str>) -> Vec<Item> {
+    let items: Vec<Item> = []
+    if link is .Some(url) {
+        items.push(does_item("Open Link", .Link, true, .OpenUrl(url.clone())))
+        items.push(does_item("Copy Link", .Copy, true, .Copy(url.clone())))
+    }
+    let copy = run_item(facts, "Copy", .Copy)
+    copy.enabled = selection
+    items.push(move copy)
+    items.push(run_item(facts, "Paste", .Paste))
+    items.push(run_item(facts, "Select All", .SelectAll))
+    items.push(run_item(facts, "Find…", .OpenSearch))
+    items.push(run_item(facts, "Split Right", .SplitPane { side: .Right }))
+    items.push(run_item(facts, "Split Down", .SplitPane { side: .Down }))
+    items.push(run_item(facts, "Zoom Pane", .ZoomPane))
+    items.push(run_item(facts, "Float Pane", .FloatPane))
+    items.push(run_item(facts, "Rename Pane…", .RenamePane))
+    items.push(run_item(facts, "Clear Pane", .ClearPane))
+    items.push(run_item(facts, "Close Pane", .ClosePane))
+    items
+}
+
+/// Its picker, for the rules that menus share with lists.
+priv fn MenuPanel.picker(menu: MenuPanel) -> Picker { Picker { query: rex.chrome.Field.empty(), key: menu.key.clone() } }
+
+fn MenuPanel.overlay(menu: MenuPanel, facts: Facts) -> rex.chrome.Overlay {
+    let items = menu.items(facts)
+    let rows = [row_of(item, []) for item in items]
+    if rows.is_empty() { rows.push(row_of(Item { key: "gone", label: "This is closed now.", enabled: false, leads: .Typed }, [])) }
+    let selected = items.find_index { item => item.enabled && item.key == menu.key }
+    .Menu(rex.chrome.Menu { x: menu.x, y: menu.y, rows, selected })
+}
+
+fn MenuPanel.tell(mut menu: MenuPanel, input: Input, facts: Facts, mut does: Vec<Does>) -> After {
+    let items = menu.items(facts)
+    let picker = menu.picker()
+    match input {
+        .Stroke(.Move(motion)) => {
+            // The first key selects a row and moves no further.
+            let motion: Motion = if !menu.key.is_empty() { motion } else if motion is .Up { .Last } else { .First }
+            picker.move_by(motion, items)
+        },
+        .Stroke(.Tab { back }) => picker.move_by(if back { .Up } else { .Down }, items),
+        .Stroke(.Type(text)) => if menu.next_named(items, text) is .Some(key) { picker.key = key },
+        .Stroke(.Accept) => {
+            let .Some(at) = items.find_index({ item => item.enabled && item.key == menu.key }) else { return .Stay }
+            return follow(items[at].leads, mut does)
+        },
+        .Row { id } => {
+            let .Some(item) = picker.select_id(id, items) else { return .Stay }
+            return follow(item.leads, mut does)
+        },
+        .Hover { id } => {
+            let _ = picker.select_id(id, items)
+        },
+        .Stroke(_) | .Paste(_) | .Page { .. } | .Change { .. } => {},
+    }
+    menu.key = picker.key
+    .Stay
+}
+
+/// The next row after the selected one that starts with `text`.
+priv fn MenuPanel.next_named(menu: MenuPanel, items: Vec<Item>, text: str) -> Option<str> {
+    let start = if items.find_index({ item => item.key == menu.key }) is .Some(at) { at + 1 } else { 0 }
+    for i in 0..items.len() {
+        let item = items[(start + i) % items.len()]
+        if item.enabled && std.text.lower(item.label).starts_with(std.text.lower(text)) { return .Some(item.key.clone()) }
+    }
+    .None
+}

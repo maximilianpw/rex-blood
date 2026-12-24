@@ -1,0 +1,294 @@
+namespace rex.panels
+
+/// What a line of text is for.
+@derive(Eq, Show)
+enum Wanted {
+    Name { what: rex.client.Named, before: str }
+    /// Of a new host. Its name comes next.
+    Address
+    HostName { address: str }
+    Setting(TextSetting)
+    Answer { call_id: str, title: str, placeholder: str, accept: str }
+}
+
+@derive(Copy, Eq, Show)
+enum TextSetting { FontFamily, FontFallbacks, ClientLabel }
+
+struct EntryPanel {
+    wanted: Wanted
+    field: rex.chrome.Field
+    /// Someone tried to accept it, so what is wrong with it shows from now on.
+    tried: bool = false
+}
+
+/// With `text` selected, so that typing replaces it.
+fn EntryPanel.new(move wanted: Wanted, text: str) -> EntryPanel {
+    EntryPanel { wanted, field: rex.chrome.Field.new(text) }
+}
+
+fn EntryPanel.rename(what: rex.client.Named, current: str) -> EntryPanel {
+    EntryPanel.new(.Name { what: what.clone(), before: current.clone() }, current)
+}
+
+fn EntryPanel.overlay(entry: EntryPanel, facts: Facts) -> rex.chrome.Overlay {
+    let (title, label, placeholder, accept) = entry.wanted.words(facts)
+    .Entry(rex.chrome.Entry {
+        title,
+        label,
+        field: entry.field.clone(),
+        placeholder,
+        accept,
+        problem: if entry.tried { entry.problem(facts) } else { "" },
+    })
+}
+
+/// The title, the field's label, its placeholder and the button.
+priv fn Wanted.words(wanted: Wanted, facts: Facts) -> (str, str, str, str) {
+    match wanted {
+        .Name { what: .Session { .. }, .. } => ("Rename Session", "Name", "", "Rename"),
+        .Name { what: .Tab { .. }, .. } => ("Rename Tab", "Name", "Named after its program", "Rename"),
+        .Name { what: .Pane(_), .. } => ("Rename Pane", "Name", "Named after its program", "Rename"),
+        .Address => ("Add Host", "Address", "http://server.example:${rex.wire.DEFAULT_PORT}", "Next"),
+        .HostName { .. } => ("Add Host", "Name", "", "Add Host"),
+        .Setting(.FontFamily) => ("Terminal Font", "Font family", "", "Use Font"),
+        .Setting(.FontFallbacks) => ("Fallback Fonts", "Font families, separated by commas", "None", "Use Fonts"),
+        .Setting(.ClientLabel) => ("Name of This Client", "Name", "This computer's name", "Use Name"),
+        .Answer { title, placeholder, accept, .. } => (title.clone(), "", placeholder.clone(), accept.clone()),
+    }
+}
+
+/// What is wrong with the text, or nothing. A full sentence.
+priv fn EntryPanel.problem(entry: EntryPanel, facts: Facts) -> str {
+    let text = entry.field.text.trim()
+    match entry.wanted {
+        .Name { what, .. } => match what {
+            .Session { .. } if name_of(facts, what).is_none() => "This session is closed now.",
+            .Session { .. } if text.is_empty() => "A session needs a name.",
+            .Tab { .. } if name_of(facts, what).is_none() => "This tab is closed now.",
+            _ => "",
+        },
+        .Address => {
+            let endpoint = rex.wire.Endpoint.parse(text) catch { rex.wire.BadEndpoint { why } => return why }
+            let address = endpoint.format()
+            for host in facts.config.hosts {
+                if host.address == address { return "${host.name} already has this address." }
+            }
+            ""
+        },
+        .HostName { .. } => if text.is_empty() {
+            "The host needs a name."
+        } else if facts.hosts.any({ host => host.name == text }) {
+            "There is already a host called $text."
+        } else {
+            ""
+        },
+        .Setting(.FontFamily) => if text.is_empty() { "Type the name of a font." } else { "" },
+        .Setting(.FontFallbacks | .ClientLabel) | .Answer { .. } => "",
+    }
+}
+
+fn EntryPanel.tell(mut entry: EntryPanel, input: Input, facts: Facts, mut does: Vec<Does>) -> After {
+    match input {
+        .Stroke(.Accept) => {
+            entry.tried = true
+            if entry.problem(facts).is_empty() { entry.accept(facts, mut does) } else { .Stay }
+        },
+        .Stroke(stroke) => {
+            let _ = edit(mut entry.field, stroke, mut does)
+            .Stay
+        },
+        .Paste(text) => {
+            insert(mut entry.field, text)
+            .Stay
+        },
+        .Row { .. } | .Hover { .. } | .Page { .. } | .Change { .. } => .Stay,
+    }
+}
+
+priv fn EntryPanel.accept(entry: EntryPanel, facts: Facts, mut does: Vec<Does>) -> After {
+    let text = entry.field.text.trim()
+    match entry.wanted {
+        .Name { what, before } => if text != before { does.push(.Rename { what: what.clone(), label: text }) },
+        .Address => {
+            let endpoint = rex.wire.Endpoint.parse(text) catch { rex.wire.BadEndpoint { .. } => return .Stay }
+            let suggested = match endpoint {
+                .Tcp { host, .. } => host.clone(),
+                .Unix { .. } => "",
+            }
+            return .Replace(.Entry(EntryPanel.new(.HostName { address: endpoint.format() }, suggested)))
+        },
+        .HostName { address } => does.push(.AddHost { name: text, address: address.clone() }),
+        .Setting(setting) => does.push(.Save(setting.put(facts.state, text))),
+        // Rex gets it exactly as typed, spaces included.
+        .Answer { call_id, .. } => does.push(.Answer { call_id: call_id.clone(), answer: .Text(entry.field.text.clone()) }),
+    }
+    .Close
+}
+
+fn TextSetting.text(setting: TextSetting, config: rex.config.Config) -> str {
+    match setting {
+        .FontFamily => config.font.family.clone(),
+        .FontFallbacks => std.text.join(config.font.fallbacks, ", "),
+        .ClientLabel => config.client.label.clone() ?? "",
+    }
+}
+
+priv fn TextSetting.put(setting: TextSetting, state: rex.config.State, text: str) -> rex.config.State {
+    let next = state.clone()
+    match setting {
+        .FontFamily => next.font_family = .Some(text.clone()),
+        .FontFallbacks => next.font_fallbacks = .Some([font.trim() for font in text.split(",") if !font.trim().is_empty()]),
+        .ClientLabel => next.client_label = if text.is_empty() { .None } else { .Some(text.clone()) },
+    }
+    next
+}
+
+/// A custom action's question with items to choose from.
+struct PickQuestion {
+    call_id: str
+    title: str
+    accept: str
+    items: Vec<Item>
+    multiple: bool
+    allow_other: bool
+    picker: Picker
+    /// The IDs that are ticked.
+    ticked: Vec<str>
+    /// Someone ticked or unticked an item, or some came ticked. Before that, Enter takes the selected
+    /// one.
+    touched: bool
+}
+
+priv const MAX_TITLE: u64 = 160
+priv const MAX_DETAIL: u64 = 80
+priv const MAX_BUTTON: u64 = 32
+
+fn question_panel(prompt: rex.wire.Prompt) -> Panel {
+    let call_id = prompt.call_id.clone()
+    let title = rex.model.clean_text(prompt.title, MAX_TITLE)
+    let accept = rex.model.clean_text(prompt.confirm, MAX_BUTTON)
+    match prompt.kind {
+        .Input { value } => {
+            // The text is a start to go on from, so none of it is selected.
+            let field = rex.chrome.Field.empty()
+            insert(mut field, value)
+            let wanted: Wanted = .Answer {
+                call_id,
+                title,
+                placeholder: rex.model.clean_text(prompt.placeholder, MAX_TITLE),
+                accept: if accept.is_empty() { "Continue" } else { accept },
+            }
+            .Entry(EntryPanel { wanted, field })
+        },
+        .Pick { items, multiple, allow_other } => {
+            let ticked = [item.id.clone() for item in items if multiple && item.selected]
+            .Question(PickQuestion {
+                call_id,
+                title,
+                accept: if accept.is_empty() { "Continue" } else { accept },
+                items: [prompt_item(item) for item in items],
+                multiple,
+                allow_other,
+                picker: Picker.new(),
+                touched: !ticked.is_empty(),
+                ticked,
+            })
+        },
+    }
+}
+
+priv fn prompt_item(item: rex.wire.PromptItem) -> Item {
+    let parts = [rex.model.clean_text(part, MAX_DETAIL) for part in [item.subtitle.clone(), item.detail.clone()]]
+    parts.retain { part => !part.is_empty() }
+    let label = rex.model.clean_text(item.title, MAX_TITLE)
+    Item {
+        key: "item:${item.id}",
+        label: if label.is_empty() { rex.model.clean_text(item.id, MAX_TITLE) } else { label },
+        detail: std.text.join(parts, " · "),
+        keywords: std.text.join(parts, " "),
+        leads: .Item(item.id.clone()),
+    }
+}
+
+/// With what is ticked now, and what was typed when that can be an answer.
+priv fn PickQuestion.rows(question: PickQuestion) -> Vec<Item> {
+    let rows = question.items.clone()
+    if question.multiple {
+        for row in mut rows { row.checked = .Some(row.leads is .Item(id) && question.ticked.contains(id)) }
+    }
+    let typed = question.picker.query.text.trim()
+    if question.allow_other && !typed.is_empty() {
+        rows.push(Item { key: "typed", label: "Use \"$typed\"", icon: .Pencil, on_query: true, leads: .Typed })
+    }
+    rows
+}
+
+fn PickQuestion.overlay(question: PickQuestion) -> rex.chrome.Overlay {
+    let count = question.ticked.len()
+    let hint = if !question.multiple {
+        ""
+    } else if question.touched {
+        "Tab selects. Enter: ${question.accept} ($count selected)"
+    } else {
+        "Tab selects several. Enter: ${question.accept}"
+    }
+    .List(question.picker.list(question.rows(), Frame { title: question.title.clone(), heading: true, hint, empty: "There is nothing to choose from." }))
+}
+
+fn PickQuestion.tell(mut question: PickQuestion, input: Input, mut does: Vec<Does>) -> After {
+    let rows = question.rows()
+    match question.picker.tell(input, rows, mut does) {
+        .Entered(selected) => if question.multiple {
+            question.answer(.Chosen(question.confirmed(selected)), mut does)
+        } else if selected is .Some(item) {
+            question.choose(item, mut does)
+        } else {
+            .Stay
+        },
+        .Clicked(item) => if question.multiple {
+            question.tick(item)
+            .Stay
+        } else {
+            question.choose(item, mut does)
+        },
+        .Tabbed(item) => {
+            if question.multiple { question.tick(item) }
+            .Stay
+        },
+        .Nothing => .Stay,
+    }
+}
+
+priv fn PickQuestion.tick(mut question: PickQuestion, item: Item) {
+    let .Item(id) = item.leads else { return }
+    question.touched = true
+    if question.ticked.contains(id) {
+        question.ticked.retain { other => other != id }
+    } else {
+        question.ticked.push(id.clone())
+    }
+}
+
+/// The IDs to answer with, in the order of the items.
+priv fn PickQuestion.confirmed(question: PickQuestion, selected: Option<Item>) -> Vec<str> {
+    let ids: Vec<str> = []
+    for item in question.items {
+        let .Item(id) = item.leads else { continue }
+        let wanted = if question.touched { question.ticked.contains(id) } else { selected is .Some(chosen) && chosen.key == item.key }
+        if wanted { ids.push(id.clone()) }
+    }
+    ids
+}
+
+priv fn PickQuestion.choose(question: PickQuestion, item: Item, mut does: Vec<Does>) -> After {
+    match item.leads {
+        .Item(id) => question.answer(.Chosen([id.clone()]), mut does),
+        .Typed => question.answer(.Text(question.picker.query.text.clone()), mut does),
+        .Do(_) | .Ask { .. } | .Pick(_) | .Theme(_) => .Stay,
+    }
+}
+
+priv fn PickQuestion.answer(question: PickQuestion, move answer: rex.client.Answer, mut does: Vec<Does>) -> After {
+    does.push(.Answer { call_id: question.call_id.clone(), answer })
+    .Close
+}
