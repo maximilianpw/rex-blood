@@ -1,7 +1,9 @@
 namespace rex.chrome
 
 priv const SETTINGS_STRIP: f32 = 52.0
-priv const SETTINGS_SIDE: f32 = 20.0
+/// A dialog narrower than this gives some of the room of the pages' names to the page.
+priv const SETTINGS_NARROW: f32 = 640.0
+priv const PAGES_NARROW: f32 = 148.0
 
 priv fn settings_size(scene: Scene) -> (f32, f32) {
     let m = scene.metrics.settings
@@ -14,51 +16,121 @@ priv fn draw_settings(scene: Scene, settings: Settings, mut v: ui.View<Intent>) 
     let m = scene.metrics.settings
     let p = scene.palette
     let (w, h) = settings_size(scene)
+    let narrow = w < SETTINGS_NARROW
+    let nav = if narrow { PAGES_NARROW } else { m.nav_width }
+    let side = if narrow { 12.0 } else { 20.0 }
     v.stack("place", at(std.f32.round((scene.width - w) / 2.0), std.f32.round((scene.height - h) / 2.0))) { mut v =>
         let frame = v.style(ui.Style { clip_children: true, ..popover_style(scene) })
         v.stack("settings", fixed(w, h, frame)) { mut v =>
             v.describe_dialog()
             v.describe(0, "Settings")
-            block(mut v, rect(m.nav_width, 0.0, 1.0, h), solid(p.popover.separator), 0.0)
-            write(mut v, scene, "Settings", rect(m.inset + 10.0, 0.0, m.nav_width - 2.0 * m.inset, SETTINGS_STRIP), scene.metrics.text.dialog_title, p.ink)
+            block(mut v, rect(nav, 0.0, 1.0, h), solid(p.popover.separator), 0.0)
+            write(mut v, scene, "Settings", rect(m.inset + 10.0, 0.0, nav - 2.0 * m.inset, SETTINGS_STRIP), scene.metrics.text.dialog_title, p.ink)
             let page = if settings.page < settings.pages.len() { settings.pages[settings.page].clone() } else { "" }
-            let content_x = m.nav_width + 1.0
-            write(mut v, scene, page, rect(content_x + SETTINGS_SIDE, 0.0, w - content_x - 80.0, SETTINGS_STRIP), scene.metrics.text.dialog_title, p.ink)
-            draw_pages(scene, settings, h, mut v)
+            let content_x = nav + 1.0
+            write(mut v, scene, page, rect(content_x + side, 0.0, w - content_x - side - 56.0, SETTINGS_STRIP), scene.metrics.text.dialog_title, p.ink)
+            draw_pages(scene, settings, nav, h, mut v)
             let look = ButtonLook { icon: 14.0, radius: 7.0, ink: p.popover.muted, hover: solid(p.popover.hover), pressed: solid(p.button.pressed.on(popover_fill(scene))) }
             icon_button(mut v, "close", rect(w - 28.0 - m.inset, m.inset, 28.0, 28.0), look, .Close, "Close the settings", .Dismiss)
-            v.stack("content", at(content_x, SETTINGS_STRIP)) { mut v =>
-                let inner = w - content_x - 1.0 - 2.0 * SETTINGS_SIDE
-                let box = fixed(w - content_x - 1.0, h - SETTINGS_STRIP - 1.0, ui.StyleId.none())
-                v.scroll("page", box.with_pad(ui.Insets { left: SETTINGS_SIDE, top: 2.0, right: SETTINGS_SIDE, bottom: SETTINGS_SIDE })) { mut v =>
-                    if !settings.banner.is_empty() { draw_banner(scene, settings.banner, inner, mut v) }
-                    for i in 0..settings.sections.len() { draw_section(scene, settings.sections[i], i, inner, mut v) }
-                }
-            }
+            let content = rect(content_x, SETTINGS_STRIP, w - content_x - 1.0, h - SETTINGS_STRIP - 1.0)
+            draw_page(scene, settings, content, side, mut v)
         }
     }
 }
 
-priv fn draw_pages(scene: Scene, settings: Settings, h: f32, mut v: ui.View<Intent>) {
+priv fn draw_page(scene: Scene, settings: Settings, area: ui.Rect, side: f32, mut v: ui.View<Intent>) {
+    let inner = area.w - 2.0 * side
+    let plan = plan_page(mut v, scene, settings, inner, side)
+    let view = whole_part(plan, area.h)
+    v.stack("content", at(area.x, area.y)) { mut v =>
+        let box = fixed(area.w, view, ui.StyleId.none())
+        v.scroll("page", box.with_pad(ui.Insets { left: side, top: PAGE_TOP, right: side, bottom: side })) { mut v =>
+            if !settings.banner.is_empty() { draw_banner(scene, settings.banner, inner, mut v) }
+            for i in 0..settings.sections.len() { draw_section(scene, settings.sections[i], i, inner, mut v) }
+        }
+    }
+    let reel = Reel { offset: scene.scrolled.page, view, length: plan.length }
+    draw_reel(mut v, scene, "more", area.with_h(view), reel, solid(popover_fill(scene)), scene.palette.popover.muted)
+}
+
+/// Where the rows of a page end, so that the page can be cut between two of them.
+priv struct PagePlan { ends: Vec<f32>, length: f32 }
+
+priv const PAGE_TOP: f32 = 2.0
+priv const BANNER_GAP: f32 = 18.0
+priv const HEADING_GAP: f32 = 8.0
+priv const NOTE_GAP: f32 = 8.0
+priv const SECTION_GAP: f32 = 22.0
+
+priv fn plan_page(mut v: ui.View<Intent>, scene: Scene, settings: Settings, w: f32, bottom: f32) -> PagePlan {
+    let text = scene.metrics.text
+    let ends: Vec<f32> = []
+    let y = PAGE_TOP
+    if !settings.banner.is_empty() {
+        y += paragraph_height(mut v, scene, settings.banner, w - 24.0, text.help) + 18.0
+        ends.push(y)
+        y += BANNER_GAP
+    }
+    for section in settings.sections {
+        if !section.title.is_empty() { y += paragraph_height(mut v, scene, section.title, w, text.section) + HEADING_GAP }
+        if is_gallery(section) {
+            let columns = gallery_columns(w)
+            for i in 0..(section.rows.len() + columns - 1) / columns {
+                if i > 0 { y += GALLERY_GAP }
+                y += THEME_ART + THEME_NAME
+                ends.push(y)
+            }
+        } else {
+            for i in 0..section.rows.len() {
+                if i > 0 { y += 1.0 }
+                y += place_setting(mut v, scene, section.rows[i], w).h
+                ends.push(y)
+            }
+        }
+        if !section.note.is_empty() {
+            y += NOTE_GAP + paragraph_height(mut v, scene, section.note, w, text.help)
+            ends.push(y)
+        }
+        y += SECTION_GAP
+    }
+    PagePlan { ends, length: y + bottom }
+}
+
+/// The height of a page that is `room` high, or a little less when it would cut a row in two.
+priv fn whole_part(plan: PagePlan, room: f32) -> f32 {
+    if plan.length <= room { return room }
+    let view: f32 = 0.0
+    for end in plan.ends { if end <= room { view = end } }
+    if view < room / 2.0 { room } else { view }
+}
+
+priv fn draw_pages(scene: Scene, settings: Settings, w: f32, h: f32, mut v: ui.View<Intent>) {
     let m = scene.metrics.settings
     let p = scene.palette
-    let row_w = m.nav_width - 2.0 * m.inset
+    let row_w = w - 2.0 * m.inset
+    let row_h = 30.0
+    let gap = 2.0
+    let room = h - SETTINGS_STRIP - m.inset
+    let length = settings.pages.len().to_f32() * (row_h + gap) - gap
+    let view = if length <= room { room } else { std.f32.floor((room + gap) / (row_h + gap)) * (row_h + gap) - gap }
     v.stack("nav", at(m.inset, SETTINGS_STRIP)) { mut v =>
-        v.scroll("pages", ui.Box { gap: 2.0, ..fixed(row_w, h - SETTINGS_STRIP - m.inset, ui.StyleId.none()) }) { mut v =>
+        v.scroll("pages", ui.Box { gap, ..fixed(row_w, view, ui.StyleId.none()) }) { mut v =>
             for i in 0..settings.pages.len() {
                 let page = settings.pages[i]
                 let chosen = i == settings.page
                 let fill = p.button.pressed.on(popover_fill(scene))
                 let style = v.style(ui.Style { radius: 7.0, bg: if chosen { .Some(solid(fill)) } else { .None }, hover_bg: .Some(solid(if chosen { fill } else { p.popover.hover })) })
-                v.stack_ix(i, fixed(row_w, 30.0, style)) { mut v =>
+                v.stack_ix(i, fixed(row_w, row_h, style)) { mut v =>
                     v.on_click(.Page { index: i })
                     v.describe(if chosen { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, page)
                     let text = if chosen { scene.metrics.text.sidebar_row_current } else { scene.metrics.text.sidebar_row }
-                    write(mut v, scene, page, rect(10.0, 0.0, row_w - 20.0, 30.0), text, if chosen { p.ink } else { p.popover.muted })
+                    write(mut v, scene, page, rect(10.0, 0.0, row_w - 20.0, row_h), text, if chosen { p.ink } else { p.popover.muted })
                 }
             }
         }
     }
+    let reel = Reel { offset: scene.scrolled.pages, view, length }
+    draw_reel(mut v, scene, "more_pages", rect(0.0, SETTINGS_STRIP, w, view), reel, solid(popover_fill(scene)), p.popover.muted)
 }
 
 priv fn draw_banner(scene: Scene, text: str, w: f32, mut v: ui.View<Intent>) {
@@ -67,16 +139,15 @@ priv fn draw_banner(scene: Scene, text: str, w: f32, mut v: ui.View<Intent>) {
     v.row("banner", ui.Box { style: card, w: .Fixed { pt: w }, h: .Hug, pad: ui.Insets.xy(12.0, 9.0) }) { mut v =>
         paragraph(mut v, scene, "text", text, w - 24.0, scene.metrics.text.help, p.muted)
     }
-    v.spacer("banner_gap", .Fill, .Fixed { pt: 18.0 })
+    v.spacer("banner_gap", .Fill, .Fixed { pt: BANNER_GAP })
 }
 
 priv fn draw_section(scene: Scene, section: Section, index: u64, w: f32, mut v: ui.View<Intent>) {
     let p = scene.palette
     v.col_at("section", index, ui.Box { w: .Fixed { pt: w }, h: .Hug }) { mut v =>
         if !section.title.is_empty() {
-            v.row("heading", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 8.0 } }) { mut v =>
-                paragraph(mut v, scene, "title", section.title, w, scene.metrics.text.section, p.ink)
-            }
+            paragraph(mut v, scene, "title", section.title, w, scene.metrics.text.section, p.ink)
+            v.spacer("heading_gap", .Fill, .Fixed { pt: HEADING_GAP })
         }
         if is_gallery(section) {
             draw_gallery(scene, section, w, mut v)
@@ -84,50 +155,96 @@ priv fn draw_section(scene: Scene, section: Section, index: u64, w: f32, mut v: 
             let card = v.style(ui.Style { radius: scene.metrics.settings.card_radius, bg: .Some(solid(p.card.fill)), border_w: 1.0, border: .Some(solid(p.card.border)), clip_children: true })
             v.col("card", ui.Box { style: card, w: .Fill, h: .Hug }) { mut v =>
                 for i in 0..section.rows.len() {
-                    let setting = section.rows[i]
                     if i > 0 {
                         let line = v.style(ui.Style { bg: .Some(solid(p.card.border)) })
-                        v.row_at("line", i, ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: 14.0, top: 0.0, right: 14.0, bottom: 0.0 } }) { mut v =>
+                        v.row_at("line", i, ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: SETTING_SIDE, top: 0.0, right: SETTING_SIDE, bottom: 0.0 } }) { mut v =>
                             v.rect("rule", ui.Box { style: line, w: .Fill, h: .Fixed { pt: 1.0 } })
                         }
                     }
-                    draw_setting(scene, setting, w, mut v)
+                    draw_setting(scene, section.rows[i], w, mut v)
                 }
             }
         }
         if !section.note.is_empty() {
-            v.row("note", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: 0.0, top: 8.0, right: 0.0, bottom: 0.0 } }) { mut v =>
-                paragraph(mut v, scene, "text", section.note, w, scene.metrics.text.help, p.popover.muted)
-            }
+            v.spacer("note_gap", .Fill, .Fixed { pt: NOTE_GAP })
+            paragraph(mut v, scene, "note", section.note, w, scene.metrics.text.help, p.popover.muted)
         }
-        v.spacer("end", .Fill, .Fixed { pt: 22.0 })
+        v.spacer("end", .Fill, .Fixed { pt: SECTION_GAP })
     }
 }
 
+priv const SETTING_SIDE: f32 = 14.0
+priv const CONTROL_GAP: f32 = 16.0
+priv const UNDER_GAP: f32 = 9.0
+
+/// Where the parts of a setting go: what changes it is beside its words, or under them at full width.
+@derive(Copy)
+priv struct SettingPlace { under: bool, words: f32, control: f32, h: f32 }
+
+priv fn place_setting(mut v: ui.View<Intent>, scene: Scene, setting: Setting, w: f32) -> SettingPlace {
+    let m = scene.metrics.settings
+    let text = scene.metrics.text
+    let room = w - 2.0 * SETTING_SIDE
+    let name = width_of(mut v, scene, setting.label, text.dialog_body) + (if setting.managed { tag_width(mut v, scene, MANAGED) + 8.0 } else { 0.0 })
+    let wanted = std.num.max(name, width_of(mut v, scene, setting.help, text.help))
+    let beside = room - CONTROL_GAP - std.num.min(wanted, WORDS_LEAST)
+    let control = std.num.min(control_width(mut v, scene, setting, room), room)
+    let many = setting.control is .Choice { options, .. } && options.len() > BESIDE_MOST && choice_fits(mut v, scene, options, room)
+    let under = many || control > beside
+    let words = if under { room } else { room - CONTROL_GAP - control }
+    let help = if setting.help.is_empty() { 0.0 } else { paragraph_height(mut v, scene, setting.help, words, text.help) + 1.0 }
+    let words_h = line_height(text.dialog_body) + help
+    let h = if under { words_h + UNDER_GAP + m.segment } else { std.num.max(words_h, m.row - 2.0 * m.row_padding) }
+    SettingPlace { under, words, control: if under && setting.control is .Choice { .. } { room } else { control }, h: h + 2.0 * m.row_padding }
+}
+
+/// Words that would get less than this beside what changes the setting go above it.
+priv const WORDS_LEAST: f32 = 180.0
+/// With more options than this, they get a line of their own.
+priv const BESIDE_MOST: u64 = 3
+
 priv fn draw_setting(scene: Scene, setting: Setting, w: f32, mut v: ui.View<Intent>) {
     let m = scene.metrics.settings
-    let p = scene.palette
-    let least = if setting.help.is_empty() { m.row } else { m.row_with_help }
-    let most = std.f32.round(w * 0.58)
-    let room = w - 28.0 - 16.0 - control_width(mut v, scene, setting, most)
-    v.row_ix(setting.id, ui.Box { w: .Fill, h: .Hug, min_h: least, gap: 16.0, align: .Center, pad: ui.Insets.xy(14.0, 7.0) }) { mut v =>
-        v.col("words", ui.Box { w: .Fixed { pt: room }, h: .Hug, gap: 1.0 }) { mut v =>
-            v.row("name", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-                let ink = if setting.managed { p.card.muted } else { p.ink }
-                let style = v.style(ui.Style { font: font_of(scene, scene.metrics.text.dialog_body, .Left), color: .Some(solid(ink)) })
-                v.text("label", setting.label, style)
-                if setting.managed { draw_tag(scene, "Managed", mut v) }
-            }
-            if !setting.help.is_empty() { paragraph(mut v, scene, "help", setting.help, room, scene.metrics.text.help, p.card.muted) }
+    let place = place_setting(mut v, scene, setting, w)
+    let box = ui.Box { w: .Fill, h: .Fixed { pt: place.h }, pad: ui.Insets { left: SETTING_SIDE, top: 0.0, right: SETTING_SIDE, bottom: 0.0 } }
+    if place.under {
+        v.col_ix(setting.id, box.with_pad(ui.Insets.xy(SETTING_SIDE, m.row_padding))) { mut v =>
+            draw_words(scene, setting, place.words, mut v)
+            v.spacer("gap", .Fill, .Fixed { pt: UNDER_GAP })
+            draw_control(scene, setting, place.control, mut v)
         }
-        draw_control(scene, setting, most, mut v)
+    } else {
+        v.row_ix(setting.id, ui.Box { gap: CONTROL_GAP, align: .Center, ..box }) { mut v =>
+            draw_words(scene, setting, place.words, mut v)
+            draw_control(scene, setting, place.control, mut v)
+        }
     }
 }
+
+priv fn draw_words(scene: Scene, setting: Setting, w: f32, mut v: ui.View<Intent>) {
+    let p = scene.palette
+    let text = scene.metrics.text
+    v.col("words", ui.Box { w: .Fixed { pt: w }, h: .Hug, gap: 1.0 }) { mut v =>
+        let h = line_height(text.dialog_body)
+        v.stack("name", fixed(w, h, ui.StyleId.none())) { mut v =>
+            v.describe(0, setting.label)
+            let tag_w = if setting.managed { tag_width(mut v, scene, MANAGED) + 8.0 } else { 0.0 }
+            let name_w = std.num.min(width_of(mut v, scene, setting.label, text.dialog_body) + 1.0, w - tag_w)
+            write(mut v, scene, setting.label, rect(0.0, 0.0, name_w, h), text.dialog_body, if setting.managed { p.card.muted } else { p.ink })
+            if setting.managed { v.stack("mark", at(name_w + 8.0, 0.0)) { mut v => draw_tag(scene, MANAGED, mut v) } }
+        }
+        if !setting.help.is_empty() { paragraph(mut v, scene, "help", setting.help, w, text.help, p.card.muted) }
+    }
+}
+
+priv const MANAGED: str = "Managed"
+
+priv fn tag_width(mut v: ui.View<Intent>, scene: Scene, text: str) -> f32 { width_of(mut v, scene, text, scene.metrics.text.keycap) + 12.0 }
 
 priv fn draw_tag(scene: Scene, text: str, mut v: ui.View<Intent>) {
     let p = scene.palette.card
     let style = scene.metrics.text.keycap
-    let w = width_of(mut v, scene, text, style) + 12.0
+    let w = tag_width(mut v, scene, text)
     let shape = v.style(ui.Style { radius: 5.0, border_w: 1.0, border: .Some(solid(scene.palette.keycap.border.on(p.border))) })
     v.stack("tag", fixed(w, 17.0, shape)) { mut v => write_aligned(mut v, scene, text, rect(0.0, 0.0, w, 17.0), style, p.muted, .Center) }
 }
@@ -139,9 +256,13 @@ priv fn control_width(mut v: ui.View<Intent>, scene: Scene, setting: Setting, ro
     let text = scene.metrics.text
     match setting.control {
         .Switch(_) => SWITCH
-        .Choice { options, chosen } => {
-            let total = choice_width(option_widths(mut v, scene, options))
-            if total <= room { total } else { stepper_width(mut v, scene, if chosen < options.len() { options[chosen] } else { "" }) }
+        .Choice { options, .. } => if choice_fits(mut v, scene, options, room) {
+            choice_width(option_widths(mut v, scene, options))
+        } else {
+            // As wide as the longest, so that the arrows stay under the pointer from one to the next.
+            let widest: f32 = 0.0
+            for option in options { widest = std.num.max(widest, stepper_width(mut v, scene, option)) }
+            widest
         }
         .Stepper { text, .. } => stepper_width(mut v, scene, text)
         .Text(words) => std.num.min(width_of(mut v, scene, words, text.dialog_body) + 1.0, room)
@@ -155,6 +276,10 @@ priv fn option_widths(mut v: ui.View<Intent>, scene: Scene, options: [str]) -> V
     [width_of(mut v, scene, option, scene.metrics.text.button) + 22.0 for option in options]
 }
 
+priv fn choice_fits(mut v: ui.View<Intent>, scene: Scene, options: [str], room: f32) -> bool {
+    choice_width(option_widths(mut v, scene, options)) <= room
+}
+
 priv fn choice_width(options: [f32]) -> f32 {
     let total: f32 = 4.0
     for w in options { total += w }
@@ -165,24 +290,23 @@ priv fn stepper_width(mut v: ui.View<Intent>, scene: Scene, text: str) -> f32 {
     std.num.max(width_of(mut v, scene, text, scene.metrics.text.button), 36.0) + 2.0 * scene.metrics.settings.segment + 8.0
 }
 
-priv fn draw_control(scene: Scene, setting: Setting, room: f32, mut v: ui.View<Intent>) {
-    let p = scene.palette.card
+priv fn draw_control(scene: Scene, setting: Setting, w: f32, mut v: ui.View<Intent>) {
     let live = !setting.managed
     match setting.control {
         .Switch(on) => draw_switch(scene, setting, on, mut v)
-        .Choice { options, chosen } => draw_choice(scene, setting, options, chosen, room, mut v)
+        .Choice { options, chosen } => draw_choice(scene, setting, options, chosen, w, mut v)
         .Stepper { text, can_less, can_more } => {
-            draw_stepper(scene, setting, StepperParts { text: text.clone(), less: if can_less && live { .Some(.Less) } else { .None }, more: if can_more && live { .Some(.More) } else { .None }, arrows: false }, mut v)
+            draw_stepper(scene, setting, StepperParts { text: text.clone(), less: if can_less && live { .Some(.Less) } else { .None }, more: if can_more && live { .Some(.More) } else { .None }, arrows: false }, w, mut v)
         }
         .Text(text) => {
-            let w = control_width(mut v, scene, setting, room)
-            v.stack("text", fixed(w, scene.metrics.settings.control, ui.StyleId.none())) { mut v =>
+            let h = scene.metrics.settings.control
+            v.stack("text", fixed(w, h, ui.StyleId.none())) { mut v =>
                 v.describe(0, text)
-                write(mut v, scene, text, rect(0.0, 0.0, w, scene.metrics.settings.control), scene.metrics.text.dialog_body, p.muted)
+                write(mut v, scene, text, rect(0.0, 0.0, w, h), scene.metrics.text.dialog_body, scene.palette.card.muted)
             }
         }
-        .Button(label) => press_button(scene, setting, label, mut v)
-        .Keys(keys) => draw_shortcut(scene, setting, keys, mut v)
+        .Button(label) => press_button(scene, setting, label, w, mut v)
+        .Keys(keys) => draw_shortcut(scene, setting, keys, w, mut v)
         .Theme { name, ground, ink, accent, chosen } => draw_theme(scene, setting, ThemeCard { name: name.clone(), ground, ink, accent, chosen }, THEME_CARD, mut v)
     }
 }
@@ -198,45 +322,46 @@ priv fn draw_switch(scene: Scene, setting: Setting, on: bool, mut v: ui.View<Int
         if live { v.on_click(.Change { id: setting.id, to: .Toggle }) }
         v.describe((if on { ui.CHECKED } else { 0u8 }) | (if live { 0u8 } else { ui.DISABLED }), setting.label)
         v.describe_switch(on)
-        let knob = if on { p.on_accent } else { rex.look.WHITE }
+        let knob = if on { p.on_accent } else if p.dark { rex.look.over(p.ink, off_fill, 0.6) } else { rex.look.over(rex.look.WHITE, off_fill, 0.85) }
         block(mut v, rect(if on { 16.0 } else { 2.0 }, 2.0, 16.0, 16.0), solid(if live { knob } else { rex.look.over(knob, shown, 0.7) }), 8.0)
     }
 }
 
-/// The options side by side, or the chosen one between two arrows when they don't fit.
-priv fn draw_choice(scene: Scene, setting: Setting, options: [str], chosen: u64, room: f32, mut v: ui.View<Intent>) {
+/// The options side by side, or the chosen one between two arrows when they don't fit into `w`.
+priv fn draw_choice(scene: Scene, setting: Setting, options: [str], chosen: u64, w: f32, mut v: ui.View<Intent>) {
     let m = scene.metrics.settings
     let p = scene.palette
     let live = !setting.managed
-    let widths = option_widths(mut v, scene, options)
-    let total = choice_width(widths)
-    if total > room {
+    if !choice_fits(mut v, scene, options, w) {
         let less: Option<Change> = if live && chosen > 0 { .Some(.Choose { index: chosen - 1 }) } else { .None }
         let more: Option<Change> = if live && chosen + 1 < options.len() { .Some(.Choose { index: chosen + 1 }) } else { .None }
         let text = if chosen < options.len() { options[chosen].clone() } else { "" }
-        draw_stepper(scene, setting, StepperParts { text, less, more, arrows: true }, mut v)
+        draw_stepper(scene, setting, StepperParts { text, less, more, arrows: true }, w, mut v)
         return
     }
-    let track = p.button.fill.on(p.card.fill)
-    let shape = v.style(ui.Style { radius: 8.0, bg: .Some(solid(track)) })
-    v.stack("choice", fixed(total, m.segment, shape)) { mut v =>
+    let look = p.segments
+    let widths = spread(option_widths(mut v, scene, options), w - 4.0)
+    let shape = v.style(ui.Style { radius: 8.0, bg: .Some(solid(look.track)) })
+    v.stack("choice", fixed(w, m.segment, shape)) { mut v =>
         let x = 2.0
         for i in 0..options.len() {
             let option = options[i]
             let on = i == chosen
             v.stack_at("option", i, at(x, 2.0)) { mut v =>
-                let fill = if p.dark { p.button.pressed.on(track) } else { popover_fill(scene) }
                 let style = v.style(ui.Style {
                     radius: 6.0
-                    bg: if on { .Some(solid(fill)) } else { .None }
-                    hover_bg: if on || !live { .None } else { .Some(solid(p.button.fill.on(track))) }
+                    bg: if on { .Some(solid(look.raised)) } else { .None }
+                    hover_bg: if on || !live { .None } else { .Some(solid(look.hover)) }
                     border_w: if on { 1.0 } else { 0.0 }
-                    border: .Some(solid(p.keycap.border.on(fill)))
+                    border: .Some(solid(look.border))
+                    shadow_blur: if on { 3.0 } else { 0.0 }
+                    shadow_dy: if on { 1.0 } else { 0.0 }
+                    shadow_alpha: if on { 0.25 } else { 0.0 }
                 })
                 v.stack("hit", fixed(widths[i], m.segment - 4.0, style)) { mut v =>
                     if live && !on { v.on_click(.Change { id: setting.id, to: .Choose { index: i } }) }
                     v.describe(ui.SELECTABLE | (if on { ui.SELECTED } else { 0u8 }) | (if live { 0u8 } else { ui.DISABLED }), "${setting.label}: $option")
-                    write_aligned(mut v, scene, option, rect(0.0, 0.0, widths[i], m.segment - 4.0), scene.metrics.text.button, if on && live { p.ink } else { p.card.muted }, .Center)
+                    write_aligned(mut v, scene, option, rect(0.0, 0.0, widths[i], m.segment - 4.0), scene.metrics.text.button, if on && live { p.ink } else { look.muted }, .Center)
                 }
             }
             x += widths[i]
@@ -244,14 +369,29 @@ priv fn draw_choice(scene: Scene, setting: Setting, options: [str], chosen: u64,
     }
 }
 
+/// Widths that fill `room` together: all the same where each is then wide enough, else each a little wider.
+priv fn spread(widths: [f32], room: f32) -> Vec<f32> {
+    let n = widths.len().to_f32()
+    let total: f32 = 0.0
+    let widest: f32 = 0.0
+    for w in widths {
+        total += w
+        widest = std.num.max(widest, w)
+    }
+    if room - total < 1.0 { return [w for w in widths] }
+    let even = std.f32.floor(room / n)
+    if widest <= even { return [even for _ in widths] }
+    let more = std.f32.floor((room - total) / n)
+    [w + more for w in widths]
+}
+
 /// `less` and `more` are absent when there is nothing in that direction.
 priv struct StepperParts { text: str, less: Option<Change>, more: Option<Change>, arrows: bool }
 
-priv fn draw_stepper(scene: Scene, setting: Setting, parts: StepperParts, mut v: ui.View<Intent>) {
+priv fn draw_stepper(scene: Scene, setting: Setting, parts: StepperParts, w: f32, mut v: ui.View<Intent>) {
     let m = scene.metrics.settings
     let p = scene.palette
     let h = m.segment
-    let w = stepper_width(mut v, scene, parts.text)
     let track = p.button.fill.on(p.card.fill)
     let shape = v.style(ui.Style { radius: 8.0, bg: .Some(solid(track)) })
     v.stack("stepper", fixed(w, h, shape)) { mut v =>
@@ -290,10 +430,9 @@ priv fn step_button(scene: Scene, setting: Setting, to: Option<Change>, arrows: 
     }
 }
 
-priv fn press_button(scene: Scene, setting: Setting, label: str, mut v: ui.View<Intent>) {
+priv fn press_button(scene: Scene, setting: Setting, label: str, w: f32, mut v: ui.View<Intent>) {
     let p = scene.palette
     let h = scene.metrics.settings.control
-    let w = control_width(mut v, scene, setting, 0.0)
     let live = !setting.managed
     let base = p.card.fill
     let style = v.style(ui.Style {
@@ -311,11 +450,10 @@ priv fn press_button(scene: Scene, setting: Setting, label: str, mut v: ui.View<
 }
 
 /// A shortcut's keys. A click asks for new ones.
-priv fn draw_shortcut(scene: Scene, setting: Setting, keys: Vec<str>, mut v: ui.View<Intent>) {
+priv fn draw_shortcut(scene: Scene, setting: Setting, keys: Vec<str>, w: f32, mut v: ui.View<Intent>) {
     let p = scene.palette
     let h = scene.metrics.settings.control
     let live = !setting.managed
-    let w = control_width(mut v, scene, setting, 0.0)
     let track = p.button.fill.on(p.card.fill)
     let style = v.style(ui.Style { radius: 7.0, bg: .Some(solid(track)), hover_bg: if live { .Some(solid(p.button.hover.on(p.card.fill))) } else { .None } })
     v.stack("keys", fixed(w, h, style)) { mut v =>
@@ -341,9 +479,13 @@ priv fn is_gallery(section: Section) -> bool {
 
 priv const GALLERY_GAP: f32 = 12.0
 priv const THEME_CARD: f32 = 150.0
+priv const THEME_ART: f32 = 64.0
+priv const THEME_NAME: f32 = 26.0
+
+priv fn gallery_columns(w: f32) -> u64 { if w >= 480.0 { 3 } else { 2 } }
 
 priv fn draw_gallery(scene: Scene, section: Section, w: f32, mut v: ui.View<Intent>) {
-    let columns: u64 = if w >= 480.0 { 3 } else { 2 }
+    let columns = gallery_columns(w)
     let card_w = std.f32.floor((w - (columns - 1).to_f32() * GALLERY_GAP) / columns.to_f32())
     let start: u64 = 0
     v.col("gallery", ui.Box { w: .Fill, h: .Hug, gap: GALLERY_GAP }) { mut v =>
@@ -365,8 +507,8 @@ priv fn draw_gallery(scene: Scene, section: Section, w: f32, mut v: ui.View<Inte
 
 priv fn draw_theme(scene: Scene, setting: Setting, theme: ThemeCard, w: f32, mut v: ui.View<Intent>) {
     let p = scene.palette
-    let h = 64.0
-    let label_h = 26.0
+    let h = THEME_ART
+    let label_h = THEME_NAME
     let live = !setting.managed
     v.stack("theme", fixed(w, h + label_h, ui.StyleId.none())) { mut v =>
         if live { v.on_click(.Change { id: setting.id, to: .Press }) }

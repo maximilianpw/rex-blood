@@ -1,0 +1,103 @@
+namespace rex.chrome
+
+/// A piece of the text being edited, or a place in it when both are the same. Give them to `Field.select`.
+@derive(Copy, Eq, Show)
+pub struct Picked {
+    /// The tab or the session being renamed, or 0 for the field of a list, a question or the filter.
+    pub id: u64
+    pub anchor: u64
+    pub caret: u64
+}
+
+@derive(Eq, Show)
+priv struct Pick {
+    grip: Option<Grip> = .None
+    last: Option<Picked> = .None
+    news: Option<Picked> = .None
+}
+
+/// How far from the start of the text the pointer was pressed, and how many times.
+@derive(Copy, Eq, Show)
+priv struct Grip { x: f32, clicks: u32 }
+
+/// A line of text being edited, with the node it is drawn in.
+priv struct Edited { id: u64, field: Field, line: ui.Id }
+
+/// The text that has the keyboard: a dialog's before any under it.
+priv fn edited(scene: Scene) -> Option<Edited> {
+    match scene.overlay {
+        .List(list) => return .Some(edited_in(0, list.query, popup_id().child("list").child("query").child("line")))
+        .Entry(entry) => return .Some(edited_in(0, entry.field, root_id().child("overlay").child("center").child("entry").child("field")))
+        .None => {}
+        _ => return .None
+    }
+    if scene.bar is .Some(bar) && bar.tabs is .Some(tabs) {
+        for tab in tabs {
+            if tab.editing is .Some(field) { return .Some(edited_in(tab.id, field, strip_id().index(tab.id).child("tab").child("rename").child("box"))) }
+        }
+    }
+    let bar = scene.sidebar?
+    for host in bar.hosts {
+        for session in host.sessions {
+            if session.editing is .Some(field) { return .Some(edited_in(session.id, field, side_list_id().index(session.id).child("rename").child("box"))) }
+            for tab in session.tabs {
+                let content = side_list_id().index(tab.id).child("pill").child("content")
+                if tab.editing is .Some(field) { return .Some(edited_in(tab.id, field, content.child("rename").child("box"))) }
+            }
+        }
+    }
+    let filter = bar.filter?
+    .Some(edited_in(0, filter, root_id().child("sidebar").child("search").child("well")))
+}
+
+priv fn edited_in(id: u64, field: Field, around: ui.Id) -> Edited {
+    Edited { id, field: field.clone(), line: around.child("text").child("line") }
+}
+
+/// How far the text was moved to the left when it was last drawn.
+priv fn shift_of(text: Edited, w: ui.Scene<Intent>) -> f32 {
+    match w.rect_of(text.line.child("shift")) { .Some(area) => area.w, .None => 0.0 }
+}
+
+/// Whether the pointer was pressed on it and not let go.
+priv fn is_held(text: Edited, w: ui.Scene<Intent>) -> bool {
+    w.eph.input_grip is .Some(held) && w.rect_of(text.line) == .Some(held.rect)
+}
+
+/// The place between two letters that is nearest to `x`, from the start of the text.
+priv fn Edited.place_at(text: Edited, x: f32, w: ui.Scene<Intent>) -> u64 {
+    let letters = text.line.child("letters")
+    let left = match w.rect_of(letters) { .Some(area) => area.x, .None => return 0 }
+    let at: u64 = 0
+    while at < text.field.text.len() {
+        let letter = w.rect_of(letters.index(at)) ?? return at
+        if x < letter.x - left + letter.w / 2.0 { return at }
+        at = std.text.next_grapheme(text.field.text, at)
+    }
+    at
+}
+
+/// A press places the caret and holds on to the text, so that moving on selects. A second press takes
+/// the word and goes on by words. A third takes everything.
+priv fn follow_pick(mut pick: Pick, scene: Scene, w: ui.Scene<Intent>) {
+    let now = edited(scene)
+    let Some(text) = now else {
+        pick = Pick {}
+        return
+    }
+    if !is_held(text, w) {
+        pick.grip = .None
+        pick.last = .None
+        return
+    }
+    let left = match w.rect_of(text.line) { .Some(area) => area.x, .None => return }
+    let x = w.eph.pointer_x - left + shift_of(text, w)
+    let clicks = w.eph.input_clicks.count
+    let grip = match pick.grip { .Some(held) if held.clicks == clicks => held, _ => Grip { x, clicks } }
+    pick.grip = .Some(grip)
+    let (anchor, caret) = text.field.grown(text.place_at(grip.x, w), text.place_at(x, w), clicks)
+    let picked = Picked { id: text.id, anchor, caret }
+    if pick.last == .Some(picked) { return }
+    pick.last = .Some(picked)
+    pick.news = .Some(picked)
+}
