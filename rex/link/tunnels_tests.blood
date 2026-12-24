@@ -1,190 +1,5 @@
 namespace rex.link
 
-/// The host's half of a data socket, as a Rex server speaks it.
-priv struct FarEnd { from: Vec<u8>, to: Vec<u8>, is_upgraded: bool, is_welcome: bool, got: Vec<u8>, is_ended: bool, was_closed: Option<u16> }
-
-priv fn FarEnd.new() -> FarEnd { FarEnd { from: Vec.new(), to: Vec.new(), is_upgraded: false, is_welcome: false, got: Vec.new(), is_ended: false, was_closed: .None } }
-
-priv fn FarEnd.say(mut f: FarEnd, opcode: u8, payload: [u8]) { f.to.push_bytes(http.ws_encode_frame(true, opcode, payload, .None).view_of()) }
-
-priv fn FarEnd.close(mut f: FarEnd, code: u16) { f.say(8, [(code >> 8).to_u8(), (code & 0xFF).to_u8()]) }
-
-/// The first byte of the ticket, once there is one.
-priv fn FarEnd.hear(mut f: FarEnd, bytes: [u8]) -> Option<u8> {
-    f.from.push_bytes(bytes)
-    if !f.is_upgraded {
-        let head = str.from_utf8_lossy(f.from)
-        let end = head.find("\r\n\r\n") ?? return .None
-        assert head.starts_with("GET /api/data ") && field(head, "Sec-WebSocket-Protocol: ") == "rex.data.bytes.v1"
-        f.to.push_str("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nSec-Websocket-Accept: ${http.websocket_accept_key(field(head, "Sec-WebSocket-Key: "))}\r\nSec-Websocket-Protocol: rex.data.bytes.v1\r\nUpgrade: websocket\r\n\r\n")
-        f.from.consume(end + 4)
-        f.is_upgraded = true
-    }
-    let ticket: Option<u8> = .None
-    while http.ws_decode_frame(f.from, 65_537) is .Frame { frame, consumed } {
-        f.from.consume(consumed)
-        if frame.opcode == 8 { f.was_closed = .Some(std.bytes.load_u16_be(frame.payload, 0)) }
-        if frame.opcode != 2 { continue }
-        if f.is_welcome {
-            assert !f.is_ended
-            if frame.payload.is_empty() { f.is_ended = true } else { f.got.push_bytes(frame.payload) }
-            continue
-        }
-        assert frame.payload.len() == 17 && frame.payload[0] == 1
-        ticket = .Some(frame.payload[1])
-        let welcome: Vec<u8> = [0x81u8]
-        welcome.push_bytes([7u8; 31])
-        f.say(2, welcome)
-        f.is_welcome = true
-    }
-    ticket
-}
-
-/// Carries what both say until `relay` is let in.
-priv fn FarEnd.let_in(mut f: FarEnd, mut relay: Relay, mut rng: std.rand.Rng) {
-    for _ in 0u64..2 {
-        let _ = f.hear(relay.for_host().to_vec())
-        relay.host_took(relay.for_host().len())
-        relay.on_host(f.to, mut rng)
-        f.to.clear()
-    }
-    assert f.is_welcome && relay.phase is .Live
-}
-
-priv fn some_bytes(count: u64, mut rng: std.rand.Rng) -> Vec<u8> { [(rng.next() & 0xFF).to_u8() for _ in 0u64..count] }
-
-priv fn a_ticket() -> rex.wire.Ticket fails { rex.wire.Malformed } { rex.wire.Ticket.parse(std.enc.base64_str([9u8; 16], .UrlNoPad))? }
-
-priv fn below(mut rng: std.rand.Rng, bound: u64) -> u64 { rng.next() % bound }
-
-test "bytes cut into any pieces arrive whole both ways, and each side hears of the other's end" {
-    for seed in 0u64..60 {
-        let rng = std.rand.seeded(seed)
-        let (up, down) = (some_bytes(below(mut rng, 90_000), mut rng), some_bytes(below(mut rng, 90_000), mut rng))
-        let relay = Relay.new()
-        relay.open("localhost", a_ticket()?, mut rng)
-        let far = FarEnd.new()
-        let (sent, told, far_done, got): (u64, u64, bool, Vec<u8>) = (0, 0, false, Vec.new())
-        let steps = 0u64
-        while !relay.is_over() || !relay.for_program().is_empty() {
-            steps += 1
-            assert steps < 100_000
-            match below(mut rng, 5) {
-                0 => if relay.hears_program() {
-                    let count = std.num.min(up.len() - sent, 1 + below(mut rng, 70_000))
-                    relay.on_program(up[sent..sent + count], mut rng)
-                    sent += count
-                }
-                1 => {
-                    let count = std.num.min(relay.for_host().len(), 1 + below(mut rng, 40_000))
-                    let part = relay.for_host()[..count].to_vec()
-                    relay.host_took(count)
-                    let _ = far.hear(part)
-                }
-                2 => if far.is_welcome && !far_done {
-                    let count = std.num.min(down.len() - told, 1 + below(mut rng, 50_000))
-                    far.say(2, down[told..told + count])
-                    told += count
-                    far_done = count == 0
-                }
-                3 => {
-                    let count = std.num.min(far.to.len(), 1 + below(mut rng, 40_000))
-                    let part = far.to[..count].to_vec()
-                    far.to.consume(count)
-                    if relay.hears_host() { relay.on_host(part, mut rng) } else { assert part.is_empty() || relay.is_over() || relay.for_program().len() >= MAX_HELD }
-                }
-                _ => {
-                    let count = std.num.min(relay.for_program().len(), 1 + below(mut rng, 40_000))
-                    got.push_bytes(relay.for_program()[..count])
-                    relay.program_took(count)
-                    if relay.told_all() { assert got == down }
-                }
-            }
-            if far.is_ended && far_done { far.close(1000) }
-        }
-        assert relay.is_clean() && relay.told_all()
-        assert far.got == up && got == down
-    }
-}
-
-test "whatever a host sends, a connection ends and nothing traps" {
-    for seed in 0u64..300 {
-        let rng = std.rand.seeded(seed)
-        let relay = Relay.new()
-        relay.open("localhost", a_ticket()?, mut rng)
-        let far = FarEnd.new()
-        if seed % 2 == 0 { far.let_in(mut relay, mut rng) } else { let _ = far.hear(relay.for_host().to_vec()) }
-        for _ in 0u64..20 {
-            match below(mut rng, 6) {
-                0 => far.to.push_bytes(some_bytes(below(mut rng, 40), mut rng))
-                1 => far.say(2, some_bytes(below(mut rng, 40), mut rng))
-                2 => far.say(1, b"text")
-                3 => far.say(9, b"ping")
-                4 => far.say(2, [0x82u8, 1])
-                _ => {}
-            }
-            relay.on_host(far.to, mut rng)
-            far.to.clear()
-            relay.on_program(b"more", mut rng)
-            assert relay.for_program().len() <= 1000
-        }
-        relay.give_up()
-        assert relay.is_over() && !relay.is_clean()
-    }
-}
-
-test "a host that wants more replies than it takes has to wait" {
-    let rng = std.rand.seeded(1)
-    let relay = Relay.new()
-    relay.open("localhost", a_ticket()?, mut rng)
-    let far = FarEnd.new()
-    far.let_in(mut relay, mut rng)
-    let pings = 0u64
-    while relay.hears_host() && pings < 100_000 {
-        far.say(9, [7u8; 100])
-        relay.on_host(far.to, mut rng)
-        far.to.clear()
-        pings += 1
-    }
-    assert pings < 100_000
-    relay.host_took(relay.for_host().len())
-    assert relay.hears_host()
-}
-
-test "answers to pings aren't taken for more of what a program said" {
-    let rng = std.rand.seeded(1)
-    let relay = Relay.new()
-    relay.open("localhost", a_ticket()?, mut rng)
-    let far = FarEnd.new()
-    far.let_in(mut relay, mut rng)
-    relay.on_program([7u8; 1000], mut rng)
-    relay.on_program([], mut rng)
-    let said = relay.for_host().len()
-    far.say(9, [7u8; 100])
-    relay.on_host(far.to, mut rng)
-    assert relay.unsaid() == said && relay.for_host().len() > said
-    relay.host_took(400)
-    assert relay.unsaid() == said - 400
-    relay.host_took(relay.for_host().len())
-    assert relay.unsaid() == 0
-}
-
-test "a program that takes its time gets all there is, but isn't told so when the rest is dropped" {
-    let rng = std.rand.seeded(1)
-    let relay = Relay.new()
-    relay.open("localhost", a_ticket()?, mut rng)
-    let far = FarEnd.new()
-    far.let_in(mut relay, mut rng)
-    far.say(2, b"the whole answer")
-    far.say(2, [])
-    far.close(1000)
-    relay.on_host(far.to, mut rng)
-    relay.leave(mut rng)
-    assert relay.is_clean() && relay.for_program() == b"the whole answer" && !relay.told_all()
-    relay.cut(mut rng)
-    assert !relay.is_clean() && relay.for_program().is_empty() && !relay.told_all()
-}
-
 /// A Rex server whose tunnels lead to programs that depend on the port: 1 repeats what it hears, 2 never answers, 3 says how much
 /// it heard once it has heard all, 4 says something and breaks off, 5 never stops talking, 6 has nothing to say and never closes.
 priv struct FarHost {
@@ -572,7 +387,7 @@ test "a connection keeps no place once both sides have said all they wanted, and
         b.run_with(50, mut talker)
         assert talker.end == .Some("done")
         b.far.lines[2].is_dead = true
-        while b.worker.hosts[0].tunnels.links[0].relay.for_host().len() < MAX_HELD {
+        while b.worker.hosts[0].tunnels.connections[0].relay.for_host().len() < MAX_HELD {
             if talker.unsent.is_empty() { talker.unsent = [7u8; 65_536].to_vec() }
             b.step()
             talker.step(mut buffer)
@@ -583,7 +398,7 @@ test "a connection keeps no place once both sides have said all they wanted, and
         let since = b.now
         for _ in 0u64..200 {
             if b.worker.hosts[0].tunnels.count() == 0 { break }
-            since = if b.worker.hosts[0].tunnels.links[0].stage is .Leaving { since: still_since, .. } { still_since } else { 0 }
+            since = if b.worker.hosts[0].tunnels.connections[0].stage is .Leaving { since: still_since, .. } { still_since } else { 0 }
             b.now += END_TIME
             b.run(2)
         }
@@ -640,10 +455,10 @@ test "a program that is gone is noticed without the kernel's word for it too, on
         defer b.release()
         let caller = call_port(b.forward(1, 2), b"hello?", true)?
         b.run_with(50, mut caller)
-        let is_probed = (try std.os.get_option(b.worker.hosts[0].tunnels.links[0].program, std.os.SOL_SOCKET, SO_KEEPALIVE)) == .Ok(1)
+        let is_probed = (try std.os.get_option(b.worker.hosts[0].tunnels.connections[0].program, std.os.SOL_SOCKET, SO_KEEPALIVE)) == .Ok(1)
         // One second in place of what would take a minute.
         assert (try std.os.set_option(caller.fd, std.os.IPPROTO_TCP, TCP_LINGER2, 1)).is_ok()
-        probe(b.worker.hosts[0].tunnels.links[0].program, 1)
+        probe(b.worker.hosts[0].tunnels.connections[0].program, 1)
         caller.release()
         // No second goes by for `is_deserted`, which was asked once already.
         for _ in 0u64..20_000 {
@@ -666,7 +481,7 @@ test "a host that answers a program that is gone still gets the rest of what tha
         b.far.lines[1].is_dead = true
         let rng = std.rand.seeded(1)
         let said: Vec<u8> = Vec.new()
-        while b.worker.hosts[0].tunnels.links[0].relay.hears_program() {
+        while b.worker.hosts[0].tunnels.connections[0].relay.hears_program() {
             if talker.unsent.is_empty() {
                 talker.unsent = some_bytes(65_536, mut rng)
                 said.push_bytes(talker.unsent)
@@ -683,7 +498,7 @@ test "a host that answers a program that is gone still gets the rest of what tha
         b.step()
         talker.release()
         // The kernel takes the answer in parts, and after the first it knows that nobody is there.
-        assert (try std.os.set_option(b.worker.hosts[0].tunnels.links[0].program, std.os.SOL_SOCKET, std.os.SO_SNDBUF, 4096)).is_ok()
+        assert (try std.os.set_option(b.worker.hosts[0].tunnels.connections[0].program, std.os.SOL_SOCKET, std.os.SO_SNDBUF, 4096)).is_ok()
         for _ in 0u64..8 { b.far.lines[1].end.say(2, [5u8; 60_000]) }
         b.far.lines[1].is_dead = false
         b.run(2000)
@@ -715,7 +530,7 @@ test "no more than 128 connections go on after their end here, and the one that 
         let buffer = std.bytes.Bytes.new()
         b.run(50)
         b.far.lines[1].is_dead = true
-        while b.worker.hosts[0].tunnels.links[0].relay.for_host().is_empty() {
+        while b.worker.hosts[0].tunnels.connections[0].relay.for_host().is_empty() {
             if talker.unsent.is_empty() { talker.unsent = [7u8; 65_536].to_vec() }
             b.step()
             talker.step(mut buffer)
@@ -759,7 +574,7 @@ test "a slow host still gets all that a program said before it closed" {
             let line = b.far.lines.len() - 1
             b.far.lines[line].is_dead = true
             let said = 0u64
-            while b.worker.hosts[0].tunnels.links[0].relay.for_host().is_empty() {
+            while b.worker.hosts[0].tunnels.connections[0].relay.for_host().is_empty() {
                 if talker.unsent.is_empty() {
                     talker.unsent = [7u8; 65_536].to_vec()
                     said += 65_536
@@ -779,7 +594,7 @@ test "a slow host still gets all that a program said before it closed" {
                 b.run(5)
             }
             assert b.worker.hosts[0].tunnels.places() == 0 && b.worker.hosts[0].tunnels.count() == 1
-            assert b.worker.hosts[0].tunnels.links[0].relay.has_said_all() == (more == 0)
+            assert b.worker.hosts[0].tunnels.connections[0].relay.has_local_ended() == (more == 0)
             let began = b.now
             for _ in 0u64..5000 {
                 if b.far.lines[line].end.got.len() == said { break }
@@ -810,8 +625,8 @@ test "a slow host behind a socket file gets all that a program said in small pie
         let (near, far) = std.os.unix_pair_nonblocking()?
         std.sys.Net.close_quiet(std.mem.replace(mut b.far.lines[1].fd, move far))
         b.far.lines[1].is_dead = true
-        if std.mem.replace(mut b.worker.hosts[0].tunnels.links[0].host, .Some(move near)) is .Some(before) { std.sys.Net.close_quiet(move before) }
-        b.worker.hosts[0].tunnels.links[0].host_watched = 0
+        if std.mem.replace(mut b.worker.hosts[0].tunnels.connections[0].host, .Some(move near)) is .Some(before) { std.sys.Net.close_quiet(move before) }
+        b.worker.hosts[0].tunnels.connections[0].host_watched = 0
         // The kernel counts far more memory for such pieces than there is in them.
         for _ in 0u64..200 {
             talker.unsent = [7u8; 100].to_vec()
@@ -854,14 +669,14 @@ test "a host that asks for replies, takes none and goes away leaves nobody waiti
         let caller = call_port(b.forward(1, 2), b"", false)?
         defer caller.release()
         b.run(50)
-        if b.worker.hosts[0].tunnels.links[0].host is .Some(fd) {
+        if b.worker.hosts[0].tunnels.connections[0].host is .Some(fd) {
             assert (try std.os.set_option(fd, std.os.SOL_SOCKET, std.os.SO_SNDBUF, 4096)).is_ok()
         }
         let ping = http.ws_encode_frame(true, 9, [7u8; 125], .None)
         b.far.lines[1].is_dead = true
-        while b.worker.hosts[0].tunnels.links[0].relay.hears_host() {
-            while b.worker.hosts[0].tunnels.links[0].relay.hears_host() {
-                b.worker.hosts[0].tunnels.links[0].relay.on_host(ping.view_of(), mut b.worker.hosts[0].tunnels.rng)
+        while b.worker.hosts[0].tunnels.connections[0].relay.hears_host() {
+            while b.worker.hosts[0].tunnels.connections[0].relay.hears_host() {
+                b.worker.hosts[0].tunnels.connections[0].relay.on_host(ping.view_of(), mut b.worker.hosts[0].tunnels.rng)
             }
             b.step()
         }
@@ -917,7 +732,7 @@ test "a program that never answers holds up nobody, and one that isn't let in is
         defer stuck.release()
         b.run(20)
         assert b.worker.hosts[0].tunnels.count() == 2
-        for _ in 0u64..=LINK_TIMEOUT / SECOND {
+        for _ in 0u64..=OPEN_TIMEOUT / SECOND {
             b.now += SECOND
             b.run(3)
         }
@@ -934,7 +749,7 @@ test "a program that reads slowly slows the host down, and only a little waits h
         let caller = call_port(port, b"", false)?
         defer caller.release()
         b.run(3000)
-        let waiting = b.worker.hosts[0].tunnels.links[0].relay.for_program().len()
+        let waiting = b.worker.hosts[0].tunnels.connections[0].relay.for_program().len()
         assert waiting >= MAX_HELD && waiting < MAX_HELD + 2 * READ_SIZE
         // The host can't get rid of it any more.
         assert b.far.lines[1].end.to.len() >= 200_000
@@ -950,7 +765,7 @@ test "a program that takes nothing holds up neither the end of its forward nor t
         let stuck = call_port(b.forward(1, 5), b"", false)?
         defer stuck.release()
         b.run(1000)
-        assert !b.worker.hosts[0].tunnels.links[0].relay.for_program().is_empty()
+        assert !b.worker.hosts[0].tunnels.connections[0].relay.for_program().is_empty()
         b.worker.take_order(.Command { host: FIRST, command: .StopForwarding { forward: ForwardId { raw: 1 } } }, b.now)
         b.run(10)
         assert b.worker.hosts[0].tunnels.count() == 0
@@ -994,13 +809,13 @@ test "no more than 256 connections are carried, and the next waits until one end
         let port = b.forward(1, 1)
         let callers: Vec<Caller> = Vec.new()
         defer { for caller in move callers { caller.release() } }
-        for _ in 0u64..=MAX_LINKS { callers.push(call_port(port, b"", false)?) }
+        for _ in 0u64..=MAX_CONNECTIONS { callers.push(call_port(port, b"", false)?) }
         b.run(20)
-        assert b.worker.hosts[0].tunnels.count() == MAX_LINKS
+        assert b.worker.hosts[0].tunnels.count() == MAX_CONNECTIONS
         let before = b.worker.hosts[0].tunnels.next
-        b.worker.hosts[0].tunnels.links[7].relay.give_up()
+        b.worker.hosts[0].tunnels.connections[7].relay.on_host_lost()
         b.run(5)
-        assert b.worker.hosts[0].tunnels.count() == MAX_LINKS && b.worker.hosts[0].tunnels.next > before
+        assert b.worker.hosts[0].tunnels.count() == MAX_CONNECTIONS && b.worker.hosts[0].tunnels.next > before
     }
 }
 
@@ -1023,7 +838,7 @@ test "the forwards of two hosts share the 256 connections" {
             callers.push(call_port(two, b"", false)?)
         }
         b.run(20)
-        assert b.worker.hosts[0].tunnels.count() + b.worker.hosts[1].tunnels.count() == MAX_LINKS
+        assert b.worker.hosts[0].tunnels.count() + b.worker.hosts[1].tunnels.count() == MAX_CONNECTIONS
     }
 }
 

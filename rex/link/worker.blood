@@ -3,7 +3,7 @@ namespace rex.link
 /// What the worker thread knows. Its hosts hold open sockets.
 pub struct Worker {
     identity: Identity,
-    hosts: Vec<Desked>,
+    hosts: Vec<Host>,
     /// How many hosts were ever opened. It tells a host from an earlier one with the same `HostId`.
     openings: u64,
     /// How often sockets had something to say.
@@ -73,18 +73,18 @@ fn Worker.release(move w: Worker) needs { std.sys.Net } {
 fn Worker.take_order(mut w: Worker, move order: Order, now: u64) needs { std.sys.Net, std.sys.Random } {
     match move order {
         .Open { host, endpoint, preferred } => {
-            if w.at_desk(host) is .None {
+            if w.find_open_host(host) is .None {
                 w.openings += 1
-                w.hosts.push(Desked.new(host, w.openings, move endpoint, w.identity, preferred))
+                w.hosts.push(Host.new(host, w.openings, move endpoint, w.identity, preferred))
             }
         }
-        .Close { host } => if w.at_desk(host) is .Some(i) { w.hosts[i].leave(now) },
-        .Command { host, command: .Forward { forward, session, port } } => match w.at_desk(host) {
+        .Close { host } => if w.find_open_host(host) is .Some(i) { w.hosts[i].leave(now) },
+        .Command { host, command: .Forward { forward, session, port } } => match w.find_open_host(host) {
             .Some(i) => w.hosts[i].tunnels.start(forward, session, port),
             .None => w.events.push(.Forward { host, forward, event: .Ended { why: "The host isn't there any more." } }),
         },
-        .Command { host, command: .StopForwarding { forward } } => if w.at_desk(host) is .Some(i) { w.hosts[i].tunnels.stop(forward) },
-        .Command { host, command } => match w.at_desk(host) {
+        .Command { host, command: .StopForwarding { forward } } => if w.find_open_host(host) is .Some(i) { w.hosts[i].tunnels.stop(forward) },
+        .Command { host, command } => match w.find_open_host(host) {
             .Some(i) => w.hosts[i].machine.command(move command, now),
             .None => match move command {
                 .Call { id, .. } | .Input { id, .. } => w.events.push(.Answered { host, id, result: .Err(.NotSent) }),
@@ -107,7 +107,7 @@ fn Worker.take_order(mut w: Worker, move order: Order, now: u64) needs { std.sys
     }
 }
 
-fn Worker.at_desk(w: Worker, host: HostId) -> Option<u64> {
+fn Worker.find_open_host(w: Worker, host: HostId) -> Option<u64> {
     for i in 0u64..w.hosts.len() { if w.hosts[i].host == host && !w.hosts[i].closing { return .Some(i) } }
     .None
 }
@@ -127,7 +127,7 @@ fn Worker.on_ready(mut w: Worker, ready: Vec<std.sys.PollEvent>, mut buffer: std
 
 /// The waker's token belongs to no host.
 priv fn Worker.hear(mut w: Worker, event: std.sys.PollEvent, mut buffer: std.bytes.Bytes, now: u64) needs { std.sys.Net, std.os.Libc } {
-    let room = MAX_LINKS - std.num.min(w.links(), MAX_LINKS)
+    let room = MAX_CONNECTIONS - std.num.min(w.connections(), MAX_CONNECTIONS)
     for host in mut w.hosts {
         if host.opening != event.token.raw >> 32 { continue }
         host.tunnels.room = room
@@ -140,9 +140,9 @@ fn Worker.turn(mut w: Worker, mut poller: std.sys.Poller, unread: Vec<(PaneId, u
     needs { std.sys.Poll, std.sys.Net, std.os.Libc }
 {
     let next: Option<u64> = .None
-    let was_full = w.links() >= MAX_LINKS
+    let was_full = w.connections() >= MAX_CONNECTIONS
     for i in 0u64..w.hosts.len() {
-        w.hosts[i].tunnels.room = MAX_LINKS - std.num.min(w.links(), MAX_LINKS)
+        w.hosts[i].tunnels.room = MAX_CONNECTIONS - std.num.min(w.connections(), MAX_CONNECTIONS)
         if w.hosts[i].turn(mut poller, unread, now) is .Some(name) { w.want_name(name, w.hosts[i].opening) }
         let opening = w.hosts[i].opening
         let undecoded = std.mem.replace(mut w.hosts[i].machine.undecoded, Vec.new())
@@ -155,7 +155,7 @@ fn Worker.turn(mut w: Worker, mut poller: std.sys.Poller, unread: Vec<(PaneId, u
         if w.hosts[i].deadline() is .Some(at) { next = .Some(std.num.min(next ?? at, at)) }
     }
     // A host that had its turn while there was no room gets another one.
-    if was_full && w.links() < MAX_LINKS { next = .Some(now) }
+    if was_full && w.connections() < MAX_CONNECTIONS { next = .Some(now) }
     let i = 0u64
     while i < w.hosts.len() {
         if w.hosts[i].has_left() { if w.hosts.try_remove(i) is .Some(gone) { gone.release() } } else { i += 1 }
@@ -164,7 +164,7 @@ fn Worker.turn(mut w: Worker, mut poller: std.sys.Poller, unread: Vec<(PaneId, u
 }
 
 /// How many places the connections of all forwards take.
-priv fn Worker.links(w: Worker) -> u64 { w.hosts.fold(0u64) { sum, host => sum + host.tunnels.places() } }
+priv fn Worker.connections(w: Worker) -> u64 { w.hosts.fold(0u64) { sum, host => sum + host.tunnels.places() } }
 
 fn Worker.want_name(mut w: Worker, name: str, opening: u64) {
     for lookup in mut w.lookups {
