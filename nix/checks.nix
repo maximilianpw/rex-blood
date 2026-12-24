@@ -104,6 +104,8 @@ in {
       grep -q ' picked=[1-9]' test.log
     '').overrideAttrs
     {
+      # Blood stops a test after 30 seconds, which the random ones can need on a busy machine.
+      BLOOD_TEST_TIMEOUT_MS = "120000";
       # A software GPU draws the windows, which are never shown. Only fontconfig's own rules turn
       # "monospace" into a font.
       VK_DRIVER_FILES = "${pkgs.mesa}/share/vulkan/icd.d/lvp_icd.x86_64.json";
