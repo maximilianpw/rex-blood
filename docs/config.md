@@ -5,7 +5,7 @@ rex-blood has two files and two directories of themes.
 | File | Who writes it | What is in it |
 |---|---|---|
 | `$XDG_CONFIG_HOME/rex-blood/config.toml` (usually `~/.config/rex-blood/config.toml`) | You, or Nix | Your settings, hosts and shortcuts. rex-blood only reads it, so it can be read-only. |
-| `$XDG_STATE_HOME/rex-blood/state.toml` (usually `~/.local/state/rex-blood/state.toml`) | rex-blood | The window size, recent sessions, folded hosts and sessions, the order of the hosts, those you disconnected, tabs you muted, whether the bar and the activity view are on and how that is sorted, hosts you added in the app, and settings and shortcuts you changed in the app. |
+| `$XDG_STATE_HOME/rex-blood/state.toml` (usually `~/.local/state/rex-blood/state.toml`) | rex-blood | The window size, recent sessions, the paths you inserted, folded hosts and sessions, the order of the hosts, those you disconnected, tabs you muted, whether the bar and the activity view are on and how that is sorted, hosts you added in the app, and settings and shortcuts you changed in the app. |
 | `$XDG_CONFIG_HOME/rex-blood/themes/` | You, or Nix | [Themes of your own](#themes-of-your-own), one in each file. |
 | `$XDG_DATA_HOME/rex-blood/themes/` (usually `~/.local/share/rex-blood/themes/`) | rex-blood | Themes that you imported in the app. |
 
@@ -97,7 +97,7 @@ Every setting can be written under its table or in one line: `[font]` and then `
 |---|---|---|---|
 | `tabs.position` | `"sidebar"` | "sidebar" or "top" | Tabs in the sidebar or along the top. |
 | `tabs.icon_count` | `1` | a whole number from 0 to 5 | How many program icons a tab shows. |
-| `tabs.icon_color` | `"never"` | "never" or "always" | `never` keeps the icons in one colour. |
+| `tabs.icon_color` | `"never"` | "never", "active_panes", "active_tabs" or "always" | Which program icons have colours: none, that of the focused pane, those of the tab on show, or all. |
 | `tabs.new_tab_directory` | `"inherit"` | "inherit", "home" or a folder's whole path, such as "~/src" | A new tab or pane starts in the focused pane's directory, in your home directory or in this folder. `~` is your home on the host. Where the folder doesn't exist, it starts at home. |
 | `tabs.prefer_generated_titles` | `true` | true or false | Names a tab after its program and folder instead of the title that the shell set. |
 | `tabs.closing_last` | `"keep_session"` | "keep_session" or "close_session" | What happens to a session when its last tab closes or the last program in it ends. |
@@ -113,9 +113,11 @@ Every setting can be written under its table or in one line: `[font]` and then `
 | `panes.padding_vertical` | none | a number from 0 to 32 | Space above and below, when it differs from `panes.padding`. |
 | `panes.fill_padding` | `true` | true or false | Gives the padding the background that a program gave the cells next to it. |
 | `panes.fade_inactive` | `true` | true or false | Dims the terminals that don't have the keyboard. |
+| `panes.inactive_opacity` | none | a number from 0.2 to 1 | How much of those terminals stays. Left out, it is 0.6 on a dark ground and 0.92 on a light one. |
 | `panes.fade_inactive_headers` | `true` | true or false | Dims their headers. |
 | `panes.fade_headers_in_inactive_window` | `true` | true or false | Dims every header while another window is in front. |
 | `panes.highlight_active` | `false` | true or false | Outlines the pane that has the keyboard. |
+| `panes.highlight_color` | `"accent"` | "accent", "red", "blue", "green", "yellow", "cyan", "magenta" or "text" | The colour of that outline: the window theme's accent, or one of the terminal theme's. |
 | `panes.focus_follows_mouse` | `false` | true or false | Moving the pointer into a pane focuses it. |
 | `panes.autobalance` | `true` | true or false | Evens out a tab's panes when one opens or closes. Dividers that you dragged stay. |
 
@@ -146,11 +148,16 @@ Every setting can be written under its table or in one line: `[font]` and then `
 |---|---|---|---|
 | `terminal.cursor_style` | `"block"` | "block", "bar" or "underline" | The cursor's shape, unless a program sets one. |
 | `terminal.cursor_blink` | `"off"` | "off", "slow", "normal" or "fast" | How fast the cursor blinks. |
+| `terminal.cursor_force` | `false` | true or false | Keeps the shape of `terminal.cursor_style`, whatever a program asks for. |
+| `terminal.cursor_thickness` | none | a number from 0.5 to 3 | In pixels, for a bar, an underline and the outline of a block that doesn't have the keyboard. Left out, it is 2, and 1.5 for the outline. |
 | `terminal.scroll_multiplier` | `1.0` | a number from 0.25 to 5 | 2 scrolls twice as far. |
 | `terminal.links_open_apps` | `"ask_first"` | "ask_first", "always_open" or "never_open" | What a link that opens another app does. Web and mail links always open. |
 | `terminal.images` | `true` | true or false | Shows images that programs draw. Without it their room stays empty. |
 | `terminal.bold_is_bright` | `false` | true or false | Draws bold text in the bright one of its colour. |
 | `terminal.links_open_files` | `"ask_first"` | "ask_first", "always_open" or "never_open" | What a link to a file does. |
+| `terminal.recent_paths` | `true` | true or false | Lists the paths you inserted last first in Insert Path. It keeps up to 20 for each host in `state.toml`, and none when this is off. |
+
+| `terminal.startup_command` | none | a program and its arguments, such as "fish --private" | What new tabs, panes and sessions on this computer run instead of your shell. Your login shell starts it, so it is found on your `PATH`. |
 
 ### Closing
 
@@ -209,7 +216,7 @@ remote_control = true
   in, list its address here with `remote_control = true`.
 - A host that you added in the app isn't in this file. You can give it another name or address and move it up
   and down on the Hosts page of the settings and in the host's own menu. With another address it keeps its name,
-  its place and its recent sessions. rex-blood keeps all of that in `state.toml`. For a host that is listed here,
+  its place, its recent sessions and its paths. rex-blood keeps all of that in `state.toml`. For a host that is listed here,
   both places say that it is set in `config.toml`.
 
 ## Themes of your own
@@ -369,7 +376,7 @@ args = { increase = 2 }
 | `interface.tab_behavior.fill` | `tabs.fill_width` | true or false |
 | `interface.tab_closing.last_tab` | `tabs.closing_last` | `close_session`, `keep_session` |
 | `interface.undo_close.confirm` | `closing.confirm` | `never`, `automatic`, `always` |
-| `interface.tabs.color` | `tabs.icon_color` | `always`, `never` |
+| `interface.tabs.color` | `tabs.icon_color` | `always`, `active_panes`, `active_tabs`, `never` |
 | `interface.tabs.count` | `tabs.icon_count` | 0 to 5, in steps of 1 |
 | `interface.panes.density` | `panes.density` | `comfortable`, `compact` |
 | `interface.panes.headers` | `panes.headers` | `always_show`, `on_hover`, `hidden` |
@@ -377,6 +384,8 @@ args = { increase = 2 }
 | `interface.pane_padding.vertical` | `panes.padding_vertical` | 0 to 32, in steps of 1 |
 | `interface.pane_padding.color` | `panes.fill_padding` | `off`, `automatic` |
 | `interface.active_panes.active_border` | `panes.highlight_active` | true or false |
+| `interface.active_panes.active_border_color` | `panes.highlight_color` | `accent`, `red`, `blue`, `green`, `yellow`, `cyan`, `magenta`, `text` |
+| `interface.inactive_panes.content_opacity` | `panes.inactive_opacity` | 0.2 to 1, in steps of 0.05 |
 | `interface.splits_focus.autobalance` | `panes.autobalance` | true or false |
 | `interface.splits_focus.focus_follows_mouse` | `panes.focus_follows_mouse` | true or false |
 | `themes.light.palette` | `appearance.light_theme` | text |
@@ -390,10 +399,14 @@ args = { increase = 2 }
 | `terminal.colors.bold_bright` | `terminal.bold_is_bright` | `off`, `always` |
 | `terminal.cursor.blink` | `terminal.cursor_blink` | `off`, `slow`, `normal`, `fast` |
 | `terminal.cursor.style` | `terminal.cursor_style` | `block`, `bar`, `underline` |
+| `terminal.cursor.force` | `terminal.cursor_force` | true or false |
 | `terminal.keyboard.sequence_hints` | `shortcuts.show_hints` | true or false |
 | `terminal.selection.copy_on_select` | `clipboard.copy_on_select` | true or false |
 | `terminal.links.custom_schemes` | `terminal.links_open_apps` | `ask`, `always`, `never` |
 | `terminal.titles.prefer_generated` | `tabs.prefer_generated_titles` | true or false |
+| `terminal.path_browser.recent_paths` | `terminal.recent_paths` | true or false |
+
+| `terminal.shell.command` | `terminal.startup_command` | text |
 
 ### rex-blood's own shortcuts
 
@@ -481,6 +494,10 @@ remove `Alt+1`, write `alt+[Digit1]`.
 | `Alt+Right` | Send Ctrl+E | `pane.send_key` with `args = { key = "ctrl+e" }` |
 | `Alt+G` | Find Next, while Find is open | `client.find.next` |
 | `Alt+Shift+G` | Find Previous, while Find is open | `client.find.previous` |
+
+Two of the official actions have no shortcut of their own here. `client.toolbar.reveal` hides the toolbar, and
+`client.pane_header.reveal` the headers of the panes. While those are hidden, they show the toolbar, or the header of
+the focused pane, over the panes for three seconds, and longer while the pointer is on it.
 
 ## With Home Manager
 

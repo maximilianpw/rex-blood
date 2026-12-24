@@ -47,6 +47,7 @@ fn App.own_command(mut a: App, command: rex.keys.Command, now: u64) -> bool need
         }
         .TogglePaneHeaders => {
             let headers = a.other_headers()
+            a.revealed.header = .None
             a.change("panes.headers", now) { mut s => s.pane_headers = .Some(headers) }
         }
         .IncreaseFont => a.set_zoom(a.zoom + 1.0),
@@ -76,9 +77,19 @@ fn App.own_command(mut a: App, command: rex.keys.Command, now: u64) -> bool need
         .OpenUrl { url } => a.open_address(url, now),
         .ToggleToolbar => {
             a.bar = !a.bar
+            a.revealed.bar = .None
             a.state.toolbar = .Some(a.bar)
             a.errands.push(.SaveState)
             a.restage(now)
+        }
+        .RevealToolbar => {
+            if a.bar { return a.own_command(.ToggleToolbar, now) }
+            a.revealed = Revealed { bar: turned(a.revealed.bar, now) }
+        }
+        .RevealPaneHeader => {
+            if a.other_headers() == .Hidden { return a.own_command(.TogglePaneHeaders, now) }
+            // The bar would lie over it.
+            a.revealed = Revealed { header: turned(a.revealed.header, now) }
         }
         .ToggleActivity => {
             // The filter lies over it, and a hidden sidebar hides it.
@@ -183,8 +194,18 @@ fn App.keep(mut a: App, move state: rex.config.State, now: u64) needs { rex.link
     a.reconfigure(now)
 }
 
+/// `name` can be a part of the theme's name. When several themes fit equally well, the person chooses.
 fn App.use_theme(mut a: App, name: str, now: u64) needs { rex.link.Rex, rex.desktop.Desktop } {
-    let .Some(theme) = a.themes.find(name) else {
+    let found = a.themes.matching(name)
+    if found.len() > 1 {
+        let facts = a.facts_now()
+        let does: Vec<rex.panels.Does> = []
+        a.panels.choose_theme(name, [theme.id.clone() for theme in found], facts, mut does)
+        a.close_filter(now)
+        a.perform(move does, now)
+        return
+    }
+    let .Some(theme) = found.get_cloned(0) else {
         a.say("There is no theme called $name.", .Warning, now)
         a.client.window_failed(.ChooseTheme { name: .Some(name.clone()) }, "There is no theme called $name.")
         return
@@ -233,7 +254,10 @@ fn App.perform(mut a: App, move does: Vec<rex.panels.Does>, now: u64) needs { re
             .ReadFolder(ask) => a.client.read_folder(ask, now, mut effects),
             .ChangeFolder { pane, path } => a.client.change_folder(pane, path, now, mut effects),
             .FetchFile { pane, path } => a.errands.push(.Fetch { pane, path }),
-            .InsertPath { pane, path } => a.client.insert_paths(pane, [path], now, mut effects),
+            .InsertPath { pane, path } => {
+                a.note_path(pane, path)
+                a.client.insert_paths(pane, [path], now, mut effects)
+            }
             .ReadPorts { pane } => a.client.read_ports(pane, now, mut effects),
             .ForwardPort { pane, port, program } => a.client.forward_port(pane, port, program, now, mut effects),
             .StopForward(forward) => a.client.stop_forward(forward, now, mut effects),
@@ -250,8 +274,18 @@ fn App.perform(mut a: App, move does: Vec<rex.panels.Does>, now: u64) needs { re
     a.carry_out(move effects, now)
 }
 
+priv fn App.note_path(mut a: App, pane: rex.link.PaneId, path: str) {
+    if !a.config.terminal.recent_paths { return }
+    let .Some(spot) = a.client.spot_of(pane) else { return }
+    let .Some(row) = a.client.hosts().find({ h => h.host == spot.host }) else { return }
+    if row.address.is_empty() { return }
+    a.state.use_path(rex.config.UsedPath { host: row.address.clone(), path: path.clone() })
+    a.errands.push(.SaveState)
+}
+
 /// The person said yes, so nothing is asked again.
 priv fn App.confirmed(mut a: App, move then: rex.panels.Does, now: u64) needs { rex.link.Rex, rex.desktop.Desktop } {
+    if a.offers_again(then, now) { return }
     match move then {
         .Close(what) => a.close_now(what, now),
         .OpenUrl(url) => a.errands.push(.Open(url)),
