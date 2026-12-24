@@ -272,8 +272,10 @@ all of them have said what they have.
 - What an action asks for afterwards happens in the pane it was started in. When that has gone or the person
   has turned elsewhere, it is left out, and a message says so. For a host that isn't trusted, `Client.may_follow` lets
   through only what stays in its sessions.
+- A key goes by the shortcuts of the host that it is meant for (`Client.table_for_keys`): that of the pane on its way, or
+  else the one on show. What a shortcut of a host that isn't trusted does waits only for a pane there.
 - `url_clicked` counts as the person's click once for each press in that pane (`Client.touched`). Any other becomes a
-  question in `rex.app.offer_link`.
+  question in `rex.app.offer_link`. As with the clipboard, a yes counts once the person can have read it.
 - An action that was chosen in the palette runs on the host that was on show then, in the session last shown there,
   also when another host is on show by the time its arguments are typed. One about a pane is refused then.
 - Every server counts the questions of its scripts for itself, so a question is known by its host and its ID.

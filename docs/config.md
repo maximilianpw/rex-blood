@@ -332,8 +332,9 @@ file reaches the sessions of its own host and not much more:
 - Diagnostics names each shortcut that was left out. A message says what was left out of an action.
   One answer can have at most 32 things done.
 - To have such a shortcut all the same, bind it in this computer's `config.toml` or `init.lua`, which may do anything.
-- A shortcut there that names an action of this computer's `init.lua` runs the host's own action of that name.
-- Of one server, 500 shortcuts count, with at most 5 keys each.
+- A shortcut there that names an action of this computer's `init.lua` runs the host's own action of that name. Only
+  one that you have too, on the same keys, runs this computer's.
+- Of one server, 500 shortcuts count, with at most 5 keys each. Its actions can have 16 questions open at once.
 
 A link that a program says you clicked opens at once only within 2 seconds after you pressed a key or a button in its
 pane. Otherwise you see the whole address and decide. A file that you open from another computer is saved under the name
