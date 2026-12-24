@@ -450,3 +450,55 @@ test "attach knows the hosts that were added in the window, and names what is wr
         assert find_server(.Some("garden"), config)? == .Tcp { host: "garden.example", port: 7297 }
     }
 }
+
+/// A terminal that writes down when it is raw and when it is itself again.
+priv layer PaperTty: std.sys.Tty needs { std.sys.Stdio } {
+    fn winsize(fd: std.os.Fd) -> std.sys.Winsize { std.sys.Winsize { rows: 24, cols: 80, x_pixels: 0, y_pixels: 0 } }
+    fn raw_mode(fd: std.os.Fd) -> std.sys.TtyMode fails { std.sys.IoError } {
+        std.sys.Stdio.write_out(std.bytes.of_str("<raw>"))?
+        std.sys.TtyMode { words: [0; 9] }
+    }
+    fn restore(fd: std.os.Fd, mode: std.sys.TtyMode) fails { std.sys.IoError } { std.sys.Stdio.write_out(std.bytes.of_str("<restored>"))? }
+}
+
+/// Takes only the first half of what turns the alternate screen on.
+priv layer ShortStdio: std.sys.Stdio needs { std.sys.Stdio } {
+    fn read_in(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { std.sys.Stdio.read_in(mut into)? }
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } {
+        if !std.bytes.starts_with(bytes, std.bytes.of_str(ENTER)) { return std.sys.Stdio.write_out(bytes)? }
+        std.sys.Stdio.write_out(bytes[0..12])?
+        fail std.sys.io(.Denied, "")
+    }
+    fn write_err_bytes(bytes: [u8]) fails { std.sys.IoError } { std.sys.Stdio.write_err_bytes(bytes)? }
+    fn eprintln(text: str) { std.sys.Stdio.eprintln(text) }
+    fn is_tty(fd: i32) -> bool { std.sys.Stdio.is_tty(fd) }
+}
+
+test "a signal ends attach as its key does, and the terminal is itself again" {
+    provide { std.sys.Stdio.Capture, std.sys.Poll.Test, std.sys.Clock.Test, rex.link.Rex.Memory() } {
+        provide { PaperTty } {
+            let poller = std.sys.Poll.open()?
+            std.sys.Poll.register(mut poller, 99, SIGNALS, std.sys.Interest.of(.Readable))?
+            std.sys.test_poll_ready(mut poller, 99, std.sys.ReadySet.of(.Readable))?
+            let a = attached()
+            assert on_terminal(mut a, mut poller)? == .Detached
+            let told = std.sys.Stdio.Capture.stdout_text()?
+            assert told.starts_with("<raw>$ENTER") && told.contains("hello") && told.ends_with("$LEAVE<restored>")
+            std.sys.Poll.close(mut poller)?
+        }
+    }
+}
+
+test "a terminal that takes only half of the first bytes is itself again too" {
+    provide { std.sys.Stdio.Capture, std.sys.Poll.Test, std.sys.Clock.Test, rex.link.Rex.Memory() } {
+        provide { ShortStdio } {
+            provide { PaperTty } {
+                let poller = std.sys.Poll.open()?
+                let a = attached()
+                assert (try on_terminal(mut a, mut poller)) is .Err(_)
+                assert std.sys.Stdio.Capture.stdout_text()?.ends_with("$LEAVE<restored>")
+                std.sys.Poll.close(mut poller)?
+            }
+        }
+    }
+}
