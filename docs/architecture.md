@@ -266,7 +266,8 @@ all of them have said what they have.
 
 A pasted image, and files that are pasted, dropped or chosen, go to the host of the pane, which types their paths
 there. `rex.app` (`transfers.blood`) asks for a ticket when the worker is ready for the next file, since one lasts
-60 seconds, and `rex.transfer` carries the bytes.
+60 seconds, and `rex.transfer` carries the bytes. A transfer remembers its terminal by its `Spot`, because a pane can be
+given up or its tab moved to another session before the last file has gone.
 
 `upload_begin` and `download_begin` want a `ref` with a new UUID, `upload:UUID` or `download:UUID`, and answer with a
 ticket. The stream is a WebSocket to `/api/data` with the subprotocol `rex.data.bytes.v1`. Its HELLO, WELCOME and REJECT
