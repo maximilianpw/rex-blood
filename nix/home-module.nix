@@ -1,5 +1,4 @@
-self:
-{
+self: {
   config,
   lib,
   pkgs,
@@ -16,6 +15,18 @@ self:
     fi >&2
     cp ${generated} $out
   '';
+
+  # The places of values like ./theme, which Nix copies into its store when it writes the file.
+  nixPaths = place: value:
+    if builtins.isPath value
+    then [place]
+    else if lib.isStringLike value
+    then []
+    else if lib.isAttrs value
+    then lib.concatLists (lib.mapAttrsToList (name: nixPaths "${place}.${name}") value)
+    else if lib.isList value
+    then lib.concatLists (lib.imap0 (i: nixPaths "${place}[${toString i}]") value)
+    else [];
 in {
   options.programs.rex-blood = {
     enable = lib.mkEnableOption "rex-blood, an unofficial client for the Rex terminal multiplexer";
@@ -41,12 +52,19 @@ in {
       description = ''
         Written to {file}`$XDG_CONFIG_HOME/rex-blood/config.toml`. rex-blood shows these settings as
         managed and doesn't change them. docs/config.md lists them all. A setting that rex-blood can't
-        use fails the build.
+        use fails the build. Write a path as a string, because Nix would copy anything else into its store.
       '';
     };
   };
 
   config = lib.mkIf cfg.enable {
+    assertions =
+      map (place: {
+        assertion = false;
+        message = "${place} is a Nix path, so rex-blood would get a copy of it in the Nix store. Write it as a string, in double quotes.";
+      })
+      (nixPaths "programs.rex-blood.settings" cfg.settings);
+
     home.packages = lib.optional (cfg.package != null) cfg.package;
 
     xdg.configFile."rex-blood/config.toml" = lib.mkIf (cfg.settings != {}) {

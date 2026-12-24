@@ -93,7 +93,7 @@ test "the app can change every setting but the shortcuts" {
     walk_state(mut w, mut state)
     let changeable = [setting.path.clone() for setting in w.settings]
     let known = [setting.path.clone() for setting in settings()]
-    assert [path.clone() for path in changeable if !known.contains(path)] == ["window", "recent"]
+    assert [path.clone() for path in changeable if !known.contains(path)] == ["version", "window", "recent"]
     assert [path.clone() for path in known if !changeable.contains(path)] == [
         "shortcuts.replace_defaults", "shortcuts.bindings", "shortcuts.removals",
     ]
@@ -107,15 +107,14 @@ test "the file wins, setting by setting" {
     assert config.sidebar == Sidebar { open: true, width: 300 }
 }
 
-test "a setting with a problem in the file stays at its default" {
-    let parsed = parse("font.size = 1")?
-    assert apply(parsed.config, parsed.set, State { font_size: .Some(20.0) }).font.size == 14.5
-}
-
-test "a setting stays at its default when the file has something else in place of its table" {
-    let parsed = parse("font = \"Invented Mono\"\nclosing = [1]")?
+test "a setting with a mistake in the file, or in place of its table, stays as it was chosen in the app" {
     let state = State { font_size: .Some(20.0), confirm_close: .Some(.Never), sidebar_open: .Some(false) }
-    assert apply(parsed.config, parsed.set, state) == Config { sidebar: Sidebar { open: false } }
+    let chosen = apply(Config {}, [], state)
+    for text in ["font.size = 1", "font = \"Invented Mono\"\nclosing = [1]"] {
+        let read = reload(Parsed {}, chosen, text)
+        assert !read.problems.is_empty() && is_managed(read.set, "font.size")
+        assert apply(read.config, read.set, state) == chosen
+    }
 }
 
 test "hosts of both files are kept and the file's comes first" {
@@ -130,6 +129,68 @@ test "hosts of both files are kept and the file's comes first" {
         Host { name: "A", address: "http://a.example:7297" },
         Host { name: "B", address: "http://b.example:7297" },
     ]
+}
+
+/// What a window can have: each session and each address once.
+priv fn a_state(mut t: std.Tape) -> State {
+    let state = any_state(mut t)
+    let recent = std.mem.take(mut state.recent)
+    for visit in move recent { state.remember(visit) }
+    state
+}
+
+test "only what a window changed goes into a file that another one wrote since" (seed: u64) {
+    verify.property(seed: seed, trials: 60) { mut t =>
+        let before = a_state(mut t)
+        let after = a_state(mut t)
+        let theirs = a_state(mut t)
+        let alone = before.with_changes(before, after)
+        theirs.with_changes(before, before) == theirs
+            && theirs.with_changes(theirs, after).recent == after.recent
+            && alone.hosts.len() == after.hosts.len() && after.hosts.all({ host => alone.hosts.contains(host) })
+            && State { hosts: [], ..alone } == State { hosts: [], ..after }
+    }
+}
+
+priv fn visit(session: str) -> Visit { Visit { host: "http://a:1", session_id: session.clone() } }
+
+priv fn host(name: str, address: str) -> Host { Host { name: name.clone(), address: address.clone() } }
+
+test "two windows change different settings, hosts and sessions, and the later one wins the same setting" {
+    let before = State {
+        font_size: .Some(12.0), font_weight: .Some(400), sidebar_open: .Some(true),
+        hosts: [host("A", "http://a:1"), host("B", "http://b:1"), host("C", "http://c:1")],
+        recent: [visit("s1"), visit("s2"), visit("s3"), visit("s4")],
+    }
+    let first = State {
+        font_size: .Some(13.0), font_weight: .Some(500), sidebar_open: .None,
+        hosts: [host("A", "http://a:1"), host("B", "http://b:1"), host("D", "http://d:1")],
+        recent: [visit("s5"), visit("s3"), visit("s1"), visit("s4")],
+        ..before.clone()
+    }
+    let second = State {
+        font_size: .Some(14.0), pane_padding: .Some(3.0),
+        hosts: [host("A", "http://a:1"), host("Bee", "http://b:1"), host("C", "http://c:1"), host("E", "http://e:1")],
+        recent: [visit("s4"), visit("s1"), visit("s2"), visit("s3")],
+        ..before.clone()
+    }
+    assert first.with_changes(before, second) == State {
+        font_size: .Some(14.0), font_weight: .Some(500), pane_padding: .Some(3.0),
+        hosts: [host("A", "http://a:1"), host("Bee", "http://b:1"), host("D", "http://d:1"), host("E", "http://e:1")],
+        recent: [visit("s4"), visit("s5"), visit("s3"), visit("s1")],
+    }
+}
+
+test "a file of a later version is read as far as it goes, without complaints" {
+    assert write_state(State {}) == "version = 1\n"
+    assert read_state("font.size = 15") == read_state("version = 1\nfont.size = 15")
+    let later = "version = 2\nfont.size = 15\nfont.weight = \"heavy\"\nmade_up = [1]\n"
+    assert read_state(later) == StateRead { state: State { font_size: .Some(15.0) }, problems: [], newer: true }
+    for odd in ["0", "-1", "\"2\"", "1.5"] {
+        let read = read_state("version = $odd\nfont.size = 15")
+        assert !read.newer && read.state.font_size == .Some(15.0)
+        assert [problem.path.clone() for problem in read.problems] == ["version"]
+    }
 }
 
 test "a broken state file gives the defaults and says so" {

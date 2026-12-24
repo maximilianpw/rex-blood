@@ -33,6 +33,38 @@ let
       }
     ];
   };
+
+  # The module alone, for what it says about settings that it refuses.
+  refused = pkgs.lib.evalModules {
+    specialArgs = { inherit pkgs; };
+    modules = [
+      homeModule
+      {
+        options.assertions = pkgs.lib.mkOption { type = pkgs.lib.types.listOf pkgs.lib.types.raw; };
+        config = {
+          _module.freeformType = pkgs.lib.types.lazyAttrsOf pkgs.lib.types.raw;
+          programs.rex-blood = {
+            enable = true;
+            package = null;
+            settings = {
+              font.family = "/fonts/are/not/paths";
+              appearance.dark_theme = /themes/dark;
+              hosts = [
+                {
+                  name = "Shed";
+                  address = "/run/shed/rex.sock";
+                }
+                {
+                  name = "Attic";
+                  address = /run/attic/rex.sock;
+                }
+              ];
+            };
+          };
+        };
+      }
+    ];
+  };
 in
 {
   inherit rex-blood;
@@ -66,4 +98,22 @@ in
     ${home.config.home.path}/bin/rex-blood check-config $config
     touch $out
   '';
+
+  home-module-refuses-paths =
+    pkgs.runCommand "rex-blood-home-module-refuses-paths"
+      {
+        expected = ''
+          programs.rex-blood.settings.appearance.dark_theme is a Nix path, so rex-blood would get a copy of it in the Nix store. Write it as a string, in double quotes.
+          programs.rex-blood.settings.hosts[1].address is a Nix path, so rex-blood would get a copy of it in the Nix store. Write it as a string, in double quotes.
+        '';
+        actual = pkgs.lib.concatMapStrings (refusal: refusal.message + "\n") refused.config.assertions;
+        passAsFile = [
+          "expected"
+          "actual"
+        ];
+      }
+      ''
+        diff -u "$expectedPath" "$actualPath"
+        touch $out
+      '';
 }

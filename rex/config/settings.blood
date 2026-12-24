@@ -21,27 +21,41 @@ pub struct ThemePlaces {
     pub terminal: Option<Place> = .None
 }
 
-pub fn parse(text: str) -> Parsed fails { SyntaxError } { read_over(Parsed {}, text)? }
+pub fn parse(text: str) -> Parsed fails { SyntaxError } { read_over(Parsed {}, Config {}, text)? }
 
-/// Reads a file that has changed. `last` is what is in use, from `parse` or an earlier `reload`.
-/// A setting with a mistake keeps its value from `last`. While a host or a shortcut has a mistake,
-/// those in `last` stay. Text that isn't TOML changes nothing, and is a problem without a path.
-pub fn reload(last: Parsed, text: str) -> Parsed {
-    try { read_over(last, text)? } catch {
-        SyntaxError { line, column, message } => {
-            let kept = last.clone()
-            kept.problems = [Problem { line, column, path: "", message }]
-            kept
-        }
+/// Reads a file that has changed. `last` is the file as read before, and `in_force` what the app went by
+/// until now, whoever set it. A setting with a mistake keeps its value from `in_force`. While a host or a
+/// shortcut has a mistake, those in `last` stay. Text that isn't TOML is as good as a file that can't be
+/// read, see `hold`.
+pub fn reload(last: Parsed, in_force: Config, text: str) -> Parsed {
+    try { read_over(last, in_force, text)? } catch {
+        SyntaxError { line, column, message } => hold(last, in_force, Problem { line, column, path: "", message })
     }
 }
 
-priv fn read_over(last: Parsed, text: str) -> Parsed fails { SyntaxError } {
+/// For a file that can't be read at all: it goes on giving what it gave, at the values in force.
+pub fn hold(last: Parsed, in_force: Config, move problem: Problem) -> Parsed {
+    let kept = last.clone()
+    put_values(mut kept.config, [valued.clone() for valued in values_of(in_force) if is_managed(last.set, valued.path)])
+    kept.problems = [problem]
+    kept
+}
+
+/// Every setting that has a value, leaving out lists of tables.
+priv fn values_of(config: Config) -> Vec<Valued> {
+    let w = idle_walk()
+    let shown = config.clone()
+    walk_config(mut w, mut shown)
+    w.values
+}
+
+priv fn read_over(last: Parsed, in_force: Config, text: str) -> Parsed fails { SyntaxError } {
     let w = open_walk(text)?
     let config = Config {}
     walk_config(mut w, mut config)
     report_unknown(mut w)
-    keep_former(mut w, mut config, last.config.clone())
+    put_values(mut config, [valued.clone() for valued in values_of(in_force) if has_mistake(w, valued.path)])
+    keep_lists(mut w, mut config, last.config.clone())
     let theme_places = ThemePlaces {
         dark: place_of(w, "appearance.dark_theme"),
         light: place_of(w, "appearance.light_theme"),
@@ -51,11 +65,7 @@ priv fn read_over(last: Parsed, text: str) -> Parsed fails { SyntaxError } {
     Parsed { config, set: w.set, problems, theme_places }
 }
 
-priv fn keep_former(mut w: Walk, mut config: Config, move former: Config) {
-    let before = idle_walk()
-    walk_config(mut before, mut former)
-    before.values.retain { valued => has_mistake(w, valued.path) }
-    put_values(mut config, before.values)
+priv fn keep_lists(mut w: Walk, mut config: Config, move former: Config) {
     keep_rows(w, "hosts", mut config.hosts, std.mem.take(mut former.hosts)) { a, b => a.address == b.address }
     let Shortcuts { bindings, removals, replace_defaults } = std.mem.replace(mut former.shortcuts, Shortcuts {})
     for shortcut in mut bindings {
@@ -79,7 +89,7 @@ priv fn put_values(mut config: Config, values: Vec<Valued>) {
 /// Keeps what was there before while the list has a mistake, because the entry with the mistake can
 /// be any of them. They go first, where a shortcut gives way to those after it.
 priv fn keep_rows<T: std.Storable>(w: Walk, path: str, mut rows: Vec<T>, move before: Vec<T>, same: (T, T) -> bool from {}) {
-    if !has_mistake(w, path) { return }
+    if !is_incomplete(w, path) { return }
     before.retain { row => !rows.any({ other => same(row, other) }) }
     before.append_move(std.mem.take(mut rows))
     rows = before
@@ -88,11 +98,12 @@ priv fn keep_rows<T: std.Storable>(w: Walk, path: str, mut rows: Vec<T>, move be
 /// A shortcut that was left out must not take rex-blood's own with it.
 priv fn hold_replace_defaults(mut w: Walk, mut shortcuts: Shortcuts, before: bool) {
     let path = "shortcuts.replace_defaults"
-    if !shortcuts.replace_defaults || place_of(w, path) is .None { return }
-    let shortcut_missing = w.problems.any { problem =>
-        problem.path.starts_with("shortcuts.") && !problem.path.starts_with("shortcuts.removals")
+    if !w.set.contains(path) {
+        if is_incomplete(w, path) { shortcuts.replace_defaults = before }
+        return
     }
-    if shortcut_missing {
+    if !shortcuts.replace_defaults || place_of(w, path) is .None { return }
+    if is_incomplete(w, "shortcuts.bindings") {
         shortcuts.replace_defaults = before
         report(mut w, path, path, .Value, "This is ignored while there is a mistake in the shortcuts, so that it can't leave you without keys.")
     }

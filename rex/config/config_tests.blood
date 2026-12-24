@@ -107,7 +107,7 @@ test "every field of Config and State is a setting" {
     let w = idle_walk()
     let state = State {}
     walk_state(mut w, mut state)
-    assert fields_in(std.text.show(State {})) == w.settings.len()
+    assert fields_in(std.text.show(State {})) == [setting.path.clone() for setting in w.settings if setting.path != "version"].len()
 }
 
 priv fn without_lines(config: Config) -> Config {
@@ -135,6 +135,57 @@ test "every setting is documented and shown in the example" {
             assert reference.contains(row)
             assert example.set.contains(setting.path)
         }
+    }
+}
+
+/// A shortcut as the list of rex-blood's own in docs/config.md has it.
+priv fn documented(row: rex.keys.KeyRow) -> str {
+    let keys = std.text.join(["`$label`" for label in row.keys], ", ")
+    let condition = if row.while_searching { ", while Find is open" } else { "" }
+    let args = if row.args != "{}" && args_from_json(row.args) is .Some(table) { " with `args = ${value_text(table)}`" } else { "" }
+    "| $keys | ${row.title}$condition | `${row.action}`$args |"
+}
+
+test "the documented shortcuts are exactly rex-blood's own" {
+    provide { std.sys.SystemFs } {
+        let reference = std.sys.Fs.read_text("docs/config.md")?
+        let list = std.text.split_once(reference, "| Keys | What it does | Action |\n|---|---|---|\n")?.after
+        let table = rex.keys.Table.build(rex.keys.resolve_locally([rex.keys.linux_defaults()], []))
+        let rows = table.rows()
+        let wanted = std.text.join([documented(row) for row in rows], "\n")
+        assert std.text.split_once(list, "\n\n")?.before == wanted
+        for row in rows {
+            for label in row.keys { assert rex.keys.Chord.parse(label.replace("+Plus", "++"))?.label() == label }
+        }
+    }
+}
+
+priv fn layer(name: str, bindings: [(str, str)]) -> rex.wire.KeyLayer {
+    rex.wire.KeyLayer {
+        name: name.clone(),
+        bindings: [rex.wire.Binding { keys: [key.clone()], action: action.clone(), args: "{}", source: name.clone() } for (key, action) in bindings],
+        removals: [],
+    }
+}
+
+test "the first of config.toml, this computer's init.lua, the host's and rex-blood's own shortcuts wins" {
+    let own = parse("""
+shortcuts.bindings = [{ keys = "alt+t", action = "pane.zoom" }]
+shortcuts.removals = [{ keys = "alt+n" }, { keys = "alt+e" }, { keys = "alt+j" }]
+""")?.config.shortcuts.layers()
+    let on_host = layer("init.lua", [("alt+t", "pane.copy"), ("alt+u", "pane.zoom"), ("alt+d", "pane.split.down"), ("alt+e", "pane.zoom")])
+    let here = layer("init.lua", [("alt+t", "pane.paste"), ("alt+u", "client.tab.new"), ("alt+j", "pane.zoom")])
+    let from_host = rex.keys.resolve_locally([rex.keys.linux_defaults(), on_host], own[..])
+    let resolved = rex.keys.resolve_locally([rex.keys.as_layer(from_host, "host"), here], own[..])
+    let rows = rex.keys.Table.build(resolved).rows()
+    let expected: Vec<(str, Option<str>)> = [
+        ("Alt+T", .Some("pane.zoom")), ("Alt+U", .Some("client.tab.new")), ("Alt+D", .Some("pane.split.down")), ("Alt+K", .Some("session.switch")),
+        ("Alt+N", .None), ("Alt+E", .None), ("Alt+J", .None),
+    ]
+    for (key, action) in expected {
+        let found = rows.find_index { row => row.keys.contains(key) }
+        let runs: Option<str> = if found is .Some(i) { .Some(rows[i].action.clone()) } else { .None }
+        assert runs == action
     }
 }
 
@@ -237,7 +288,7 @@ test "keys, args, when and mode of a shortcut" {
     let parsed = parse("""
 [[shortcuts.bindings]]
 keys = "ctrl+b >  d"
-action = "pane.split"
+action = "tidy_up"
 args = { direction = "down", amount = 5, exact = true, sizes = [1.5, 2] }
 
 [[shortcuts.bindings]]
@@ -257,7 +308,7 @@ when = "searching"
     assert bindings[0] == Shortcut {
         binding: rex.wire.Binding {
             keys: ["ctrl+b", "d"],
-            action: "pane.split",
+            action: "tidy_up",
             args: "{\"direction\":\"down\",\"amount\":5,\"exact\":true,\"sizes\":[1.5,2]}",
             source: "config.toml:1",
         },
@@ -274,6 +325,36 @@ test "when can be written out, and the steps of a shortcut can have spaces aroun
     assert parsed.problems == []
     let shortcut = parsed.config.shortcuts.bindings[0]
     assert shortcut.binding.keys == ["ctrl+b", "d"] && shortcut.binding.action == "pane.zoom" && shortcut.when == .Always
+}
+
+test "a shortcut for while Find is open has the same action, with or without arguments" {
+    let shortcuts = parse("""
+[[shortcuts.removals]]
+keys = "ctrl+k"
+[[shortcuts.bindings]]
+keys = "ctrl+k"
+action = "client.sidebar.toggle"
+[[shortcuts.bindings]]
+keys = "ctrl+k"
+action = "client.key.forward"
+when = "searching"
+[[shortcuts.bindings]]
+keys = "ctrl+j"
+action = "my_action"
+args = { exact = true }
+when = "searching"
+""")?.config.shortcuts
+    let layers = shortcuts.layers()
+    assert [layer.name.clone() for layer in layers] == [rex.keys.OWN_LAYER, rex.keys.SEARCH_LAYER]
+    assert layers[0].removals == shortcuts.removals && layers[1].removals == []
+    assert [binding.args.clone() for binding in layers[1].bindings] == ["{}", "{\"exact\":true}"]
+    assert Shortcuts {}.layers() == []
+
+    let keymap = rex.keys.resolve_locally([rex.keys.linux_defaults()], layers[..])
+    keymap.actions = [rex.wire.ActionInfo { name: "my_action", title: "Tidy Up", kind: .Lua, repeats: false }]
+    let table = rex.keys.Table.build(keymap)
+    let rows = [(row.action.clone(), row.while_searching) for row in table.rows() if row.keys.contains("Ctrl+K") || row.keys.contains("Ctrl+J")]
+    assert rows == [("client.sidebar.toggle", false), ("client.key.forward", true), ("my_action", true)]
 }
 
 test "Rex Rune's spelling of when is understood for the next and the previous match" {
@@ -323,6 +404,36 @@ action = "pane.zoom"
     assert parsed.config.shortcuts.removals == []
 }
 
+test "arguments that one of rex-blood's actions can't take are named" {
+    assert problems_of("""
+shortcuts.bindings = [
+    { keys = "alt+1", action = "client.tab.goto", args = { index = 0 } },
+    { keys = "alt+2", action = "client.tab.goto", args = { idx = 1 } },
+    { keys = "alt+3", action = "client.tab.goto" },
+    { keys = "alt+4", action = "pane.zoom", args = { on = true } },
+    { keys = "alt+5", action = "client.tab.new", args = { when = "searching" } },
+    { keys = "alt+6", action = "my_action", args = { index = 0 } },
+]
+""")? == [
+        "2:68 shortcuts.bindings[0].args.index: Use a whole number from 1, or -1 for the last tab.",
+        "3:51 shortcuts.bindings[1].args.index: Add index.",
+        "3:60 shortcuts.bindings[1].args.idx: client.tab.goto has no such argument. Did you mean index?",
+        "4:5 shortcuts.bindings[2].args.index: Add index.",
+        "5:54 shortcuts.bindings[3].args.on: pane.zoom takes no arguments.",
+        "6:59 shortcuts.bindings[4].args.when: client.tab.new takes no arguments.",
+    ]
+}
+
+test "the item of a list that has a mistake is the one named" {
+    assert problems_of("font.fallbacks = [\n    \"Invented Mono\",\n    5,\n]")? == [
+        "3:5 font.fallbacks[1]: Use text in quotes that isn't empty.",
+    ]
+    assert problems_of("shortcuts.removals = [{ keys = [\"ctrl+b\", 5] }]")? == [
+        "1:43 shortcuts.removals[0].keys[1]: Use a key in quotes, such as \"ctrl+b\".",
+    ]
+    assert problems_of("font.fallbacks = 5")?[0].starts_with("1:18 font.fallbacks: ")
+}
+
 test "keys that aren't keys are named, in bindings and removals" {
     assert problems_of("""
 shortcuts.bindings = [
@@ -333,7 +444,7 @@ shortcuts.bindings = [
 shortcuts.removals = [{ keys = "not a key" }]
 """)? == [
         "2:14 shortcuts.bindings[0].keys: \"ctrl+\" can't be used, because there is no key after the modifiers.",
-        "3:14 shortcuts.bindings[1].keys: \"hyper+x\" can't be used, because \"hyper\" isn't a modifier.",
+        "3:25 shortcuts.bindings[1].keys[1]: \"hyper+x\" can't be used, because \"hyper\" isn't a modifier.",
         "4:14 shortcuts.bindings[2].keys: Use a shortcut such as \"alt+t\" or \"ctrl+b > c\", or a list of its steps.",
         "6:32 shortcuts.removals[0].keys: \"not a key\" can't be used, because \"not a key\" isn't a key rex-blood knows.",
     ]
@@ -379,7 +490,10 @@ test "a setting is managed when the file gives it or something below it" {
 }
 
 /// `text` read while `before` is in use.
-priv fn reloaded(before: str, text: str) -> Parsed fails { SyntaxError } { reload(parse(before)?, text) }
+priv fn reloaded(before: str, text: str) -> Parsed fails { SyntaxError } { 
+    let last = parse(before)?
+    reload(last, last.config, text)
+}
 
 test "a setting with a mistake keeps its value from before and the rest applies" {
     let after = reloaded(
@@ -407,26 +521,35 @@ test "every setting keeps its value from before, whether it or its table has the
         each.push("${setting.path} = 2026-01-01\n")
     }
     for text in [tables, each] {
-        let after = reload(before, text)
+        let after = reload(before, before.config, text)
         assert without_lines(after.config) == without_lines(before.config)
         assert after.theme_places == ThemePlaces {}
         assert (for setting in settings() { if !is_managed(after.set, setting.path) { break false } } else { true })
     }
-    assert reload(before, "font.size = 12") == parse("font.size = 12")?
+    assert reload(before, before.config, "font.size = 12") == parse("font.size = 12")?
 }
 
 test "a value from before outlives several mistakes and gives way to the file at last" {
     let first = parse("font.size = 13")?
-    let second = reload(first, "font.size = 130")
-    let third = reload(second, "font.size = \"13\"")
+    let second = reload(first, first.config, "font.size = 130")
+    let third = reload(second, second.config, "font.size = \"13\"")
     assert third.config.font.size == 13.0
-    assert reload(third, "font.size = 14").config.font.size == 14.0
-    assert reload(third, "") == Parsed {}
+    assert reload(third, third.config, "font.size = 14").config.font.size == 14.0
+    assert reload(third, third.config, "") == Parsed {}
+}
+
+test "a mistake leaves a setting at what was in force, also when the file didn't give it" {
+    let chosen = Config { clipboard: Clipboard { write: .Deny }, font: Font { size: 20.0 }, panes: Panes { padding: 2.0 } }
+    let after = reload(Parsed {}, chosen, "clipboard.write = \"denny\"\nfont = 5\n")
+    assert after.config == Config { clipboard: Clipboard { write: .Deny }, font: Font { size: 20.0 } }
+    assert is_managed(after.set, "clipboard.write") && !is_managed(after.set, "panes.padding")
+    let gone = reload(after, chosen, "[font")
+    assert gone.config == after.config && gone.set == after.set
 }
 
 test "text that isn't TOML changes nothing" {
     let before = parse(EVERYTHING)?
-    let after = reload(before, "[font]\nsize = \n")
+    let after = reload(before, before.config, "[font]\nsize = \n")
     assert after.problems.len() == 1
     assert after.problems[0].line == 2 && after.problems[0].path == "" && !after.problems[0].message.is_empty()
     after.problems = []
@@ -437,7 +560,7 @@ test "while a host has a mistake, the hosts from before stay" {
     let before = "hosts = [{ name = \"A\", address = \"a:1\" }, { name = \"B\", address = \"b:1\" }]"
     let broken = reloaded(before, "hosts = [{ name = \"A\", address = \"a:one\" }, { name = \"New B\", address = \"b:1\" }]")?
     assert broken.config.hosts == [Host { name: "A", address: "http://a:1" }, Host { name: "New B", address: "http://b:1" }]
-    let mended = reload(broken, "hosts = [{ name = \"New B\", address = \"b:1\" }]")
+    let mended = reload(broken, broken.config, "hosts = [{ name = \"New B\", address = \"b:1\" }]")
     assert mended.config.hosts == [Host { name: "New B", address: "http://b:1" }]
     assert reloaded(before, "hosts = 5")?.config.hosts.len() == 2
     assert reloaded(before, "")?.config.hosts == []
@@ -471,6 +594,28 @@ shortcuts.bindings = [
     assert after.config.shortcuts.removals == []
 }
 
+test "an unknown key among the shortcuts keeps those from before" {
+    let before = "[shortcuts]\nreplace_defaults = true\nremovals = [{ keys = \"ctrl+k\" }]\nbindings = [{ keys = \"alt+a\", action = \"pane.zoom\" }]"
+    let held = parse(before)?.config.shortcuts
+    for text in [
+        "[[shortcuts.binding]]\nkeys = \"alt+b\"\naction = \"pane.zoom\"",
+        "[[shortcuts.removal]]\nkeys = \"alt+b\"",
+        "[shortcuts]\nreplace_default = true",
+        "[[shortcut.bindings]]\nkeys = \"alt+b\"\naction = \"pane.zoom\"",
+        "shortcuts = 5",
+    ] {
+        let after = reloaded(before, text)?
+        assert after.problems.len() == 1
+        assert after.config.shortcuts.replace_defaults
+        assert after.config.shortcuts.removals == held.removals
+        assert [shortcut.binding.keys.clone() for shortcut in after.config.shortcuts.bindings] == [["alt+a"]]
+    }
+    let typo = reloaded(before, "[shortcuts]\nreplace_default = true\nremovals = []\n[[shortcuts.bindings]]\nkeys = \"alt+b\"\naction = \"pane.zoom\"")?
+    assert [shortcut.binding.keys.clone() for shortcut in typo.config.shortcuts.bindings] == [["alt+a"], ["alt+b"]]
+    assert reloaded(before, "[made_up]\nx = 1")?.config.shortcuts == Shortcuts {}
+    assert reloaded("hosts = [{ name = \"A\", address = \"a:1\" }]", "[[host]]\nname = \"B\"")?.config.hosts.len() == 1
+}
+
 test "replace_defaults is ignored while a shortcut has a mistake" {
     let note = "shortcuts.replace_defaults: This is ignored while there is a mistake in the shortcuts, so that it can't leave you without keys."
     for broken in [
@@ -500,7 +645,7 @@ test "any text parses or is refused without trapping" (seed: u64) {
         let text = ""
         for _ in 0..t.uint_span(0, 24) { text.push(words[t.pick(words.len())]) }
         let read = read_state(text)
-        let after = reload(Parsed {}, text)
+        let after = reload(Parsed {}, Config {}, text)
         let parsed = try { parse(text)?.problems.len() } catch { SyntaxError { line, .. } => line }
         parsed < 1000 && read.problems.len() < 1000 && after.problems.len() < 1000
     }

@@ -42,6 +42,116 @@ test "what can't be used keeps its value from before and is named with its place
     }
 }
 
+test "what was chosen in the app outlives a mistake in the file" {
+    provide { std.sys.MemFs() } {
+        let paths = Paths { config: "/c/config.toml", state: "/s/state.toml" }
+        write_file(paths.config, "clipboard.write = \"denny\"\nappearance.dark_theme = \"draculla\"\n")?
+        write_file(paths.state, "clipboard.write = \"deny\"\nappearance.dark_theme = \"nord\"\nfont.size = 20\n")?
+        let files = Files.open(paths)
+        assert files.parsed.problems.len() == 2
+        let config = rex.config.apply(files.parsed.config, files.parsed.set, files.state)
+        assert config.clipboard.write == .Deny && config.appearance.dark_theme == "nord" && config.font.size == 20.0
+
+        let used = rex.config.Config { clipboard: rex.config.Clipboard { write: .Deny }, font: rex.config.Font { size: 11.0 } }
+        let later = read_config(rex.config.Parsed {}, .Text("clipboard.write = 5\nfont.size = 99\n"), .Some(used.clone()))
+        assert later.config == used
+    }
+}
+
+priv fn state_paths() -> Paths { Paths { config: "/c/config.toml", state: "/s/state.toml" } }
+
+test "two windows keep what each of them changed" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test } {
+        let first = Files.open(state_paths())
+        let second = Files.open(state_paths())
+        let garden = rex.config.Host { name: "Garden", address: "http://garden.example:7297" }
+        assert first.save(rex.config.State { hosts: [garden.clone()], font_size: .Some(15.0) }) is .None
+        assert second.save(rex.config.State { sidebar_open: .Some(false), font_size: .Some(16.0) }) is .None
+        assert first.save(rex.config.State { hosts: [garden.clone()], font_size: .Some(15.0), images: .Some(false) }) is .None
+        assert Files.open(state_paths()).state == rex.config.State {
+            hosts: [garden], sidebar_open: .Some(false), font_size: .Some(16.0), images: .Some(false),
+        }
+    }
+}
+
+test "a change that couldn't be saved, because another window had the state file, goes in with the next" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test } {
+        let files = Files.open(state_paths())
+        assert files.save(rex.config.State { font_size: .Some(15.0) }) is .None
+        let began = std.sys.Clock.now()
+        std.sys.Fs.with_lock("/s/state.toml.lock", .Exclusive) {
+            assert files.save(rex.config.State { font_size: .Some(16.0) }) is .Some(why) && why.contains("another rex-blood window is using /s/state.toml")
+        }?
+        assert std.sys.Clock.now() - began > 100_000_000 && std.sys.Clock.now() - began <= 200_000_000
+        assert Files.open(state_paths()).state == rex.config.State { font_size: .Some(15.0) }
+        assert files.save(rex.config.State { font_size: .Some(16.0), images: .Some(false) }) is .None
+        assert Files.open(state_paths()).state == rex.config.State { font_size: .Some(16.0), images: .Some(false) }
+    }
+}
+
+test "the state file of a later version is used and never written" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test } {
+        let later = "version = 2\nfont.size = 15\nmade_up = 1\n"
+        let here_first = Files.open(state_paths())
+        write_file("/s/state.toml", later)?
+        let files = Files.open(state_paths())
+        assert files.state.font_size == .Some(15.0)
+        assert files.state_problem is .Some(why) && why.contains("a later version")
+        assert files.save(rex.config.State { font_size: .Some(16.0) }) is .None
+        assert here_first.save(rex.config.State { font_size: .Some(17.0) }) is .Some(why) && why.contains("a later version")
+        assert here_first.save(rex.config.State { font_size: .Some(18.0) }) is .None
+        assert contents("/s/state.toml") == .Text(later)
+        assert contents("/s/state.toml.broken") is .Missing
+
+        write_file("/s/state.toml", "font.weight = 500\n")?
+        assert here_first.save(rex.config.State { font_size: .Some(19.0) }) is .None
+        assert Files.open(state_paths()).state == rex.config.State { font_size: .Some(19.0), font_weight: .Some(500) }
+    }
+}
+
+test "a damaged state file is kept beside the new one" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test } {
+        let damaged = "font.size = 900\nfont.weight = 500\n"
+        write_file("/s/state.toml", damaged)?
+        let files = Files.open(state_paths())
+        assert files.state == rex.config.State { font_weight: .Some(500) }
+        assert files.state_problem is .Some(why) && why.starts_with("/s/state.toml:1:13: font.size: ") && why.contains("/s/state.toml.broken")
+        assert contents("/s/state.toml.broken") == .Text(damaged.clone())
+        assert files.save(rex.config.State { font_weight: .Some(500), images: .Some(false) }) is .None
+        assert contents("/s/state.toml") == .Text("version = 1\n\n[font]\nweight = 500\n\n[terminal]\nimages = false\n")
+        assert contents("/s/state.toml.broken") == .Text(damaged)
+
+        write_file("/s/state.toml", "window = {")?
+        assert files.save(rex.config.State { font_weight: .Some(500), images: .Some(true) }) is .Some(why) && why.contains("/s/state.toml.broken")
+        assert contents("/s/state.toml.broken") == .Text("window = {")
+        assert Files.open(state_paths()).state == rex.config.State { font_weight: .Some(500), images: .Some(true) }
+
+        std.sys.Fs.write_atomic("/s/state.toml", [0xFFu8, 0xFE])?
+        let unread = Files.open(state_paths())
+        assert unread.state == rex.config.State {}
+        assert unread.state_problem is .Some(why) && why.contains("isn't UTF-8")
+        assert std.sys.Fs.read_regular_bounded("/s/state.toml.broken", 10)?.into_vec() == [0xFFu8, 0xFE]
+    }
+}
+
+test "a state file that can't be read or set aside stays as it is" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test } {
+        make_dirs("/s/state.toml")?
+        let files = Files.open(state_paths())
+        assert files.state_problem is .Some(why) && why.contains("can't be read")
+        assert files.save(rex.config.State { font_size: .Some(16.0) }) is .Some(why) && why.contains("can't be read")
+        assert files.state == rex.config.State {}
+    }
+    provide { std.sys.MemFs(), std.sys.Clock.Test } {
+        write_file("/s/state.toml", "window = {")?
+        make_dirs("/s/state.toml.broken")?
+        let files = Files.open(state_paths())
+        assert files.state_problem is .Some(why) && why.contains("stays as it is")
+        assert files.save(rex.config.State { font_size: .Some(16.0) }) is .Some(why) && why.contains("stays as it is")
+        assert contents("/s/state.toml") == .Text("window = {")
+    }
+}
+
 test "Rex Rune's files become a config and a state, and nothing that is there is replaced" {
     provide { std.sys.MemFs() } {
         let to = Paths { config: "/me/.config/rex-blood/config.toml", state: "/me/.local/state/rex-blood/state.toml" }
