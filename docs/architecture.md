@@ -191,7 +191,7 @@ moved elsewhere, or was closed by another client, stays.
 of everything else that is open, as if that had been left with Escape, so a theme that was only tried is taken back.
 Only questions of scripts stay under it, because an action waits for their answers. What a panel opens itself, such as
 the list of themes from the settings, lies on top of it. The shortcuts of these commands work over any panel, and so do
-those for full screen and for inserting a file. The keys of all others go to the panel.
+those for full screen, for inserting a file and for what asks which host to use. The keys of all others go to the panel.
 
 ## Input
 

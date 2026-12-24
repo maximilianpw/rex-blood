@@ -175,7 +175,7 @@ pub fn Panels.overlay(p: Panels, facts: Facts) -> rex.chrome.Overlay {
 pub fn Panels.open(mut p: Panels, command: rex.keys.Command, facts: Facts, mut does: Vec<Does>) -> bool {
     let asks: Vec<Does> = []
     let .Some(panel) = panel_for(command, facts, mut asks) else { return false }
-    if p.show(move panel, mut does) { does.append_move(asks) }
+    if p.show(move panel, facts, mut does) { does.append_move(asks) }
     true
 }
 
@@ -201,7 +201,7 @@ pub fn Panels.ports_read(mut p: Panels, pane: rex.link.PaneId, result: Result<re
 }
 
 /// True when `panel` is open now, and not one like it that was open before.
-priv fn Panels.show(mut p: Panels, move panel: Panel, mut does: Vec<Does>) -> bool {
+priv fn Panels.show(mut p: Panels, move panel: Panel, facts: Facts, mut does: Vec<Does>) -> bool {
     p.close_menus()
     let at = p.stack.find_index { open => same_panel(open, panel) }
     if at is .Some(i) && i + 1 == p.stack.len() {
@@ -209,16 +209,16 @@ priv fn Panels.show(mut p: Panels, move panel: Panel, mut does: Vec<Does>) -> bo
         return false
     }
     let before: Option<Panel> = if at is .Some(i) { p.stack.try_remove(i) } else { .None }
-    p.make_way(mut does)
+    p.make_way(facts, mut does)
     let is_new = before is .None
     p.stack.push(before ?? panel)
     is_new
 }
 
 /// Gives up everything but the questions of scripts, which wait for their answers.
-pub fn Panels.make_way(mut p: Panels, mut does: Vec<Does>) {
+pub fn Panels.make_way(mut p: Panels, facts: Facts, mut does: Vec<Does>) {
     for panel in move std.mem.take(mut p.stack) {
-        if call_of(panel) is .Some(_) { p.stack.push(move panel) } else { give_up(panel, mut does) }
+        if is_of_script(panel, facts) { p.stack.push(move panel) } else { give_up(panel, mut does) }
     }
 }
 
@@ -306,15 +306,21 @@ pub fn Panels.ask_name(mut p: Panels, what: rex.client.Named, current: str) {
     p.stack.push(move panel)
 }
 
-/// A custom action's question. One that nobody answers is answered with `.Cancelled` when it is
-/// dismissed. It waits under anything that is being typed in or confirmed, so that it never takes keys
-/// meant for something else. One of another computer's says whose it is.
+/// A question of a custom action, or of rex-blood itself when there is no such `host`. One that nobody answers is
+/// answered with `.Cancelled` when it is dismissed. It waits under anything that is being typed in or confirmed, so
+/// that it never takes keys meant for something else. Rex-blood's own lies over those of actions, because it belongs
+/// to what the person did last. One of another computer's says whose it is.
 pub fn Panels.ask(mut p: Panels, host: rex.link.HostId, prompt: rex.wire.Prompt, facts: Facts) {
     if p.stack.any({ open => call_of(open) == .Some((host, prompt.call_id.clone())) }) { return }
     p.close_menus()
+    let row = host_row(facts, host)
     let at = p.stack.len()
-    while at > 0 && !(p.stack[at - 1] is .Settings(settings) && !settings.listens()) { at -= 1 }
-    let asker = if host_row(facts, host) is .Some(row) && !row.local { row.name.clone() } else { "" }
+    while at > 0 {
+        let below = p.stack[at - 1]
+        if below is .Settings(settings) && !settings.listens() && !settings.has_search() || row is .None && is_of_script(below, facts) { break }
+        at -= 1
+    }
+    let asker = if row is .Some(asking) && !asking.local { asking.name.clone() } else { "" }
     p.stack.insert(at, question_panel(host, prompt, asker)) ?? ()
 }
 
@@ -336,6 +342,8 @@ priv fn call_of(panel: Panel) -> Option<(rex.link.HostId, str)> {
         .List(_) | .Folders(_) | .Ports(_) | .Themes(_) | .Menu(_) | .Settings(_) | .Confirm(_) | .Arguments(_) => .None,
     }
 }
+
+priv fn is_of_script(panel: Panel, facts: Facts) -> bool { call_of(panel) is .Some((host, _)) && host_row(facts, host) is .Some(_) }
 
 pub fn Panels.close_all(mut p: Panels, mut does: Vec<Does>) {
     while p.stack.try_pop() is .Some(panel) { give_up(panel, mut does) }
@@ -362,7 +370,11 @@ pub fn Panels.press(mut p: Panels, press: rex.keys.Press, facts: Facts, mut does
             .Some(.Copy) => stroke = .Copy,
             .Some(.Paste) => stroke = .Paste,
             .Some(.SelectAll) => stroke = .Edit { key: .SelectAll, mods: rex.chrome.EditMods {} },
-            .Some(command) => if makes_sense_over(command, facts) { return false },
+            .Some(command) => {
+                let asks = asks_which_host(command, facts)
+                if asks && !press.repeat { p.make_way(facts, mut does) }
+                if asks || makes_sense_over(command, facts) { return false }
+            },
             .None => {},
         }
     }
@@ -394,6 +406,15 @@ priv fn Panels.listen(mut p: Panels, press: rex.keys.Press, facts: Facts, mut do
 priv fn makes_sense_over(command: rex.keys.Command, facts: Facts) -> bool {
     let asks: Vec<Does> = []
     command is .ToggleFullscreen | .InsertFile || panel_for(command, facts, mut asks) is .Some(_)
+}
+
+/// Whether the client asks for a host before it runs the command. Its question takes the place of what is open.
+priv fn asks_which_host(command: rex.keys.Command, facts: Facts) -> bool {
+    match command {
+        .NewSessionOnHost => [host.host for host in facts.hosts if host.phase is .Online].len() > 1,
+        .DisconnectHost { host: .None } => facts.commands.any { row => row.command == .Some(command.clone()) },
+        _ => false,
+    }
 }
 
 pub fn Panels.paste(mut p: Panels, text: str, facts: Facts, mut does: Vec<Does>) {
