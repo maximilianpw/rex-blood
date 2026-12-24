@@ -88,8 +88,20 @@ After every event `settle` compares what is shown with what was asked for: it at
 the terminals of the tab, claims and sizes them, and marks their status as seen. The 24 terminals shown last
 stay attached, so going back to one is instant.
 
-After a reconnect the old views stay until the new ones are there, and everything a server told before counts
-for nothing.
+After a reconnect the old views stay until the new ones are there. Names, folders and programs told before the
+break stay on show too, but what is decided from them counts them as unknown until the server says them again.
+
+## Closing
+
+A pane, a tab and a session all close one way. `Client.closing(command)` says what a command means now, with its
+IDs: a `Closing`. `Client.question(what)` says what to ask first, if anything, and `Client.close(what)` closes
+exactly that, wherever the focus is by then. A close that comes from a shortcut, a custom action or another
+program goes back to the window as `Effect.Close(what)`, so nothing gets around the question.
+
+The server keeps for undo only what a client closes in a session it is attached to, and only for that
+connection. A tab or a session in the background is therefore attached to first and closed once that is
+answered. When attaching fails it stays open. Undo offers only what this connection closed, and for no longer
+than the server keeps it.
 
 ## Input
 
@@ -100,14 +112,19 @@ handled in the order they were sent; `terminal.write` is not, so it isn't used.
 
 Input goes through `Command.Input`, which the connection itself refuses while the host isn't online or the
 pane isn't live and restored. It isn't kept for later, with one exception. Who presses a shortcut for a new
-pane and types on means the new pane. From the request until its terminal is open, at most 3 seconds and 64
-keys, `rex.client` keeps what is typed for it. It is dropped when the server refuses, when that takes longer,
-or when the person turns to another pane.
+pane and types on means the new pane. From the request until its terminal is open, `rex.client` keeps
+everything meant for the focused pane, in order: keys, text, pastes and commands. After 10 seconds, or when
+another client has taken the focus by then, it is dropped, and a message says so. It is let go without one when the
+person clicks or turns to another pane. Moving the pointer doesn't count as turning, so
+`panes.focus_follows_mouse` does nothing while a pane opens.
+
+A key that is held down belongs to the pane that got its press. That pane gets the release too, or one that
+`rex.client` makes up when it loses the focus first. A repeat never reaches a pane that didn't get the press.
 
 ## Size and ownership
 
 A terminal has the size its owner gives it. When the window gets the focus or shows another tab, it claims
-the panes on screen, once. A key, click or paste claims the pane it goes to. Scrolling, selecting and
+the panes on screen, once. A key, click or paste claims the pane it goes to. A release, scrolling, selecting and
 hovering claim nothing, and neither does losing a pane to another client, or two clients would fight over
 it. A pane on screen that nobody owns is claimed while the window has the focus. Only an owner sends a size,
 at most 25 a second while the window is dragged. Anyone else draws the grid as it is.
@@ -121,11 +138,19 @@ connects and whenever a server says its config changed. Until it is there, and w
 A server knows no shortcuts that work only while Find is open, but it says which layer each one came from. So
 those from `config.toml` are in a layer of their own, `rex.keys.SEARCH_LAYER`.
 
+`Client.bindings` lists the shortcuts that a press can really run where the focus is. It finds out by pressing
+each one's keys, on its own and in the whole keymap, so it can't disagree with the matcher. A shortcut in
+`config.toml` for an action that neither rex-blood nor any connected server has is a problem with its line, once
+all of them have said what they have.
+
 ## Actions, status and notifications
 
 - An action of `init.lua` runs on this computer's server when its config has it, wherever the session is, and
   otherwise on the session's host. Only this computer's server may reach other hosts through the window.
-- Other programs may run actions in the window (`rex -C LABEL do ACTION`) only with `client.remote_control`.
+- What an action asks for afterwards happens in the pane it was started in. When that has gone or the person
+  has turned elsewhere, it is left out, and a message says so.
+- Other programs may run actions in the window (`rex -C LABEL do ACTION`) only with `client.remote_control`. The
+  answer comes after a check that the pane and the session they name are there and that the action can run.
 - The status of a program comes from events. What happened before a connection is read once per terminal, the
   session on show first, at most 3 reads at a time per host.
 - A pane notifies only while the person isn't looking at it: at most once in 2 seconds with the newest text,

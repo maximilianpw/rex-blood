@@ -82,6 +82,116 @@ test "other programs run actions here only when the config lets them" {
     }
 }
 
+/// A world that lets others in, with the answer it gave to this action.
+fn World.remote(mut w: World, action: str, args: str, session: Option<str>, block: Option<str>) -> str needs { rex.link.Rex, rex.link.RexControl } {
+    w.log = []
+    w.happen(0, .PerformRequested(rex.wire.Perform { call_id: "p1", action: action.clone(), args: args.clone(), session_id: session.clone(), block_id: block.clone(), requester: "client:other" }))
+    let replies = [line.clone() for line in w.log if line.starts_with("client.reply")]
+    if replies.len() == 1 { replies[0].clone() } else { "${replies.len()} replies" }
+}
+
+fn open_world(sessions: Vec<rex.wire.View>) -> World needs { rex.link.Rex, rex.link.RexControl } {
+    let open = setup(["desk"])
+    open.hosts[0].remote_control = true
+    let w = world_with(open)
+    w.start(0, sessions)
+    w
+}
+
+test "what another program names has to be there before it hears that its action ran" {
+    provide { rex.link.Rex.Memory } {
+        let w = open_world(three_tabs())
+        assert w.remote("pane.split.right", "{}", .Some("attic"), .None).contains("There is no session with the ID attic.")
+        assert w.remote("pane.split.right", "{}", .Some("notes"), .Some("a")).contains("There is no pane with the ID a in that session.")
+        assert w.remote("pane.split.right", "{}", .None, .Some("zz")).contains("There is no pane with the ID zz.")
+        assert w.remote("session.select", "{\"session_id\":\"attic\"}", .None, .None).contains("There is no session with the ID attic.")
+        assert w.remote("session.select", "{\"session_id\":\"notes\",\"window_id\":\"w1\"}", .None, .None).contains("There is no tab with the ID w1 in that session.")
+        assert w.remote("client.mode.enter", "{\"name\":\"dance\"}", .None, .None).contains("There is no key mode called dance.")
+        // The session named has one tab with one pane, whatever the one on show has.
+        assert w.remote("client.tab.next", "{}", .Some("notes"), .None).contains("There is nothing for client.tab.next to act on now.")
+        assert w.remote("pane.zoom", "{}", .Some("notes"), .Some("d")).contains("refused")
+        assert w.remote("pane.clear", "{}", .Some("notes"), .Some("d")).contains("That terminal isn't open in this window now")
+        assert w.window() == "w1" && w.windows() == "w1 w2 w3" && w.said().is_empty()
+        assert w.remote("session.select", "{\"session_id\":\"notes\",\"window_id\":\"w4\"}", .None, .None).contains("\"result\":null")
+        assert w.window() == "w4"
+    }
+}
+
+test "another program closes what it names, without the window going there" {
+    provide { rex.link.Rex.Memory } {
+        let w = open_world(three_tabs())
+        w.asks = true
+        w.effects = []
+        assert w.remote("pane.close", "{}", .Some("work"), .Some("c")).contains("\"result\":null")
+        assert w.remote("client.tab.close", "{}", .None, .Some("b")).contains("\"result\":null")
+        assert w.remote("session.close", "{}", .Some("notes"), .None).contains("\"result\":null")
+        assert w.remote("client.tab.close", "{}", .None, .None).contains("\"result\":null")
+        assert w.to_close() == [.Pane(w.pane_spot("c")), w.a_tab_of("w2"), w.a_whole("notes"), w.a_tab_of("w1")]
+        assert w.window() == "w1"
+    }
+}
+
+/// A custom action that asks for these when it is done, one after the other.
+fn World.follow_up(mut w: World, actions: [str]) {
+    let queued = std.text.join(["{\"action\":\"$action\",\"args\":{}}" for action in actions], ",")
+    w.servers[0].answers = [("client.action", "{\"client_actions\":[$queued]}")]
+}
+
+test "what a custom action closes is what the person was at when they started it" {
+    provide { rex.link.Rex.Memory } {
+        let w = world(three_tabs())
+        w.asks = true
+        w.servers[0].slow = ["client.action"]
+        w.follow_up(["pane.close", "client.tab.close", "session.close"])
+        w.client.invoke("tidy", "{}", w.now, mut w.effects)
+        w.go("notes", .None)
+        w.effects = []
+        w.release(0)
+        assert w.to_close() == [.Pane(w.pane_spot("a")), w.a_tab_of("w1"), w.a_whole("work")]
+        assert w.said().is_empty()
+    }
+}
+
+test "what a custom action wanted of a pane is left out when the pane or the person has gone" {
+    provide { rex.link.Rex.Memory } {
+        let w = world(three_tabs())
+        w.servers[0].slow = ["client.action"]
+        w.follow_up(["pane.split.right", "client.tab.close"])
+        w.client.invoke("tidy", "{}", w.now, mut w.effects)
+        w.other(0, rex.wire.ask.close_tab("work", "w1", false))
+        w.log = []
+        w.release(0)
+        assert w.asked("session.").is_empty() && w.windows() == "w2 w3"
+        assert w.said() == ["tidy left something out, because the pane it was started in isn't on show any more."]
+        w.servers[0].slow = ["client.action"]
+        w.follow_up(["pane.split.right"])
+        w.client.invoke("tidy", "{}", w.now, mut w.effects)
+        w.go("work", .Some("w3"))
+        w.release(0)
+        assert w.client.panes().len() == 1 && w.said().len() == 1
+        // Someone who comes back is where they were.
+        w.servers[0].slow = ["client.action"]
+        w.client.invoke("tidy", "{}", w.now, mut w.effects)
+        w.go("work", .Some("w2"))
+        w.go("work", .Some("w3"))
+        w.release(0)
+        assert w.client.panes().len() == 2 && w.said().is_empty()
+    }
+}
+
+test "a custom action goes on in the tab that it opens" {
+    provide { rex.link.Rex.Memory } {
+        let w = world(three_tabs())
+        w.follow_up(["client.tab.new", "pane.split.right", "client.sidebar.toggle"])
+        w.effects = []
+        w.client.invoke("tidy", "{}", w.now, mut w.effects)
+        w.run()
+        assert w.windows() == "w1 w2 w3 window-new-1" && w.client.panes().len() == 2 && w.focused() != "a"
+        assert w.effects.any({ effect => effect is .Window { command: .ToggleSidebar, .. } })
+        assert w.said().is_empty()
+    }
+}
+
 test "an action on this computer calls other hosts through the window, and no other host may" {
     provide { rex.link.Rex.Memory } {
         let w = two_configs()

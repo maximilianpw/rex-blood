@@ -63,6 +63,8 @@ pub enum Effect {
     Drop { pane: rex.link.PaneId }
     /// A command about the window or the terminal in it. `pane` is the focused one.
     Window { command: rex.keys.Command, pane: Option<rex.link.PaneId> }
+    /// This is to be closed. Ask `Client.question` first, then call `Client.close`.
+    Close(Closing)
     /// A desktop notification about a pane.
     Notify { spot: Spot, notice: rex.model.Notice }
     /// Something to tell the person inside the window. A plain sentence.
@@ -93,17 +95,22 @@ pub struct Client {
     priv awaiting: Option<Awaited> = .None
     /// Take every visible pane of the tab on show, whoever owns it, the next time there is one.
     priv claim_all: bool = false
+    /// Goes up whenever the person turns to another pane or asks for one here.
+    priv moves: u64 = 0
     /// Goes up whenever another tab is on show, to tell which panes were shown last.
     priv turn: u64 = 0
     priv on_show: Option<Tabspot> = .None
     priv visits: Visits = Visits {}
     /// The shortcuts for a host whose server hasn't said.
     priv local_keys: rex.keys.Table
+    priv local_in_force: Vec<rex.wire.Binding>
     priv matcher: rex.keys.Matcher
+    priv held: Vec<Held> = []
     /// A session that was made or brought back, to go to when the server announces it.
     priv expected: Option<Spot> = .None
-    /// Where something was closed that can be brought back, and when.
-    priv closed: Vec<(rex.link.HostId, u64)> = []
+    /// What was closed and can still be brought back, and since when.
+    priv closed: Vec<(Closing, u64)> = []
+    priv leaving: Vec<Leaving> = []
     priv prompts: Vec<(str, rex.link.HostId)> = []
     priv now: u64
     priv next_host: u32 = 1u32
@@ -125,10 +132,13 @@ struct Tabspot {
 
 pub fn Client.new(move setup: Setup, now: u64) -> Client needs { rex.link.Rex } {
     let hosts = std.mem.take(mut setup.hosts)
+    let keymap = local_keymap(setup.config)
+    let local_keys = rex.keys.Table.build(keymap)
     let c = Client {
         config: setup.config.clone()
         history: std.mem.take(mut setup.history)
-        local_keys: local_table(setup.config)
+        local_in_force: in_force(keymap, local_keys)
+        local_keys
         matcher: rex.keys.Matcher.new()
         now
     }
@@ -142,7 +152,9 @@ pub fn Client.configure(mut c: Client, move setup: Setup, now: u64, mut effects:
     let same_keys = c.config.shortcuts == setup.config.shortcuts && c.config.client == setup.config.client
     c.config = setup.config.clone()
     if !same_keys {
-        c.local_keys = local_table(c.config)
+        let keymap = local_keymap(c.config)
+        c.local_keys = rex.keys.Table.build(keymap)
+        c.local_in_force = in_force(keymap, c.local_keys)
         c.matcher.reset()
         c.want_keymaps(now)
     }
@@ -164,11 +176,12 @@ pub fn Client.on_link(mut c: Client, move event: rex.link.Event, now: u64, mut e
 
 /// Pacing, late answers and everything else that waits. Call it when `deadline` passes, or more often.
 pub fn Client.tick(mut c: Client, now: u64, mut effects: Vec<Effect>) needs { rex.link.Rex } {
-    if c.awaiting is .Some(awaited) && now >= awaited.until { c.awaiting = .None }
+    c.expire_awaited(now)
     c.pace_wishes(now)
     c.pace_sizes(now)
     c.notice_slow(now)
     c.expire_keymaps(now)
+    c.forget_closed(now)
     c.pump_reads(now)
     c.pump_notices(now)
     c.finish(now, mut effects)
@@ -182,6 +195,7 @@ pub fn Client.deadline(c: Client) -> Option<u64> {
     next = sooner_of(next, c.sizes_due())
     next = sooner_of(next, c.opening_due())
     next = sooner_of(next, c.keymaps_due())
+    next = sooner_of(next, c.closed_due())
     next = sooner_of(next, c.reads_due())
     sooner_of(next, c.notices_due())
 }
@@ -251,6 +265,8 @@ fn Client.settle(mut c: Client, now: u64) needs { rex.link.Rex } {
     c.keep_panes(now)
     c.claim_visible()
     c.fit_panes(now)
+    c.end_holds()
+    c.forget_left()
     c.see()
     c.note_visit()
     c.pump_reads(now)

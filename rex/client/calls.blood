@@ -17,12 +17,14 @@ enum Purpose {
     CreateSession
     SentTab { session: str, to: str, window: str }
     MovedOut { session: str, block: str }
+    Closed(Closing)
     Undone
     Read(Read)
     Keymap { for_host: rex.link.HostId, step: Step }
     Hosts
     Sessions
-    Action { action: str }
+    /// `from` and `moves` say where the person was when they started it.
+    Action { action: str, from: Option<Here>, moves: u64 }
     Foreign { asker: rex.link.HostId, call_id: str }
     CopyPart { spot: Spot, id: u64, so_far: str }
 }
@@ -50,7 +52,10 @@ fn Client.on_answer(mut c: Client, host: rex.link.HostId, id: u64, move result: 
     let .Some(i) = c.host_at(host) else { return }
     match asked.purpose {
         .View { session } => c.on_view_answer(i, session, false, result, asked.clock)
-        .Attach { session } => c.on_view_answer(i, session, true, result, asked.clock)
+        .Attach { session } => {
+            c.on_view_answer(i, session, true, result, asked.clock)
+            c.close_attached(i, session, match result { .Ok(_) => .None, .Err(error) => .Some(error) }, now)
+        }
         .Wish { session } => c.on_wish(i, session, id, result, now)
         .Own { session, blocks } => c.on_owned(i, session, blocks, result)
         .Resize { pane } => c.on_resized(pane, now)
@@ -64,12 +69,13 @@ fn Client.on_answer(mut c: Client, host: rex.link.HostId, id: u64, move result: 
             if result is .Ok(_) { c.follow_tab(i, to, window, now) }
         }
         .MovedOut { session, block } => c.on_moved_out(i, session, block, id, result, now)
+        .Closed(what) => c.on_closed(i, id, what, result, now)
         .Undone => c.on_undone(i, result, now)
         .Read(read) => c.on_read(i, id, read, asked.clock, result, now)
         .Keymap { for_host, step } => c.on_keymap(for_host, step, id, result, now)
         .Hosts => c.on_listed(result)
-        .Sessions => c.on_sessions(i, result)
-        .Action { action } => c.on_action(i, action, result, now)
+        .Sessions => c.on_sessions(i, result, asked.clock)
+        .Action { action, from, moves } => c.on_action(i, action, from, moves, result, now)
         .Foreign { asker, call_id } => c.on_foreign_answer(i, asker, call_id, result)
         .CopyPart { spot, id: copy, so_far } => c.on_copy_part(i, spot, copy, so_far, result)
     }
@@ -116,7 +122,7 @@ fn Client.on_done(
     match result {
         .Ok(value) => {
             let revision: Option<u64> = match c.session_at(i, session) { .Some(j) => c.heard_revision(i, j, value), .None => .None }
-            c.on_awaited(i, call, revision)
+            c.on_awaited(i, call, revision, made_block(value))
         }
         .Err(error) => {
             c.give_up_awaited(call)
@@ -124,6 +130,9 @@ fn Client.on_done(
         }
     }
 }
+
+/// The first block that the server says it made.
+priv fn made_block(answer: std.json.Value) -> Option<str> { answer.get_view("block_ids")?.at_view(0)?.as_str() }
 
 /// Why a request failed, as the end of a sentence.
 fn Client.reason(c: Client, i: u64, error: rex.link.CallError) -> str {

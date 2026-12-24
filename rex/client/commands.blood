@@ -1,21 +1,21 @@
 namespace rex.client
 
-/// Runs a command from the palette, a menu or a button, or after the person said yes to `confirm_for`.
-/// The ones the window does come back as `Effect.Window`.
+/// Runs a command from the palette, a menu or a button. The ones the window does come back as
+/// `Effect.Window`, and those that close something as `Effect.Close`.
 pub fn Client.run(mut c: Client, move command: rex.keys.Command, now: u64, mut effects: Vec<Effect>) needs { rex.link.Rex } {
     c.now = now
-    let waits = is_about_focus(command) && c.keep_ahead(.Command(command.clone()))
-    if !waits { c.perform(move command, now) }
+    if c.waits(command) { let _ = c.keep_ahead(.Command(move command)) } else { c.perform(move command, now) }
     c.finish(now, mut effects)
 }
 
 fn Client.perform(mut c: Client, move command: rex.keys.Command, now: u64) needs { rex.link.Rex } {
     match command {
-        .NewSession | .SelectSession { .. } | .NextSession | .PreviousSession | .CloseSession | .RefreshSessions | .UndoClose
+        .NewSession | .SelectSession { .. } | .NextSession | .PreviousSession | .RefreshSessions | .UndoClose
             | .GoBack | .GoForward | .GoToNextActivity | .ReconnectHost { .. } => c.go_command(command, now)
-        .NewTab | .CloseTab | .NextTab | .PreviousTab | .GoToTab { .. } | .MoveTab { .. } => c.tab_command(command, now)
+        .ClosePane | .CloseTab | .CloseSession => if c.closing(command) is .Some(what) { c.effects.push(.Close(what)) }
+        .NewTab | .NextTab | .PreviousTab | .GoToTab { .. } | .MoveTab { .. } => c.tab_command(command, now)
         .SplitPane { .. } | .FocusPane { .. } | .FocusNextPane | .FocusPreviousPane | .MovePane { .. } | .ResizePane { .. }
-            | .BalancePanes | .ZoomPane | .ClosePane | .FloatPane | .NewFloatingPane | .MinimizeFloatingPane
+            | .BalancePanes | .ZoomPane | .FloatPane | .NewFloatingPane | .MinimizeFloatingPane
             | .MovePaneToNewTab | .SendKey { .. } | .ClearPane => c.pane_command(command, now)
         .MoveTabToSession { to } => match to {
             .Next => c.move_tab_beside(1)
@@ -75,7 +75,6 @@ priv fn Client.go_command(mut c: Client, command: rex.keys.Command, now: u64) ne
         .SelectSession { session_id, window_id } => c.select_session(session_id, window_id, now)
         .NextSession => c.step_session(1, now)
         .PreviousSession => c.step_session(-1, now)
-        .CloseSession => c.close_session(now)
         .RefreshSessions => c.refresh_sessions()
         .UndoClose => c.undo_close()
         .GoBack => c.go(true, now)
@@ -87,18 +86,17 @@ priv fn Client.go_command(mut c: Client, command: rex.keys.Command, now: u64) ne
 }
 
 /// The host on show first, because an ID from a shortcut most likely means one of its sessions.
+fn Client.find_session(c: Client, session: str) -> Option<(u64, u64)> {
+    if c.current is .Some(id) && c.host_at(id) is .Some(i) && c.session_at(i, session) is .Some(j) { return .Some((i, j)) }
+    for i in 0..c.hosts.len() { if c.session_at(i, session) is .Some(j) { return .Some((i, j)) } }
+    .None
+}
+
 priv fn Client.select_session(mut c: Client, session: str, window: Option<str>, now: u64) needs { rex.link.Rex } {
-    if c.current is .Some(id) && c.host_at(id) is .Some(i) && c.session_at(i, session) is .Some(_) {
-        c.go_to(id, session, window, .None, now)
-        return
+    match c.find_session(session) {
+        .Some((i, _)) => c.go_to(c.hosts[i].id, session, window, .None, now)
+        .None => c.say(.Warning, "There is no session with the ID $session.")
     }
-    for i in 0..c.hosts.len() {
-        if c.session_at(i, session) is .Some(_) {
-            c.go_to(c.hosts[i].id, session, window, .None, now)
-            return
-        }
-    }
-    c.say(.Warning, "There is no session with the ID $session.")
 }
 
 /// Goes round the sessions of every host that is online, in the order they are listed.
@@ -157,7 +155,6 @@ priv fn Client.tab_command(mut c: Client, command: rex.keys.Command, now: u64) n
     let count = view.tabs.len()
     let window = view.tabs[k].window_id.clone()
     match command {
-        .CloseTab => c.close_window(i, j, window, now)
         .NextTab => c.show_tab(i, j, stepped(k, 1, count), now)
         .PreviousTab => c.show_tab(i, j, stepped(k, -1, count), now)
         .GoToTab { spot: .Nth { number } } => if number >= 1 && number <= count { c.show_tab(i, j, number - 1, now) }
@@ -231,7 +228,7 @@ priv fn Client.pane_command(mut c: Client, command: rex.keys.Command, now: u64) 
     let session = c.hosts[i].sessions[j].id.clone()
     match command {
         .SplitPane { side } => c.split(i, j, block, side, now)
-        .FocusPane { to, wrap } => if beside_pane(c.placement(), block, toward(to), wrap) is .Some(next) { c.focus_block(next, now) }
+        .FocusPane { to, wrap } => if beside_pane(c.placement(), block, toward(to), wrap) is .Some(next) { c.focus_block(next, true, now) }
         .FocusNextPane => c.step_pane(tab, block, 1, now)
         .FocusPreviousPane => c.step_pane(tab, block, -1, now)
         .MovePane { to } => if rex.model.neighbour(c.placement(), block, toward(to), false) is .Some(other) {
@@ -243,12 +240,11 @@ priv fn Client.pane_command(mut c: Client, command: rex.keys.Command, now: u64) 
             c.claim_all = true
             c.wish(i, j, .Zoom { block: block.clone(), on: tab.zoomed_block_id != .Some(block) }, now)
         }
-        .ClosePane => c.close_block(i, j, block, now)
         .FloatPane => if tab.layers[l].kind == .Floating { c.unfloat(i, j, tab, block, now) } else {
             c.change(i, session, rex.wire.ask.float_block(session, block, floating_bounds(tab)), "The pane couldn't be lifted out", now)
         }
         .NewFloatingPane => {
-            c.change(i, session, rex.wire.ask.new_floating(session, floating_bounds(tab), c.directory_for_new(i)), "The pane couldn't be opened", now)
+            c.bring(i, session, rex.wire.ask.new_floating(session, floating_bounds(tab), c.directory_for_new(i)), "The pane couldn't be opened", now)
         }
         .MinimizeFloatingPane => if c.can(command) {
             c.change(i, session, rex.wire.ask.set_layer_state(session, tab.layers[l].layer_id, .Minimized), "The pane couldn't be minimised", now)
@@ -316,7 +312,7 @@ priv fn Client.step_pane(mut c: Client, tab: rex.wire.Tab, block: str, by: i64, 
     let blocks: Vec<str> = []
     for layer in tab.layers { if !layer.minimized { for held in layer.blocks { blocks.push(held.block_id.clone()) } } }
     let .Some(at) = blocks.find_index { held => held == block } else { return }
-    if blocks.len() > 1 { c.focus_block(blocks[stepped(at, by, blocks.len())], now) }
+    if blocks.len() > 1 { c.focus_block(blocks[stepped(at, by, blocks.len())], true, now) }
 }
 
 fn Client.divide(mut c: Client, i: u64, j: u64, tab: rex.wire.Tab, resize: rex.model.Resize, now: u64) needs { rex.link.Rex } {
@@ -387,8 +383,5 @@ pub fn Client.move_pane_to_tab(mut c: Client, window: str, now: u64, mut effects
 
 /// A pane that isn't a terminal has a name too.
 pub fn Client.block_name(c: Client, block: str) -> str {
-    let .Some((i, j)) = c.session_on_show() else { return "" }
-    let .Some(view) = c.shown_view(i, j) else { return "" }
-    let .Some((t, l, b)) = find_block(view, block) else { return "" }
-    c.hosts[i].sessions[j].pane_name(view.tabs[t].layers[l].blocks[b])
+    match c.session_on_show() { .Some((i, j)) => c.name_of(i, j, block), .None => "" }
 }
