@@ -5,7 +5,7 @@ rex-blood has two files.
 | File | Who writes it | What is in it |
 |---|---|---|
 | `$XDG_CONFIG_HOME/rex-blood/config.toml` (usually `~/.config/rex-blood/config.toml`) | You, or Nix | Your settings, hosts and shortcuts. rex-blood only reads it, so it can be read-only. |
-| `$XDG_STATE_HOME/rex-blood/state.toml` (usually `~/.local/state/rex-blood/state.toml`) | rex-blood | The window size, recent sessions, hosts you added in the app and settings you changed in the app. |
+| `$XDG_STATE_HOME/rex-blood/state.toml` (usually `~/.local/state/rex-blood/state.toml`) | rex-blood | The window size, recent sessions, folded hosts, whether the bar and the activity filter are on, hosts you added in the app and settings you changed in the app. |
 
 A setting in `config.toml` always wins, and the app can't change it. So leave out what you want to change
 in the app and have remembered, such as `sidebar.open`. Hosts from both files are listed. Shortcuts are only
@@ -93,6 +93,8 @@ Every setting can be written under its table or in one line: `[font]` and then `
 | `tabs.icon_count` | `1` | a whole number from 0 to 5 | How many program icons a tab shows. |
 | `tabs.icon_color` | `"never"` | "never" or "always" | `never` keeps the icons in one colour. |
 | `tabs.new_tab_directory` | `"inherit"` | "inherit" or "home" | A new tab starts in the focused pane's directory or in your home directory. |
+| `tabs.prefer_generated_titles` | `true` | true or false | Names a tab after its program and folder instead of the title that the shell set. |
+| `tabs.closing_last` | `"keep_session"` | "keep_session" or "close_session" | What happens to a session when its last tab closes or the last program in it ends. |
 
 ### Panes
 
@@ -107,6 +109,7 @@ Every setting can be written under its table or in one line: `[font]` and then `
 | `panes.fade_headers_in_inactive_window` | `true` | true or false | Dims every header while another window is in front. |
 | `panes.highlight_active` | `false` | true or false | Outlines the pane that has the keyboard. |
 | `panes.focus_follows_mouse` | `false` | true or false | Moving the pointer into a pane focuses it. |
+| `panes.autobalance` | `true` | true or false | Evens out a tab's panes when one opens or closes. Dividers that you dragged stay. |
 
 ### Notifications
 
@@ -424,6 +427,7 @@ programs.rex-blood.settings.shortcuts.bindings = lib.mkAfter [
 | `vertical_tabs = true` | `tabs.position = "sidebar"` |
 | `interface.tab_icon_count`, `interface.tab_icon_color` | `tabs.icon_count`, `tabs.icon_color` |
 | `terminal.new_tab_cwd` | `tabs.new_tab_directory` |
+| `generated_titles` | `tabs.prefer_generated_titles` |
 | `pane_density`, `pane_header`, `pane_padding` | `panes.density`, `panes.headers`, `panes.padding` |
 | `interface.pane_padding_vertical` | `panes.padding_vertical` |
 | `interface.fade_inactive_panes` | `panes.fade_inactive` |

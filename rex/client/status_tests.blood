@@ -56,7 +56,7 @@ test "an answer that is older than an event is dropped" {
         w.release(0)
         w.pass(SECOND_NS)
         assert w.tab_word("work", "w1") is .Some(word) && word == .NeedsInput
-        assert w.client.hosts()[0].sessions[0].tabs[0].message == "new"
+        assert w.client.hosts()[0].sessions[0].tabs[0].says == "new"
     }
 }
 
@@ -71,9 +71,10 @@ test "a tab says what goes on in it until it was seen" {
         assert w.client.needs_you() == 1
         assert w.client.hosts()[0].sessions[0].word == .Some(.NeedsInput) && w.client.hosts()[0].sessions[0].waiting == 1
         w.run_command(.GoToNextActivity)
-        assert w.window() == "w2"
+        // It is on show, so there is nothing left to go to for it.
+        assert w.window() == "w2" && w.client.needs_you() == 0
         w.run_command(.GoToNextActivity)
-        assert w.window() == "w3"
+        assert w.window() == "w3" && w.client.needs_you() == 1
         // Seen, and there is nothing more to say about it.
         w.go("work", .Some("w1"))
         assert w.tab_word("notes", "w3") == .None
@@ -228,7 +229,7 @@ test "a read that comes after an event about another record still tells the rest
         w.release(0)
         w.pass(SECOND_NS)
         assert w.client.needs_you() == 0
-        assert w.client.hosts()[0].sessions[0].tabs[1].message == "2 of 9"
+        assert w.client.hosts()[0].sessions[0].tabs[1].says == "2 of 9"
     }
 }
 
@@ -339,4 +340,65 @@ test "a notification that waited isn't sent once the person has looked" {
         w.pass(5 * SECOND_NS)
         assert w.notified().is_empty()
     }
+}
+
+test "rows say what a program says about itself, which one it is and since when" {
+    provide { rex.link.Rex.Memory } {
+        let w = world_with(talkative())
+        w.start(0, two_panes())
+        w.pass(SECOND_NS)
+        let then = w.now
+        w.status("work", "b", .Blocked, "May I?")
+        w.pass(SECOND_NS)
+        let tab = w.client.hosts()[0].sessions[0].tabs[0].clone()
+        assert tab.says == "May I?" && tab.since == then
+        let panes = w.client.panes()
+        assert panes[0].says.is_empty() && panes[0].since == 0
+        assert panes[1].says == "May I?" && panes[1].since == then && panes[1].word == .Some(.NeedsInput)
+    }
+}
+
+test "a floating pane that was put away still says what it wants" {
+    provide { rex.link.Rex.Memory } {
+        let w = world_with(talkative())
+        w.start(0, two_panes())
+        w.run_command(.NewFloatingPane)
+        w.run_command(.MinimizeFloatingPane)
+        w.pass(SECOND_NS)
+        assert w.client.minimized().len() == 1 && w.client.minimized()[0].word is .None
+        w.status("work", "block-new-1", .Blocked, "May I?")
+        assert w.client.minimized()[0].word == .Some(.NeedsInput) && w.client.minimized()[0].says == "May I?"
+    }
+}
+
+test "a title that the shell set gives way to the program and its folder, when the config wants that" {
+    provide { rex.link.Rex.Memory } {
+        let w = world([a_session("work", [a_tab("w1", leaf("a"))])])
+        w.block_event("work", "a", .ProgramChanged { name: "vim", cwd: "/srv/app", shell: .Some(5) })
+        w.block_event("work", "a", .TitleChanged { title: "me@desk: ~", owner: .Some(5) })
+        assert w.client.panes()[0].name == "vim - app"
+        w.block_event("work", "a", .TitleChanged { title: "notes.md", owner: .Some(9) })
+        assert w.client.panes()[0].name == "notes.md"
+        // Back at the prompt that title is no longer true.
+        w.block_event("work", "a", .ProgramChanged { name: "zsh", cwd: "/srv/app", shell: .Some(5) })
+        assert w.client.panes()[0].name == "zsh - app"
+        w.client.config.tabs.prefer_generated_titles = false
+        assert w.client.panes()[0].name == "notes.md"
+    }
+}
+
+/// What a notification about another tab says below its title.
+priv fn note_below(move setup: Setup) -> str needs { rex.link.Rex, rex.link.RexControl } {
+    let w = world_with(move setup)
+    w.start(0, two_sessions())
+    w.block_event("notes", "d", .TitleChanged { title: "deploy" })
+    w.pass(SECOND_NS)
+    w.status("notes", "d", .Blocked, "May I?")
+    for effect in w.effects { if effect is .Notify { notice, .. } { return notice.body.clone() } }
+    ""
+}
+
+test "a notification names its tab, and its host when there are several" {
+    provide { rex.link.Rex.Memory } { assert note_below(talkative()) == "May I?\ndeploy · notes" }
+    provide { rex.link.Rex.Memory } { assert note_below(setup(["desk", "forge"])) == "May I?\ndeploy · notes · desk" }
 }

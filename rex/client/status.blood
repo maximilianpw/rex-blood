@@ -152,7 +152,8 @@ priv fn Session.learn(mut s: Session, read: Read, clock: u64, answer: std.json.V
         .Title => {
             let title = try { rex.wire.read_title(answer)? } catch { rex.wire.Malformed { .. } => return false }
             s.facts.with_value_mut(at) { mut facts =>
-                facts.title = title.clone()
+                facts.title = title.title.clone()
+                facts.title_owner = title.owner
                 facts.title_at = clock
             }
         }
@@ -161,6 +162,7 @@ priv fn Session.learn(mut s: Session, read: Read, clock: u64, answer: std.json.V
             s.facts.with_value_mut(at) { mut facts =>
                 facts.program = program.name.clone()
                 facts.cwd = program.cwd.clone()
+                facts.shell = program.shell
                 facts.program_at = clock
             }
             s.status.apply(read.block, .ProgramChanged { name: program.name.clone(), cwd: "" }, false)
@@ -174,6 +176,7 @@ fn Client.on_block(mut c: Client, i: u64, j: u64, block: str, event: rex.wire.Bl
     let at = c.hosts[i].sessions[j].facts.ensure_str(block, Facts {})
     c.hosts[i].sessions[j].facts.with_value_mut(at) { mut facts => facts.take(event, clock) }
     let before = c.hosts[i].sessions[j].status.pane(block)
+    c.hosts[i].sessions[j].status.set_time(now)
     c.hosts[i].sessions[j].status.apply(block, event, true)
     let after = c.hosts[i].sessions[j].status.pane(block)
     c.end_answered(i, j, block)
@@ -191,22 +194,29 @@ fn Client.on_block(mut c: Client, i: u64, j: u64, block: str, event: rex.wire.Bl
     }
 }
 
+fn Facts.has_weak_title(facts: Facts) -> bool {
+    facts.title_owner is .Some(owner) && (facts.shell == .Some(owner) || rex.wire.is_shell(facts.program))
+}
+
 priv fn Facts.take(mut facts: Facts, event: rex.wire.BlockEvent, clock: u64) {
     match event {
-        .TitleChanged { title } => {
+        .TitleChanged { title, owner } => {
             facts.title = title.clone()
+            facts.title_owner = owner
             facts.title_at = clock
         }
         .PwdChanged { pwd } => facts.pwd = local_path(pwd)
-        .ProgramChanged { name, cwd } => {
+        .ProgramChanged { name, cwd, shell } => {
             facts.program = name.clone()
             facts.cwd = cwd.clone()
+            if shell is .Some(_) { facts.shell = shell }
             facts.program_at = clock
         }
         .StatusChanged(record) => facts.note_told(record.id, clock)
         .StatusRemoved { ids } => for id in ids { facts.note_told(id, clock) }
+        .ChildExited { .. } => facts.ended = true
         .Bell | .Notification { .. } | .Progress { .. } | .ClipboardWritten(_) | .SelectionCopied(_) | .UrlClicked { .. }
-            | .ChildExited { .. } | .Other { .. } => {}
+            | .Other { .. } => {}
     }
 }
 
@@ -216,12 +226,15 @@ priv fn Facts.note_told(mut facts: Facts, id: str, clock: u64) {
     facts.told.push((id.clone(), clock))
 }
 
-/// Tabs that wait for the person, on every host that is online.
+/// Tabs that wait for the person, on every host that is online, other than the one on show.
 pub fn Client.needs_you(c: Client) -> u64 {
     let count: u64 = 0
     for host in c.hosts {
         if !host.is_online() { continue }
         for j in 0..host.sessions.len() { count += rex.model.needs_you(host.activities(j)) }
+    }
+    if c.tab_on_show() is .Some((i, j, k)) && c.shown_view(i, j) is .Some(view) && c.hosts[i].is_online() {
+        count -= rex.model.needs_you([c.hosts[i].activity(j, view.tabs[k])])
     }
     count
 }
