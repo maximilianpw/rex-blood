@@ -264,7 +264,8 @@ A pasted image, and files that are pasted, dropped or chosen, go to the host of 
 there. `rex.app` (`transfers.blood`) asks for a ticket when the worker is ready for the next file, since one lasts
 60 seconds, and `rex.transfer` carries the bytes.
 
-The stream is a WebSocket to `/api/data` with the subprotocol `rex.data.bytes.v1`. Its HELLO, WELCOME and REJECT
+`upload_begin` and `download_begin` want a `ref` with a new UUID, `upload:UUID` or `download:UUID`, and answer with a
+ticket. The stream is a WebSocket to `/api/data` with the subprotocol `rex.data.bytes.v1`. Its HELLO, WELCOME and REJECT
 are those of a terminal's stream. After that:
 
 - An upload is binary messages of at most 65536 bytes, exactly as many bytes as `upload_begin` was told, and then
