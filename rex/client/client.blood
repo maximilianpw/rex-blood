@@ -26,6 +26,10 @@ pub struct Setup {
     /// The session shown last on each host, newest first: the endpoint as `Endpoint.format` writes it,
     /// and the session's ID.
     pub history: Vec<(str, str)>
+    /// What an earlier window left. It only counts for `Client.new`.
+    pub kept: Kept = Kept {}
+    /// What servers call this client. For `Client.new` it is what `rex.link` tells them when it connects.
+    pub label: str = ""
 }
 
 /// How a terminal's cells fit its pane. Lengths are in points except the last two, which are in
@@ -91,6 +95,15 @@ pub enum Effect {
 pub struct Client {
     priv config: rex.config.Config
     priv hosts: Vec<Host> = []
+    /// The addresses of hosts in the order that the person gave them.
+    priv host_order: Vec<str> = []
+    /// The addresses of the hosts that the person disconnected.
+    priv parted: Vec<str> = []
+    /// Tabs that were muted in an earlier window and haven't been found on a host yet.
+    priv muted_before: Vec<str> = []
+    priv label: str
+    /// What `rex.link` still calls this client when it connects.
+    priv first_label: str
     priv current: Option<rex.link.HostId> = .None
     priv history: Vec<(str, str)>
     priv stage: Option<Stage> = .None
@@ -117,12 +130,13 @@ pub struct Client {
     priv performed: Vec<Performed> = []
     /// The shortcuts for a host whose server hasn't said.
     priv local_keys: rex.keys.Table
+    priv layout: rex.keys.Layout = rex.keys.Layout.new()
     priv local_in_force: Vec<rex.wire.Binding>
     priv matcher: rex.keys.Matcher
     priv held: Vec<Held> = []
     /// A session that was made or brought back, to go to when the server announces it.
     priv expected: Option<Spot> = .None
-    /// What was closed and can still be brought back, and since when.
+    /// What was closed and can still be brought back, and until when.
     priv closed: Vec<(Closing, u64)> = []
     priv leaving: Vec<Leaving> = []
     /// What the server has closed and can bring back, and the person hasn't been told of.
@@ -154,13 +168,19 @@ pub fn Client.new(move setup: Setup, now: u64) -> Client needs { rex.link.Rex } 
     let c = Client {
         config: setup.config.clone()
         history: std.mem.take(mut setup.history)
-        local_in_force: in_force(keymap, local_keys)
+        host_order: std.mem.take(mut setup.kept.host_order)
+        parted: std.mem.take(mut setup.kept.parted_hosts)
+        muted_before: std.mem.take(mut setup.kept.muted_tabs)
+        label: setup.label.clone()
+        first_label: setup.label.clone()
+        local_in_force: in_force(keymap, local_keys, rex.keys.Layout.new())
         local_keys
         matcher: rex.keys.Matcher.new()
         focus_told: rex.model.FocusTold.new()
         now
     }
     for host in hosts { c.add_host(host, true) }
+    c.arrange_hosts()
     c.current = c.first_host()
     c.settle(now)
     c
@@ -171,11 +191,12 @@ pub fn Client.configure(mut c: Client, move setup: Setup, now: u64, mut effects:
     c.config = setup.config.clone()
     if !same_keys {
         let keymap = local_keymap(c.config)
-        c.local_keys = rex.keys.Table.build(keymap)
-        c.local_in_force = in_force(keymap, c.local_keys)
+        c.local_keys = rex.keys.Table.build(keymap, c.layout)
+        c.local_in_force = in_force(keymap, c.local_keys, c.layout)
         c.matcher.reset()
         c.want_keymaps(now)
     }
+    c.rename_client(setup.label)
     c.match_hosts(setup.hosts)
     for i in 0..c.hosts.len() { c.want_listed(i) }
     c.touch()
@@ -304,6 +325,7 @@ fn Client.settle(mut c: Client, now: u64) needs { rex.link.Rex } {
     c.tell_focus()
     c.end_holds()
     c.forget_left()
+    c.forget_muted()
     c.see()
     c.withdraw_gone()
     c.note_visit()

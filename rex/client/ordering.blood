@@ -1,0 +1,120 @@
+namespace rex.client
+
+/// A session that is on show in its new place already. The server only takes a move from a client that is
+/// attached to the session, so `call` is `.None` until it is.
+struct Moving {
+    session: str
+    before: Option<str>
+    call: Option<u64> = .None
+}
+
+/// Puts a session where it is the one at `to` among those of its host, or last. It is shown there at once.
+pub fn Client.move_session(mut c: Client, host: rex.link.HostId, session: str, to: u64, now: u64) needs { rex.link.Rex } {
+    let .Some(i) = c.host_at(host) else { return }
+    let .Some(j) = c.session_at(i, session) else { return }
+    let others = [other.id.clone() for other in c.hosts[i].sessions if other.id != session]
+    if !c.hosts[i].is_online() || std.num.min(to, others.len()) == j { return }
+    let before = others.get_cloned(to)
+    c.hosts[i].put_session(session, before)
+    c.dirty = true
+    c.hosts[i].forget_unsent(session)
+    c.hosts[i].moving.push(Moving { session: session.clone(), before })
+    let at = c.session_at(i, session) ?? return
+    if c.hosts[i].sessions[at].attached == .Yes { c.send_moves(i, session) } else { c.attach(i, at) }
+    c.settle(now)
+}
+
+priv fn Host.forget_unsent(mut host: Host, session: str) { host.moving.retain { moving => moving.session != session || moving.call.is_some() } }
+
+priv fn Host.forget_sent(mut host: Host, call: u64) { host.moving.retain { moving => moving.call != .Some(call) } }
+
+/// Asks for the moves of a session that this client is attached to by now.
+fn Client.send_moves(mut c: Client, i: u64, session: str) needs { rex.link.Rex } {
+    for m in 0..c.hosts[i].moving.len() {
+        if c.hosts[i].moving[m].session != session || c.hosts[i].moving[m].call.is_some() { continue }
+        let before = c.hosts[i].moving[m].before.clone()
+        let call = c.ask(i, .Moved, rex.wire.ask.move_session(session, before))
+        c.hosts[i].moving[m].call = .Some(call)
+    }
+}
+
+/// Attaching failed, which the person has been told, so the session stays where the server has it.
+fn Client.drop_moves(mut c: Client, i: u64, session: str) needs { rex.link.Rex } {
+    let count = c.hosts[i].moving.len()
+    c.hosts[i].forget_unsent(session)
+    if c.hosts[i].moving.len() < count { c.hosts[i].misplaced = true }
+    c.put_right(i)
+}
+
+fn Client.on_moved(mut c: Client, i: u64, call: u64, result: Result<std.json.Value, rex.link.CallError>) needs { rex.link.Rex } {
+    c.hosts[i].forget_sent(call)
+    if result is .Err(error) {
+        c.say(.Error, "The session couldn't be moved: ${c.reason(i, error)}")
+        c.hosts[i].misplaced = true
+    }
+    c.put_right(i)
+}
+
+/// Reads the server's order when the one on show may be another, once nothing of ours changes it any more.
+priv fn Client.put_right(mut c: Client, i: u64) needs { rex.link.Rex } {
+    if !c.hosts[i].misplaced || !c.hosts[i].moving.is_empty() || !c.hosts[i].is_online() { return }
+    c.hosts[i].misplaced = false
+    let _ = c.ask(i, .Sessions, rex.wire.ask.list_sessions())
+}
+
+fn Client.on_session_moved(mut c: Client, i: u64, id: str, before: Option<str>) {
+    c.hosts[i].put_session(id, before)
+    c.hosts[i].moved_at = c.hosts[i].clock
+    if !c.hosts[i].moving.is_empty() {
+        // Someone else's move came between, and which was first only the server knows.
+        if !c.hosts[i].moving.any({ moving => moving.session == id && moving.before == before }) { c.hosts[i].misplaced = true }
+        for m in 0..c.hosts[i].moving.len() {
+            let ours = c.hosts[i].moving[m].session.clone()
+            let place = c.hosts[i].moving[m].before.clone()
+            c.hosts[i].put_session(ours, place)
+        }
+    }
+    c.dirty = true
+}
+
+/// Before another session, or last when `before` isn't there.
+priv fn Host.put_session(mut host: Host, id: str, before: Option<str>) {
+    let .Some(from) = host.sessions.find_index { session => session.id == id } else { return }
+    if before == .Some(id.clone()) { return }
+    let .Some(session) = host.sessions.try_remove(from) else { return }
+    let to: Option<u64> = match before { .Some(other) => host.sessions.find_index({ held => held.id == other }), .None => .None }
+    host.sessions.insert(to ?? host.sessions.len(), move session) catch { NotFound { .. } => return }
+}
+
+/// Puts the sessions in the order of a list that the server gave when its clock was at `clock`.
+fn Host.follow_list(mut host: Host, names: Vec<rex.wire.SessionName>, clock: u64) {
+    if !host.moving.is_empty() || host.moved_at > clock { return }
+    let ordered: Vec<Session> = []
+    for name in names {
+        if host.sessions.find_index({ session => session.id == name.session_id }) is .Some(at) && host.sessions.try_remove(at) is .Some(session) { ordered.push(move session) }
+    }
+    for session in move std.mem.take(mut host.sessions) { ordered.push(move session) }
+    host.sessions = move ordered
+}
+
+/// Lists the hosts in this order from now on, by their addresses. Those it doesn't name come after.
+pub fn Client.order_hosts(mut c: Client, addresses: Vec<str>) {
+    let order = [address.clone() for address in addresses if !address.is_empty()]
+    for address in c.host_order { if !order.contains(address) { order.push(address.clone()) } }
+    order.truncate(std.num.min(order.len(), MOST_ORDERED))
+    c.host_order = order
+    c.arrange_hosts()
+    c.dirty = true
+}
+
+priv const MOST_ORDERED: u64 = 256
+
+/// Those that the person gave no place stay in their order, below the others.
+fn Client.arrange_hosts(mut c: Client) {
+    let ordered: Vec<Host> = []
+    for address in c.host_order {
+        if c.hosts.find_index({ host => host.address() == address }) is .Some(at) && c.hosts.try_remove(at) is .Some(host) { ordered.push(move host) }
+    }
+    for host in move std.mem.take(mut c.hosts) { ordered.push(move host) }
+    c.hosts = move ordered
+}
