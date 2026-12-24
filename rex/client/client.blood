@@ -97,6 +97,18 @@ pub struct Client {
     /// Goes up whenever another tab is on show, to tell which panes were shown last.
     priv turn: u64 = 0
     priv on_show: Option<Tabspot> = .None
+    priv visits: Visits = Visits {}
+    /// The shortcuts for a host whose server hasn't said.
+    priv local_keys: rex.keys.Table
+    priv matcher: rex.keys.Matcher
+    /// A session that was made or brought back, to go to when the server announces it.
+    priv expected: Option<Spot> = .None
+    /// Where something was closed that can be brought back, and when.
+    priv closed: Vec<(rex.link.HostId, u64)> = []
+    /// Questions that wait for an answer.
+    priv prompts: Vec<(str, rex.link.HostId)> = []
+    /// The time of the last call.
+    priv now: u64
     priv next_host: u32 = 1u32
     priv next_pane: u64 = 1
     priv next_call: u64 = 1
@@ -125,7 +137,13 @@ struct Awaited {
 
 pub fn Client.new(move setup: Setup, now: u64) -> Client needs { rex.link.Rex } {
     let hosts = std.mem.take(mut setup.hosts)
-    let c = Client { config: setup.config.clone(), history: std.mem.take(mut setup.history) }
+    let c = Client {
+        config: setup.config.clone()
+        history: std.mem.take(mut setup.history)
+        local_keys: local_table(setup.config)
+        matcher: rex.keys.Matcher.new()
+        now
+    }
     for host in hosts { c.add_host(host, true) }
     c.current = c.first_host()
     c.settle(now)
@@ -134,8 +152,15 @@ pub fn Client.new(move setup: Setup, now: u64) -> Client needs { rex.link.Rex } 
 
 /// The config file changed.
 pub fn Client.configure(mut c: Client, move setup: Setup, now: u64, mut effects: Vec<Effect>) needs { rex.link.Rex } {
+    let same_keys = c.config.shortcuts == setup.config.shortcuts && c.config.client == setup.config.client
     c.config = setup.config.clone()
+    if !same_keys {
+        c.local_keys = local_table(c.config)
+        c.matcher.reset()
+        c.want_keymaps(now)
+    }
     c.match_hosts(setup.hosts)
+    for i in 0..c.hosts.len() { c.want_listed(i, now) }
     c.touch()
     c.finish(now, mut effects)
 }
@@ -156,6 +181,9 @@ pub fn Client.tick(mut c: Client, now: u64, mut effects: Vec<Effect>) needs { re
     c.pace_wishes(now)
     c.pace_sizes(now)
     c.notice_slow(now)
+    c.expire_keymaps(now)
+    c.pump_reads(now)
+    c.pump_notices(now)
     c.finish(now, mut effects)
 }
 
@@ -165,7 +193,10 @@ pub fn Client.deadline(c: Client) -> Option<u64> {
     if c.awaiting is .Some(awaited) { next = sooner(next, awaited.until) }
     next = sooner_of(next, c.wishes_due())
     next = sooner_of(next, c.sizes_due())
-    sooner_of(next, c.opening_due())
+    next = sooner_of(next, c.opening_due())
+    next = sooner_of(next, c.keymaps_due())
+    next = sooner_of(next, c.reads_due())
+    sooner_of(next, c.notices_due())
 }
 
 fn sooner(a: Option<u64>, b: u64) -> Option<u64> {
@@ -225,6 +256,7 @@ fn Client.finish(mut c: Client, now: u64, mut effects: Vec<Effect>) needs { rex.
 
 /// Brings what is attached, owned and sized in line with what is on show.
 fn Client.settle(mut c: Client, now: u64) needs { rex.link.Rex } {
+    c.now = now
     if !c.unsettled { return }
     c.unsettled = false
     c.choose_session()
@@ -232,6 +264,9 @@ fn Client.settle(mut c: Client, now: u64) needs { rex.link.Rex } {
     c.keep_panes(now)
     c.claim_visible(now)
     c.fit_panes(now)
+    c.see()
+    c.note_visit()
+    c.pump_reads(now)
 }
 
 fn Client.say(mut c: Client, tone: Tone, text: str) {

@@ -1,0 +1,399 @@
+namespace rex.client
+
+/// Runs a command from the palette, a menu or a button, or after the person said yes to `confirm_for`.
+/// The ones the window does come back as `Effect.Window`.
+pub fn Client.run(mut c: Client, move command: rex.keys.Command, now: u64, mut effects: Vec<Effect>) needs { rex.link.Rex } {
+    c.now = now
+    c.perform(move command, now)
+    c.finish(now, mut effects)
+}
+
+fn Client.perform(mut c: Client, move command: rex.keys.Command, now: u64) needs { rex.link.Rex } {
+    match command {
+        .NewSession | .SelectSession { .. } | .NextSession | .PreviousSession | .CloseSession | .RefreshSessions | .UndoClose
+            | .GoBack | .GoForward | .GoToNextActivity | .ReconnectHost { .. } => c.go_command(command, now)
+        .NewTab | .CloseTab | .NextTab | .PreviousTab | .GoToTab { .. } | .MoveTab { .. } => c.tab_command(command, now)
+        .SplitPane { .. } | .FocusPane { .. } | .FocusNextPane | .FocusPreviousPane | .MovePane { .. } | .ResizePane { .. }
+            | .BalancePanes | .ZoomPane | .ClosePane | .FloatPane | .NewFloatingPane | .MinimizeFloatingPane
+            | .MovePaneToNewTab | .SendKey { .. } | .ClearPane => c.pane_command(command, now)
+        .MoveTabToSession { to } => match to {
+            .Next => c.move_tab_beside(1, now)
+            .Previous => c.move_tab_beside(-1, now)
+            .Choose => c.hand_over(move command)
+        }
+        .EnterMode { name, once } => c.enter_mode(name, once)
+        .ExitMode => {
+            c.matcher.exit()
+            c.dirty = true
+        }
+        .ExitAllModes => {
+            c.matcher.exit_all()
+            c.dirty = true
+        }
+        .ReloadConfig => {
+            c.reload_servers(now)
+            c.hand_over(move command)
+        }
+        .OpenUrl { url } => c.effects.push(.OpenUrl { url: url.clone(), spot: c.focus() ?? c.nowhere() })
+        .GoToDirectory | .InsertPath | .ForwardKey => {}
+        .SwitchSession | .RenameSession | .RenameTab | .RenamePane | .MovePaneToTab | .Copy | .Paste | .SelectAll | .EnterCopyMode
+            | .ExitCopyMode | .OpenSearch | .NextMatch | .PreviousMatch | .CloseSearch | .PreviousPrompt | .NextPrompt
+            | .ScrollLines { .. } | .ScrollPages { .. } | .ScrollToTop | .ScrollToBottom | .SwitchHost | .AddHost | .RemoveHost
+            | .ToggleSidebar | .ToggleActivity | .ToggleToolbar | .ToggleTabPlacement | .TogglePaneHeaders | .IncreaseFont
+            | .DecreaseFont | .ResetFont | .ChooseTheme { .. } | .ToggleFullscreen | .TogglePalette | .OpenSettings | .Close
+            | .CopyConfigPath => c.hand_over(move command)
+    }
+}
+
+/// Leaves a command to the window.
+fn Client.hand_over(mut c: Client, move command: rex.keys.Command) { c.effects.push(.Window { command: move command, pane: c.focused_pane() }) }
+
+priv fn Client.nowhere(c: Client) -> Spot { Spot { host: c.current ?? rex.link.HostId { raw: 0u32 }, session: "", block: "" } }
+
+priv fn Client.enter_mode(mut c: Client, name: str, once: bool) {
+    let matcher = std.mem.replace(mut c.matcher, rex.keys.Matcher.new())
+    let known = try {
+        matcher.enter(c.table(), name, once)?
+        true
+    } catch { rex.keys.UnknownMode { .. } => false }
+    c.matcher = move matcher
+    c.dirty = true
+    if !known { c.say(.Warning, "There is no key mode called $name.") }
+}
+
+/// Only a server on this computer reads its config again when asked, and only over its socket file.
+priv fn Client.reload_servers(mut c: Client, now: u64) needs { rex.link.Rex } {
+    for i in 0..c.hosts.len() {
+        if !c.hosts[i].is_online() || !(c.hosts[i].endpoint is .Some(.Unix { .. })) { continue }
+        let _ = c.ask(i, .Said { session: "", failed: "The Rex config of ${c.hosts[i].name} couldn't be read" }, rex.wire.ask.reload_config(), now)
+    }
+}
+
+// Going places
+
+priv fn Client.go_command(mut c: Client, command: rex.keys.Command, now: u64) needs { rex.link.Rex } {
+    match command {
+        .NewSession => if c.current is .Some(host) { c.create_session(host, .None, now) }
+        .SelectSession { session_id, window_id } => c.select_session(session_id, window_id, now)
+        .NextSession => c.step_session(1, now)
+        .PreviousSession => c.step_session(-1, now)
+        .CloseSession => c.close_session(now)
+        .RefreshSessions => c.refresh_sessions(now)
+        .UndoClose => c.undo_close(now)
+        .GoBack => c.go(true, now)
+        .GoForward => c.go(false, now)
+        .GoToNextActivity => if c.next_activity() is .Some(spot) { c.go_to(spot.host, spot.session, .Some(spot.window), .None, now) }
+        .ReconnectHost { host } => c.reconnect(host, now)
+        _ => {}
+    }
+}
+
+/// The host on show first, because an ID from a shortcut most likely means one of its sessions.
+priv fn Client.select_session(mut c: Client, session: str, window: Option<str>, now: u64) needs { rex.link.Rex } {
+    if c.current is .Some(id) && c.host_at(id) is .Some(i) && c.session_at(i, session) is .Some(_) {
+        c.go_to(id, session, window, .None, now)
+        return
+    }
+    for i in 0..c.hosts.len() {
+        if c.session_at(i, session) is .Some(_) {
+            c.go_to(c.hosts[i].id, session, window, .None, now)
+            return
+        }
+    }
+    c.say(.Warning, "There is no session with the ID $session.")
+}
+
+/// Goes round the sessions of every host that is online, in the order they are listed.
+priv fn Client.step_session(mut c: Client, by: i64, now: u64) needs { rex.link.Rex } {
+    let places: Vec<(rex.link.HostId, str)> = []
+    let here: u64 = 0
+    for i in 0..c.hosts.len() {
+        if !c.hosts[i].is_online() { continue }
+        for session in c.hosts[i].sessions {
+            if c.current == .Some(c.hosts[i].id) && c.hosts[i].selected == .Some(session.id.clone()) { here = places.len() }
+            places.push((c.hosts[i].id, session.id.clone()))
+        }
+    }
+    if places.len() < 2 { return }
+    let (host, session) = places[stepped(here, by, places.len())].clone()
+    c.go_to(host, session, .None, .None, now)
+}
+
+fn stepped(at: u64, by: i64, count: u64) -> u64 { ((at.to_i64() + by + count.to_i64()) % count.to_i64()).to_u64() }
+
+/// Asks for the views again that may be wrong, which none should be.
+priv fn Client.refresh_sessions(mut c: Client, now: u64) needs { rex.link.Rex } {
+    for i in 0..c.hosts.len() {
+        if !c.hosts[i].is_online() { continue }
+        let _ = c.ask(i, .Sessions, rex.wire.ask.list_sessions(), now)
+        for j in 0..c.hosts[i].sessions.len() {
+            c.hosts[i].sessions[j].stale = true
+            c.want_view(i, j, now)
+        }
+    }
+}
+
+/// `.None` tries every host that isn't connected.
+priv fn Client.reconnect(mut c: Client, wanted: Option<str>, now: u64) needs { rex.link.Rex } {
+    let tried: u64 = 0
+    for i in 0..c.hosts.len() {
+        if c.hosts[i].is_online() || c.hosts[i].endpoint is .None { continue }
+        if wanted is .Some(name) && c.hosts[i].name != name && c.hosts[i].address() != name { continue }
+        rex.link.Rex.send(c.hosts[i].id, .Reconnect)
+        tried += 1
+    }
+    if tried == 0 && wanted is .Some(name) {
+        let known = c.hosts.any({ host => host.name == name || host.address() == name })
+        c.say(.Info, if known { "$name is connected already." } else { "There is no host called $name." })
+    }
+    let _ = now
+}
+
+// Tabs
+
+priv fn Client.tab_command(mut c: Client, command: rex.keys.Command, now: u64) needs { rex.link.Rex } {
+    let .Some((i, j)) = c.session_on_show() else { return }
+    if command is .NewTab {
+        c.new_tab(i, j, now)
+        return
+    }
+    let .Some((_, _, k)) = c.tab_on_show() else { return }
+    let .Some(view) = c.shown_view(i, j) else { return }
+    let count = view.tabs.len()
+    let window = view.tabs[k].window_id.clone()
+    match command {
+        .CloseTab => c.close_window(i, j, window, now)
+        .NextTab => c.show_tab(i, j, stepped(k, 1, count), now)
+        .PreviousTab => c.show_tab(i, j, stepped(k, -1, count), now)
+        .GoToTab { spot: .Nth { number } } => if number >= 1 && number <= count { c.show_tab(i, j, number - 1, now) }
+        .GoToTab { spot: .Last } => c.show_tab(i, j, count - 1, now)
+        .MoveTab { to } => {
+            // Past the end is the other end.
+            let to_first = to == .Forward && k + 1 == count
+            let to_last = to == .Backward && k == 0
+            let before: Option<str> = if to_last { .None } else if to_first { .Some(view.tabs[0].window_id.clone()) } else if to == .Forward {
+                match view.tabs.get_view(k + 2) { .Some(tab) => .Some(tab.window_id.clone()), .None => .None }
+            } else { .Some(view.tabs[k - 1].window_id.clone()) }
+            c.request_move(i, j, window, before, now)
+        }
+        _ => {}
+    }
+}
+
+fn Client.show_tab(mut c: Client, i: u64, j: u64, k: u64, now: u64) needs { rex.link.Rex } {
+    let .Some(view) = c.shown_view(i, j) else { return }
+    if active_tab(view) == .Some(k) { return }
+    let window = view.tabs[k].window_id.clone()
+    c.claim_all = true
+    c.matcher.cancel_sequence()
+    c.wish(i, j, .ShowTab { window }, now)
+}
+
+fn Client.request_move(mut c: Client, i: u64, j: u64, window: str, before: Option<str>, now: u64) needs { rex.link.Rex } {
+    let session = c.hosts[i].sessions[j].id.clone()
+    if before == .Some(window.clone()) { return }
+    let request = rex.wire.ask.move_tab(session, window, before)
+    let _ = c.ask(i, .Said { session: move session, failed: "The tab couldn't be moved" }, move request, now)
+}
+
+priv fn Client.move_tab_beside(mut c: Client, by: i64, now: u64) needs { rex.link.Rex } {
+    let .Some((i, j)) = c.session_on_show() else { return }
+    let count = c.hosts[i].sessions.len()
+    if count < 2 { return }
+    c.send_tab(c.hosts[i].sessions[stepped(j, by, count)].id, now)
+}
+
+/// Moves the tab on show to another session of its host and goes along.
+pub fn Client.move_tab_to(mut c: Client, session: str, now: u64, mut effects: Vec<Effect>) needs { rex.link.Rex } {
+    c.send_tab(session, now)
+    c.finish(now, mut effects)
+}
+
+priv fn Client.send_tab(mut c: Client, to: str, now: u64) needs { rex.link.Rex } {
+    let .Some((i, j)) = c.session_on_show() else { return }
+    let .Some(window) = c.window_on_show() else { return }
+    let from = c.hosts[i].sessions[j].id.clone()
+    if from == to || c.session_at(i, to) is .None { return }
+    let request = rex.wire.ask.move_tab_to_session(from, window, to, true)
+    let _ = c.ask(i, .SentTab { session: move from, to: to.clone(), window: move window }, move request, now)
+}
+
+/// Goes along with a tab that was moved to another session.
+fn Client.follow_tab(mut c: Client, i: u64, to: str, window: str, now: u64) needs { rex.link.Rex } {
+    if c.session_at(i, to) is .Some(j) {
+        c.hosts[i].sessions[j].stale = true
+        c.want_view(i, j, now)
+    }
+    c.go_to(c.hosts[i].id, to, .Some(window.clone()), .None, now)
+}
+
+// Panes
+
+priv fn Client.pane_command(mut c: Client, command: rex.keys.Command, now: u64) needs { rex.link.Rex } {
+    let .Some((i, j, k)) = c.tab_on_show() else { return }
+    let .Some(view) = c.shown_view(i, j) else { return }
+    let tab = view.tabs[k].clone()
+    let .Some(block) = tab.focused_block_id.clone() else { return }
+    let .Some((_, l, _)) = find_block(view, block) else { return }
+    let session = c.hosts[i].sessions[j].id.clone()
+    match command {
+        .SplitPane { side } => c.split(i, j, block, side, now)
+        .FocusPane { to, wrap } => if beside_pane(c.placement(), block, toward(to), wrap) is .Some(next) { c.focus_block(next, now) }
+        .FocusNextPane => c.step_pane(tab, block, 1, now)
+        .FocusPreviousPane => c.step_pane(tab, block, -1, now)
+        .MovePane { to } => if rex.model.neighbour(c.placement(), block, toward(to), false) is .Some(other) {
+            let _ = c.ask(i, .Said { session: session.clone(), failed: "The pane couldn't be moved" }, rex.wire.ask.swap_blocks(session, block, other), now)
+        }
+        .ResizePane { to, percent } => if rex.model.resize_step(tab, block, toward(to), percent) is .Some(resize) { c.divide(i, j, tab, resize, now) }
+        .BalancePanes => for resize in rex.model.balance(tab) { c.divide(i, j, tab, resize, now) }
+        .ZoomPane => {
+            c.claim_all = true
+            c.wish(i, j, .Zoom { block: block.clone(), on: tab.zoomed_block_id != .Some(block) }, now)
+        }
+        .ClosePane => c.close_block(i, j, block, now)
+        .FloatPane => if tab.layers[l].kind == .Floating { c.unfloat(i, j, tab, block, now) } else {
+            c.change(i, session, rex.wire.ask.float_block(session, block, floating_bounds(tab)), "The pane couldn't be lifted out", now)
+        }
+        .NewFloatingPane => {
+            c.change(i, session, rex.wire.ask.new_floating(session, floating_bounds(tab), c.directory_for_new(i)), "The pane couldn't be opened", now)
+        }
+        .MinimizeFloatingPane => if tab.layers[l].kind == .Floating {
+            c.change(i, session, rex.wire.ask.set_layer_state(session, tab.layers[l].layer_id, .Minimized), "The pane couldn't be minimised", now)
+        }
+        .MovePaneToNewTab => c.move_out(i, j, block, now)
+        .SendKey { chord } => c.send_chord(chord, now)
+        .ClearPane => c.invoke_here("com.superlogical.terminal.clear", "{}", .Block, .Palette, now)
+        _ => {}
+    }
+}
+
+fn toward(to: rex.keys.Direction) -> rex.model.Toward { match to { .Left => .Left, .Right => .Right, .Up => .Up, .Down => .Down } }
+
+/// A floating pane wholly on that side comes first, because it lies on top. Then the pane beside in
+/// the same layer, and from a floating pane whatever lies that way below it.
+fn beside_pane(placement: rex.model.Placement, block: str, to: rex.model.Toward, wrap: bool) -> Option<str> {
+    let here = placement.area_of(block)?
+    let above: Option<(f32, u64)> = .None
+    let around: Option<(f32, u64)> = .None
+    for p in 0..placement.panes.len() {
+        let pane = placement.panes[p]
+        if pane.block_id == block { continue }
+        let gap = gap_toward(here, pane.area, to)
+        if pane.place is .Floating { .. } && gap >= -1.0 && shares_edge(here, pane.area, to) && (above is .None || above is .Some((least, _)) && gap < least) {
+            above = .Some((gap, p))
+        }
+        let far = center_toward(here, pane.area, to)
+        if far > 1.0 && (around is .None || around is .Some((least, _)) && far < least) { around = .Some((far, p)) }
+    }
+    if above is .Some((_, p)) { return .Some(placement.panes[p].block_id.clone()) }
+    if rex.model.neighbour(placement, block, to, false) is .Some(next) { return .Some(next) }
+    if is_floating(placement, block) && around is .Some((_, p)) { return .Some(placement.panes[p].block_id.clone()) }
+    if wrap { rex.model.neighbour(placement, block, to, true) } else { .None }
+}
+
+priv fn is_floating(placement: rex.model.Placement, block: str) -> bool {
+    placement.panes.any({ pane => pane.block_id == block && pane.place is .Floating { .. } })
+}
+
+/// How far `other` begins beyond the edge of `here`. Negative when it doesn't lie wholly on that side.
+priv fn gap_toward(here: rex.model.Area, other: rex.model.Area, to: rex.model.Toward) -> f32 {
+    match to {
+        .Left => here.x - other.right()
+        .Right => other.x - here.right()
+        .Up => here.y - other.bottom()
+        .Down => other.y - here.bottom()
+    }
+}
+
+priv fn center_toward(here: rex.model.Area, other: rex.model.Area, to: rex.model.Toward) -> f32 {
+    let across = other.x + other.w / 2.0 - here.x - here.w / 2.0
+    let down = other.y + other.h / 2.0 - here.y - here.h / 2.0
+    match to { .Left => -across, .Right => across, .Up => -down, .Down => down }
+}
+
+priv fn shares_edge(here: rex.model.Area, other: rex.model.Area, to: rex.model.Toward) -> bool {
+    match to {
+        .Left | .Right => other.y < here.bottom() && other.bottom() > here.y
+        .Up | .Down => other.x < here.right() && other.right() > here.x
+    }
+}
+
+/// Goes round the panes of the tab that aren't minimized.
+priv fn Client.step_pane(mut c: Client, tab: rex.wire.Tab, block: str, by: i64, now: u64) needs { rex.link.Rex } {
+    let blocks: Vec<str> = []
+    for layer in tab.layers { if !layer.minimized { for held in layer.blocks { blocks.push(held.block_id.clone()) } } }
+    let .Some(at) = blocks.find_index { held => held == block } else { return }
+    if blocks.len() > 1 { c.focus_block(blocks[stepped(at, by, blocks.len())], now) }
+}
+
+fn Client.divide(mut c: Client, i: u64, j: u64, tab: rex.wire.Tab, resize: rex.model.Resize, now: u64) needs { rex.link.Rex } {
+    for layer in tab.layers {
+        let .Some(node) = layer.layout else { continue }
+        let .Some(split_id) = split_between(node, resize.before_block, resize.after_block) else { continue }
+        c.wish(i, j, .Divide { split_id, direction: resize.direction, before: resize.before_block.clone(), after: resize.after_block.clone(), ratio: resize.ratio }, now)
+        return
+    }
+}
+
+/// The split with one block on either side.
+fn split_between(node: rex.wire.Node, before: str, after: str) -> Option<str> {
+    let .Split { split_id, before: first, after: second, .. } = node else { return .None }
+    if holds(first.view(), before) && holds(second.view(), after) { return .Some(split_id.clone()) }
+    match split_between(first.view(), before, after) { .Some(id) => .Some(id), .None => split_between(second.view(), before, after) }
+}
+
+fn holds(node: rex.wire.Node, block: str) -> bool {
+    match node {
+        .Leaf { block_id } => block_id == block
+        .Split { before, after, .. } => holds(before.view(), block) || holds(after.view(), block)
+    }
+}
+
+/// In the middle, each a little further than the last, so that none hides another.
+priv fn floating_bounds(tab: rex.wire.Tab) -> rex.wire.Frac {
+    let step = (tab.layers.count({ layer => layer.kind == .Floating }) % 6).to_f64() * 0.03
+    rex.wire.Frac { x: 0.2 + step, y: 0.18 + step, w: 0.6, h: 0.6 }
+}
+
+/// Puts a floating pane back beside the tiled one it lies on.
+priv fn Client.unfloat(mut c: Client, i: u64, j: u64, tab: rex.wire.Tab, block: str, now: u64) needs { rex.link.Rex } {
+    let placement = c.placement()
+    let .Some(area) = placement.area_of(block) else { return }
+    let x = area.x + area.w / 2.0
+    let y = area.y + area.h / 2.0
+    let below = placement.panes.find_index { pane => pane.place == .Tiled && pane.area.contains(x, y) }
+    if below is .None { below = placement.panes.find_index { pane => pane.place == .Tiled } }
+    let session = c.hosts[i].sessions[j].id.clone()
+    let (anchor, direction, side): (str, rex.wire.Direction, rex.wire.Side) = match below {
+        .Some(p) => {
+            let (across, after) = rex.model.split_for(placement.panes[p].area)
+            (placement.panes[p].block_id.clone(), across, after)
+        }
+        .None => {
+            let .Some(first) = tab.layers[0].blocks.get_view(0) else { return }
+            (first.block_id.clone(), .Horizontal, .After)
+        }
+    }
+    c.change(i, session, rex.wire.ask.move_block(session, block, anchor, direction, side), "The pane couldn't be put back", now)
+}
+
+/// Moves the focused pane beside the panes of another tab of its session.
+pub fn Client.move_pane_to_tab(mut c: Client, window: str, now: u64, mut effects: Vec<Effect>) needs { rex.link.Rex } {
+    if c.tab_on_show() is .Some((i, j, k)) && c.shown_view(i, j) is .Some(view) && tab_index(view, window) is .Some(t) && t != k {
+        let session = view.session_id.clone()
+        let anchor = view.tabs[t].layers[0].blocks.get_cloned(0)
+        if view.tabs[k].focused_block_id.clone() is .Some(block) && anchor is .Some(beside) {
+            c.claim_all = true
+            c.change(i, session, rex.wire.ask.move_block(session, block, beside.block_id, .Horizontal, .After), "The pane couldn't be moved", now)
+        }
+    }
+    c.finish(now, mut effects)
+}
+
+/// A pane that isn't a terminal has a name too.
+pub fn Client.block_name(c: Client, block: str) -> str {
+    let .Some((i, j)) = c.session_on_show() else { return "" }
+    let .Some(view) = c.shown_view(i, j) else { return "" }
+    let .Some((t, l, b)) = find_block(view, block) else { return "" }
+    c.hosts[i].sessions[j].pane_name(view.tabs[t].layers[l].blocks[b])
+}

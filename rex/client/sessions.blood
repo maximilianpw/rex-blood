@@ -25,12 +25,13 @@ struct Session {
     /// Changes of owner by block, with the host's clock. A view asked for earlier doesn't have them.
     owners: Map<str, (Option<str>, u64)>
     facts: Map<str, Facts>
+    status: rex.model.StatusBook
 }
 
 @derive(Copy, Eq, Show)
 enum Attachment { No, Asked, Yes }
 
-/// What a terminal is called and where it is.
+/// What a terminal is called and where it is. The times are the host's clock at the last event about it.
 @derive(Eq, Show)
 struct Facts {
     title: str = ""
@@ -39,6 +40,11 @@ struct Facts {
     pwd: str = ""
     /// Where the program in the foreground is.
     cwd: str = ""
+    title_at: u64 = 0
+    program_at: u64 = 0
+    status_at: u64 = 0
+    /// Whether what happened before this connection has been asked for.
+    read: bool = false
 }
 
 /// Something asked of the server that is shown before the server did it.
@@ -75,7 +81,7 @@ struct Wished {
 fn Wished.latest(w: Wished) -> view Wish { match w.next { .Some(wish) => wish, .None => w.wish } }
 
 fn Session.new(name: rex.wire.SessionName) -> Session {
-    Session { id: name.session_id.clone(), label: name.label.clone(), owners: Map.new(), facts: Map.new() }
+    Session { id: name.session_id.clone(), label: name.label.clone(), owners: Map.new(), facts: Map.new(), status: rex.model.StatusBook.new() }
 }
 
 fn Session.forget_connection(mut s: Session) {
@@ -85,6 +91,7 @@ fn Session.forget_connection(mut s: Session) {
     s.attached = .No
     s.wishes.clear()
     s.owners.clear()
+    s.facts.for_each_mut { _block, mut facts => facts.read = false }
     s.show()
 }
 
@@ -157,7 +164,7 @@ priv fn grant_focus(mut view: rex.wire.View, block: str) {
     let .Some((t, l, _)) = find_block(view, block) else { return }
     view.active_window_id = .Some(view.tabs[t].window_id.clone())
     view.tabs[t].layers[l].minimized = false
-    if view.tabs[t].focused_block_id is .Some(held) && held == block { return }
+    if view.tabs[t].focused_block_id == .Some(block.clone()) { return }
     view.tabs[t].focused_block_id = .Some(block.clone())
     if view.tabs[t].layers[l].kind == .Floating {
         view.tabs[t].zoomed_block_id = .None
@@ -193,7 +200,10 @@ fn Client.session_at(c: Client, i: u64, id: str) -> Option<u64> {
 
 fn Client.on_session_gone(mut c: Client, i: u64, id: str) {
     let .Some(j) = c.session_at(i, id) else { return }
-    if c.hosts[i].selected is .Some(selected) && selected == id { c.hosts[i].selected = c.next_to_show(i, j) }
+    if c.hosts[i].selected is .Some(selected) && selected == id {
+        let before = c.last_visited(c.hosts[i].id, id)
+        c.hosts[i].selected = if before is .Some(_) { before } else { c.next_to_show(i, j) }
+    }
     let _ = c.hosts[i].sessions.try_remove(j)
     c.touch()
 }
@@ -235,6 +245,7 @@ fn Client.take_view(mut c: Client, i: u64, j: u64, view: rex.wire.View, clock: u
     c.hosts[i].sessions[j].stale = false
     c.hosts[i].sessions[j].label = fresh.label.clone()
     let revision = fresh.revision
+    c.line_up(i, j, fresh)
     if revision > c.hosts[i].sessions[j].announced { c.hosts[i].sessions[j].announced = revision }
     c.hosts[i].sessions[j].view = .Some(move fresh)
     c.hosts[i].sessions[j].fulfil(revision)
@@ -279,7 +290,7 @@ fn Client.on_session_event(mut c: Client, i: u64, j: u64, move event: rex.wire.S
             c.want_view(i, j, now)
         }
         .OwnerChanged { block_id, owner } => c.on_owner(i, j, block_id, owner),
-        .Block { block_id, event: happened } => c.on_block(i, j, block_id, move happened, now),
+        .Block { block_id, event: happened } => c.on_block(i, j, block_id, happened, now),
         .BlockClosed { .. } | .Other { .. } => {}
     }
 }
@@ -290,24 +301,11 @@ fn Client.forget_blocks(mut c: Client, i: u64, j: u64, before: rex.wire.View, af
             for block in layer.blocks {
                 if find_block(after, block.block_id) is .Some(_) { continue }
                 let _ = c.hosts[i].sessions[j].facts.remove(block.block_id)
+                c.hosts[i].sessions[j].status.forget(block.block_id)
                 let _ = c.hosts[i].sessions[j].owners.remove(block.block_id)
             }
         }
     }
-}
-
-fn Client.on_block(mut c: Client, i: u64, j: u64, block: str, move event: rex.wire.BlockEvent, _now: u64) {
-    let at = c.hosts[i].sessions[j].facts.ensure_str(block, Facts {})
-    match move event {
-        .TitleChanged { title } => c.hosts[i].sessions[j].facts.with_value_mut(at) { mut facts => facts.title = title.clone() },
-        .PwdChanged { pwd } => c.hosts[i].sessions[j].facts.with_value_mut(at) { mut facts => facts.pwd = local_path(pwd) },
-        .ProgramChanged { name, cwd } => c.hosts[i].sessions[j].facts.with_value_mut(at) { mut facts =>
-            facts.program = name.clone()
-            facts.cwd = cwd.clone()
-        },
-        _ => return,
-    }
-    c.dirty = true
 }
 
 /// The path in what a shell reports as `file://host/path`.
