@@ -1,28 +1,29 @@
 namespace rex.client
 
 /// `rex do` stops waiting after 10 seconds.
-priv const PERFORM_TIME: u64 = 9_000_000_000
+priv const PERFORM_TIME: u64 = 9 * SECOND
 
 /// An action that another program asked for and that hasn't been answered yet.
 struct Performed {
     host: rex.link.HostId
     call_id: str
     until: u64
+    wants: Wanted
     /// It still waits for the pane that it is about.
-    ahead: bool
+    ahead: bool = false
     /// What it asked the servers for.
     calls: Vec<u64> = []
-    closes: Option<Closing> = .None
-    /// What it runs, unless it closes something.
-    command: Option<rex.keys.Command> = .None
     failed: Option<str> = .None
 }
+
+@derive(Eq, Show)
+priv enum Wanted { Closes(Closing), Runs(rex.keys.Command) }
 
 priv fn Purpose.is_deed(purpose: Purpose) -> bool {
     match purpose {
         .Wish { .. } | .Typed { .. } | .Key | .Said { .. } | .CreateSession | .SentTab { .. } | .MovedOut { .. } | .Closed(_)
             | .Moved | .Undone | .Action { .. } | .Folders(.Change { .. }) => true
-        .View { .. } | .Attach { .. } | .Own { .. } | .Resize { .. } | .Nothing | .Read(_) | .Keymap { .. } | .Hosts | .Sessions
+        .View { .. } | .Attach { .. } | .Own { .. } | .Resize { .. } | .Nothing | .ProgramAnswer | .Read(_) | .Keymap { .. } | .Hosts | .Sessions
             | .Version | .Foreign { .. } | .CopyPart { .. } | .Folders(.Read(_)) | .Ports { .. } | .Passage { .. } => false
     }
 }
@@ -34,16 +35,16 @@ priv fn Client.deeds_since(c: Client, first: u64) -> Vec<u64> {
 
 /// Runs an action for a program that hears about it once it is done.
 fn Client.perform_for(mut c: Client, i: u64, call_id: str, move command: rex.keys.Command) needs { rex.link.Rex } {
-    let first = c.next_call
+    let first = c.next.call
     let ahead = c.waits(command)
     let asked = command.clone()
-    if ahead { let _ = c.keep_ahead(.Command(move command)) } else { c.perform(move command) }
-    c.performed.push(Performed { host: c.hosts[i].id, call_id: call_id.clone(), until: c.now + PERFORM_TIME, ahead, calls: c.deeds_since(first), command: .Some(move asked) })
+    c.perform_or_wait(move command)
+    c.performed.push(Performed { host: c.hosts[i].id, call_id: call_id.clone(), until: c.now + PERFORM_TIME, ahead, calls: c.deeds_since(first), wants: .Runs(move asked) })
 }
 
 fn Client.close_for(mut c: Client, i: u64, call_id: str, what: Closing) {
     c.effects.push(.Close(what.clone()))
-    c.performed.push(Performed { host: c.hosts[i].id, call_id: call_id.clone(), until: c.now + PERFORM_TIME, ahead: false, closes: .Some(what.clone()) })
+    c.performed.push(Performed { host: c.hosts[i].id, call_id: call_id.clone(), until: c.now + PERFORM_TIME, wants: .Closes(what.clone()) })
 }
 
 /// What was kept for a pane on its way has now asked the servers for everything since `first`.
@@ -55,9 +56,11 @@ fn Client.note_ahead_done(mut c: Client, first: u64) {
 /// Before the answer to a call is acted on.
 fn Client.note_outcome(mut c: Client, i: u64, call: u64, result: Result<std.json.Value, rex.link.CallError>) {
     let why: Option<str> = match result { .Ok(_) => .None, .Err(error) => .Some(c.reason(i, error)) }
-    let closing: Option<Closing> = match c.leaving.find({ leaving => leaving.call == .Some(call) }) { .Some(leaving) => .Some(leaving.what), .None => .None }
+    let closing: Option<Closing> = match c.closings.under_way.find({ leaving => leaving.call == .Some(call) }) { .Some(leaving) => .Some(leaving.what), .None => .None }
     for performed in mut c.performed {
-        let is_its = performed.calls.contains(call) || performed.closes is .Some(what) && closing is .Some(closed) && (what.parts().contains(closed) || closed == (Closing.Session { host: what.host(), session: what.session() }))
+        let is_its = performed.calls.contains(call)
+            || performed.wants is .Closes(what) && closing is .Some(closed)
+                && (what.parts().contains(closed) || closed == (Closing.Session { host: what.host(), session: what.session() }))
         performed.calls = [id for id in performed.calls if id != call]
         if is_its && why is .Some(_) { performed.failed = why.clone() }
     }
@@ -66,14 +69,14 @@ fn Client.note_outcome(mut c: Client, i: u64, call: u64, result: Result<std.json
 /// The window couldn't do a command that came to it as an effect. `why` is a sentence for the program that asked for
 /// it, if one did. Call it before the next `tick`.
 pub fn Client.window_failed(mut c: Client, command: rex.keys.Command, why: str) {
-    for performed in mut c.performed { if performed.failed is .None && performed.command == .Some(command.clone()) { performed.failed = .Some(why.clone()) } }
+    for performed in mut c.performed { if performed.failed is .None && performed.wants == .Runs(command.clone()) { performed.failed = .Some(why.clone()) } }
 }
 
 /// `.None` while it isn't known yet. A failure is a code of the protocol and a sentence.
 priv fn Client.outcome(c: Client, performed: Performed) -> Option<Option<(str, str)>> {
     let late = c.now >= performed.until
     if performed.failed is .Some(why) { return .Some(.Some(("internal", "It failed: $why"))) }
-    if performed.closes is .Some(what) && c.place_of(what) is .Some(_) {
+    if performed.wants is .Closes(what) && c.place_of(what) is .Some(_) {
         return if late { .Some(.Some(("refused", "It hasn't been closed. The person at that window may have been asked and hasn't agreed."))) } else { .None }
     }
     if performed.calls.is_empty() && !(performed.ahead && c.awaiting is .Some(_)) { return .Some(.None) }
@@ -100,6 +103,6 @@ fn Client.answer_performed(mut c: Client) needs { rex.link.Rex } {
 
 fn Client.performed_due(c: Client) -> Option<u64> {
     let next: Option<u64> = .None
-    for performed in c.performed { next = sooner(next, if c.outcome(performed) is .Some(_) { 0 } else { performed.until }) }
+    for performed in c.performed { next = earliest(next, .Some(if c.outcome(performed) is .Some(_) { 0 } else { performed.until })) }
     next
 }

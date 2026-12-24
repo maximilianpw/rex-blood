@@ -4,17 +4,30 @@ namespace rex.client
 /// `Effect.Window`, and those that close something as `Effect.Close`.
 pub fn Client.run(mut c: Client, move command: rex.keys.Command, now: u64, mut effects: Vec<Effect>) needs { rex.link.Rex } {
     c.now = now
-    if c.waits(command) { let _ = c.keep_ahead(.Command(move command)) } else { c.perform(move command) }
+    c.perform_or_wait(move command)
     c.finish(mut effects)
 }
 
 fn Client.perform(mut c: Client, move command: rex.keys.Command) needs { rex.link.Rex } {
     match command {
-        .NewSession | .SelectSession { .. } | .NextSession | .PreviousSession | .RefreshSessions | .UndoClose
-            | .GoBack | .GoForward | .GoToNextActivity | .ReconnectHost { .. } | .NewSessionOnHost
-            | .DisconnectHost { .. } => c.go_command(command)
+        .NewSession => if c.current is .Some(host) { c.create_session(host, .None) }
+        .NewSessionOnHost => c.new_session_on_host()
+        .SelectSession { session_id, window_id } => c.select_session(session_id, window_id)
+        .NextSession => c.step_session(1, .None)
+        .PreviousSession => c.step_session(-1, .None)
+        .RefreshSessions => c.refresh_sessions()
+        .UndoClose => c.undo_close()
+        .GoBack => c.go(true)
+        .GoForward => c.go(false)
+        .GoToNextActivity => if c.next_activity() is .Some(spot) { c.go_to(spot.host, spot.session, .Some(spot.window), .None) }
+        .ReconnectHost { host } => c.reconnect(host)
+        .DisconnectHost { host } => c.disconnect_host(host)
         .ClosePane | .CloseTab | .CloseSession | .CloseOtherTabs | .CloseOtherPanes => if c.closing(command) is .Some(what) { c.effects.push(.Close(what)) }
-        .NewTab | .NextTab | .PreviousTab | .GoToTab { .. } | .MoveTab { .. } => c.tab_command(command)
+        .NewTab => if c.session_on_show() is .Some((i, j)) { c.new_tab(i, j) }
+        .NextTab => c.step_tab(1)
+        .PreviousTab => c.step_tab(-1)
+        .GoToTab { spot } => c.go_to_tab(spot)
+        .MoveTab { to } => c.move_tab(to)
         .SplitPane { .. } | .FocusPane { .. } | .FocusNextPane | .FocusPreviousPane | .MovePane { .. } | .ResizePane { .. }
             | .BalancePanes | .ZoomPane | .FloatPane | .NewFloatingPane | .MinimizeFloatingPane | .MinimizeAllFloating
             | .MovePaneToNewTab | .SendKey { .. } | .ClearPane => c.pane_command(command)
@@ -74,24 +87,6 @@ priv fn Client.reload_servers(mut c: Client) needs { rex.link.Rex } {
     }
 }
 
-priv fn Client.go_command(mut c: Client, command: rex.keys.Command) needs { rex.link.Rex } {
-    match command {
-        .NewSessionOnHost => c.new_session_on_host()
-        .NewSession => if c.current is .Some(host) { c.create_session(host, .None) }
-        .SelectSession { session_id, window_id } => c.select_session(session_id, window_id)
-        .NextSession => c.step_session(1, .None)
-        .PreviousSession => c.step_session(-1, .None)
-        .RefreshSessions => c.refresh_sessions()
-        .UndoClose => c.undo_close()
-        .GoBack => c.go(true)
-        .GoForward => c.go(false)
-        .GoToNextActivity => if c.next_activity() is .Some(spot) { c.go_to(spot.host, spot.session, .Some(spot.window), .None) }
-        .ReconnectHost { host } => c.reconnect(host)
-        .DisconnectHost { host } => c.disconnect_host(host)
-        _ => {}
-    }
-}
-
 /// The host on show first, because an ID from a shortcut most likely means one of its sessions.
 fn Client.find_session(c: Client, session: str) -> Option<(u64, u64)> {
     if c.current is .Some(id) && c.host_at(id) is .Some(i) && c.session_at(i, session) is .Some(j) { return .Some((i, j)) }
@@ -130,38 +125,34 @@ priv fn Client.refresh_sessions(mut c: Client) needs { rex.link.Rex } {
         if !c.hosts[i].is_online() { continue }
         let _ = c.ask(i, .Sessions, rex.wire.ask.list_sessions())
         for j in 0..c.hosts[i].sessions.len() {
-            c.hosts[i].sessions[j].stale = true
-            c.want_view(i, j)
+            c.reread(i, j)
         }
     }
 }
 
-priv fn Client.tab_command(mut c: Client, command: rex.keys.Command) needs { rex.link.Rex } {
-    let .Some((i, j)) = c.session_on_show() else { return }
-    if command is .NewTab {
-        c.new_tab(i, j)
-        return
-    }
-    let .Some((_, _, k)) = c.tab_on_show() else { return }
+priv fn Client.step_tab(mut c: Client, by: i64) needs { rex.link.Rex } {
+    let .Some((i, j, k)) = c.tab_on_show() else { return }
     let .Some(view) = c.shown_view(i, j) else { return }
-    let count = view.tabs.len()
-    let window = view.tabs[k].window_id.clone()
-    match command {
-        .NextTab => c.show_tab(i, j, stepped(k, 1, count))
-        .PreviousTab => c.show_tab(i, j, stepped(k, -1, count))
-        .GoToTab { spot: .Nth { number } } => if number >= 1 && number <= count { c.show_tab(i, j, number - 1) } else { c.say(.Info, "There is no tab $number in this session.") }
-        .GoToTab { spot: .Last } => c.show_tab(i, j, count - 1)
-        .MoveTab { to } => {
-            // Past the end is the other end.
-            let to_first = to == .Forward && k + 1 == count
-            let to_last = to == .Backward && k == 0
-            let before: Option<str> = if to_last { .None } else if to_first { .Some(view.tabs[0].window_id.clone()) } else if to == .Forward {
-                match view.tabs.get_view(k + 2) { .Some(tab) => .Some(tab.window_id.clone()), .None => .None }
-            } else { .Some(view.tabs[k - 1].window_id.clone()) }
-            c.request_move(i, j, window, before)
-        }
-        _ => {}
+    c.show_tab(i, j, stepped(k, by, view.tabs.len()))
+}
+
+priv fn Client.go_to_tab(mut c: Client, spot: rex.keys.TabSpot) needs { rex.link.Rex } {
+    let .Some((i, j, _)) = c.tab_on_show() else { return }
+    let .Some(view) = c.shown_view(i, j) else { return }
+    let number = match spot { .Nth { number } => number, .Last => view.tabs.len() }
+    if number == 0 || number > view.tabs.len() { c.say(.Info, "There is no tab $number in this session.") } else { c.show_tab(i, j, number - 1) }
+}
+
+/// Past the end is the other end.
+priv fn Client.move_tab(mut c: Client, to: rex.keys.TabStep) needs { rex.link.Rex } {
+    let .Some((i, j, k)) = c.tab_on_show() else { return }
+    let .Some(view) = c.shown_view(i, j) else { return }
+    let before: Option<u64> = match to {
+        .Forward => if k + 1 == view.tabs.len() { .Some(0) } else { .Some(k + 2) }
+        .Backward => if k == 0 { .None } else { .Some(k - 1) }
     }
+    let window = view.tabs[k].window_id.clone()
+    c.request_move(i, j, window, if before is .Some(at) && view.tabs.get_view(at) is .Some(tab) { .Some(tab.window_id.clone()) } else { .None })
 }
 
 fn Client.show_tab(mut c: Client, i: u64, j: u64, k: u64) needs { rex.link.Rex } {
@@ -206,8 +197,7 @@ priv fn Client.send_tab(mut c: Client, to: str) needs { rex.link.Rex } {
 /// Goes along with a tab that was moved to another session.
 fn Client.follow_tab(mut c: Client, i: u64, to: str, window: str) needs { rex.link.Rex } {
     if c.session_at(i, to) is .Some(j) {
-        c.hosts[i].sessions[j].stale = true
-        c.want_view(i, j)
+        c.reread(i, j)
     }
     c.go_to(c.hosts[i].id, to, .Some(window.clone()), .None)
 }
@@ -247,7 +237,7 @@ priv fn Client.pane_command(mut c: Client, command: rex.keys.Command) needs { re
         .MinimizeAllFloating => c.minimize_all(i, session, tab)
         .MovePaneToNewTab => c.move_out(i, j, block)
         .SendKey { chord } => c.send_chord(chord)
-        .ClearPane => c.invoke_here("com.superlogical.terminal.clear", "{}", .Block, .Palette, true)
+        .ClearPane => c.invoke_here(Invocation { action: "com.superlogical.terminal.clear", args: "{}", kind: .Block, origin: .Palette, is_ours: true })
         _ => {}
     }
 }

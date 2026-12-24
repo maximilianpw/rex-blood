@@ -129,8 +129,8 @@ priv fn Client.start_forward(mut c: Client, spot: Spot, port: u16, program: str,
         c.say(.Error, "Port $port of ${c.hosts[i].name} can't be forwarded, because $MAX_FORWARDS ports are already. Stop one of them first.")
         return
     }
-    let id = rex.link.ForwardId { raw: c.next_forward }
-    c.next_forward += 1
+    let id = rex.link.ForwardId { raw: c.next.forward }
+    c.next.forward += 1
     c.forwards.push(Forward { id, host: spot.host, port, program: program.clone(), links: match followed { .Some(link) => [link.clone()], .None => [] } })
     rex.link.Rex.send(spot.host, .Forward { forward: id, session: spot.session.clone(), port })
 }
@@ -178,30 +178,26 @@ fn Client.forget_forwards(mut c: Client) {
 pub fn Client.read_ports(mut c: Client, pane: rex.link.PaneId, now: u64, mut effects: Vec<Effect>) needs { rex.link.Rex } {
     c.now = now
     c.port_search = .None
-    let host: Option<u64> = if c.spot_of(pane) is .Some(spot) { c.host_at(spot.host) } else { .None }
-    if host is .Some(i) && c.hosts[i].is_online() {
-        c.port_search = .Some(PortSearch { pane, host: c.hosts[i].id, terminals: c.terminals_of(i, pane) })
-        c.ask_ports()
-    } else {
-        c.effects.push(.Ports { pane, result: .Err(if host is .None { "This terminal is closed." } else { "This terminal's host isn't connected." }) })
+    match c.reachable(pane) {
+        .Ok((i, spot)) => {
+            c.port_search = .Some(PortSearch { pane, host: spot.host, terminals: c.terminals_to_search(i, spot) })
+            c.ask_ports()
+        }
+        .Err(why) => c.effects.push(.Ports { pane, result: .Err(why) })
     }
     c.finish(mut effects)
 }
 
 pub fn Client.leave_ports(mut c: Client) { c.port_search = .None }
 
-priv fn Client.terminals_of(c: Client, i: u64, pane: rex.link.PaneId) -> Vec<Searched> {
-    let found: Vec<Searched> = []
-    if c.spot_of(pane) is .Some(spot) { found.push(Searched { session: spot.session, block: spot.block }) }
+priv fn Client.terminals_to_search(c: Client, i: u64, first: Spot) -> Vec<Searched> {
+    let found = [Searched { session: first.session.clone(), block: first.block.clone() }]
     for j in 0..c.hosts[i].sessions.len() {
         let .Some(view) = c.shown_view(i, j) else { continue }
         for tab in view.tabs {
-            for layer in tab.layers {
-                for block in layer.blocks {
-                    if found.len() >= MAX_SEARCHED { return found }
-                    if !is_terminal(block) || found.any({ one => one.block == block.block_id }) { continue }
-                    found.push(Searched { session: view.session_id.clone(), block: block.block_id.clone() })
-                }
+            for block in terminals_of(tab) {
+                if found.len() >= MAX_SEARCHED { return found }
+                if !found.any({ one => one.block == block }) { found.push(Searched { session: view.session_id.clone(), block: block.clone() }) }
             }
         }
     }
@@ -209,8 +205,7 @@ priv fn Client.terminals_of(c: Client, i: u64, pane: rex.link.PaneId) -> Vec<Sea
 }
 
 priv fn Client.ask_ports(mut c: Client) needs { rex.link.Rex } {
-    let .Some(taken) = std.mem.replace(mut c.port_search, .None) else { return }
-    let search = taken
+    let .Some(search) = c.port_search.take() else { return }
     if c.host_at(search.host) is .Some(i) {
         for one in mut search.terminals {
             if one.state != .Due { continue }
@@ -235,8 +230,7 @@ fn Client.on_ports(mut c: Client, i: u64, pane: rex.link.PaneId, block: str, res
             []
         }
     }
-    let .Some(taken) = std.mem.replace(mut c.port_search, .None) else { return }
-    let search = taken
+    let .Some(search) = c.port_search.take() else { return }
     if search.pane == pane && search.terminals.find_index({ one => one.block == block }) is .Some(at) {
         search.terminals[at].state = if search.terminals[at].state == .Outdated { .Due } else { .Known }
         search.terminals[at].ports = move ports
@@ -248,8 +242,7 @@ fn Client.on_ports(mut c: Client, i: u64, pane: rex.link.PaneId, block: str, res
 }
 
 fn Client.on_ports_changed(mut c: Client, block: str) needs { rex.link.Rex } {
-    let .Some(taken) = std.mem.replace(mut c.port_search, .None) else { return }
-    let search = taken
+    let .Some(search) = c.port_search.take() else { return }
     if search.terminals.find_index({ one => one.block == block }) is .Some(at) {
         search.terminals[at].state = if search.terminals[at].state is .Asked | .Outdated { .Outdated } else { .Due }
     }

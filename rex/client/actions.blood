@@ -1,7 +1,7 @@
 namespace rex.client
 
 /// How often a host whose programs aren't let in is mentioned.
-priv const REFUSAL_GAP: u64 = 60_000_000_000
+priv const REFUSAL_GAP: u64 = 60 * SECOND
 
 /// Runs a server's own action, such as one from init.lua. `args` is JSON. It is an action of `host`, or else of the
 /// host on show. When another host is on show by now, it runs in the session that was on show at `host`.
@@ -15,12 +15,13 @@ pub fn Client.invoke(
 ) needs { rex.link.Rex } {
     c.now = now
     if rex.keys.Command.parse(action, args) is .Some(command) {
-        if c.waits(command) { let _ = c.keep_ahead(.Command(move command)) } else { c.perform(move command) }
+        c.perform_or_wait(move command)
     } else if own_title(action) is .Some(title) {
         c.say(.Warning, "$title can't run with that.${advice(action, args)}")
     } else {
         let kind: rex.wire.ActionKind = if action.contains(".") { .Block } else { .Lua }
-        if host is .Some(id) && c.current != host { c.invoke_at(id, action, args, kind, .Palette, true) } else { c.invoke_or_wait(action, args, kind, .Palette, true, .None) }
+        let asked = Invocation { action: action.clone(), args: args.clone(), kind, origin: .Palette, is_ours: true }
+        if host is .Some(id) && c.current != host { c.invoke_at(id, asked) } else { c.invoke_or_wait(move asked) }
     }
     c.finish(mut effects)
 }
@@ -32,43 +33,30 @@ priv fn advice(action: str, args: str) -> str {
     ""
 }
 
-fn Client.invoke_or_wait(
-    mut c: Client,
-    action: str,
-    args: str,
-    kind: rex.wire.ActionKind,
-    origin: rex.wire.ask.Origin,
-    is_ours: bool,
-    only: Option<rex.link.HostId>,
-) needs { rex.link.Rex } {
-    let waits = c.keep_ahead(.Invoke { action: action.clone(), args: args.clone(), kind, origin, is_ours, only })
-    if !waits { c.invoke_here(action, args, kind, origin, is_ours) }
+/// A server's own action, as somebody asked for it. `is_ours` is false when only another computer's config did: that may
+/// name an action of this one's, but doesn't run it.
+@derive(Eq, Show)
+struct Invocation {
+    action: str
+    args: str
+    kind: rex.wire.ActionKind
+    origin: rex.wire.ask.Origin
+    is_ours: bool
 }
 
-fn Client.invoke_here(
-    mut c: Client,
-    action: str,
-    args: str,
-    kind: rex.wire.ActionKind,
-    origin: rex.wire.ask.Origin,
-    is_ours: bool,
-) needs { rex.link.Rex } {
-    if c.current is .Some(id) { c.invoke_at(id, action, args, kind, origin, is_ours) }
+fn Client.invoke_or_wait(mut c: Client, move asked: Invocation, only: Option<rex.link.HostId> = .None) needs { rex.link.Rex } {
+    if !c.keep_ahead(.Invoke { asked: asked.clone(), only }) { c.invoke_here(asked) }
+}
+
+fn Client.invoke_here(mut c: Client, asked: Invocation) needs { rex.link.Rex } {
+    if c.current is .Some(id) { c.invoke_at(id, asked) }
 }
 
 /// A block's action runs where the block is. One from init.lua runs on this computer when its config
 /// has it, wherever the session is, and else on the session's host. One that runs on this computer can
-/// reach every other host. `is_ours` is false when only another computer's config asked for it: that may name an
-/// action of this one's, but doesn't run it.
-priv fn Client.invoke_at(
-    mut c: Client,
-    id: rex.link.HostId,
-    action: str,
-    args: str,
-    kind: rex.wire.ActionKind,
-    origin: rex.wire.ask.Origin,
-    is_ours: bool,
-) needs { rex.link.Rex } {
+/// reach every other host.
+priv fn Client.invoke_at(mut c: Client, id: rex.link.HostId, asked: Invocation) needs { rex.link.Rex } {
+    let action = asked.action
     let .Some(i) = c.host_at(id) else {
         c.say(.Warning, "$action can't run now, because its host is gone.")
         return
@@ -76,10 +64,10 @@ priv fn Client.invoke_at(
     let from = c.here_at(i)
     let session = match from { .Some(here) => here.session.clone(), .None => "" }
     let block: Option<str> = match from { .Some(here) => here.block.clone(), .None => .None }
-    let at = if kind == .Lua && is_ours { c.local_with(i, action) ?? i } else { i }
-    let servers: Vec<rex.wire.ask.OtherServer> = if kind == .Lua && c.hosts[at].local { c.other_servers(i) } else { [] }
+    let at = if asked.kind == .Lua && asked.is_ours { c.local_with(i, action) ?? i } else { i }
+    let servers: Vec<rex.wire.ask.OtherServer> = if asked.kind == .Lua && c.hosts[at].local { c.other_servers(i) } else { [] }
     let on: Option<str> = if at == i { .None } else { .Some(c.hosts[i].name.clone()) }
-    let request = try { rex.wire.ask.client_action(action, args, origin, session, block, servers, on)? } catch {
+    let request = try { rex.wire.ask.client_action(action, asked.args, asked.origin, session, block, servers, on)? } catch {
         std.json.Bad { .. } => {
             c.say(.Error, "The arguments for $action can't be read.")
             return
@@ -89,15 +77,15 @@ priv fn Client.invoke_at(
         c.say(.Warning, "$action can't run now, because ${c.hosts[at].name} isn't connected.")
         return
     }
-    if kind == .Block && c.current != .Some(id) {
+    if asked.kind == .Block && c.current != .Some(id) {
         // It might write what nobody sees.
         c.say(.Warning, "${c.action_title(i, action)} can't run now, because ${c.hosts[i].name} isn't on show any more.")
         return
     }
-    if kind == .Block && c.able().terminal {
+    if asked.kind == .Block && c.able().terminal {
         let live: Option<u64> = if c.focused_pane() is .Some(pane) && c.pane_at(pane) is .Some(p) && c.takes_input(p) { .Some(p) } else { .None }
         let .Some(p) = live else {
-            if origin == .Palette { c.say(.Warning, "${c.action_title(i, action)} can't run now, because this terminal takes no input.") }
+            if asked.origin == .Palette { c.say(.Warning, "${c.action_title(i, action)} can't run now, because this terminal takes no input.") }
             return
         }
         // Its place is among the keys typed before it.
@@ -162,39 +150,12 @@ fn Client.on_action(
         }
     }
     let queued = try { rex.wire.read_client_actions(answer)? } catch { rex.wire.Malformed { .. } => return }
-    let host = c.hosts[i].id
-    let is_trusted = c.hosts[i].is_trusted()
-    let refused: Vec<str> = []
-    if !is_trusted && queued.len() > MOST_FOLLOWING {
-        refused.push("more than $MOST_FOLLOWING things at once")
-        queued.truncate(MOST_FOLLOWING)
-    }
-    let unknown: Vec<str> = []
+    let (allowed, unknown, refused) = c.sort_following(i, queued)
     let left_out = false
     let moved_itself = false
-    for next in queued {
-        let .Some(command) = rex.keys.Command.parse(next.action, next.args) else {
-            let name = rex.model.clean_text(next.action, 80)
-            if !unknown.contains(name) { unknown.push(name) }
-            continue
-        }
-        if !is_trusted && !c.may_follow(i, command) {
-            let name = "“${rex.model.clean_text(command.title(), 40)}”"
-            if !refused.contains(name) { refused.push(name) }
-            continue
-        }
-        if !is_trusted && c.typed_at() != .Some(host) && !is_closing(command) {
-            left_out = true
-            continue
-        }
+    for command in move allowed {
         let before = c.moves
-        if !is_trusted && command is .NextSession | .PreviousSession { c.step_session(if command is .NextSession { 1 } else { -1 }, .Some(i)) } else if !is_about_focus(command) {
-            c.perform(command)
-        } else if moved_itself && (is_trusted || c.current == .Some(host)) {
-            if c.waits(command) { let _ = c.keep_ahead(if is_trusted { .Command(command) } else { .CommandOn { host, command } }) } else { c.perform(command) }
-        } else if is_closing(command) {
-            if c.closing_from(from, command) is .Some(what) { c.effects.push(.Close(what)) } else { left_out = true }
-        } else if c.is_still_at(from, moves) { c.perform(command) } else { left_out = true }
+        if !c.follow_up(i, move command, from, moves, moved_itself) { left_out = true }
         moved_itself = moved_itself || c.moves != before
     }
     let title = c.action_title(i, action)
@@ -202,6 +163,65 @@ fn Client.on_action(
     if !refused.is_empty() { c.say(.Warning, "${c.hosts[i].name} may not do this here, so it was left out of $title: ${listed(refused)}.") } else if left_out {
         c.say(.Info, "$title left something out, because the pane it was started in isn't on show any more.")
     }
+}
+
+/// The commands that may run, and the names of what this window can't do and of what the host may not have done.
+priv fn Client.sort_following(c: Client, i: u64, queued: Vec<rex.wire.QueuedAction>) -> (Vec<rex.keys.Command>, Vec<str>, Vec<str>) {
+    let is_trusted = c.hosts[i].is_trusted()
+    let allowed: Vec<rex.keys.Command> = []
+    let unknown: Vec<str> = []
+    let refused: Vec<str> = []
+    let most = if is_trusted { queued.len() } else { std.num.min(queued.len(), MOST_FOLLOWING) }
+    if queued.len() > most { refused.push("more than $MOST_FOLLOWING things at once") }
+    for next in queued.slice(0, most) {
+        let .Some(command) = rex.keys.Command.parse(next.action, next.args) else {
+            let name = rex.model.clean_text(next.action, 80)
+            if !unknown.contains(name) { unknown.push(name) }
+            continue
+        }
+        if is_trusted || c.may_follow(i, command) {
+            allowed.push(move command)
+            continue
+        }
+        let name = "“${rex.model.clean_text(command.title(), 40)}”"
+        if !refused.contains(name) { refused.push(name) }
+    }
+    (allowed, unknown, refused)
+}
+
+/// False when it is left out, because the person or the pane has gone elsewhere. `moved_itself` when a command before it
+/// in the same answer went somewhere.
+priv fn Client.follow_up(
+    mut c: Client,
+    i: u64,
+    move command: rex.keys.Command,
+    from: Option<Here>,
+    moves: u64,
+    moved_itself: bool,
+) -> bool needs { rex.link.Rex } {
+    let host = c.hosts[i].id
+    let is_trusted = c.hosts[i].is_trusted()
+    if !is_trusted && c.typed_at() != .Some(host) && !is_closing(command) { return false }
+    if !is_trusted && command is .NextSession | .PreviousSession {
+        c.step_session(if command is .NextSession { 1 } else { -1 }, .Some(i))
+        return true
+    }
+    if !is_about_focus(command) {
+        c.perform(move command)
+        return true
+    }
+    if moved_itself && (is_trusted || c.current == .Some(host)) {
+        c.perform_or_wait(move command, if is_trusted { .None } else { .Some(host) })
+        return true
+    }
+    if is_closing(command) {
+        let .Some(what) = c.closing_from(from, command) else { return false }
+        c.effects.push(.Close(what))
+        return true
+    }
+    if !c.is_still_at(from, moves) { return false }
+    c.perform(move command)
+    true
 }
 
 /// The first of them, and how many more there are.
@@ -238,13 +258,13 @@ priv fn Client.action_title(c: Client, i: u64, action: str) -> str {
 /// can't be, or else what came of it, once that is known.
 fn Client.on_perform(mut c: Client, i: u64, perform: rex.wire.Perform) needs { rex.link.Rex } {
     if !c.is_invited(i, perform) { c.say_uninvited(i, perform.action) }
-    let refused = c.refusal(i, perform)
-    if refused is .Some((code, why)) {
-        let _ = c.ask(i, .Nothing, rex.wire.ask.reply_error(perform.call_id, code, why))
-        return
+    let (command, target) = match c.accepted(i, perform) {
+        .Ok(found) => found
+        .Err((code, why)) => {
+            let _ = c.ask(i, .Nothing, rex.wire.ask.reply_error(perform.call_id, code, why))
+            return
+        }
     }
-    let .Some(command) = rex.keys.Command.parse(perform.action, perform.args) else { return }
-    let target: Option<Here> = if is_about_window(perform.action) { .None } else { match c.target_of(i, perform) { .Ok(found) => found, .Err(_) => .None } }
     if is_closing(command) && c.closing_at(target ?? c.here() ?? return, command) is .Some(what) {
         c.close_for(i, perform.call_id, what)
         return
@@ -316,22 +336,26 @@ priv fn Client.target_of(c: Client, i: u64, perform: rex.wire.Perform) -> Result
     .Ok(.Some(here))
 }
 
-/// Why an action can't run, as a code of the protocol and a sentence.
-priv fn Client.refusal(c: Client, i: u64, perform: rex.wire.Perform) -> Option<(str, str)> {
-    if !c.is_invited(i, perform) { return .Some(("refused", "This window doesn't let programs on that host run its actions. To allow it, ${c.hosts[i].remedy()}.")) }
+/// The command and the place that it names, or a code of the protocol and a sentence that says why it can't run.
+priv fn Client.accepted(c: Client, i: u64, perform: rex.wire.Perform) -> Result<(rex.keys.Command, Option<Here>), (str, str)> {
+    if !c.is_invited(i, perform) {
+        return .Err(("refused", "This window doesn't let programs on that host run its actions. To allow it, ${c.hosts[i].remedy()}."))
+    }
     let .Some(command) = rex.keys.Command.parse(perform.action, perform.args) else {
-        return .Some(("not_supported", "rex-blood has no action ${perform.action} that takes these arguments."))
+        return .Err(("not_supported", "rex-blood has no action ${perform.action} that takes these arguments."))
     }
-    let target = match c.target_of(i, perform) {
+    let named = match c.target_of(i, perform) {
         .Ok(found) => found
-        .Err(why) => return .Some(("refused", why))
+        .Err(why) => return .Err(("refused", why))
     }
-    let place = if is_about_window(perform.action) || target.is_none() { c.here() } else { target }
-    let nothing = "There is nothing for ${perform.action} to act on now."
-    if !c.able_at(place).allows(command) { return .Some(("refused", nothing)) }
-    if c.missing(command) is .Some(why) { return .Some(("refused", why)) }
-    if command is .SendKey { .. } | .ClearPane && !c.is_live_at(place) { return .Some(("refused", "That terminal isn't open in this window now, so nothing can be sent to it.")) }
-    .None
+    let target: Option<Here> = if is_about_window(perform.action) { .None } else { named }
+    let place = if target is .None { c.here() } else { target }
+    if !c.able_at(place).allows(command) { return .Err(("refused", "There is nothing for ${perform.action} to act on now.")) }
+    if c.missing(command) is .Some(why) { return .Err(("refused", why)) }
+    if command is .SendKey { .. } | .ClearPane && !c.is_live_at(place) {
+        return .Err(("refused", "That terminal isn't open in this window now, so nothing can be sent to it."))
+    }
+    .Ok((command, target))
 }
 
 /// What the arguments of a command name that isn't there.
@@ -374,7 +398,7 @@ fn Client.on_foreign_call(mut c: Client, i: u64, call: rex.wire.ForeignCall) nee
     if to is .Some(at) && why.is_empty() {
         let request = rex.wire.Request { method: call.method.clone(), payload: call.args.clone() }
         let runs: Option<rex.wire.Perform> = match rex.wire.read_perform_request(call.args) {
-            .Some((client, wanted)) if c.hosts[i].remote_control && call.method == "client.perform" && client == c.hosts[at].client_id => .Some(wanted)
+            .Some((client, wanted)) if c.hosts[i].remote_control && call.method == "client.perform" && client == c.hosts[at].connection.client_id => .Some(wanted)
             _ => .None
         }
         let _ = c.ask(at, .Foreign { asker: c.hosts[i].id, call_id: call.call_id.clone(), runs }, move request)

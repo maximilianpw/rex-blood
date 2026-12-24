@@ -9,12 +9,7 @@ struct Awaited {
     host: rex.link.HostId
     call: u64
     session: str
-    /// The one that was made, once the server has said so.
-    block: Option<str> = .None
-    /// The view that has the pane in it. `.None` until the server answered.
-    revision: Option<u64> = .None
-    /// The pane is on show, though its terminal may still be opening.
-    there: bool = false
+    arrival: Arrival = .Asked
     /// It isn't in the window yet, so a command that closes "this pane" means that one.
     is_new: bool = false
     until: u64
@@ -22,21 +17,32 @@ struct Awaited {
 }
 
 @derive(Eq, Show)
+priv enum Arrival {
+    Asked
+    /// The server has made it. The view of `revision` has it, which isn't on show yet.
+    Made { block: Option<str>, revision: u64 }
+    /// It is on show, though its terminal may still be opening.
+    There { block: Option<str> }
+}
+
+priv fn Arrival.block(arrival: Arrival) -> Option<str> {
+    match arrival { .Asked => .None, .Made { block, .. } | .There { block } => block.clone() }
+}
+
+@derive(Eq, Show)
 enum Ahead {
     Key { key: rex.wire.KeyPress, prefix: Vec<str> }
     Text(str)
     Paste(str)
-    Command(rex.keys.Command)
-    /// From a server that may do nothing on another host than this one.
-    CommandOn { host: rex.link.HostId, command: rex.keys.Command }
     /// `only` is the host that has to be on show for it.
-    Invoke { action: str, args: str, kind: rex.wire.ActionKind, origin: rex.wire.ask.Origin, is_ours: bool, only: Option<rex.link.HostId> }
+    Command { command: rex.keys.Command, only: Option<rex.link.HostId> }
+    Invoke { asked: Invocation, only: Option<rex.link.HostId> }
 }
 
 fn Client.await_view(mut c: Client, i: u64, call: u64, session: str) {
     c.moves += 1
-    let ahead: Vec<Ahead> = match std.mem.replace(mut c.awaiting, .None) { .Some(before) => before.ahead, .None => [] }
-    c.awaiting = .Some(Awaited { host: c.hosts[i].id, call, session: session.clone(), until: c.now + AWAIT_SECONDS * 1_000_000_000, ahead: move ahead })
+    let ahead: Vec<Ahead> = match c.awaiting.take() { .Some(before) => before.ahead, .None => [] }
+    c.awaiting = .Some(Awaited { host: c.hosts[i].id, call, session: session.clone(), until: c.now + AWAIT_SECONDS * SECOND, ahead: move ahead })
 }
 
 /// Whether what is typed now is meant for a pane that is still on its way.
@@ -44,7 +50,7 @@ pub fn Client.is_awaiting(c: Client) -> bool { c.awaiting is .Some(_) }
 
 /// The pane that was just asked for isn't in the window yet.
 fn Client.await_new(mut c: Client) {
-    let .Some(awaited) = std.mem.replace(mut c.awaiting, .None) else { return }
+    let .Some(awaited) = c.awaiting.take() else { return }
     awaited.is_new = true
     c.awaiting = .Some(move awaited)
 }
@@ -56,16 +62,18 @@ fn Client.waits(c: Client, command: rex.keys.Command) -> bool {
     if is_closing(command) { awaited.is_new } else { is_about_focus(command) }
 }
 
+fn Client.perform_or_wait(mut c: Client, move command: rex.keys.Command, only: Option<rex.link.HostId> = .None) needs { rex.link.Rex } {
+    if c.waits(command) { let _ = c.keep_ahead(.Command { command: move command, only }) } else { c.perform(move command) }
+}
+
 /// The server did it. Without a revision the pane is taken to be there already.
 fn Client.on_awaited(mut c: Client, i: u64, call: u64, revision: Option<u64>, block: Option<str>) {
-    let .Some(awaited) = std.mem.replace(mut c.awaiting, .None) else { return }
+    let .Some(awaited) = c.awaiting.take() else { return }
     if awaited.call == call {
-        awaited.block = block.clone()
-        awaited.revision = revision
-        awaited.there = match (revision, c.session_at(i, awaited.session)) {
-            (.Some(at), .Some(j)) => c.hosts[i].sessions[j].view is .Some(view) && view.revision >= at
-            (.Some(_), .None) => false
-            (.None, _) => true
+        awaited.arrival = .There { block: block.clone() }
+        if revision is .Some(at) {
+            let is_shown = c.session_at(i, awaited.session) is .Some(j) && c.hosts[i].sessions[j].view is .Some(view) && view.revision >= at
+            if !is_shown { awaited.arrival = .Made { block: block.clone(), revision: at } }
         }
         c.unsettled = true
     }
@@ -74,7 +82,7 @@ fn Client.on_awaited(mut c: Client, i: u64, call: u64, revision: Option<u64>, bl
 
 /// The new pane is in a session that wasn't there before.
 fn Client.await_session(mut c: Client, i: u64, call: u64, session: str, block: Option<str>) {
-    let .Some(awaited) = std.mem.replace(mut c.awaiting, .None) else { return }
+    let .Some(awaited) = c.awaiting.take() else { return }
     if awaited.call == call { awaited.session = session.clone() }
     c.awaiting = .Some(move awaited)
     c.on_awaited(i, call, .Some(0), block)
@@ -88,22 +96,22 @@ fn Client.give_up_awaited(mut c: Client, call: u64) {
 /// The connection dropped. Only a pane whose ID is known can be told from the one that has the focus
 /// when it is back.
 fn Client.break_awaited(mut c: Client, i: u64) {
-    if !(c.awaiting is .Some(awaited) && awaited.host == c.hosts[i].id && awaited.block is .None) { return }
-    if std.mem.replace(mut c.awaiting, .None) is .Some(awaited) && !awaited.ahead.is_empty() {
+    if !(c.awaiting is .Some(awaited) && awaited.host == c.hosts[i].id && awaited.arrival.block() is .None) { return }
+    if c.awaiting.take() is .Some(awaited) && !awaited.ahead.is_empty() {
         c.say(.Warning, "What you typed was dropped, because the connection to ${c.hosts[i].name} was lost.")
     }
 }
 
 fn Client.note_awaited(mut c: Client, session: str, revision: u64) {
-    let .Some(awaited) = std.mem.replace(mut c.awaiting, .None) else { return }
-    if awaited.session == session && awaited.revision is .Some(at) && at <= revision { awaited.there = true }
+    let .Some(awaited) = c.awaiting.take() else { return }
+    if awaited.session == session && awaited.arrival is .Made { block, revision: at } && at <= revision { awaited.arrival = .There { block: block.clone() } }
     c.awaiting = .Some(move awaited)
 }
 
 /// Says that typing goes to the pane on show again, because the other one takes too long.
 fn Client.expire_awaited(mut c: Client) {
     if !(c.awaiting is .Some(awaited) && c.now >= awaited.until) { return }
-    let .Some(late) = std.mem.replace(mut c.awaiting, .None) else { return }
+    let .Some(late) = c.awaiting.take() else { return }
     if !late.ahead.is_empty() {
         c.say(.Warning, "What you typed was dropped, because the ${if late.is_new { "new pane took" } else { "server took" }} more than $AWAIT_SECONDS seconds to ${if late.is_new { "open" } else { "answer" }}.")
     } else if late.is_new {
@@ -114,7 +122,7 @@ fn Client.expire_awaited(mut c: Client) {
 /// Keeps something for the pane that is on its way. False when there is none to wait for. Everything
 /// that writes to the focused pane goes through here first.
 fn Client.keep_ahead(mut c: Client, move typed: Ahead) -> bool {
-    let .Some(awaited) = std.mem.replace(mut c.awaiting, .None) else { return false }
+    let .Some(awaited) = c.awaiting.take() else { return false }
     awaited.ahead.push(move typed)
     c.awaiting = .Some(move awaited)
     true
@@ -131,14 +139,14 @@ fn Client.is_down_ahead(c: Client, name: str) -> bool {
 
 /// Lets what was typed ahead happen once the pane it was meant for can take it. True when anything did.
 fn Client.run_ahead(mut c: Client) -> bool needs { rex.link.Rex } {
-    if !(c.awaiting is .Some(awaited) && awaited.there) || c.is_opening() { return false }
-    let .Some(awaited) = std.mem.replace(mut c.awaiting, .None) else { return false }
+    if !(c.awaiting is .Some(awaited) && awaited.arrival is .There { .. }) || c.is_opening() { return false }
+    let .Some(awaited) = c.awaiting.take() else { return false }
     let any = !awaited.ahead.is_empty()
-    if any && awaited.block is .Some(block) && !(c.focus() is .Some(spot) && spot.block == block) {
+    if any && awaited.arrival.block() is .Some(block) && !(c.focus() is .Some(spot) && spot.block == block) {
         c.say(.Warning, "What you typed was dropped, because another pane has the focus now.")
         return false
     }
-    let first = c.next_call
+    let first = c.next.call
     for typed in move awaited.ahead {
         // One of them may have asked for yet another pane, which the rest is meant for.
         if c.awaiting is .Some(_) { let _ = c.keep_ahead(move typed) } else { c.do_ahead(move typed) }
@@ -159,9 +167,8 @@ priv fn Client.do_ahead(mut c: Client, move typed: Ahead) needs { rex.link.Rex }
         .Key { key, prefix } => { let _ = c.forward(key, prefix) }
         .Text(text) => if c.focused_pane() is .Some(pane) { let _ = c.write(pane, text, c.now) }
         .Paste(text) => if c.focused_pane() is .Some(pane) { let _ = c.paste(pane, text, c.now) }
-        .Command(command) => c.perform(command)
-        .CommandOn { host, command } => if c.current == .Some(host) { c.perform(command) }
-        .Invoke { action, args, kind, origin, is_ours, only } => if only is .None || c.current == only { c.invoke_here(action, args, kind, origin, is_ours) }
+        .Command { command, only } => if only is .None || c.current == only { c.perform(command) }
+        .Invoke { asked, only } => if only is .None || c.current == only { c.invoke_here(asked) }
     }
 }
 

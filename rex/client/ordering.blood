@@ -19,31 +19,31 @@ pub fn Client.move_session(mut c: Client, host: rex.link.HostId, session: str, t
     c.hosts[i].put_session(session, before)
     c.dirty = true
     c.hosts[i].forget_unsent(session)
-    c.hosts[i].moving.push(Moving { session: session.clone(), before })
+    c.hosts[i].connection.moving.push(Moving { session: session.clone(), before })
     let at = c.session_at(i, session) ?? return
     if c.hosts[i].sessions[at].attached == .Yes { c.send_moves(i, session) } else { c.attach(i, at) }
     c.settle()
 }
 
-priv fn Host.forget_unsent(mut host: Host, session: str) { host.moving.retain { moving => moving.session != session || moving.call.is_some() } }
+priv fn Host.forget_unsent(mut host: Host, session: str) { host.connection.moving.retain { moving => moving.session != session || moving.call.is_some() } }
 
-priv fn Host.forget_sent(mut host: Host, call: u64) { host.moving.retain { moving => moving.call != .Some(call) } }
+priv fn Host.forget_sent(mut host: Host, call: u64) { host.connection.moving.retain { moving => moving.call != .Some(call) } }
 
 /// Asks for the moves of a session that this client is attached to by now.
 fn Client.send_moves(mut c: Client, i: u64, session: str) needs { rex.link.Rex } {
-    for m in 0..c.hosts[i].moving.len() {
-        if c.hosts[i].moving[m].session != session || c.hosts[i].moving[m].call.is_some() { continue }
-        let before = c.hosts[i].moving[m].before.clone()
+    for m in 0..c.hosts[i].connection.moving.len() {
+        if c.hosts[i].connection.moving[m].session != session || c.hosts[i].connection.moving[m].call.is_some() { continue }
+        let before = c.hosts[i].connection.moving[m].before.clone()
         let call = c.ask(i, .Moved, rex.wire.ask.move_session(session, before))
-        c.hosts[i].moving[m].call = .Some(call)
+        c.hosts[i].connection.moving[m].call = .Some(call)
     }
 }
 
 /// Attaching failed, which the person has been told, so the session stays where the server has it.
 fn Client.drop_moves(mut c: Client, i: u64, session: str) needs { rex.link.Rex } {
-    let count = c.hosts[i].moving.len()
+    let count = c.hosts[i].connection.moving.len()
     c.hosts[i].forget_unsent(session)
-    if c.hosts[i].moving.len() < count { c.hosts[i].misplaced = true }
+    if c.hosts[i].connection.moving.len() < count { c.hosts[i].connection.misplaced = true }
     c.put_right(i)
 }
 
@@ -51,27 +51,27 @@ fn Client.on_moved(mut c: Client, i: u64, call: u64, result: Result<std.json.Val
     c.hosts[i].forget_sent(call)
     if result is .Err(error) {
         c.say(.Error, "The session couldn't be moved: ${c.reason(i, error)}")
-        c.hosts[i].misplaced = true
+        c.hosts[i].connection.misplaced = true
     }
     c.put_right(i)
 }
 
 /// Reads the server's order when the one on show may be another, once nothing of ours changes it any more.
 fn Client.put_right(mut c: Client, i: u64) needs { rex.link.Rex } {
-    if !c.hosts[i].misplaced || !c.hosts[i].moving.is_empty() || !c.hosts[i].is_online() { return }
-    c.hosts[i].misplaced = false
+    if !c.hosts[i].connection.misplaced || !c.hosts[i].connection.moving.is_empty() || !c.hosts[i].is_online() { return }
+    c.hosts[i].connection.misplaced = false
     let _ = c.ask(i, .Sessions, rex.wire.ask.list_sessions())
 }
 
 fn Client.on_session_moved(mut c: Client, i: u64, id: str, before: Option<str>) {
     c.hosts[i].put_session(id, before)
     c.hosts[i].moved_at = c.hosts[i].clock
-    if !c.hosts[i].moving.is_empty() {
+    if !c.hosts[i].connection.moving.is_empty() {
         // Each move was of the order that its author saw, so when several cross only the server knows where they led.
-        if c.hosts[i].moving.any({ moving => moving.session != id || moving.before != before }) { c.hosts[i].misplaced = true }
-        for m in 0..c.hosts[i].moving.len() {
-            let ours = c.hosts[i].moving[m].session.clone()
-            let place = c.hosts[i].moving[m].before.clone()
+        if c.hosts[i].connection.moving.any({ moving => moving.session != id || moving.before != before }) { c.hosts[i].connection.misplaced = true }
+        for m in 0..c.hosts[i].connection.moving.len() {
+            let ours = c.hosts[i].connection.moving[m].session.clone()
+            let place = c.hosts[i].connection.moving[m].before.clone()
             c.hosts[i].put_session(ours, place)
         }
     }
@@ -90,16 +90,12 @@ priv fn Host.put_session(mut host: Host, id: str, before: Option<str>) {
 /// Puts the sessions in the order of a list that the server gave when its clock was at `clock`, unless one has moved
 /// since.
 fn Host.follow_list(mut host: Host, names: Vec<rex.wire.SessionName>, clock: u64) {
-    if !host.moving.is_empty() || host.moved_at > clock {
-        host.misplaced = true
+    if !host.connection.moving.is_empty() || host.moved_at > clock {
+        host.connection.misplaced = true
         return
     }
-    let ordered: Vec<Session> = []
-    for name in names {
-        if host.sessions.find_index({ session => session.id == name.session_id }) is .Some(at) && host.sessions.try_remove(at) is .Some(session) { ordered.push(move session) }
-    }
-    for session in move std.mem.take(mut host.sessions) { ordered.push(move session) }
-    host.sessions = move ordered
+    let ids = [name.session_id.clone() for name in names]
+    host.sessions.sort_by_key { session => place_among(ids, session.id) }
 }
 
 /// Lists the hosts in this order from now on, by their addresses. Those it doesn't name come after.
@@ -116,10 +112,9 @@ priv const MOST_ORDERED: u64 = 256
 
 /// Those that the person gave no place stay in their order, below the others.
 fn Client.arrange_hosts(mut c: Client) {
-    let ordered: Vec<Host> = []
-    for address in c.host_order {
-        if c.hosts.find_index({ host => host.address() == address }) is .Some(at) && c.hosts.try_remove(at) is .Some(host) { ordered.push(move host) }
-    }
-    for host in move std.mem.take(mut c.hosts) { ordered.push(move host) }
-    c.hosts = move ordered
+    let order = c.host_order.clone()
+    c.hosts.sort_by_key { host => place_among(order, host.address()) }
 }
+
+/// What isn't among the names comes after all that are.
+fn place_among(names: Vec<str>, name: str) -> u64 { names.find_index({ known => known == name }) ?? names.len() }

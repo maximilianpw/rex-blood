@@ -9,7 +9,7 @@ priv const CLIENT_LAYERS: [str; 3] = [rex.config.APP_LAYER, rex.keys.OWN_LAYER, 
 priv fn is_client_layer(source: str) -> bool { CLIENT_LAYERS.any { name => name == source } }
 
 /// How long a server may take over the shortcuts.
-priv const KEYMAP_TIMEOUT: u64 = 8_000_000_000
+priv const KEYMAP_TIMEOUT: u64 = 8 * SECOND
 
 /// The shortcuts for the sessions of one host. See docs/decisions/0003-keymap-precedence.md.
 struct Keys {
@@ -23,18 +23,36 @@ struct Keys {
     base: Option<rex.wire.Keymap> = .None
     /// What a server said only because it lacks a mode, with the mode. Another config may have it.
     unknown_modes: Vec<(str, rex.wire.Diagnostic)> = []
-    call: Option<u64> = .None
-    asked_at: u64 = 0
-    /// This server had two requests at a time, or one with another host's shortcuts.
-    crossed: bool = false
     /// Nobody answered in time, and the person has been told.
     alone: bool = false
 }
 
+@derive(Copy)
+struct KeymapCalls {
+    /// The one whose answer counts.
+    awaited: Option<u64> = .None
+    /// `.None` once the person has been told that it is late.
+    late_at: Option<u64> = .None
+    /// This server had two requests at a time, or one with another host's shortcuts.
+    asked_twice: bool = false
+}
+
+/// rex-blood's own shortcuts, for a host whose server hasn't said. `layout` counts for every host's.
+struct OwnKeys {
+    table: rex.keys.Table
+    in_force: Vec<rex.wire.Binding>
+    layout: rex.keys.Layout
+}
+
+fn OwnKeys.build(config: rex.config.Config, layout: rex.keys.Layout) -> OwnKeys {
+    let keymap = local_keymap(config)
+    let table = rex.keys.Table.build(keymap, layout)
+    OwnKeys { in_force: rex.keys.in_force(keymap, table), table, layout: layout.clone() }
+}
+
 fn Keys.set_layout(mut keys: Keys, layout: rex.keys.Layout) -> bool {
     let .Some(keymap) = keys.keymap.clone() else { return false }
-    let .Some(held) = std.mem.replace(mut keys.table, .None) else { return false }
-    let table = held
+    let .Some(table) = keys.table.take() else { return false }
     let changed = table.set_layout(layout)
     if changed { keys.in_force = rex.keys.in_force(keymap, table) }
     keys.table = .Some(move table)
@@ -72,16 +90,16 @@ priv fn set_modes(mut keymap: rex.wire.Keymap, modes: Vec<rex.config.KeyMode>) {
 /// one takes the keys from or whose action nobody has isn't among them.
 pub fn Client.bindings(c: Client) -> Vec<rex.wire.Binding> {
     if c.current is .Some(id) && c.host_at(id) is .Some(i) && c.hosts[i].keys.table is .Some(_) { return c.hosts[i].keys.in_force.clone() }
-    c.local_in_force.clone()
+    c.own_keys.in_force.clone()
 }
 
 /// Learns from a key press what the person's keyboard has where, so that a shortcut for a place on the
 /// keyboard can be shown by the character there. Give it each press, also those that a panel takes.
 pub fn Client.learn_key(mut c: Client, press: rex.keys.Press) {
-    if !c.layout.learn(press) { return }
-    let layout = c.layout.clone()
-    if c.local_keys.set_layout(layout) {
-        c.local_in_force = rex.keys.in_force(local_keymap(c.config), c.local_keys)
+    if !c.own_keys.layout.learn(press) { return }
+    let layout = c.own_keys.layout.clone()
+    if c.own_keys.table.set_layout(layout) {
+        c.own_keys.in_force = rex.keys.in_force(local_keymap(c.config), c.own_keys.table)
         c.dirty = true
     }
     let changed = false
@@ -90,14 +108,14 @@ pub fn Client.learn_key(mut c: Client, press: rex.keys.Press) {
 }
 
 /// What is known of the person's keyboard, for showing `Client.bindings`.
-pub fn Client.layout(c: Client) -> rex.keys.Layout { c.layout.clone() }
+pub fn Client.layout(c: Client) -> rex.keys.Layout { c.own_keys.layout.clone() }
 
 /// The shortcuts in force for the host on show.
 fn Client.table(c: Client) -> view rex.keys.Table from { c } { c.table_at(c.current) }
 
 priv fn Client.table_at(c: Client, host: Option<rex.link.HostId>) -> view rex.keys.Table from { c } {
     if host is .Some(id) && c.host_at(id) is .Some(i) && c.hosts[i].keys.table is .Some(table) { return table }
-    c.local_keys
+    c.own_keys.table
 }
 
 /// The host that a key pressed now is meant for. A pane that is on its way may be on another one than that on show.
@@ -131,10 +149,10 @@ priv fn Client.ask_keymap(
         c.say(.Error, "A shortcut in the config has arguments that can't be read.")
         return
     }
-    c.hosts[server].keys.crossed = c.hosts[server].keys.crossed || step == .Local || c.is_asked_for_keymap(server)
+    c.hosts[server].connection.keymap.asked_twice = c.hosts[server].connection.keymap.asked_twice || step == .Local || c.is_asked_for_keymap(server)
     let call = c.ask(server, .Keymap { for_host: c.hosts[i].id, step }, move request)
-    c.hosts[i].keys.call = .Some(call)
-    c.hosts[i].keys.asked_at = c.now
+    c.hosts[i].connection.keymap.awaited = .Some(call)
+    c.hosts[i].connection.keymap.late_at = .Some(c.now + KEYMAP_TIMEOUT)
 }
 
 priv fn Client.keymap_request(c: Client, defaults: Vec<rex.wire.KeyLayer>) -> Option<rex.wire.Request> {
@@ -149,8 +167,8 @@ priv fn Client.is_asked_for_keymap(c: Client, server: u64) -> bool {
 /// A server goes by the last request for a keymap that it has finished, and it works on several at once and in any order.
 /// So when they crossed, ours goes out once more by itself, when all of those are answered.
 fn Client.ask_for_own_keymap_last(mut c: Client, server: u64) needs { rex.link.Rex } {
-    if !c.hosts[server].keys.crossed || !c.hosts[server].is_online() || c.is_asked_for_keymap(server) { return }
-    c.hosts[server].keys.crossed = false
+    if !c.hosts[server].connection.keymap.asked_twice || !c.hosts[server].is_online() || c.is_asked_for_keymap(server) { return }
+    c.hosts[server].connection.keymap.asked_twice = false
     let .Some(request) = c.keymap_request(default_layers(c.config)) else { return }
     let _ = c.ask(server, .Keymap { for_host: c.hosts[server].id, step: .Host }, request)
 }
@@ -185,8 +203,9 @@ fn Client.on_keymap(
     result: Result<std.json.Value, rex.link.CallError>,
 ) needs { rex.link.Rex } {
     let .Some(i) = c.host_at(host) else { return }
-    if c.hosts[i].keys.call != .Some(call) { return }
-    c.hosts[i].keys.call = .None
+    if c.hosts[i].connection.keymap.awaited != .Some(call) { return }
+    c.hosts[i].connection.keymap.awaited = .None
+    c.hosts[i].connection.keymap.late_at = .None
     c.take_keymap(i, step, result)
     if step == .Local { return }
     for j in 0..c.hosts.len() { if j == i || c.hosts[i].local { c.join(j) } }
@@ -222,8 +241,8 @@ priv fn Client.take_keymap(mut c: Client, i: u64, step: Step, result: Result<std
 priv fn Client.join(mut c: Client, i: u64) needs { rex.link.Rex } {
     let .Some(local) = c.local_server_for(i) else { return }
     let .Some(base) = c.hosts[i].keys.base else { return }
-    let waits = c.hosts[local].keys.call is .Some(_)
-        || c.calls.any({ asked => c.hosts[i].keys.call == .Some(asked.id) && asked.purpose is .Keymap { step, .. } && step == .Host })
+    let waits = c.hosts[local].connection.keymap.awaited is .Some(_)
+        || c.calls.any({ asked => c.hosts[i].connection.keymap.awaited == .Some(asked.id) && asked.purpose is .Keymap { step, .. } && step == .Host })
     if waits || !c.hosts[i].is_online() { return }
     let below = rex.keys.veil(base)
     // The request has these above that layer anyway.
@@ -345,9 +364,9 @@ priv fn add_what_layers_lose(mut keymap: rex.wire.Keymap, base: rex.wire.Keymap,
 priv fn Client.use_keymap(mut c: Client, i: u64, given: rex.wire.Keymap, step: Step) {
     let keymap = rex.keys.put_on_top(given, c.config.shortcuts.layers(), CLIENT_LAYERS)
     set_modes(mut keymap, c.config.shortcuts.modes)
-    let table = rex.keys.Table.build(keymap, c.layout)
+    let table = rex.keys.Table.build(keymap, c.own_keys.layout)
     let unusable = if step == .Local && c.hosts[i].keys.base is .Some(base) {
-        rex.keys.Table.build(part_of_host(keymap, base, c.own_layers()), c.layout).diagnostics.clone()
+        rex.keys.Table.build(part_of_host(keymap, base, c.own_layers()), c.own_keys.layout).diagnostics.clone()
     } else { table.diagnostics.clone() }
     keymap.diagnostics.append_move(unusable)
     c.hosts[i].keys.joined = step == .Local
@@ -375,30 +394,26 @@ priv fn Client.go_without(mut c: Client, i: u64, step: Step, reason: str) {
 
 fn Client.expire_keymaps(mut c: Client) {
     for i in 0..c.hosts.len() {
-        let .Some(call) = c.hosts[i].keys.call else { continue }
-        if c.now < c.hosts[i].keys.asked_at + KEYMAP_TIMEOUT { continue }
-        let .Some(at) = c.calls.find_index({ asked => asked.id == call }) else {
-            c.hosts[i].keys.call = .None
-            continue
-        }
-        // A late answer still counts.
-        c.hosts[i].keys.asked_at = std.u64.MAX - KEYMAP_TIMEOUT
-        c.go_without(i, if c.calls[at].purpose is .Keymap { step, .. } { step } else { .Host }, "it hasn't answered.")
+        let .Some(call) = c.hosts[i].connection.keymap.awaited else { continue }
+        if !(c.hosts[i].connection.keymap.late_at is .Some(at) && c.now >= at) { continue }
+        c.hosts[i].connection.keymap.late_at = .None
+        if c.calls.find({ asked => asked.id == call }) is .Some(asked) && asked.purpose is .Keymap { step, .. } {
+            // A late answer still counts.
+            c.go_without(i, step, "it hasn't answered.")
+        } else { c.hosts[i].connection.keymap.awaited = .None }
     }
 }
 
 fn Client.keymaps_due(c: Client) -> Option<u64> {
     let next: Option<u64> = .None
-    for host in c.hosts {
-        if host.keys.call is .Some(_) && host.keys.asked_at < std.u64.MAX - KEYMAP_TIMEOUT { next = sooner(next, host.keys.asked_at + KEYMAP_TIMEOUT) }
-    }
+    for host in c.hosts { next = earliest(next, host.connection.keymap.late_at) }
     next
 }
 
 /// A server read its config again. This computer's counts everywhere.
 fn Client.on_keymap_changed(mut c: Client, i: u64, hash: str) needs { rex.link.Rex } {
     // An answer that is still to come may be from before.
-    let same = c.hosts[i].keys.call is .None && c.hosts[i].keys.base is .Some(base) && base.config_hash == hash && !hash.is_empty()
+    let same = c.hosts[i].connection.keymap.awaited is .None && c.hosts[i].keys.base is .Some(base) && base.config_hash == hash && !hash.is_empty()
     if same { return }
     if !c.hosts[i].local {
         c.want_keymap(i)
@@ -446,7 +461,7 @@ pub fn Client.diagnostics(c: Client) -> Vec<rex.wire.Diagnostic> {
             found.push(rex.wire.Diagnostic { severity: .Warning, message: "Only the first ${rex.wire.MAX_BINDINGS} shortcuts work here, and there are more.", source: host.name.clone() })
         }
     }
-    if found.is_empty() { found = c.local_keys.diagnostics.clone() }
+    if found.is_empty() { found = c.own_keys.table.diagnostics.clone() }
     for binding in c.unknown_bindings() {
         found.push(rex.wire.Diagnostic {
             severity: .Warning

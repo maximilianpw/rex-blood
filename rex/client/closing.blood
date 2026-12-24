@@ -34,6 +34,14 @@ struct Leaving {
     name: str
 }
 
+struct Closings {
+    under_way: Vec<Leaving> = []
+    /// What can still be brought back, and until when.
+    undoable: Vec<(Closing, u64)> = []
+    /// What has just become undoable, for one message about all of them.
+    untold: Vec<str> = []
+}
+
 /// The commands that close a pane, a tab or a session. None of them does it by itself: each gives
 /// `Effect.Close`.
 fn is_closing(command: rex.keys.Command) -> bool { command is .ClosePane | .CloseTab | .CloseSession | .Close | .CloseOtherTabs | .CloseOtherPanes }
@@ -131,7 +139,7 @@ fn Client.place_of(c: Client, what: Closing) -> Option<(u64, u64)> {
     if there { .Some((i, j)) } else { .None }
 }
 
-priv fn Client.is_leaving(c: Client, what: Closing) -> bool { c.leaving.any { leaving => leaving.what == what } }
+priv fn Client.is_leaving(c: Client, what: Closing) -> bool { c.closings.under_way.any { leaving => leaving.what == what } }
 
 /// What to ask first, when the config wants that. `.None` also when it has gone or is being closed.
 pub fn Client.question(c: Client, asked: Closing) -> Option<Confirm> {
@@ -268,14 +276,14 @@ priv fn Client.start_closing(mut c: Client, i: u64, j: u64, what: Closing) needs
         .Tab { window, .. } => c.name_of_tab(i, j, window)
         _ => c.hosts[i].sessions[j].name()
     }
-    c.leaving.push(Leaving { what: what.clone(), name })
-    if c.keeps(i, what) == .No || c.hosts[i].sessions[j].attached == .Yes { c.ask_to_close(i, c.leaving.len() - 1) } else {
+    c.closings.under_way.push(Leaving { what: what.clone(), name })
+    if c.keeps(i, what) == .No || c.hosts[i].sessions[j].attached == .Yes { c.ask_to_close(i, c.closings.under_way.len() - 1) } else {
         c.attach(i, j)
     }
 }
 
 priv fn Client.ask_to_close(mut c: Client, i: u64, at: u64) needs { rex.link.Rex } {
-    let what = c.leaving[at].what.clone()
+    let what = c.closings.under_way[at].what.clone()
     let keep = c.keeps(i, what)
     let request = match what {
         .Pane(spot) => rex.wire.ask.close_block(spot.session, spot.block, keep)
@@ -284,8 +292,8 @@ priv fn Client.ask_to_close(mut c: Client, i: u64, at: u64) needs { rex.link.Rex
         .Tabs { .. } | .Panes { .. } => return
     }
     let call = c.ask(i, .Closed(what.clone()), move request)
-    c.leaving[at].call = .Some(call)
-    if keep != .No { c.leaving[at].kept_until = .Some(c.now + c.undo_seconds(i, what).to_u64() * 1_000_000_000) }
+    c.closings.under_way[at].call = .Some(call)
+    if keep != .No { c.closings.under_way[at].kept_until = .Some(c.now + c.undo_seconds(i, what).to_u64() * SECOND) }
     let has_focus = c.closing(.ClosePane) == .Some(what.clone()) || c.closing(.CloseTab) == .Some(what.clone())
     if has_focus {
         c.await_view(i, call, what.session())
@@ -297,14 +305,14 @@ priv fn Client.ask_to_close(mut c: Client, i: u64, at: u64) needs { rex.link.Rex
 fn Client.close_attached(mut c: Client, i: u64, session: str, failure: Option<rex.link.CallError>) needs { rex.link.Rex } {
     let host = c.hosts[i].id
     let at: u64 = 0
-    while at < c.leaving.len() {
-        let what = c.leaving[at].what.clone()
-        if c.leaving[at].call is .Some(_) || what.host() != host || what.session() != session {
+    while at < c.closings.under_way.len() {
+        let what = c.closings.under_way[at].what.clone()
+        if c.closings.under_way[at].call is .Some(_) || what.host() != host || what.session() != session {
             at += 1
             continue
         }
         if failure is .Some(error) {
-            let _ = c.leaving.try_remove(at)
+            let _ = c.closings.under_way.try_remove(at)
             c.say_not_closed(i, what, error)
             continue
         }
@@ -320,22 +328,22 @@ priv fn Client.say_not_closed(mut c: Client, i: u64, what: Closing, error: rex.l
 }
 
 fn Client.on_closed(mut c: Client, i: u64, call: u64, what: Closing, result: Result<std.json.Value, rex.link.CallError>) needs { rex.link.Rex } {
-    let at = c.leaving.find_index { leaving => leaving.call == .Some(call) }
+    let at = c.closings.under_way.find_index { leaving => leaving.call == .Some(call) }
     match result {
         .Ok(answer) => {
             let revision: Option<u64> = match c.session_at(i, what.session()) { .Some(j) => c.heard_revision(i, j, answer), .None => .None }
             c.on_awaited(i, call, revision, .None)
             if at is .Some(l) {
-                c.leaving[l].revision = revision
-                if c.leaving[l].kept_until is .Some(until) {
-                    c.closed.push((what.clone(), until))
-                    c.just_closed.push("${what.noun()} “${c.leaving[l].name}”")
+                c.closings.under_way[l].revision = revision
+                if c.closings.under_way[l].kept_until is .Some(until) {
+                    c.closings.undoable.push((what.clone(), until))
+                    c.closings.untold.push("${what.noun()} “${c.closings.under_way[l].name}”")
                 }
-                if revision is .None && !(what is .Session { .. }) { let _ = c.leaving.try_remove(l) }
+                if revision is .None && !(what is .Session { .. }) { let _ = c.closings.under_way.try_remove(l) }
             }
         }
         .Err(error) => {
-            if at is .Some(l) { let _ = c.leaving.try_remove(l) }
+            if at is .Some(l) { let _ = c.closings.under_way.try_remove(l) }
             c.give_up_awaited(call)
             c.say_not_closed(i, what, error)
         }
@@ -349,22 +357,22 @@ priv fn Client.is_unanswered(c: Client, leaving: Leaving) -> bool { leaving.call
 
 /// Says how to get back what has just closed, once for everything that was closed together.
 priv fn Client.say_closed(mut c: Client) {
-    if c.just_closed.is_empty() || c.leaving.any({ leaving => c.is_unanswered(leaving) }) { return }
-    let closed = std.mem.take(mut c.just_closed)
-    let keys = c.table().shortcut_for("session.undo_close", .Some("{}")) ?? ""
+    if c.closings.untold.is_empty() || c.closings.under_way.any({ leaving => c.is_unanswered(leaving) }) { return }
+    let closed = std.mem.take(mut c.closings.untold)
+    let keys = c.shortcut_for("session.undo_close")
     let way = if keys.is_empty() { "Undo Close" } else { keys }
     let text = if closed.len() == 1 { "Closed the ${closed[0]}. $way brings it back." } else { "Closed ${closed.len()} at once. $way brings them back one by one." }
-    c.effects.push(.Say { text: rex.model.clean_text(text, 400), tone: .Info, offers: .Some(.UndoClose) })
+    c.say(.Info, text, .Some(.UndoClose))
 }
 
 /// Lets go of what has left the window, and of what the server didn't close after all.
 fn Client.forget_left(mut c: Client) {
     let at: u64 = 0
-    while at < c.leaving.len() { if c.still_leaves(at) { at += 1 } else { let _ = c.leaving.try_remove(at) } }
+    while at < c.closings.under_way.len() { if c.still_leaves(at) { at += 1 } else { let _ = c.closings.under_way.try_remove(at) } }
 }
 
 priv fn Client.still_leaves(c: Client, at: u64) -> bool {
-    let leaving = c.leaving[at]
+    let leaving = c.closings.under_way[at]
     if c.is_unanswered(leaving) { return true }
     let .Some((i, j)) = c.place_of(leaving.what) else { return false }
     if leaving.call is .None { return c.hosts[i].sessions[j].attached == .Asked }
@@ -376,7 +384,7 @@ priv fn Client.still_leaves(c: Client, at: u64) -> bool {
 /// counts as an old one. A session without a tab is gone for good.
 priv fn Client.keeps(c: Client, i: u64, what: Closing) -> rex.wire.ask.Keep {
     if what is .Session { session, .. } && c.session_at(i, session) is .Some(j) && c.shown_view(i, j) is .Some(view) && view.tabs.is_empty() { return .No }
-    let revision = match c.hosts[i].version { .Some(version) => version.api_revision, .None => 0 }
+    let revision = match c.hosts[i].connection.version { .Some(version) => version.api_revision, .None => 0 }
     rex.wire.ask.Keep.of(c.config.closing.undo.seconds(), revision)
 }
 
@@ -391,33 +399,33 @@ priv fn Client.undo_seconds(c: Client, i: u64, what: Closing) -> u32 {
 
 /// The host that has the newest thing that can be brought back.
 fn Client.undoable(c: Client) -> Option<rex.link.HostId> {
-    let newest = c.closed.get_view(c.closed.len().saturating_sub(1))
+    let newest = c.closings.undoable.get_view(c.closings.undoable.len().saturating_sub(1))
     if newest is .Some(closed) && c.now < closed.1 { .Some(closed.0.host()) } else { .None }
 }
 
 fn Client.forget_closed(mut c: Client) {
-    let before = c.closed.len()
-    c.closed.retain { closed => c.now < closed.1 }
-    if c.closed.len() != before { c.touch() }
+    let before = c.closings.undoable.len()
+    c.closings.undoable.retain { closed => c.now < closed.1 }
+    if c.closings.undoable.len() != before { c.touch() }
 }
 
 fn Client.closed_due(c: Client) -> Option<u64> {
     let next: Option<u64> = .None
-    for closed in c.closed { next = sooner(next, closed.1) }
+    for closed in c.closings.undoable { next = earliest(next, .Some(closed.1)) }
     next
 }
 
 /// A server keeps what was closed for one connection.
 fn Client.forget_closed_on(mut c: Client, host: rex.link.HostId) {
-    c.closed.retain { closed => closed.0.host() != host }
-    c.just_closed.clear()
+    c.closings.undoable.retain { closed => closed.0.host() != host }
+    c.closings.untold.clear()
 }
 
 /// Panes and tabs that this client closed in a session go for good when someone else closes the session.
 fn Client.forget_closed_in(mut c: Client, host: rex.link.HostId, session: str) {
     let ours = Closing.Session { host, session: session.clone() }
-    if c.is_leaving(ours) || c.closed.any({ closed => closed.0 == ours }) { return }
-    c.closed.retain { closed => closed.0.host() != host || closed.0.session() != session }
+    if c.is_leaving(ours) || c.closings.undoable.any({ closed => closed.0 == ours }) { return }
+    c.closings.undoable.retain { closed => closed.0.host() != host || closed.0.session() != session }
 }
 
 fn Client.undo_close(mut c: Client) needs { rex.link.Rex } {
@@ -425,7 +433,7 @@ fn Client.undo_close(mut c: Client) needs { rex.link.Rex } {
         c.say(.Info, "There is nothing to bring back.")
         return
     }
-    let _ = c.closed.try_pop()
+    let _ = c.closings.undoable.try_pop()
     if c.host_at(host) is .Some(i) { let _ = c.ask(i, .Undone, rex.wire.ask.undo_close()) }
 }
 
@@ -435,8 +443,7 @@ fn Client.on_undone(mut c: Client, i: u64, result: Result<std.json.Value, rex.li
             let back = try { rex.wire.read_reopened(answer)? } catch { rex.wire.Malformed { .. } => return }
             if c.session_at(i, back.session_id) is .Some(j) {
                 // The answer comes before the view that has the pane again.
-                c.hosts[i].sessions[j].stale = true
-                c.want_view(i, j)
+                c.reread(i, j)
             }
             c.go_when_there(c.hosts[i].id, back.session_id, back.block_id)
         }

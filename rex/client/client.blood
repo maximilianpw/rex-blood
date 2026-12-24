@@ -1,5 +1,7 @@
 namespace rex.client
 
+const SECOND: u64 = 1_000_000_000
+
 /// Where a terminal lives. A block ID means something on one server only.
 @derive(Eq, Hash, Show)
 pub struct Spot {
@@ -110,9 +112,7 @@ pub struct Client {
     priv parted: Vec<str> = []
     /// Tabs that were muted in an earlier window and haven't been found on a host yet.
     priv muted_before: Vec<str> = []
-    priv label: str
-    /// What `rex.link` still calls this client when it connects.
-    priv first_label: str
+    priv label: Label
     priv current: Option<rex.link.HostId> = .None
     priv history: Vec<(str, str)>
     priv stage: Option<Stage> = .None
@@ -137,31 +137,18 @@ pub struct Client {
     priv left_unread: Option<Tabspot> = .None
     priv choosing: Option<Choosing> = .None
     priv performed: Vec<Performed> = []
-    /// The shortcuts for a host whose server hasn't said.
-    priv local_keys: rex.keys.Table
-    priv layout: rex.keys.Layout = rex.keys.Layout.new()
-    priv local_in_force: Vec<rex.wire.Binding>
+    priv own_keys: OwnKeys
     priv matcher: rex.keys.Matcher
     priv held: Vec<Held> = []
-    /// The pane that the person pressed the mouse or a key in last, and when.
-    priv touched: Option<(Spot, u64)> = .None
-    /// From when on a server may offer a link again that nobody clicked.
-    priv next_offer_at: u64 = 0
+    priv link_offers: LinkOffers = LinkOffers {}
     /// A session that was made or brought back, to go to when the server announces it.
     priv expected: Option<Spot> = .None
-    /// What was closed and can still be brought back, and until when.
-    priv closed: Vec<(Closing, u64)> = []
-    priv leaving: Vec<Leaving> = []
-    /// What the server has closed and can bring back, and the person hasn't been told of.
-    priv just_closed: Vec<str> = []
+    priv closings: Closings = Closings {}
     priv prompts: Vec<(str, rex.link.HostId)> = []
     priv folder_changes: Vec<FolderChange> = []
     priv now: u64
-    priv next_host: u32 = 1u32
-    priv next_pane: u64 = 1
-    priv next_call: u64 = 1
+    priv next: NextIds = NextIds {}
     priv forwards: Vec<Forward> = []
-    priv next_forward: u64 = 1
     priv port_search: Option<PortSearch> = .None
     /// Something changed that `settle` has to act on.
     priv unsettled: bool = false
@@ -169,6 +156,12 @@ pub struct Client {
     /// What to tell the window, from calls that couldn't hand it over themselves.
     priv effects: Vec<Effect> = []
 }
+
+@derive(Copy)
+struct NextIds { host: u32 = 1u32, pane: u64 = 1, call: u64 = 1, forward: u64 = 1 }
+
+/// What servers call this client, and what `rex.link` still calls it when it connects.
+struct Label { now: str, at_connect: str }
 
 @derive(Eq, Show)
 struct Tabspot {
@@ -179,18 +172,14 @@ struct Tabspot {
 
 pub fn Client.new(move setup: Setup, now: u64) -> Client needs { rex.link.Rex } {
     let hosts = std.mem.take(mut setup.hosts)
-    let keymap = local_keymap(setup.config)
-    let local_keys = rex.keys.Table.build(keymap)
     let c = Client {
         config: setup.config.clone()
         history: std.mem.take(mut setup.history)
         host_order: std.mem.take(mut setup.kept.host_order)
         parted: std.mem.take(mut setup.kept.parted_hosts)
         muted_before: std.mem.take(mut setup.kept.muted_tabs)
-        label: setup.label.clone()
-        first_label: setup.label.clone()
-        local_in_force: rex.keys.in_force(keymap, local_keys)
-        local_keys
+        label: Label { now: setup.label.clone(), at_connect: setup.label.clone() }
+        own_keys: OwnKeys.build(setup.config, rex.keys.Layout.new())
         matcher: rex.keys.Matcher.new()
         focus_told: rex.model.FocusTold.new()
         now
@@ -207,9 +196,7 @@ pub fn Client.configure(mut c: Client, move setup: Setup, now: u64, mut effects:
     let same_keys = c.config.shortcuts == setup.config.shortcuts && c.config.client == setup.config.client
     c.config = setup.config.clone()
     if !same_keys {
-        let keymap = local_keymap(c.config)
-        c.local_keys = rex.keys.Table.build(keymap, c.layout)
-        c.local_in_force = rex.keys.in_force(keymap, c.local_keys)
+        c.own_keys = OwnKeys.build(c.config, c.own_keys.layout)
         c.matcher.reset()
         c.want_keymaps()
     }
@@ -256,25 +243,28 @@ pub fn Client.tick(mut c: Client, now: u64, mut effects: Vec<Effect>) needs { re
 pub fn Client.deadline(c: Client) -> Option<u64> {
     if c.dirty || c.unsettled || !c.effects.is_empty() { return .Some(0) }
     let next: Option<u64> = .None
-    if c.awaiting is .Some(awaited) { next = sooner(next, awaited.until) }
-    if c.sought is .Some(sought) { next = sooner(next, sought.until) }
-    next = sooner_of(next, c.views_due())
-    next = sooner_of(next, c.wishes_due())
-    next = sooner_of(next, c.sizes_due())
-    next = sooner_of(next, c.opening_due())
-    next = sooner_of(next, c.keymaps_due())
-    next = sooner_of(next, c.closed_due())
-    next = sooner_of(next, c.folder_changes_due())
-    next = sooner_of(next, c.reads_due())
-    next = sooner_of(next, c.performed_due())
-    sooner_of(next, c.notices_due())
+    if c.awaiting is .Some(awaited) { next = .Some(awaited.until) }
+    if c.sought is .Some(sought) { next = earliest(next, .Some(sought.until)) }
+    for due in [
+        c.views_due()
+        c.wishes_due()
+        c.sizes_due()
+        c.opening_due()
+        c.keymaps_due()
+        c.closed_due()
+        c.folder_changes_due()
+        c.reads_due()
+        c.performed_due()
+        c.notices_due()
+    ] { next = earliest(next, due) }
+    next
 }
 
-fn sooner(a: Option<u64>, b: u64) -> Option<u64> {
-    match a { .Some(at) => .Some(std.num.min(at, b)), .None => .Some(b) }
+fn earliest(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    let .Some(one) = a else { return b }
+    let .Some(other) = b else { return a }
+    .Some(std.num.min(one, other))
 }
-
-fn sooner_of(a: Option<u64>, b: Option<u64>) -> Option<u64> { match b { .Some(at) => sooner(a, at), .None => a } }
 
 /// Gives every terminal back, for when the window closes. The programs in them keep running.
 pub fn Client.leave(mut c: Client) needs { rex.link.Rex } {
@@ -334,7 +324,7 @@ fn Client.touch(mut c: Client) {
 
 fn Client.finish(mut c: Client, mut effects: Vec<Effect>) needs { rex.link.Rex } {
     c.settle()
-    for effect in move std.mem.take(mut c.effects) { effects.push(move effect) }
+    effects.append_move(std.mem.take(mut c.effects))
     if c.dirty { effects.push(.Changed) }
     c.dirty = false
 }
@@ -361,6 +351,6 @@ fn Client.settle(mut c: Client) needs { rex.link.Rex } {
     if c.run_ahead() { c.settle() }
 }
 
-fn Client.say(mut c: Client, tone: Tone, text: str) {
-    c.effects.push(.Say { text: rex.model.clean_text(text, 400), tone })
+fn Client.say(mut c: Client, tone: Tone, text: str, offers: Option<rex.keys.Command> = .None) {
+    c.effects.push(.Say { text: rex.model.clean_text(text, 400), tone, offers: offers.clone() })
 }

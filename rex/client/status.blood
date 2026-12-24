@@ -1,12 +1,11 @@
 namespace rex.client
 
 /// How far apart reads are on one host, and how many of them may wait for an answer.
-priv const READ_GAP: u64 = 25_000_000
+priv const READ_GAP: u64 = SECOND / 40
 priv const MAX_READS: u64 = 3
-priv const READ_TIMEOUT: u64 = 8_000_000_000
+priv const READ_TIMEOUT: u64 = 8 * SECOND
 /// How often a read is tried, each time after twice the wait.
 priv const READ_TRIES: u32 = 7u32
-priv const RETRY: u64 = 1_000_000_000
 /// As many records of one terminal as the status protocol allows.
 priv const MOST_TOLD: u64 = 256
 
@@ -16,6 +15,13 @@ enum Fact { Status, Title, Program }
 
 @derive(Eq, Show)
 struct Read { session: str, block: str, fact: Fact, tries: u32 = 0u32 }
+
+struct LinkOffers {
+    /// The pane that the person pressed the mouse or a key in last, and when.
+    touched: Option<(Spot, u64)> = .None
+    /// From when on a server may offer a link again that nobody clicked.
+    next_at: u64 = 0
+}
 
 struct Reads {
     /// Each with the time from which it may be sent.
@@ -38,8 +44,8 @@ fn Client.line_up(mut c: Client, i: u64, j: u64, view: rex.wire.View) {
             }
             if !is_new { continue }
             for fact in [Fact.Status, .Title, .Program] {
-                if c.hosts[i].reads.waiting.any({ held => held.0.block == block && held.0.fact == fact }) { continue }
-                c.hosts[i].reads.waiting.push((Read { session: session.clone(), block: block.clone(), fact }, 0))
+                if c.hosts[i].connection.reads.waiting.any({ held => held.0.block == block && held.0.fact == fact }) { continue }
+                c.hosts[i].connection.reads.waiting.push((Read { session: session.clone(), block: block.clone(), fact }, 0))
             }
         }
     }
@@ -49,9 +55,9 @@ fn Client.line_up(mut c: Client, i: u64, j: u64, view: rex.wire.View) {
 priv fn Client.next_read(c: Client, i: u64) -> Option<u64> {
     let on_show = c.hosts[i].selected.clone() ?? ""
     let best: Option<(u64, u64)> = .None
-    for r in 0..c.hosts[i].reads.waiting.len() {
-        if c.now < c.hosts[i].reads.waiting[r].1 { continue }
-        let read = c.hosts[i].reads.waiting[r].0
+    for r in 0..c.hosts[i].connection.reads.waiting.len() {
+        if c.now < c.hosts[i].connection.reads.waiting[r].1 { continue }
+        let read = c.hosts[i].connection.reads.waiting[r].0
         let rank = (if read.fact == .Status { 0 } else { 2 }) + (if read.session == on_show { 0 } else { 1 })
         if best is .None || best is .Some((least, _)) && rank < least { best = .Some((rank, r)) }
     }
@@ -61,10 +67,10 @@ priv fn Client.next_read(c: Client, i: u64) -> Option<u64> {
 fn Client.pump_reads(mut c: Client) needs { rex.link.Rex } {
     for i in 0..c.hosts.len() {
         if !c.hosts[i].is_online() { continue }
-        c.hosts[i].reads.expire(c.now)
-        while c.now >= c.hosts[i].reads.next_at && c.hosts[i].reads.open.len() < MAX_READS {
+        c.hosts[i].connection.reads.expire(c.now)
+        while c.now >= c.hosts[i].connection.reads.next_at && c.hosts[i].connection.reads.open.len() < MAX_READS {
             let .Some(r) = c.next_read(i) else { break }
-            let .Some((read, _)) = c.hosts[i].reads.waiting.try_remove(r) else { break }
+            let .Some((read, _)) = c.hosts[i].connection.reads.waiting.try_remove(r) else { break }
             if c.is_known(i, read) { continue }
             let request = match read.fact {
                 .Status => rex.wire.ask.program_status(read.session, read.block)
@@ -72,8 +78,8 @@ fn Client.pump_reads(mut c: Client) needs { rex.link.Rex } {
                 .Program => rex.wire.ask.program(read.session, read.block)
             }
             let call = c.ask(i, .Read(move read), move request)
-            c.hosts[i].reads.open.push((call, c.now))
-            c.hosts[i].reads.next_at = c.now + READ_GAP
+            c.hosts[i].connection.reads.open.push((call, c.now))
+            c.hosts[i].connection.reads.next_at = c.now + READ_GAP
         }
     }
 }
@@ -90,11 +96,11 @@ priv fn Client.is_known(c: Client, i: u64, read: Read) -> bool {
 fn Client.reads_due(c: Client) -> Option<u64> {
     let next: Option<u64> = .None
     for host in c.hosts {
-        if !host.is_online() || host.reads.waiting.is_empty() { continue }
-        if host.reads.open.len() < MAX_READS {
-            for held in host.reads.waiting { next = sooner(next, std.num.max(held.1, host.reads.next_at)) }
+        if !host.is_online() || host.connection.reads.waiting.is_empty() { continue }
+        if host.connection.reads.open.len() < MAX_READS {
+            for held in host.connection.reads.waiting { next = earliest(next, .Some(std.num.max(held.1, host.connection.reads.next_at))) }
         } else {
-            for open in host.reads.open { next = sooner(next, open.1 + READ_TIMEOUT) }
+            for open in host.connection.reads.open { next = earliest(next, .Some(open.1 + READ_TIMEOUT)) }
         }
     }
     next
@@ -110,12 +116,12 @@ fn Client.on_read(
     clock: u64,
     result: Result<std.json.Value, rex.link.CallError>,
 ) needs { rex.link.Rex } {
-    c.hosts[i].reads.close(call)
+    c.hosts[i].connection.reads.close(call)
     if c.session_at(i, read.session) is .Some(j) && c.hosts[i].sessions[j].facts.contains(read.block) {
         let is_gone = result is .Err(.Refused(refusal)) && refusal.status == 404
         let learned = result is .Ok(value) && c.hosts[i].learn(j, read, clock, value)
         if !learned && !is_gone && read.tries + 1u32 < READ_TRIES {
-            c.hosts[i].reads.waiting.push((Read { tries: read.tries + 1u32, ..read.clone() }, c.now + (RETRY << read.tries.to_u64())))
+            c.hosts[i].connection.reads.waiting.push((Read { tries: read.tries + 1u32, ..read.clone() }, c.now + (SECOND << read.tries.to_u64())))
         } else if !learned && read.fact == .Status { c.hosts[i].sessions[j].take_status(read.block, clock, []) }
         c.end_answered(i, j, read.block)
         c.dirty = true
@@ -192,17 +198,17 @@ fn Client.on_block(mut c: Client, i: u64, j: u64, block: str, event: rex.wire.Bl
 }
 
 /// How soon after a press its server can say that it was on a link.
-priv const CLICK_TIME: u64 = 2_000_000_000
-priv const OFFER_GAP: u64 = 10_000_000_000
+priv const CLICK_TIME: u64 = 2 * SECOND
+priv const OFFER_GAP: u64 = 10 * SECOND
 
 /// A server says that the person clicked a link. That counts once for each press in the pane. Without one the person is
 /// asked, but not over and over.
 priv fn Client.on_url_clicked(mut c: Client, move spot: Spot, url: str) {
     if !c.focused || c.focus() != .Some(spot.clone()) { return }
-    let is_meant = c.touched is .Some((touched, at)) && touched == spot && c.now <= at + CLICK_TIME
-    if is_meant { c.touched = .None } else {
-        if c.now < c.next_offer_at { return }
-        c.next_offer_at = c.now + OFFER_GAP
+    let is_meant = c.link_offers.touched is .Some((touched, at)) && touched == spot && c.now <= at + CLICK_TIME
+    if is_meant { c.link_offers.touched = .None } else {
+        if c.now < c.link_offers.next_at { return }
+        c.link_offers.next_at = c.now + OFFER_GAP
     }
     c.effects.push(.OpenUrl { url: url.clone(), spot, unasked: !is_meant })
 }
@@ -239,6 +245,16 @@ priv fn Facts.note_told(mut facts: Facts, id: str, clock: u64) {
     facts.told.push((id.clone(), clock))
 }
 
+/// Goes over the tabs of every host that is online, as the sidebar lists them.
+fn Client.each_tab_online(c: Client, visit: |u64, u64, rex.wire.Tab| -> ()) {
+    for i in 0..c.hosts.len() {
+        if !c.hosts[i].is_online() { continue }
+        for j in 0..c.hosts[i].sessions.len() {
+            if c.shown_view(i, j) is .Some(view) { for tab in view.tabs { visit(i, j, tab) } }
+        }
+    }
+}
+
 /// Tabs that wait for the person, on every host that is online, other than the one on show.
 pub fn Client.needs_you(c: Client) -> u64 {
     let count: u64 = 0
@@ -259,19 +275,15 @@ pub struct Needy { pub spot: Spot, pub window: str, pub name: str, pub says: str
 /// Every pane that waits for the person, in the order of the sidebar.
 pub fn Client.needy(c: Client) -> Vec<Needy> {
     let found: Vec<Needy> = []
-    for i in 0..c.hosts.len() {
-        let host = c.hosts[i]
-        if !host.is_online() { continue }
-        for session in host.sessions {
-            let .Some(view) = session.shown else { continue }
-            for tab in view.tabs {
-                for block in rex.model.blocks_of(tab) {
-                    let known = session.status.blocks([block.clone()])
-                    if host.is_muted(tab.window_id) || rex.model.needs_you([known.clone()]) == 0 { continue }
-                    let name = "${session.tab_name(tab, c.naming(i))} in ${session.name()}"
-                    found.push(Needy { spot: Spot { host: host.id, session: session.id.clone(), block: block.clone() }, window: tab.window_id.clone(), name, says: known.message })
-                }
-            }
+    c.each_tab_online { i, j, tab =>
+        if c.hosts[i].is_muted(tab.window_id) { return }
+        let session = c.hosts[i].sessions[j]
+        for block in rex.model.blocks_of(tab) {
+            let known = session.status.blocks([block.clone()])
+            if rex.model.needs_you([known.clone()]) == 0 { continue }
+            let spot = Spot { host: c.hosts[i].id, session: session.id.clone(), block: block.clone() }
+            let name = "${session.tab_name(tab, c.naming(i))} in ${session.name()}"
+            found.push(Needy { spot, window: tab.window_id.clone(), name, says: known.message })
         }
     }
     found
@@ -282,17 +294,11 @@ fn Client.next_activity(c: Client) -> Option<Tabspot> {
     let spots: Vec<Tabspot> = []
     let activities: Vec<rex.model.Activity> = []
     let current: Option<u64> = .None
-    for host in c.hosts {
-        if !host.is_online() { continue }
-        for session in host.sessions {
-            let .Some(view) = session.shown else { continue }
-            for tab in view.tabs {
-                let spot = Tabspot { host: host.id, session: session.id.clone(), window: tab.window_id.clone() }
-                if c.on_show == .Some(spot.clone()) { current = .Some(spots.len()) }
-                spots.push(move spot)
-                activities.push(session.status.tab(tab, host.is_muted(tab.window_id)))
-            }
-        }
+    c.each_tab_online { i, j, tab =>
+        let spot = Tabspot { host: c.hosts[i].id, session: c.hosts[i].sessions[j].id.clone(), window: tab.window_id.clone() }
+        if c.on_show == .Some(spot.clone()) { current = .Some(spots.len()) }
+        spots.push(move spot)
+        activities.push(c.hosts[i].activity(j, tab))
     }
     let .Some(next) = rex.model.next_needing(activities, current) else { return .None }
     .Some(spots[next].clone())

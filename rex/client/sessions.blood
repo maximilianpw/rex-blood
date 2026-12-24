@@ -1,6 +1,5 @@
 namespace rex.client
 
-priv const SECOND: u64 = 1_000_000_000
 /// How long a wish is shown when the server doesn't answer.
 priv const WISH_TIMEOUT: u64 = 8 * SECOND
 /// How far apart the requests of one drag are.
@@ -140,11 +139,30 @@ fn Session.show(mut s: Session) {
 }
 
 /// Lets go of the wishes that the view of this revision has.
-fn Session.fulfil(mut s: Session, revision: u64) {
+priv fn Session.fulfil(mut s: Session, revision: u64) {
     s.wishes.retain { wished => wished.next.is_some() || !(wished.revision is .Some(at) && at <= revision) }
 }
 
-fn Session.give_up(mut s: Session, now: u64) { s.wishes.retain { wished => now < wished.sent_at + WISH_TIMEOUT } }
+/// True when that changes what is shown.
+priv fn Session.give_up(mut s: Session, now: u64) -> bool {
+    let count = s.wishes.len()
+    s.wishes.retain { wished => now < wished.sent_at + WISH_TIMEOUT }
+    if s.wishes.len() == count { return false }
+    s.show()
+    true
+}
+
+/// `revision` is that of the view which has the change. True when that changes what is shown.
+priv fn Session.answered(mut s: Session, call: u64, revision: Option<u64>) -> bool {
+    let .Some(w) = s.wishes.find_index { wished => wished.call == .Some(call) } else { return false }
+    s.wishes[w].call = .None
+    s.wishes[w].revision = revision
+    let is_coming = revision is .Some(at) && s.view is .Some(view) && view.revision < at
+    if is_coming || s.wishes[w].next is .Some(_) { return false }
+    let _ = s.wishes.try_remove(w)
+    s.show()
+    true
+}
 
 /// The tab, the layer and the block's place in it.
 fn find_block(view: rex.wire.View, block: str) -> Option<(u64, u64, u64)> {
@@ -255,6 +273,12 @@ fn Client.want_view(mut c: Client, i: u64, j: u64) needs { rex.link.Rex } {
     let _ = c.ask(i, .View { session: move id }, move request)
 }
 
+/// Asks for the view again, because the one here may be wrong.
+fn Client.reread(mut c: Client, i: u64, j: u64) needs { rex.link.Rex } {
+    c.hosts[i].sessions[j].stale = true
+    c.want_view(i, j)
+}
+
 /// Asks again for a view that couldn't be read, later each time.
 fn Client.retry_view(mut c: Client, i: u64, j: u64) {
     let wait = std.num.min(SECOND << c.hosts[i].sessions[j].failed.to_u64(), LONGEST_WAIT)
@@ -276,7 +300,7 @@ fn Client.pace_views(mut c: Client) needs { rex.link.Rex } {
 
 fn Client.views_due(c: Client) -> Option<u64> {
     let next: Option<u64> = .None
-    for host in c.hosts { if host.is_online() { for session in host.sessions { next = sooner_of(next, session.again_at) } } }
+    for host in c.hosts { if host.is_online() { for session in host.sessions { next = earliest(next, session.again_at) } } }
     next
 }
 
@@ -292,28 +316,35 @@ fn Client.take_view(mut c: Client, i: u64, j: u64, view: rex.wire.View, clock: u
     let s = c.hosts[i].sessions[j]
     let before: Option<rex.wire.View> = if s.stale { .None } else { s.shown.clone() }
     let ended = before is .Some(held) && s.has_ended(held)
-    if !s.stale && s.view is .Some(held) && view.revision < held.revision { return }
-    let fresh = view.clone()
-    if s.view is .Some(held) { c.forget_blocks(i, j, held.clone(), fresh) }
-    c.hosts[i].sessions[j].correct_owners(mut fresh, clock)
-    c.hosts[i].sessions[j].note_put_away(fresh)
-    c.hosts[i].sessions[j].stale = false
-    c.hosts[i].sessions[j].failed = 0u32
-    c.hosts[i].sessions[j].again_at = .None
-    c.hosts[i].sessions[j].label = fresh.label.clone()
-    let revision = fresh.revision
-    c.mute_again(i, fresh)
-    c.line_up(i, j, fresh)
-    if revision > c.hosts[i].sessions[j].announced { c.hosts[i].sessions[j].announced = revision }
-    c.hosts[i].sessions[j].view = .Some(move fresh)
-    c.hosts[i].sessions[j].fulfil(revision)
-    c.hosts[i].sessions[j].show()
-    c.note_awaited(view.session_id, revision)
+    if !c.hosts[i].sessions[j].take(view, clock) { return }
+    c.mute_again(i, view)
+    c.line_up(i, j, view)
+    c.note_awaited(view.session_id, view.revision)
     c.touch()
     if before is .Some(held) { c.keep_even(i, j, held) }
     if ended && view.tabs.is_empty() && c.config.tabs.closing_last == .CloseSession {
         let _ = c.ask(i, .Nothing, rex.wire.ask.close_session(view.session_id, .No))
     }
+}
+
+/// False for a view that is older than the one here.
+priv fn Session.take(mut s: Session, view: rex.wire.View, clock: u64) -> bool {
+    if s.view is .Some(held) {
+        if !s.stale && view.revision < held.revision { return false }
+        s.forget_blocks(held.clone(), view)
+    }
+    let fresh = view.clone()
+    s.correct_owners(mut fresh, clock)
+    s.view = .Some(move fresh)
+    s.note_put_away(view)
+    s.stale = false
+    s.failed = 0u32
+    s.again_at = .None
+    s.label = view.label.clone()
+    s.announced = std.num.max(s.announced, view.revision)
+    s.fulfil(view.revision)
+    s.show()
+    true
 }
 
 /// Whether every program in it ended by itself, instead of being closed or moved elsewhere.
@@ -360,15 +391,13 @@ priv fn put_owner(mut view: rex.wire.View, block: str, owner: Option<str>) {
 fn Client.on_owner(mut c: Client, i: u64, j: u64, block: str, owner: Option<str>) {
     let clock = c.hosts[i].clock
     let _ = c.hosts[i].sessions[j].owners.put(block.clone(), (owner.clone(), clock))
-    if c.hosts[i].sessions[j].view is .Some(_) {
-        c.hosts[i].sessions[j].set_owner(block, owner)
-    }
-    if (owner ?? "") != c.hosts[i].client_id { c.forget_size(c.hosts[i].id, block) }
+    c.hosts[i].sessions[j].set_owner(block, owner)
+    if (owner ?? "") != c.hosts[i].connection.client_id { c.forget_size(c.hosts[i].id, block) }
     c.touch()
 }
 
 fn Session.set_owner(mut s: Session, block: str, owner: Option<str>) {
-    let .Some(view) = std.mem.replace(mut s.view, .None) else { return }
+    let .Some(view) = s.view.take() else { return }
     put_owner(mut view, block, owner)
     s.view = .Some(move view)
     s.show()
@@ -377,7 +406,7 @@ fn Session.set_owner(mut s: Session, block: str, owner: Option<str>) {
 fn Client.on_session_event(mut c: Client, i: u64, j: u64, move event: rex.wire.SessionEvent) needs { rex.link.Rex } {
     match move event {
         .ViewChanged { revision } => {
-            if revision > c.hosts[i].sessions[j].announced { c.hosts[i].sessions[j].announced = revision }
+            c.hosts[i].sessions[j].announced = std.num.max(c.hosts[i].sessions[j].announced, revision)
             c.want_view(i, j)
         }
         .OwnerChanged { block_id, owner } => c.on_owner(i, j, block_id, owner),
@@ -391,15 +420,13 @@ fn Client.on_session_event(mut c: Client, i: u64, j: u64, move event: rex.wire.S
     }
 }
 
-fn Client.forget_blocks(mut c: Client, i: u64, j: u64, before: rex.wire.View, after: rex.wire.View) {
+priv fn Session.forget_blocks(mut s: Session, before: rex.wire.View, after: rex.wire.View) {
     for tab in before.tabs {
-        for layer in tab.layers {
-            for block in layer.blocks {
-                if find_block(after, block.block_id) is .Some(_) { continue }
-                let _ = c.hosts[i].sessions[j].facts.remove(block.block_id)
-                c.hosts[i].sessions[j].status.forget(block.block_id)
-                let _ = c.hosts[i].sessions[j].owners.remove(block.block_id)
-            }
+        for block in rex.model.blocks_of(tab) {
+            if find_block(after, block) is .Some(_) { continue }
+            let _ = s.facts.remove(block)
+            s.status.forget(block)
+            let _ = s.owners.remove(block)
         }
     }
 }
@@ -452,27 +479,17 @@ priv fn wish_request(session: str, wish: Wish) -> rex.wire.Request {
 
 fn Client.on_wish(mut c: Client, i: u64, session: str, call: u64, result: Result<std.json.Value, rex.link.CallError>) needs { rex.link.Rex } {
     let .Some(j) = c.session_at(i, session) else { return }
-    let .Some(w) = c.hosts[i].sessions[j].wishes.find_index { wished => wished.call == .Some(call) } else { return }
-    c.hosts[i].sessions[j].wishes[w].call = .None
+    if !c.hosts[i].sessions[j].wishes.any({ wished => wished.call == .Some(call) }) { return }
     let revision: Option<u64> = match result { .Ok(value) => c.heard_revision(i, j, value), .Err(_) => .None }
-    c.hosts[i].sessions[j].wishes[w].revision = revision
-    let has_it = revision is .Some(at) && c.hosts[i].sessions[j].view is .Some(view) && view.revision < at
-    if !has_it && c.hosts[i].sessions[j].wishes[w].next is .None {
-        let _ = c.hosts[i].sessions[j].wishes.try_remove(w)
-        c.hosts[i].sessions[j].show()
-        c.touch()
-    }
-    if result is .Err(.Refused(_)) {
-        c.hosts[i].sessions[j].stale = true
-        c.want_view(i, j)
-    }
+    if c.hosts[i].sessions[j].answered(call, revision) { c.touch() }
+    if result is .Err(.Refused(_)) { c.reread(i, j) }
     c.pace_wishes()
 }
 
 /// Most answers say which revision has the change, often before the event that announces it.
 fn Client.heard_revision(mut c: Client, i: u64, j: u64, answer: std.json.Value) -> Option<u64> needs { rex.link.Rex } {
     let revision = rex.wire.read_revision(answer)?
-    if revision > c.hosts[i].sessions[j].announced { c.hosts[i].sessions[j].announced = revision }
+    c.hosts[i].sessions[j].announced = std.num.max(c.hosts[i].sessions[j].announced, revision)
     c.want_view(i, j)
     .Some(revision)
 }
@@ -481,13 +498,7 @@ fn Client.heard_revision(mut c: Client, i: u64, j: u64, answer: std.json.Value) 
 fn Client.pace_wishes(mut c: Client) needs { rex.link.Rex } {
     for i in 0..c.hosts.len() {
         for j in 0..c.hosts[i].sessions.len() {
-            let count = c.hosts[i].sessions[j].wishes.len()
-            if count == 0 { continue }
-            c.hosts[i].sessions[j].give_up(c.now)
-            if c.hosts[i].sessions[j].wishes.len() < count {
-                c.hosts[i].sessions[j].show()
-                c.touch()
-            }
+            if c.hosts[i].sessions[j].give_up(c.now) { c.touch() }
             for w in 0..c.hosts[i].sessions[j].wishes.len() { c.send_next(i, j, w) }
         }
     }
@@ -508,7 +519,7 @@ fn Client.wishes_due(c: Client) -> Option<u64> {
     for host in c.hosts {
         for session in host.sessions {
             for wished in session.wishes {
-                next = sooner(next, wished.sent_at + if wished.next.is_some() && wished.call.is_none() { DRAG_GAP } else { WISH_TIMEOUT })
+                next = earliest(next, .Some(wished.sent_at + if wished.next.is_some() && wished.call.is_none() { DRAG_GAP } else { WISH_TIMEOUT }))
             }
         }
     }

@@ -9,9 +9,7 @@ fn Client.takes_input(c: Client, p: u64) -> bool {
 fn Client.send_input(mut c: Client, p: u64, move purpose: Purpose, move request: rex.wire.Request) needs { rex.link.Rex } {
     let spot = c.panes[p].spot.clone()
     let .Some(i) = c.host_at(spot.host) else { return }
-    let id = c.next_call
-    c.next_call += 1
-    c.calls.push(Asked { id, host: spot.host, purpose: move purpose, clock: c.hosts[i].clock })
+    let id = c.note_call(i, move purpose)
     rex.link.Rex.send(spot.host, .Input { pane: c.panes[p].id, id, request: move request })
 }
 
@@ -59,7 +57,7 @@ pub fn Client.mouse(
     if action is .Press(_) { c.awaiting = .None }
     let .Some(p) = c.ready_pane(pane, action is .Press(_)) else { return false }
     let spot = c.panes[p].spot.clone()
-    if action is .Press(_) { c.touched = .Some((spot.clone(), c.now)) }
+    if action is .Press(_) { c.link_offers.touched = .Some((spot.clone(), c.now)) }
     c.send_input(p, .Nothing, rex.wire.ask.mouse(spot.session, spot.block, action, col, row, mods))
     true
 }
@@ -84,12 +82,14 @@ pub fn Client.wheel(
 pub fn Client.arrow(mut c: Client, pane: rex.link.PaneId, up: bool, now: u64) -> bool needs { rex.link.Rex } {
     c.now = now
     let .Some(p) = c.ready_pane(pane, false) else { return false }
-    let spot = c.panes[p].spot.clone()
-    let key = if up { "arrow_up" } else { "arrow_down" }
-    for motion in [rex.wire.KeyMotion.Press, rex.wire.KeyMotion.Release] {
-        c.send_input(p, .Nothing, rex.wire.ask.key_event(spot.session, spot.block, rex.wire.KeyPress { key: key.clone(), motion }))
-    }
+    c.tap_key(p, rex.wire.KeyPress { key: if up { "arrow_up" } else { "arrow_down" } })
     true
+}
+
+fn Client.tap_key(mut c: Client, p: u64, key: rex.wire.KeyPress) needs { rex.link.Rex } {
+    let spot = c.panes[p].spot.clone()
+    c.send_input(p, .Nothing, rex.wire.ask.key_event(spot.session, spot.block, key))
+    c.send_input(p, .Nothing, rex.wire.ask.key_event(spot.session, spot.block, rex.wire.KeyPress { motion: .Release, text: "", ..key.clone() }))
 }
 
 /// An action keeps its place among keys. The method of the same name may overtake them.
@@ -100,29 +100,27 @@ pub fn Client.write(mut c: Client, pane: rex.link.PaneId, text: str, now: u64) -
     c.now = now
     if c.focused_pane() == .Some(pane) && c.keep_ahead(.Text(text.clone())) { return true }
     let .Some(p) = c.ready_pane(pane, true) else { return false }
-    c.write_to(p, text, "The text couldn't be typed")
+    c.write_to(p, text, .Typed { failed: "The text couldn't be typed" })
 }
 
-priv fn Client.write_to(mut c: Client, p: u64, text: str, failed: str) -> bool needs { rex.link.Rex } {
+priv fn Client.write_to(mut c: Client, p: u64, text: str, move purpose: Purpose) -> bool needs { rex.link.Rex } {
     let spot = c.panes[p].spot.clone()
     let w = std.json.Writer.new()
     w.object() { mut w => w.field_str("data", text) }
     let request = try { rex.wire.ask.client_action(WRITE, w.finish(), .Key, spot.session, .Some(spot.block), [], .None)? } catch {
         std.json.Bad { .. } => return false
     }
-    c.send_input(p, .Typed { failed: failed.clone() }, request)
+    c.send_input(p, move purpose, request)
     true
 }
-
-priv const NOT_GIVEN: str = "The program that asked for the clipboard couldn't be told"
 
 /// The terminal's own answer to a program. It isn't typing, so it doesn't claim the pane or wait for one that opens.
 /// False when the pane can't take input now or many answers are still on their way.
 pub fn Client.answer_program(mut c: Client, pane: rex.link.PaneId, text: str, now: u64) -> bool needs { rex.link.Rex } {
     c.now = now
-    if [asked.id for asked in c.calls if asked.purpose is .Typed { failed } && failed == NOT_GIVEN].len() >= 4 { return false }
+    if c.calls.count({ asked => asked.purpose is .ProgramAnswer }) >= 4 { return false }
     let .Some(p) = c.ready_pane(pane, false) else { return false }
-    c.write_to(p, text, NOT_GIVEN)
+    c.write_to(p, text, .ProgramAnswer)
 }
 
 /// What became of a key.
@@ -168,11 +166,12 @@ pub fn Client.press(
         .Pending | .Consumed => .Taken
         .Forward { prefix } => c.forward(press.to_wire(), prefix)
         .Perform { command } => {
-            if c.waits(command) { let _ = c.keep_ahead(if only is .Some(host) { .CommandOn { host, command } } else { .Command(command) }) } else { c.perform(move command) }
+            c.perform_or_wait(move command, only)
             .Taken
         }
         .Invoke { action, args, kind, keys, mode } => {
-            c.invoke_or_wait(action, args, kind, .Key, only is .None || c.is_bound_here(keys, mode, action, args), only)
+            let is_ours = only is .None || c.is_bound_here(keys, mode, action, args)
+            c.invoke_or_wait(Invocation { action, args, kind, origin: .Key, is_ours }, only)
             .Taken
         }
     }
@@ -198,7 +197,7 @@ fn Client.forward(mut c: Client, key: rex.wire.KeyPress, prefix: Vec<str>) -> Pr
     if c.keep_ahead(.Key { key: key.clone(), prefix: prefix.clone() }) { return .Taken }
     let .Some(pane) = c.focused_pane() else { return .Taken }
     if !c.send_key(pane, key, prefix, true) { return .Taken }
-    if c.spot_of(pane) is .Some(spot) { c.touched = .Some((spot, c.now)) }
+    if c.spot_of(pane) is .Some(spot) { c.link_offers.touched = .Some((spot, c.now)) }
     if at is .Some(h) { let _ = c.held.try_remove(h) }
     c.held.push(Held { key: key.clone(), pane })
     .Sent
@@ -247,7 +246,7 @@ fn Client.send_chord(mut c: Client, chord: rex.keys.Chord) needs { rex.link.Rex 
     let .Some(pane) = c.focused_pane() else { return }
     let .Some(p) = c.ready_pane(pane, true) else { return }
     let spot = c.panes[p].spot.clone()
-    c.send_input(p, .Nothing, rex.wire.ask.key_event(spot.session, spot.block, rex.keys.Press.from_chord(c.layout.typed(chord)).to_wire()))
+    c.send_input(p, .Nothing, rex.wire.ask.key_event(spot.session, spot.block, rex.keys.Press.from_chord(c.own_keys.layout.typed(chord)).to_wire()))
 }
 
 /// The answer to a key or a paste. A pane that is gone needs no words, but a Lua function that
