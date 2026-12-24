@@ -78,26 +78,21 @@ test "a terminal that is gone ends" {
     }
 }
 
-priv fn call(id: u64) -> Command { .Call { id, request: rex.wire.ask.list_sessions() } }
-
 test "every call is answered once, whatever happens to the connection" {
     provide { rex.native.Snapshots.Plain } {
         let w = world(peer([]))
-        w.machine.command(call(1), w.now)
+        let early = w.call(rex.wire.ask.list_sessions())
         w.run(20)
-        w.machine.command(call(2), w.now)
+        let answered = w.call(rex.wire.ask.list_sessions())
         w.run(3)
-        w.machine.command(call(3), w.now)
+        let cut = w.call(rex.wire.ask.list_sessions())
         w.drop_socket(0)
-        w.machine.command(call(4), w.now)
+        let offline = w.call(rex.wire.ask.list_sessions())
         w.run(20)
-        let answers: Vec<str> = Vec.new()
-        for e in w.log {
-            if e is .Answered { id, result, .. } {
-                answers.push("$id ${match result { .Ok(_) => "ok", .Err(.NotSent) => "not sent", .Err(.Lost) => "lost", .Err(_) => "refused" }}")
-            }
-        }
-        assert answers == ["1 not sent", "2 ok", "3 lost", "4 not sent"]
+        assert w.answers(early) == ["not sent"]
+        assert w.answers(answered) == ["ok"]
+        assert w.answers(cut) == ["lost"]
+        assert w.answers(offline) == ["not sent"]
     }
 }
 
@@ -121,8 +116,7 @@ test "a host that goes silent is given up and found again" {
         let w = world(peer(["block:a"]))
         w.attach(1, "session:one", "block:a")
         w.run(20)
-        // Nothing arrives, and no socket says so.
-        for i in 0u64..w.peer.sockets.len() { w.peer.sockets[i].id = 900 + i }
+        for socket in mut w.peer.sockets { socket.deaf = true }
         for _ in 0u64..60 { w.advance(SECOND, 100_000) }
         w.peer.print("block:a", "back")
         w.run(30)
@@ -147,28 +141,311 @@ test "leaving closes every socket with a goodbye" {
 
 test "whatever the network does, every pane ends up right" {
     provide { rex.native.Snapshots.Plain } {
-        verify.property(seed: 31, trials: 150) { mut t =>
+        verify.property(seed: 31, trials: 1000) { mut t =>
             let w = world(peer(["block:a", "block:b"]))
+            w.peer.blocks[1].session = "session:two"
             w.peer.remembers = t.draw<bool>()
             w.peer.unreadable = t.pick(4) == 0
             w.attach(1, "session:one", "block:a")
             w.attach(2, "session:two", "block:b")
+            let calls: Vec<u64> = Vec.new()
+            // What was typed into a pane that looked alive, and into one that didn't.
+            let (typed, refused): (Vec<u64>, Vec<u64>) = (Vec.new(), Vec.new())
             for n in 0u64..t.uint_span(0, 60) {
-                match t.pick(8) {
+                match t.pick(18) {
                     0 | 1 => w.peer.print("block:a", "a$n "),
                     2 | 3 => w.peer.print("block:b", "b$n "),
                     4 => if w.peer.sockets.len() > 0 { w.drop_socket(t.pick(w.peer.sockets.len())) },
-                    5 => if w.peer.streams.len() > 0 { w.peer.streams[t.pick(w.peer.streams.len())].kept = false },
-                    6 => {
-                        w.machine.command(.Detach { pane: PaneId { raw: 1 } }, w.now)
-                        w.machine.command(.Attach { pane: PaneId { raw: 1 }, session: "session:one", block: "block:a" }, w.now)
+                    5 => if w.peer.sockets.len() > 0 { w.peer.sockets[t.pick(w.peer.sockets.len())].deaf = true },
+                    6 => if w.peer.streams.len() > 0 { w.peer.streams[t.pick(w.peer.streams.len())].kept = false },
+                    7 => {
+                        w.command(.Detach { pane: PaneId { raw: 1 } })
+                        w.attach_again(0)
                     }
-                    _ => {}
+                    8 => w.peer.destroy_and_restore(if t.draw<bool>() { "session:one" } else { "session:two" }),
+                    9 => w.peer.holding = !w.peer.holding,
+                    10 | 11 => if w.peer.answers.len() > 0 { w.peer.let_go(t.pick(w.peer.answers.len())) },
+                    12 => if w.peer.answers.len() > 0 { let _ = w.peer.answers.try_remove(t.pick(w.peer.answers.len())) },
+                    13 => w.busy = !w.busy,
+                    14 => if w.undecoded.len() > 0 { w.decode(t.pick(w.undecoded.len())) },
+                    15 => w.byte_weight = if w.byte_weight is .None { .Some(MAX_UNREAD / 4) } else { .None },
+                    16 => calls.push(w.call(if t.pick(4) == 0 { question() } else { rex.wire.ask.list_sessions() })),
+                    _ => {
+                        let i = t.pick(2)
+                        let alive = w.online && w.shown[i].state == "live"
+                        let id = w.type_in(i)
+                        if alive { typed.push(id) } else { refused.push(id) }
+                    }
                 }
-                w.advance(t.uint_span(0, 2 * SECOND), t.uint_span(1, 200))
+                for i in 0u64..2 { if w.shown[i].state.starts_with("ended") { w.attach_again(i) } }
+                w.advance(t.uint_span(0, 2 * SECOND), t.uint_span(1, 400))
             }
-            for _ in 0u64..400 { w.advance(SECOND / 5, 100_000) }
-            if w.peer.unreadable { w.is_complete() } else { w.is_right() }
+            w.peer.holding = false
+            w.busy = false
+            w.byte_weight = .None
+            for _ in 0u64..300 {
+                for i in 0u64..2 { if w.shown[i].state.starts_with("ended") { w.attach_again(i) } }
+                w.advance(SECOND / 2, 100_000)
+            }
+            let right = if w.peer.unreadable { w.is_complete() } else { w.is_right() }
+            let clean = w.leaves_nothing()
+            let settled = calls.all({ id => w.answers(id).len() == 1 }) && typed.all({ id => w.answers(id).len() == 1 && w.answers(id) != ["not sent"] })
+            let kept_back = refused.all({ id => w.answers(id) == ["not sent"] && !w.peer.typed.contains("$id") })
+            let once = typed.all({ id => w.peer.typed.count({ text => text == "$id" }) <= 1 })
+            right && clean && settled && kept_back && once
         }
+    }
+}
+
+/// An action of the server's configuration file, which asks a person something.
+priv fn question() -> rex.wire.Request { rex.wire.Request { method: "client.action", payload: "{\"action\":\"pick_a_colour\"}" } }
+
+test "an answer for an earlier attachment leaves no socket behind" {
+    provide { rex.native.Snapshots.Plain } {
+        let w = world(peer(["block:a"]))
+        w.run(10)
+        w.peer.holding = true
+        w.attach(1, "session:one", "block:a")
+        w.run(2)
+        w.command(.Detach { pane: PaneId { raw: 1 } })
+        w.attach_again(0)
+        w.run(2)
+        assert w.peer.answers.len() == 2
+        w.peer.let_go(0)
+        w.peer.let_go(0)
+        w.run(20)
+        assert w.is_right()
+        assert w.owns_its_sockets()
+        assert w.leaves_nothing()
+    }
+}
+
+test "a stream cut inside its first snapshot isn't live before its contents are there" {
+    provide { rex.native.Snapshots.Plain } {
+        let w = world(peer(["block:a"]))
+        w.run(10)
+        w.peer.print("block:a", "a text that takes a while to arrive")
+        w.attach(1, "session:one", "block:a")
+        while !(w.machine.panes[0].received > 30) { w.advance(SECOND / 100, 40) }
+        w.drop_socket(1)
+        w.run(20)
+        assert w.is_right()
+        assert !w.log.any({ e => e is .Pane { event: .Resumed | .Interrupted, .. } })
+    }
+}
+
+test "contents are asked for as text only while the host answers" {
+    provide { rex.native.Snapshots.Plain } {
+        let w = world(peer(["block:a"]))
+        w.peer.remembers = true
+        w.peer.unreadable = true
+        w.run(10)
+        w.peer.print("block:a", "a text that takes a while to arrive")
+        w.attach(1, "session:one", "block:a")
+        while !(w.machine.panes[0].received > 30) { w.advance(SECOND / 100, 40) }
+        w.drop_socket(0)
+        w.run(40)
+        assert w.is_complete()
+    }
+}
+
+test "a terminal's socket that goes silent is given up, and the stream goes on" {
+    provide { rex.native.Snapshots.Plain } {
+        let w = world(peer(["block:a"]))
+        w.attach(1, "session:one", "block:a")
+        w.run(20)
+        w.peer.sockets[1].deaf = true
+        w.peer.print("block:a", "unheard")
+        for _ in 0u64..60 { w.advance(SECOND, 100_000) }
+        assert w.is_right()
+        assert w.shown[0].restores == 1
+    }
+}
+
+test "a request the server never answers is lost after a minute" {
+    provide { rex.native.Snapshots.Plain } {
+        let w = world(peer(["block:a"]))
+        w.run(10)
+        w.peer.holding = true
+        let ignored = w.call(rex.wire.ask.list_sessions())
+        w.attach(1, "session:one", "block:a")
+        w.run(10)
+        w.peer.answers.clear()
+        w.peer.holding = false
+        for _ in 0u64..70 { w.advance(SECOND, 100_000) }
+        assert w.answers(ignored) == ["lost"]
+        assert w.is_right()
+    }
+}
+
+test "a session that was closed and restored is attached to again" {
+    provide { rex.native.Snapshots.Plain } {
+        let w = world(peer(["block:a"]))
+        w.attach(1, "session:one", "block:a")
+        w.run(20)
+        w.peer.destroy_and_restore("session:one")
+        w.run(5)
+        assert w.shown[0].state == "ended "
+        w.attach_again(0)
+        w.run(20)
+        assert w.is_right()
+        assert w.peer.requests == ["session.bootstrap", "data.connect", "session.attach", "data.connect"]
+    }
+}
+
+test "input reaches a pane only while it is live on a connected host" {
+    provide { rex.native.Snapshots.Plain } {
+        let w = world(peer(["block:a"]))
+        w.busy = true
+        w.run(10)
+        w.attach(1, "session:one", "block:a")
+        w.run(10)
+        let before_the_contents = w.type_in(0)
+        w.decode(0)
+        let live = w.type_in(0)
+        w.run(2)
+        w.drop_socket(1)
+        let interrupted = w.type_in(0)
+        w.run(10)
+        let resumed = w.type_in(0)
+        w.run(2)
+        w.drop_socket(0)
+        let offline = w.type_in(0)
+        w.run(20)
+        w.command(.Detach { pane: PaneId { raw: 1 } })
+        let detached = w.type_in(0)
+        w.run(20)
+        for id in [before_the_contents, interrupted, offline, detached] { assert w.answers(id) == ["not sent"] }
+        for id in [live, resumed] { assert w.answers(id) == ["ok"] }
+        assert w.peer.typed == ["$live", "$resumed"]
+    }
+}
+
+test "what a person is asked has no time limit, and neither has what waits behind it" {
+    provide { rex.native.Snapshots.Plain } {
+        let w = world(peer([]))
+        w.run(10)
+        let asked = w.call(question())
+        w.peer.holding = true
+        let behind = w.call(rex.wire.ask.list_sessions())
+        for _ in 0u64..100 { w.advance(SECOND, 100_000) }
+        assert w.answers(asked).is_empty()
+        assert w.answers(behind).is_empty()
+        w.peer.let_go(0)
+        for _ in 0u64..50 { w.advance(SECOND, 100_000) }
+        assert w.answers(asked) == ["ok"]
+        assert w.answers(behind).is_empty()
+        for _ in 0u64..15 { w.advance(SECOND, 100_000) }
+        assert w.answers(behind) == ["lost"]
+    }
+}
+
+test "calls are turned away when the server owes too many answers" {
+    provide { rex.native.Snapshots.Plain } {
+        let w = world(peer([]))
+        w.run(10)
+        w.peer.holding = true
+        for _ in 0u64..MAX_CALLS { let _ = w.call(rex.wire.ask.list_sessions()) }
+        let first = w.next_call - 1
+        assert w.answers(first).is_empty()
+        assert w.answers(w.call(rex.wire.ask.list_sessions())) == ["not sent"]
+    }
+}
+
+test "output that waits for its snapshot fills the pane's budget, and nothing is given up over it" {
+    provide { rex.native.Snapshots.Plain } {
+        let w = world(peer(["block:a"]))
+        w.busy = true
+        w.attach(1, "session:one", "block:a")
+        w.run(20)
+        let line = "x".repeat(99_999)
+        for _ in 0u64..30 { w.peer.print("block:a", "$line ") }
+        w.run(40)
+        let socket = w.machine.panes[0].socket
+        assert !w.machine.reads(socket)
+        assert w.machine.panes[0].later_len < MAX_UNREAD + 200_000
+        for _ in 0u64..100 { w.advance(SECOND, 100_000) }
+        assert w.machine.panes[0].socket == socket
+        w.busy = false
+        w.run(60)
+        assert w.is_right()
+        assert w.shown[0].restores == 1
+    }
+}
+
+test "a window that reads nothing isn't taken for a silent connection" {
+    provide { rex.native.Snapshots.Plain } {
+        let w = world(peer(["block:a"]))
+        w.attach(1, "session:one", "block:a")
+        w.run(20)
+        w.byte_weight = .Some(MAX_UNREAD)
+        w.peer.print("block:a", "one ")
+        w.run(2)
+        w.peer.print("block:a", "two ")
+        for _ in 0u64..100 { w.advance(SECOND, 100_000) }
+        assert w.shown[0].text == std.bytes.of_str("one ")
+        w.byte_weight = .None
+        w.run(5)
+        assert w.is_right()
+        assert !w.log.any({ e => e is .Pane { event: .Interrupted, .. } })
+    }
+}
+
+test "what a closed terminal printed is shown before its end" {
+    provide { rex.native.Snapshots.Plain } {
+        let w = world(peer(["block:a"]))
+        w.busy = true
+        w.peer.print("block:a", "last words")
+        w.attach(1, "session:one", "block:a")
+        w.run(20)
+        w.peer.close_with(1, 4000, "block closed")
+        w.run(5)
+        assert w.shown[0].state == "attaching"
+        w.decode(0)
+        assert w.shown[0].state == "ended "
+        assert w.shown[0].text == std.bytes.of_str("last words")
+    }
+}
+
+test "contents that never end are given up with a reason" {
+    provide { rex.native.Snapshots.Plain } {
+        let w = world(peer(["block:a"]))
+        w.peer.unreadable = true
+        w.run(10)
+        w.peer.print("block:a", "more than five bytes")
+        w.attach(1, "session:one", "block:a")
+        while !(w.machine.panes[0].contents is .Fetching { .. }) {
+            w.advance(SECOND / 100, 100_000)
+            w.peer.holding = w.machine.panes[0].phase is .Live { .. }
+        }
+        w.machine.panes[0].contents = .Fetching { vt: Vec.filled<u8>(rex.native.MAX_VT, 32), id: .None }
+        w.peer.holding = false
+        w.run(5)
+        while w.peer.answers.len() > 0 { w.peer.let_go(0) }
+        w.run(5)
+        assert w.shown[0].state == "ended This terminal holds more text than rex-blood can show."
+        assert w.leaves_nothing()
+    }
+}
+
+test "only a server's refusals end a pane, not a bad network" {
+    provide { rex.native.Snapshots.Plain } {
+        let w = world(peer(["block:a"]))
+        w.busy = true
+        w.attach(1, "session:one", "block:a")
+        for _ in 0u64..20 {
+            w.run(100)
+            for s in mut w.peer.streams { s.kept = false }
+            w.drop_socket(1)
+        }
+        w.busy = false
+        w.run(100)
+        assert w.is_right()
+        w.machine.panes[0].refusals = MAX_REFUSALS
+        w.peer.attached.clear()
+        for s in mut w.peer.streams { s.kept = false }
+        w.drop_socket(1)
+        w.run(20)
+        assert w.shown[0].state == "ended not attached"
     }
 }
