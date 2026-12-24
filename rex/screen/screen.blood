@@ -60,6 +60,8 @@ pub struct Screen {
     priv plain: Option<Plain> = .None
     priv mouse: Mouse = Mouse {}
     priv wheel: WheelRest = WheelRest {}
+    priv thumb: Thumb = Thumb {}
+    priv questions: QuestionReader = QuestionReader {}
     priv find: Find
     priv copying: Option<Copying> = .None
     /// The key that ended copy mode, while it may still be down.
@@ -109,6 +111,8 @@ pub fn Screen.restore(mut s: Screen, size: rex.wire.GridSize, contents: [u8], no
     s.plain = .None
     s.mouse = Mouse {}
     s.wheel = WheelRest {}
+    s.thumb = Thumb {}
+    s.questions = QuestionReader {}
     s.copying = .None
     s.cursor = CursorChoice { awake_since: now }
     let look = s.look.clone()
@@ -131,9 +135,9 @@ pub fn Screen.dress(mut s: Screen, look: Look, now: u64) {
     s.pane.set_metrics(look.cells, look.font_pixels)
     // This forgets the colours that programs have set.
     if look.theme != s.look.theme { s.pane.set_custom_theme(terminal_theme(look.theme), theme_kind(look.theme)) }
-    s.pane.bg_alpha = if look.opacity < 1.0 { 0.0 } else { 1.0 }
     s.pane.cursor_blink_enabled = false
     s.pane.min_contrast = if look.improve_contrast { READABLE } else { 1.0 }
+    s.pane.bold_is_bright = look.settings.bold_is_bright
     keep_images(mut s.pane, look.settings.images)
     s.palette = rex.look.Palette.new(look.theme)
     s.look = look.clone()
@@ -163,12 +167,14 @@ pub fn Screen.resize(mut s: Screen, size: rex.wire.GridSize, now: u64) {
     s.dirty = true
 }
 
-/// Shows output. The server's own terminal has answered every question in it already, so answers are
-/// dropped, and so are titles, bells and the rest, which the server reports as events.
+/// Shows output. The server's own terminal has answered every question in it already but the one that
+/// `take_question` tells of, so answers are dropped, and so are titles, bells and the rest, which the server
+/// reports as events.
 pub fn Screen.feed(mut s: Screen, bytes: [u8], now: u64) {
     if bytes.is_empty() { return }
     let rows = s.pane.term.primary.pages.total_rows
     let lost = s.lost_rows()
+    s.questions.watch(bytes)
     s.take_in(bytes, now)
     // Only a full reset counts from zero again.
     if s.lost_rows() < lost { s.mouse.forget_drag() }
@@ -188,7 +194,10 @@ priv fn Screen.take_in(mut s: Screen, bytes: [u8], now: u64) {
 pub fn Screen.set_focused(mut s: Screen, focused: bool, now: u64) {
     if s.focused == focused { return }
     s.focused = focused
-    if !focused { s.pane.ime = .Inactive }
+    if !focused {
+        s.pane.ime = .Inactive
+        s.find.field.composing = ""
+    }
     s.cursor.wake(now)
     s.dirty = true
 }
@@ -222,12 +231,14 @@ pub fn Screen.tick(mut s: Screen, now: u64, mut _acts: Vec<Act>) {
     if due { s.pane.snap_dirty = true }
     if s.cursor.tick(now, s.wants_blink()) { s.dirty = true }
     s.drag_past_edge(now)
+    if s.thumb.tick(now) { s.dirty = true }
     if s.find.tick(now) { s.dirty = true }
 }
 
 pub fn Screen.deadline(s: Screen, now: u64) -> Option<u64> {
     let due = if s.pane.has_pending_snapshot() { s.pane.next_animation_deadline_ns() } else { s.pane.next_tick_deadline_ns(now) }
-    earliest(earliest(due, s.cursor.deadline(now, s.wants_blink())), earliest(s.edge_deadline(), s.find.deadline()))
+    let shown = earliest(s.cursor.deadline(now, s.wants_blink()), s.thumb.deadline(now))
+    earliest(earliest(due, shown), earliest(s.edge_deadline(), s.find.deadline()))
 }
 
 fn earliest(a: Option<u64>, b: Option<u64>) -> Option<u64> {
@@ -254,6 +265,7 @@ fn Screen.settle(mut s: Screen) {
     if s.pane.has_pending_snapshot() { s.pane.flush_snapshot() }
     s.look_for_link()
     s.pane.focused = s.has_keyboard()
+    s.pane.bg_alpha = if s.look.opacity < 1.0 && s.has_own_ground() { 0.0 } else { 1.0 }
     s.plain = .Some(Plain { cursor: s.pane.snap.cursor, scroll: s.pane.snap.scroll })
     s.pane.snap.cursor = s.shown_cursor()
     // Without rows there is no scrollbar: this screen draws its own.
@@ -262,6 +274,12 @@ fn Screen.settle(mut s: Screen) {
         s.pane.selection_fg_override = .Some(srgb(s.look.theme.terminal.selection_fg))
     }
     s.pane.hover = s.mouse.link.clone()
+}
+
+/// Whether the terminal's ground is still the theme's, which lets through what lies behind the window. One
+/// that a program chose is painted.
+priv fn Screen.has_own_ground(s: Screen) -> bool {
+    !s.pane.snap_reverse_video && s.pane.snap_palette.get(.Background) == s.pane.snap_palette.base_bg
 }
 
 /// Gives the terminal its own snapshot back. It has to happen before anything that could rebuild it.
@@ -302,6 +320,12 @@ pub fn Screen.compose(mut s: Screen, text: str, cursor: u64) {
     if s.pane.ime == next { return }
     s.pane.ime = move next
     s.dirty = true
+}
+
+/// What an input method is still composing here.
+pub fn Screen.composing(s: Screen) -> str {
+    if s.find.open { return s.find.field.composing.clone() }
+    match s.pane.ime { .Preedit { text, .. } => text.clone(), .Inactive => "" }
 }
 
 /// Where the text cursor is, for the input method's own window.
