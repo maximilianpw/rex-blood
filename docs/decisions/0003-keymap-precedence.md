@@ -30,3 +30,13 @@ to count, wherever the shortcut came from. It is below the config, because nothi
 file sets ([0010](0010-managed-settings.md)). So the page refuses keys that the file binds or frees, rather than
 saving a shortcut that never works. An entry keeps the old keys so that one change can be taken back without
 touching the others.
+
+**Whose word counts.** A server answers with whatever it likes, so rex-blood puts layers 4 and 5 on top of each answer
+again, by what they say and not by the source that the answer names. What a host that isn't trusted may bind is in
+[decision 12](0012-remote-control.md).
+
+**The last request.** By its documentation a server goes by the last `client.keymap` of a connection when a key reaches a
+block. So this computer's server must not be left with another host's shortcuts. It works on several requests at once:
+in 150 tries of 150, a big request was the one it kept although a small one was sent right behind it (Rex 1.0.1). rex-blood
+therefore sends this computer's own shortcuts again once every request with another host's has been answered. For the time in between, the
+actions of blocks that such a request binds go under names that no server knows, and get their own back in the answer.

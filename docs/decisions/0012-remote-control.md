@@ -20,3 +20,10 @@ already type into every terminal and close every session. Refusing them here pro
 that server could steer a window on this computer. An address like `http://localhost:7297` may be anybody's
 server, so it gets no trust from its name. Asking each time would let a script on another host cover the window
 with questions.
+
+**What a host does without asking.** The same line, `remote_control`, decides what a host's `init.lua` may do here. Its
+shortcuts and what its actions leave for the window (`client_actions`) come from someone who can write that file, not from
+the person at the keyboard. Without the line they reach that host's sessions only. Three things are never theirs, whatever key they are on: the
+clipboard's text goes to nobody who asks (Paste), no address opens and no setting changes. Everything else in the window
+is allowed to a shortcut on a deliberate key, because the person sees it happen and can take it back, and because hosts
+bind such things for good reasons. It isn't allowed to an action, which could do it at any time after the key.

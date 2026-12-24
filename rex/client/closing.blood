@@ -146,7 +146,7 @@ pub fn Client.question(c: Client, asked: Closing) -> Option<Confirm> {
         .Tabs { windows, .. } => if windows.len() == 1 { ("Close the other tab?", "Close Tab") } else { ("Close the ${windows.len()} other tabs?", "Close Tabs") }
         .Panes { blocks, .. } => if blocks.len() == 1 { ("Close the other pane?", "Close Pane") } else { ("Close the ${blocks.len()} other panes?", "Close Panes") }
     }
-    .Some(Confirm { title, body: "${running.sentence()} ${c.undo_sentence(i, what.parts().len() > 1)}", accept, destructive: true })
+    .Some(Confirm { title, body: "${running.sentence()} ${c.undo_sentence(i, what)}", accept, destructive: true })
 }
 
 /// The session instead of the last tab or the last pane in it, when the config wants it to go too.
@@ -180,8 +180,9 @@ priv fn Client.name_of_tab(c: Client, i: u64, j: u64, window: str) -> str {
     c.hosts[i].sessions[j].tab_name(view.tabs[t], c.naming(i))
 }
 
-priv fn Client.undo_sentence(c: Client, i: u64, several: bool) -> str {
-    let seconds = c.undo_seconds(i)
+priv fn Client.undo_sentence(c: Client, i: u64, what: Closing) -> str {
+    let several = what.parts().len() > 1
+    let seconds = c.undo_seconds(i, what)
     if seconds == 0u32 { return if several { "They can't be brought back." } else { "It can't be brought back." } }
     let time = match seconds {
         1u32 => "1 second"
@@ -268,14 +269,14 @@ priv fn Client.start_closing(mut c: Client, i: u64, j: u64, what: Closing, now: 
         _ => c.hosts[i].sessions[j].name()
     }
     c.leaving.push(Leaving { what: what.clone(), name })
-    if c.keeps(i) == .No || c.hosts[i].sessions[j].attached == .Yes { c.ask_to_close(i, c.leaving.len() - 1, now) } else {
+    if c.keeps(i, what) == .No || c.hosts[i].sessions[j].attached == .Yes { c.ask_to_close(i, c.leaving.len() - 1, now) } else {
         c.attach(i, j)
     }
 }
 
 priv fn Client.ask_to_close(mut c: Client, i: u64, at: u64, now: u64) needs { rex.link.Rex } {
     let what = c.leaving[at].what.clone()
-    let keep = c.keeps(i)
+    let keep = c.keeps(i, what)
     let request = match what {
         .Pane(spot) => rex.wire.ask.close_block(spot.session, spot.block, keep)
         .Tab { session, window, .. } => rex.wire.ask.close_tab(session, window, keep)
@@ -284,7 +285,7 @@ priv fn Client.ask_to_close(mut c: Client, i: u64, at: u64, now: u64) needs { re
     }
     let call = c.ask(i, .Closed(what.clone()), move request)
     c.leaving[at].call = .Some(call)
-    if keep != .No { c.leaving[at].kept_until = .Some(now + c.undo_seconds(i).to_u64() * 1_000_000_000) }
+    if keep != .No { c.leaving[at].kept_until = .Some(now + c.undo_seconds(i, what).to_u64() * 1_000_000_000) }
     let has_focus = c.closing(.ClosePane) == .Some(what.clone()) || c.closing(.CloseTab) == .Some(what.clone())
     if has_focus {
         c.await_view(i, call, what.session(), now)
@@ -372,15 +373,16 @@ priv fn Client.still_leaves(c: Client, at: u64) -> bool {
 }
 
 /// What to ask the server for, so that what is closed can be brought back. One that hasn't said what it is
-/// counts as an old one.
-priv fn Client.keeps(c: Client, i: u64) -> rex.wire.ask.Keep {
+/// counts as an old one. A session without a tab is gone for good.
+priv fn Client.keeps(c: Client, i: u64, what: Closing) -> rex.wire.ask.Keep {
+    if what is .Session { session, .. } && c.session_at(i, session) is .Some(j) && c.shown_view(i, j) is .Some(view) && view.tabs.is_empty() { return .No }
     let revision = match c.hosts[i].version { .Some(version) => version.api_revision, .None => 0 }
     rex.wire.ask.Keep.of(c.config.closing.undo.seconds(), revision)
 }
 
 /// How long what is closed on a host can be brought back. 0 is not at all.
-priv fn Client.undo_seconds(c: Client, i: u64) -> u32 {
-    match c.keeps(i) {
+priv fn Client.undo_seconds(c: Client, i: u64, what: Closing) -> u32 {
+    match c.keeps(i, what) {
         .No => 0u32
         .Minute => std.num.min(c.config.closing.undo.seconds(), 60u32)
         .Seconds(seconds) => seconds

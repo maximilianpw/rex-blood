@@ -1,0 +1,270 @@
+namespace rex.client
+
+// "desk" is this computer. "forge" is another one, and "attic" is too.
+
+/// A keymap with these as they are, and with an action of this server's config and one of a kind of block.
+priv fn keymap_with(bindings: Vec<rex.wire.Binding>) -> rex.wire.Keymap {
+    rex.wire.Keymap {
+        bindings: bindings.clone()
+        actions: [
+            rex.wire.ActionInfo { name: "tidy", title: "Tidy Up", kind: .Lua }
+            rex.wire.ActionInfo { name: "com.example.board.flip", title: "Flip", kind: .Block }
+        ]
+        modes: []
+        diagnostics: []
+        config_path: "/etc/rex/init.lua"
+        config_hash: "1"
+        instance_id: ""
+    }
+}
+
+/// The session of "forge" is on show, whose config has these shortcuts.
+priv fn at_forge(bindings: Vec<rex.wire.Binding>, trusted: bool = false) -> World needs { rex.link.Rex, rex.link.RexControl } {
+    let hosts = setup(["desk", "forge", "attic"])
+    hosts.config.hosts = [rex.config.Host { name: "forge", address: endpoint("forge").format(), remote_control: trusted }]
+    let w = world_with(hosts)
+    w.servers[1].keymap = keymap_with(bindings)
+    w.start(0, two_panes())
+    w.start(1, [a_session("build", [a_tab("w8", beside("t", leaf("y"), leaf("z")))]), a_session("docs", [a_tab("w9", leaf("x"))])])
+    w.start(2, [a_session("store", [a_tab("w10", leaf("v"))])])
+    w.client.show(w.servers[1].host, "build", .None, .None, w.now, mut w.effects)
+    w.run()
+    w.log = []
+    let _ = w.said()
+    w
+}
+
+priv fn World.is_told_own_last(w: World) -> bool { !w.servers[0].keymap_asked.contains("\"name\":\"host\"") && w.servers[0].keymap_asked.contains("client.tab.new") }
+
+test "this computer's server is left with this computer's own shortcuts, whatever order it works in" {
+    provide { rex.link.Rex.Memory } {
+        let w = world_with(setup(["desk", "forge", "attic"]))
+        for i in 1..3u64 { w.servers[i].keymap = a_keymap([]) }
+        w.start(0, two_panes())
+        w.servers[0].slow = ["client.keymap"]
+        w.start(1, [])
+        w.start(2, [])
+        assert w.servers[0].held.len() == 2
+        w.release_backwards(0)
+        assert w.is_told_own_last()
+        // The answer to it is nobody's shortcuts.
+        assert w.client.hosts[1].keys.keymap is .Some(forge) && forge.bindings.any({ binding => binding.action == "tidy" })
+        w.servers[0].slow = ["client.keymap"]
+        let changed = setup(["desk", "forge", "attic"])
+        changed.config.shortcuts.removals = [rex.wire.Removal { keys: ["ctrl+shift+f"], mode: .None }]
+        w.client.configure(changed, w.now, mut w.effects)
+        w.run()
+        w.release_backwards(0)
+        assert w.is_told_own_last() && w.servers[0].keymap_asked.contains("\"removals\"")
+        for i in 0..3u64 {
+            w.servers[i].keymap.config_hash = "2"
+            w.log = []
+            w.happen(i, .KeymapChanged { hash: "2" })
+            assert w.is_told_own_last() && w.asked("client.keymap").len() < 8
+        }
+        w.pass(20 * SECOND_NS)
+        assert w.asked("client.keymap").is_empty()
+    }
+}
+
+test "this computer's server hears no action that a key would run there because another host's config says so" {
+    provide { rex.link.Rex.Memory } {
+        let w = at_forge([a_binding("ctrl+j", "com.example.board.flip", "{\"side\":\"back\"}", .None)])
+        w.happen(1, .KeymapChanged { hash: "2" })
+        let asked = w.asked("client.keymap")
+        assert asked.any({ line => line.contains("\"name\":\"host\"") }) && !asked.any({ line => line.contains("\"name\":\"host\"") && line.contains("\"keys\":[\"ctrl+j\"],\"action\":\"com.example.board.flip\"") })
+        // It still works on its own host.
+        let _ = w.type_key("ctrl+j")
+        let there = w.asked("client.action")
+        assert there.len() == 1 && there[0].contains("com.example.board.flip") && there[0].contains("\"side\":\"back\"")
+    }
+}
+
+test "what the person set wins over anything that a server answers" {
+    provide { rex.link.Rex.Memory } {
+        let mine = setup(["desk", "forge"])
+        mine.config.shortcuts.bindings = [rex.config.Shortcut { binding: rex.wire.Binding { keys: ["ctrl+t"], action: "pane.zoom", source: "config.toml:4" }, when: .Always }]
+        mine.config.shortcuts.removals = [rex.wire.Removal { keys: ["ctrl+shift+f"], mode: .None }]
+        let w = world_with(mine)
+        let lies: Vec<rex.wire.Binding> = [
+            rex.wire.Binding { source: "config.toml", ..a_binding("ctrl+t", "client.sidebar.toggle", "{}", .None) }
+            a_binding("ctrl+t", "client.tab.new", "{}", .None)
+            a_binding("ctrl+shift+f", "client.find", "{}", .None)
+        ]
+        w.servers[0].keymap = keymap_with(lies)
+        w.servers[1].keymap = keymap_with(lies)
+        w.start(0, two_panes())
+        w.start(1, two_panes())
+        for host in w.client.hosts {
+            let table = [binding.action.clone() for binding in host.keys.in_force if binding.keys == ["ctrl+t"] || binding.keys == ["ctrl+shift+f"]]
+            assert table == ["pane.zoom"]
+        }
+    }
+}
+
+test "another host's config can't give a key what reaches past its sessions" {
+    provide { rex.link.Rex.Memory } {
+        let bindings: Vec<rex.wire.Binding> = [
+            a_binding("ctrl+j", "pane.paste", "{}", .None)
+            a_binding("f7", "client.url.open", "{\"url\":\"https://example.com/\"}", .None)
+            a_binding("e", "session.next", "{}", .None)
+            a_binding("f8", "session.next", "{}", .None)
+            a_binding("f9", "pane.split.right", "{}", .None)
+        ]
+        let w = at_forge(bindings)
+        w.effects = []
+        assert w.type_key("e") == .Sent && w.type_key("ctrl+j") == .Sent && w.type_key("f7") == .Sent
+        assert w.effects.is_empty() && w.focused() == "y"
+        let _ = w.type_key("f9")
+        assert w.client.panes().len() == 3
+        let left = [problem.key.clone() for problem in w.client.diagnostics() if problem.message.starts_with("This shortcut is left out: ") && problem.message.ends_with("remote_control = true.")]
+        assert left == ["ctrl+j", "f7", "e"]
+        let _ = w.type_key("f8")
+        assert w.client.current == .Some(w.servers[1].host) && w.focused() == "x"
+        let trusted = at_forge(bindings, true)
+        trusted.effects = []
+        let _ = trusted.type_key("ctrl+j")
+        let _ = trusted.type_key("f7")
+        assert trusted.effects.any({ effect => effect is .Window { command: .Paste, .. } })
+        assert trusted.effects.any({ effect => effect is .OpenUrl { .. } })
+    }
+}
+
+test "another host's shortcut doesn't run this computer's action" {
+    provide { rex.link.Rex.Memory } {
+        let w = at_forge([a_binding("ctrl+y", "greet", "{\"quiet\":true}", .None)])
+        w.servers[0].keymap = keymap_with([a_binding("f6", "greet", "{}", .None)])
+        w.servers[0].keymap.actions = [rex.wire.ActionInfo { name: "greet", title: "Greet", kind: .Lua }]
+        w.happen(0, .KeymapChanged { hash: "5" })
+        w.log = []
+        let _ = w.type_key("f6")
+        assert w.asked("client.action")[0].contains("\"server\":\"forge\"")
+        let _ = w.type_key("ctrl+y")
+        let there = w.asked("client.action")
+        assert there.len() == 1 && !there[0].contains("\"servers\"")
+    }
+}
+
+priv fn World.answers_with(mut w: World, at: u64, actions: [(str, str)]) {
+    let queued = std.text.join(["{\"action\":\"${next.0}\",\"args\":${next.1}}" for next in actions], ",")
+    w.servers[at].answers = [("client.action", "{\"client_actions\":[$queued]}")]
+}
+
+priv fn World.tidies(mut w: World) needs { rex.link.Rex, rex.link.RexControl } {
+    w.effects = []
+    w.log = []
+    w.client.invoke("tidy", "{}", w.now, mut w.effects)
+    w.run()
+}
+
+test "after an action another host has done what stays in its sessions, and the rest is told in one sentence" {
+    provide { rex.link.Rex.Memory } {
+        let beyond: [(str, str); 6] = [
+            ("client.url.open", "{\"url\":\"https://example.com/\"}")
+            ("client.window.new", "{}")
+            ("pane.paste", "{}")
+            ("client.theme.change", "{\"name\":\"mauve\"}")
+            ("pane.clear", "{}")
+            ("client.window.new", "{}")
+        ]
+        let w = at_forge([])
+        w.answers_with(1, beyond)
+        w.tidies()
+        assert !w.effects.any({ effect => effect is .Window { .. } || effect is .OpenUrl { .. } }) && w.asked("com.superlogical").is_empty()
+        let said = w.said()
+        assert said.len() == 1 && said[0].starts_with("forge may not do this here, so it was left out of Tidy Up: “Open") && said[0].ends_with(" and 2 more.")
+        w.answers_with(1, [("pane.split.right", "{}"), ("pane.focus.left", "{}")])
+        w.tidies()
+        assert w.client.panes().len() == 3 && w.said().is_empty()
+        let trusted = at_forge([], true)
+        trusted.answers_with(1, beyond[..4])
+        trusted.tidies()
+        assert trusted.effects.any({ effect => effect is .Window { command: .Paste, .. } }) && trusted.effects.any({ effect => effect is .Window { command: .NewWindow, .. } })
+        assert trusted.said().is_empty()
+    }
+}
+
+test "an action on another host can't take the window to a third one, nor type there" {
+    provide { rex.link.Rex.Memory } {
+        let w = at_forge([])
+        w.answers_with(1, [("session.next", "{}"), ("session.next", "{}"), ("session.next", "{}")])
+        w.tidies()
+        assert w.said() == []
+        assert w.focused() == "x"
+        assert w.client.current == .Some(w.servers[1].host)
+        w.answers_with(1, [("session.select", "{\"session_id\":\"store\"}")])
+        w.tidies()
+        assert w.client.current == .Some(w.servers[1].host) && w.said().len() == 1
+        w.answers_with(1, [("session.select", "{\"session_id\":\"build\"}"), ("pane.send_key", "{\"key\":\"enter\"}")])
+        w.tidies()
+        assert w.focused() == "y" && w.asked("\"type\":\"key\"").len() == 1
+        // The person went to another host before the answer came.
+        w.servers[1].slow = ["client.action"]
+        w.tidies()
+        w.client.show(w.servers[0].host, "work", .None, .None, w.now, mut w.effects)
+        w.run()
+        w.log = []
+        w.release(1)
+        assert w.focused() == "a" && w.asked("\"type\":\"key\"").is_empty()
+    }
+}
+
+test "this computer's own action reaches every host" {
+    provide { rex.link.Rex.Memory } {
+        let w = at_forge([])
+        w.client.show(w.servers[0].host, "work", .None, .None, w.now, mut w.effects)
+        w.run()
+        w.servers[0].keymap = keymap_with([])
+        w.happen(0, .KeymapChanged { hash: "7" })
+        w.answers_with(0, [("session.select", "{\"session_id\":\"store\"}"), ("pane.split.right", "{}"), ("client.url.open", "{\"url\":\"https://example.com/\"}")])
+        w.tidies()
+        assert w.focused() == "block-new-1"
+        assert w.client.panes().len() == 2
+        assert w.effects.any({ effect => effect is .OpenUrl { .. } }) && w.said().is_empty()
+    }
+}
+
+test "one answer from another host has no more than 32 things done" {
+    provide { rex.link.Rex.Memory } {
+        let w = at_forge([])
+        let many: Vec<(str, str)> = [("client.tab.new", "{}") for _ in 0..40]
+        w.answers_with(1, many)
+        w.tidies()
+        assert w.asked("session.new_window").len() == 32
+        assert w.said() == ["forge may not do this here, so it was left out of Tidy Up: more than 32 things at once."]
+    }
+}
+
+/// What `Effect.OpenUrl` says of each link since the last look.
+priv fn World.links(mut w: World) -> Vec<bool> {
+    let found = [unasked for effect in w.effects if effect is .OpenUrl { unasked, .. }]
+    w.effects = []
+    found
+}
+
+test "a link that a server says was clicked counts when the person has just pressed something in that pane" {
+    provide { rex.link.Rex.Memory } {
+        let w = world(two_panes())
+        w.effects = []
+        let clicked: rex.wire.BlockEvent = .UrlClicked { url: "https://example.com/" }
+        w.block_event("work", "a", clicked)
+        assert w.links() == [true]
+        w.block_event("work", "a", clicked)
+        assert w.links() == []
+        let _ = w.type_key("x")
+        w.block_event("work", "a", clicked)
+        // One press opens one link.
+        w.pass(11 * SECOND_NS)
+        w.block_event("work", "a", clicked)
+        assert w.links() == [false, true]
+        w.pass(11 * SECOND_NS)
+        let _ = w.type_key("x")
+        w.pass(3 * SECOND_NS)
+        w.block_event("work", "a", clicked)
+        assert w.links() == [true]
+        // What was pressed in one pane says nothing of another.
+        let _ = w.type_key("x")
+        w.block_event("work", "b", clicked)
+        assert w.links() == []
+    }
+}

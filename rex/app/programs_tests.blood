@@ -1,0 +1,70 @@
+namespace rex.app
+
+test "a file that a desktop would run is known by its name, or by how it begins" {
+    for name in ["a.desktop", "/x/Tool.AppImage", "b.sh", "c.JAR", "d.exe", "e.tar.run", "f.deb"] { assert starts_program(name) }
+    for name in ["a.pdf", "sh", "/x.sh/notes", "run.txt", "archive.tar.gz", "", "x."] { assert !starts_program(name) }
+    for head in ["\x7fELF\x02", "#!/bin/sh\n", "MZ\x01", "# A comment\n[Desktop Entry]\nExec=true"] { assert is_program(std.bytes.of_str(head)) }
+    for head in ["%PDF-1.7", "", "Say [Desktop] here"] { assert !is_program(std.bytes.of_str(head)) }
+}
+
+test "a program from another computer is saved, and the person hears where it lies" {
+    provide { rex.link.Rex.Memory(), rex.desktop.Desktop.Memory() } {
+        let d = desk("")
+        d.app.transfers = Transfers.new(1, "/home/someone/Downloads", "/home/someone")
+        let .Some(pane) = d.app.client.focused_pane() else { assert false; return }
+        d.app.fetch_file(pane, "/srv/tool.AppImage", d.now)
+        d.run()
+        d.answer(.Ok(std.json.Value.parse("{\"ticket\":\"AQIDBAUGBwgJCgsMDQ4PEA\",\"name\":\"tool.AppImage\",\"size\":9}")?))
+        d.app.errands.clear()
+        d.app.on_transfer(.Received { id: 1, path: "/home/someone/Downloads/tool.AppImage" }, d.now)
+        d.run()
+        assert !d.app.errands.any({ errand => errand is .OpenFetched(_) || errand is .Open(_) })
+        assert d.notices_told().contains("tool.AppImage wasn't opened, because that could start a program. It is in /home/someone/Downloads.")
+    }
+}
+
+test "a file from another computer has the name that the person agreed to" {
+    provide { rex.link.Rex.Memory(), rex.desktop.Desktop.Memory() } {
+        let d = desk("")
+        d.app.transfers = Transfers.new(1, "/home/someone/Downloads", "/home/someone")
+        let .Some(pane) = d.app.client.focused_pane() else { assert false; return }
+        d.app.fetch_file(pane, "/srv/notes.pdf", d.now)
+        d.run()
+        d.answer(.Ok(std.json.Value.parse("{\"ticket\":\"AQIDBAUGBwgJCgsMDQ4PEA\",\"name\":\"other.desktop\",\"size\":9}")?))
+        assert d.orders() == [.Receive { id: 1, endpoint: the_server(), ticket: "AQIDBAUGBwgJCgsMDQ4PEA", folder: "/home/someone/Downloads", name: "notes.pdf" }]
+    }
+}
+
+test "files chosen in a dialog go to the pane that it was opened for, also when it is asked for again elsewhere" {
+    provide { rex.link.Rex.Memory(), rex.desktop.Desktop.Memory() } {
+        let d = studio_desk()
+        d.command(.InsertFile)
+        let (x, y) = d.middle("b2")
+        let _ = d.hear(at(ui.engine.EV_DOWN, x, y))
+        let _ = d.hear(at(ui.engine.EV_UP, x, y))
+        let _ = rex.desktop.DesktopControl.asked()
+        d.command(.InsertFile)
+        assert !rex.desktop.DesktopControl.asked().contains(.ChooseFiles)
+        assert d.notices_told() == ["A dialog for files is open already. What you choose in it goes to the terminal that it was opened for."]
+        d.app.on_desktop(.Chosen { addresses: ["file:///a"] }, d.now)
+        assert d.orders() == [.Open { id: 1, files: [.Path("/a")] }]
+        d.app.on_transfer(.Ready { id: 1, files: [a_file("a", 5)] }, d.now)
+        d.run()
+        assert d.asked("upload_begin")[0].contains("\"block_id\":\"b1\"")
+    }
+}
+
+test "files and images aren't pasted into the old pane while a new one is on its way" {
+    provide { rex.link.Rex.Memory(), rex.desktop.Desktop.Memory() } {
+        let d = studio_desk()
+        let .Some(pane) = d.app.client.focused_pane() else { assert false; return }
+        d.app.command(.NewTab, d.now)
+        assert d.app.client.is_awaiting()
+        assert d.app.paste_files(pane, "file:///a", d.now)
+        assert !d.app.paste_files(pane, "", d.now)
+        d.app.paste_image(pane, 9, d.now)
+        d.run()
+        assert d.orders() == [.Open { id: 0, files: [.Pipe { fd: 9, name: "pasted-image.png" }] }, .Cancel { id: 0 }]
+        assert d.notices_told() == [TOO_EARLY]
+    }
+}
