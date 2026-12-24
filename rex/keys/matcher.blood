@@ -125,25 +125,37 @@ pub fn Matcher.is_exclusive(m: Matcher, table: Table) -> bool {
     m.modes.any { mode => table.is_exclusive(mode.name) }
 }
 
-priv fn is_available(entry: Entry, context: Context, can: |Command| -> bool) -> bool {
-    if entry.while_searching && !context.searching { return false }
+@derive(Copy, Eq)
+priv enum Standing {
+    Ready
+    /// It is meant for now, but its command has nothing to act on.
+    Idle
+    Elsewhere
+}
+
+priv fn standing_of(entry: Entry, depth: u64, context: Context, can: |Command| -> bool) -> Standing {
+    if entry.while_searching && !context.searching { return .Elsewhere }
     // Find holds the keyboard as copy mode does, but a shortcut for Find is meant to get past it.
     let is_free = !context.copy_mode || entry.while_searching
     match entry.effect {
-        .Perform { command } => (is_free || !(command is .SendKey { .. })) && can(command),
-        .Forward => is_free,
-        .Invoke { kind } => is_free && (context.has_pane || kind != .Block),
+        .Perform { command } => if !is_free && command is .SendKey { .. } { .Elsewhere } else if entry.chords.len() > depth || can(command) { .Ready } else { .Idle },
+        .Forward => if is_free { .Ready } else { .Elsewhere },
+        .Invoke { kind } => if is_free && (context.has_pane || kind != .Block) { .Ready } else { .Elsewhere },
     }
 }
 
 priv fn Matcher.find(m: Matcher, table: Table, context: Context, can: |Command| -> bool) -> Option<Found> {
+    let depth = m.pending.len()
+    let idle = false
     for level in m.levels(table) {
         let name = m.modes[level].name
         for i in 0..table.entries.len() {
             let entry = table.entries[i]
-            if entry.mode is .Some(mode) && mode == name && starts_with(entry.chords, m.pending)
-                && is_available(entry, context, { command => can(command) }) {
-                return .Some(.Shortcut { index: i, level: .Some(level) })
+            if !(entry.mode is .Some(mode) && mode == name && starts_with(entry.chords, m.pending)) { continue }
+            match standing_of(entry, depth, context, { command => can(command) }) {
+                .Ready => return .Some(.Shortcut { index: i, level: .Some(level) }),
+                .Idle => idle = true,
+                .Elsewhere => {}
             }
         }
         // A blocked sequence blocks only its last key. The keys before it may lead elsewhere.
@@ -157,17 +169,23 @@ priv fn Matcher.find(m: Matcher, table: Table, context: Context, can: |Command| 
     if m.is_exclusive(table) { return .None }
     for i in 0..table.entries.len() {
         let entry = table.entries[i]
-        if entry.mode.is_none() && starts_with(entry.chords, m.pending)
-            && is_available(entry, context, { command => can(command) }) {
-            return .Some(.Shortcut { index: i, level: .None })
+        if entry.mode is .Some(_) || !starts_with(entry.chords, m.pending) { continue }
+        match standing_of(entry, depth, context, { command => can(command) }) {
+            .Ready => return .Some(.Shortcut { index: i, level: .None }),
+            .Idle => idle = true,
+            .Elsewhere => {}
         }
     }
-    .None
+    if idle && (depth > 1 || is_window_chord(m.pending[0])) { .Some(.Blocked) } else { .None }
 }
 
+/// Programs use the other chords themselves, so one of those is theirs when a shortcut has no use for it.
+priv fn is_window_chord(chord: Chord) -> bool { chord.mods.alt || chord.mods.ctrl && chord.mods.shift }
+
 /// Decides what a key press does. `can` says whether a command can run now; a shortcut that can't
-/// gives way to the next one with the same keys. It can't read the struct that holds the matcher, so
-/// gather what it needs into a local first. The caller runs the command, including the ones that
+/// gives way to the next one with the same keys, and without one a chord with Alt or Ctrl+Shift does
+/// nothing, as with a menu command that is greyed out. It can't read the struct that holds the matcher,
+/// so gather what it needs into a local first. The caller runs the command, including the ones that
 /// enter and leave modes. A release goes to the pane when its press did, and does nothing otherwise.
 pub fn Matcher.press(
     mut m: Matcher,

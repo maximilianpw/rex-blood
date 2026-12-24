@@ -67,6 +67,7 @@ Every setting can be written under its table or in one line: `[font]` and then `
 | `font.bold_weight` | none | a whole number from 1 to 1000 | The weight of bold text. Left out, it is 300 more than `font.weight`, up to 900. |
 | `font.fallbacks` | `[]` | a list of text, such as ["one", "two"] | Fonts to try, in order, for characters the font lacks. Emoji come from a colour font first. |
 | `font.line_height` | `1.0` | a number from 0.8 to 2 | A multiple of the font's own row height. |
+| `font.ligatures` | `true` | true or false | Draws characters such as -> and != as one symbol, where the font has it. |
 
 ### Appearance
 
@@ -85,6 +86,7 @@ Every setting can be written under its table or in one line: `[font]` and then `
 |---|---|---|---|
 | `sidebar.open` | `true` | true or false | Whether the sidebar is open. |
 | `sidebar.width` | `236` | a whole number from 200 to 360 | In pixels. |
+| `sidebar.idle_in_activity` | `true` | true or false | Also lists programs that say they are idle in the activity view. |
 
 ### Tabs
 
@@ -96,6 +98,7 @@ Every setting can be written under its table or in one line: `[font]` and then `
 | `tabs.new_tab_directory` | `"inherit"` | "inherit" or "home" | A new tab starts in the focused pane's directory or in your home directory. |
 | `tabs.prefer_generated_titles` | `true` | true or false | Names a tab after its program and folder instead of the title that the shell set. |
 | `tabs.closing_last` | `"keep_session"` | "keep_session" or "close_session" | What happens to a session when its last tab closes or the last program in it ends. |
+| `tabs.fill_width` | `false` | true or false | Tabs along the top share the whole width. |
 
 ### Panes
 
@@ -132,6 +135,7 @@ Every setting can be written under its table or in one line: `[font]` and then `
 |---|---|---|---|
 | `clipboard.copy_on_select` | `false` | true or false | Copies text as soon as you select it. |
 | `clipboard.write` | `"allow"` | "allow", "ask" or "deny" | Whether programs in a terminal may replace the clipboard. |
+| `clipboard.read` | `"ask"` | "ask", "allow" or "deny" | Whether programs in a terminal may read it. |
 
 ### Terminal
 
@@ -142,6 +146,8 @@ Every setting can be written under its table or in one line: `[font]` and then `
 | `terminal.scroll_multiplier` | `1.0` | a number from 0.25 to 5 | 2 scrolls twice as far. |
 | `terminal.links_open_apps` | `"ask_first"` | "ask_first", "always_open" or "never_open" | What a link that opens another app does. Web links always open. |
 | `terminal.images` | `true` | true or false | Shows images that programs draw. Without it their room stays empty. |
+| `terminal.bold_is_bright` | `false` | true or false | Draws bold text in the bright one of its colour. |
+| `terminal.links_open_files` | `"ask_first"` | "ask_first", "always_open" or "never_open" | What a link to a file does. |
 
 ### Closing
 
@@ -169,6 +175,7 @@ Every setting can be written under its table or in one line: `[font]` and then `
 | Setting | Default | Use | What it does |
 |---|---|---|---|
 | `shortcuts.replace_defaults` | `false` | true or false | Starts without rex-blood's own shortcuts. |
+| `shortcuts.show_hints` | `true` | true or false | Shows what can follow after the first key of a sequence. |
 | `shortcuts.bindings` | none | a list of tables, each under [[shortcuts.bindings]] | Shortcuts to add. Each has `keys` and an `action`, and may have `args`, `when` and `mode`. |
 | `shortcuts.removals` | none | a list of tables, each under [[shortcuts.removals]] | Keys to free. Each has `keys`, and may have an `action` and a `mode`. |
 
@@ -256,11 +263,14 @@ You can write the keys in `config.toml` as they are here, or in lower case. Only
 | `Ctrl+,`, `Alt+,` | Settings… | `client.settings` |
 | `Alt+Shift+,` | Diagnostics | `client.diagnostics` |
 | `Ctrl+Alt+F` | Toggle Full Screen | `client.window.fullscreen.toggle` |
+| `Alt+Shift+N` | New Window | `client.window.new` |
 | `Alt+Shift+W` | Close Window | `client.window.close` |
 | `Alt+Shift+.` | Dismiss Notice | `client.notice.dismiss` |
 | `Ctrl+Shift+W`, `Alt+W` | Close | `client.close` |
 | `Ctrl+Shift+B`, `Alt+/` | Toggle Sidebar | `client.sidebar.toggle` |
 | `Alt+.` | Toggle Activity | `client.sidebar.activity.toggle` |
+| `Alt+Shift+F` | Filter Tabs… | `client.sidebar.filter.focus` |
+| `Alt+Shift+S` | Toggle Tab Placement | `client.tab_style.toggle` |
 | `Ctrl+Alt+T` | Toggle Toolbar | `client.toolbar.toggle` |
 | `Ctrl+Alt+Shift+T` | Toggle Pane Headers | `client.pane_headers.toggle` |
 | `Ctrl+Shift+N`, `Alt+N` | New Session | `session.new` |
