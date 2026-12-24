@@ -1,0 +1,237 @@
+Linux: a present never waits for the compositor. A window that is covered or on another workspace used
+to hold up each present for 100 ms; now it is refused at once, ticks slow down to four a second, and
+EV_RESIZE asks for a frame when the window is shown. Window.can_present says whether to draw at all.
+
+diff --git a/pkg/ui/host/abi.blood b/pkg/ui/host/abi.blood
+index 2b3ed6b..bd99111 100644
+--- a/pkg/ui/host/abi.blood
++++ b/pkg/ui/host/abi.blood
+@@ -518,6 +518,11 @@ pub extern service MacUnsafeHost {
+     fn set_external_texture(host: u64, slot: u64, kind: u64, object: u64, flags: u64) -> u64 = "blood_mac_set_external_texture"
+ }
+ 
++/// What only the Linux host has. Kept separate from `WindowHost`, whose functions every platform links.
++pub extern service LinuxHost {
++    fn can_present(host: u64) -> u64 = "blood_linux_can_present"
++}
++
+ /// Queries the linked platform host's capability bitmask without opening a window.
+ @budget(max_heap_allocs: 0)
+ pub fn host_capabilities() -> ui.Capabilities needs { ui.WindowHost } {
+diff --git a/pkg/ui/linux/shell_linux.c b/pkg/ui/linux/shell_linux.c
+index 717158e..23ac434 100644
+--- a/pkg/ui/linux/shell_linux.c
++++ b/pkg/ui/linux/shell_linux.c
+@@ -991,6 +991,11 @@ uint64_t blood_linux_post_event(uint64_t host, uint64_t kind, uint64_t mods, int
+     return ok ? 1u : 0u;
+ }
+ 
++// A tick can draw nothing while the last frame is not shown, which lasts as long as a window is hidden.
++static uint64_t tick_due_ns(const LinuxShell *s) {
++    return s->next_tick_ns + (s->frame_cb ? UNSHOWN_TICK_NS : 0uLL);
++}
++
+ uint64_t blood_linux_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, uint64_t ev_cap) {
+     BORROW_SHELL(s, host);
+     if (!s || !ev_buf || ev_cap == 0) return 0;
+@@ -1025,7 +1030,7 @@ uint64_t blood_linux_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, ui
+     if (empty && !ui_shell_core_is_closing(&s->core)) {
+         int timeout = wait_ms > 2000u ? 2000 : (int)wait_ms;
+         if (drive_ticks) {
+-            int t = ms_until(s->next_tick_ns, now);
++            int t = ms_until(tick_due_ns(s), now);
+             if (t < timeout) timeout = t;
+         }
+         if (s->rep_active) {
+@@ -1063,7 +1068,7 @@ uint64_t blood_linux_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, ui
+             s->rep_next_ns = s->rep_next_ns + step_ns > now ? s->rep_next_ns + step_ns : now + step_ns;
+         }
+     }
+-    if (drive_ticks && now >= s->next_tick_ns) {
++    if (drive_ticks && now >= tick_due_ns(s)) {
+         push(s, (HostEvent){ .kind = EV_TICK, .t_ns = now });
+         s->next_tick_ns = now + TICK_NS;
+     }
+@@ -1112,7 +1117,7 @@ static uint64_t present_scene(
+         s->animating = active;
+     }
+     if (s->kind == UI_SURFACE_WAYLAND) {
+-        // A resize that arrived during the wait is queued, and this scene is laid out for the old size.
++        // A resize that arrives here is queued, and this scene is laid out for the old size.
+         uint32_t w = s->w_pt, h = s->h_pt;
+         if (!wayland_frame_ready(s) || s->w_pt != w || s->h_pt != h) return 0;
+         wayland_request_frame(s);
+@@ -1165,6 +1170,16 @@ uint64_t blood_linux_present(
+                          strokes, stroke_count, images, image_count, clips, clip_count, flags, sidebar_w_milli);
+ }
+ 
++// 1 when a present would reach the screen. After a 0 for a frame not shown yet, the host asks for a
++// new one with EV_RESIZE as soon as it can be shown.
++uint64_t blood_linux_can_present(uint64_t host) {
++    BORROW_SHELL(s, host);
++    if (!s || !s->gpu || atomic_load_explicit(&s->dead, memory_order_acquire) || ui_shell_core_is_closing(&s->core)) return 0;
++    if (s->kind == UI_SURFACE_HEADLESS) return 1;
++    if (!ui_shell_core_is_visible(&s->core)) return 0;
++    return s->kind != UI_SURFACE_WAYLAND || wayland_frame_ready(s) ? 1u : 0u;
++}
++
+ // Shows or hides the window; 1 when it changed. Wayland unmaps by committing no buffer, and maps
+ 
+ // Shows or hides the window; 1 when it changed. Wayland unmaps by committing no buffer, and maps
+@@ -1857,6 +1872,7 @@ uint64_t blood_linux_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t
+     return blood_linux_open_kind(w, h, title, title_len, 0);
+ }
+ 
++uint64_t blood_linux_can_present(uint64_t host) { (void)host; return 0; }
+ uint64_t blood_linux_set_visible(uint64_t host, uint64_t visible) {
+     (void)host; (void)visible;
+     errno = ENOSYS;
+diff --git a/pkg/ui/linux/shell_linux.h b/pkg/ui/linux/shell_linux.h
+index 630a0d0..07d5b95 100644
+--- a/pkg/ui/linux/shell_linux.h
++++ b/pkg/ui/linux/shell_linux.h
+@@ -65,7 +65,7 @@
+ #define BENCH_MAX   512u
+ #define MAX_OUTPUTS 8u
+ #define TICK_NS     8333333uLL
+-#define WL_FRAME_WAIT_NS 100000000uLL
++#define UNSHOWN_TICK_NS 250000000uLL
+ 
+ #define EV_TICK   1u
+ #define EV_RESIZE 2u
+diff --git a/pkg/ui/linux/ui_linux.h b/pkg/ui/linux/ui_linux.h
+index 33c6eec..a0a42e2 100644
+--- a/pkg/ui/linux/ui_linux.h
++++ b/pkg/ui/linux/ui_linux.h
+@@ -85,6 +85,7 @@ extern "C" {
+ // format (UI_KEY_* and UI_MOD_* in ../ui_host_abi.h) across macOS, Linux, and Windows.
+ uint64_t blood_linux_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t title_len);
+ uint64_t blood_linux_open_kind(uint64_t w, uint64_t h, const uint8_t *title, uint64_t title_len, uint64_t kind);
++uint64_t blood_linux_can_present(uint64_t host);
+ uint64_t blood_linux_set_visible(uint64_t host, uint64_t visible);
+ uint64_t blood_linux_post_event(uint64_t host, uint64_t kind, uint64_t mods, int64_t a, int64_t b);
+ uint64_t blood_linux_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, uint64_t ev_cap);
+diff --git a/pkg/ui/linux/wayland_linux.c b/pkg/ui/linux/wayland_linux.c
+index 2998fc0..bcacea9 100644
+--- a/pkg/ui/linux/wayland_linux.c
++++ b/pkg/ui/linux/wayland_linux.c
+@@ -1032,26 +1032,11 @@ UI_LINUX_INTERNAL void wayland_drop_frame(LinuxShell *s) {
+     s->frame_skipped = false;
+ }
+ 
+-// True once the compositor has shown the last frame. A visible window waits here for its next
+-// refresh. A hidden one is never shown, and acquiring a buffer for it would block without
+-// answering pings, so its frames are skipped until frame_done.
++// True once the compositor has shown the last frame. A hidden window is never shown, and acquiring
++// a buffer for it would block without answering pings, so a frame refused here waits for frame_done.
+ UI_LINUX_INTERNAL bool wayland_frame_ready(LinuxShell *s) {
+-    if (atomic_load_explicit(&s->dead, memory_order_acquire) || ui_shell_core_is_closing(&s->core)) return false;
+-    uint64_t deadline = mono_ns() + WL_FRAME_WAIT_NS;
+-    while (s->frame_cb && !s->frame_skipped) {
+-        uint64_t now = mono_ns();
+-        if (now >= deadline) {
+-            s->frame_skipped = true;
+-        } else if (!wayland_wait(s, (int)((deadline - now) / 1000000uLL) + 1)) {
+-            shell_die(s);
+-            return false;
+-        } else if (atomic_load_explicit(&s->dead, memory_order_acquire) || ui_shell_core_is_closing(&s->core)) {
+-            return false;
+-        } else {
+-            wayland_dispatch_pending(s);
+-            if (atomic_load_explicit(&s->dead, memory_order_acquire) || ui_shell_core_is_closing(&s->core)) return false;
+-        }
+-    }
++    if (s->frame_cb) wayland_dispatch_pending(s);
++    s->frame_skipped = s->frame_cb != NULL;
+     return !s->frame_cb && !atomic_load_explicit(&s->dead, memory_order_acquire) && !ui_shell_core_is_closing(&s->core);
+ }
+ 
+diff --git a/pkg/ui/linux_shell_tests.blood b/pkg/ui/linux_shell_tests.blood
+index 00acf5e..0049888 100644
+--- a/pkg/ui/linux_shell_tests.blood
++++ b/pkg/ui/linux_shell_tests.blood
+@@ -2033,9 +2033,6 @@ test "a Wayland window the compositor stops showing skips frames instead of acqu
+         // A socket pair stands in for the compositor, and a counter for the GPU.
+         let probe: str = r##"#include "pkg/ui/linux/shell_linux.c"
+ #include <sys/socket.h>
+-#include <fcntl.h>
+-#include <pthread.h>
+-#include <time.h>
+ 
+ static int renders = 0;
+ static uint64_t next_rc = 1uLL;
+@@ -2059,17 +2056,6 @@ static int send_callback_done(int fd, struct wl_callback *cb) {
+     return write(fd, done, sizeof(done)) == (ssize_t)sizeof(done) ? 0 : -1;
+ }
+ 
+-static void *close_soon(void *arg) {
+-    LinuxShell *s = (LinuxShell *)arg;
+-    struct timespec ts = { .tv_sec = 0, .tv_nsec = 1000000L };
+-    nanosleep(&ts, NULL);
+-    (void)ui_shell_core_begin_close(&s->core);
+-    uint8_t one = 1u;
+-    ssize_t wr = write(s->wake_fds[1], &one, 1);
+-    (void)wr;
+-    return NULL;
+-}
+-
+ int main(void) {
+     static LinuxShell s = { .kind = UI_SURFACE_WAYLAND, .w_pt = 100u, .h_pt = 50u, .wake_fds = { -1, -1 } };
+     int sv[2];
+@@ -2131,26 +2117,27 @@ int main(void) {
+     s.configured = true;
+     ui_shell_core_set_visible(&s.core, true);
+ 
+-    // 5. Closing cancels a frame wait promptly (mid-wait wakeup) and blocks later presents.
+-    if (pipe(s.wake_fds) != 0) return 19;
+-    for (int i = 0; i < 2; i++) {
+-        int fl = fcntl(s.wake_fds[i], F_GETFL, 0);
+-        if (fl >= 0) (void)fcntl(s.wake_fds[i], F_SETFL, fl | O_NONBLOCK);
+-    }
++    // 5. A frame the compositor hasn't shown refuses the next at once, slows the ticks and asks for a frame later.
++    present(host);
++    if (renders != 6 || !s.frame_cb) return 19;
++    uint64_t before = mono_ns();
++    if (blood_linux_can_present(host) != 0uLL) return 20;
+     present(host);
+-    if (renders != 6 || !s.frame_cb) return 20;
+-    pthread_t th;
+-    if (pthread_create(&th, NULL, close_soon, &s) != 0) return 21;
+-    if (wayland_frame_ready(&s)) { pthread_join(th, NULL); return 22; }
+-    if (pthread_join(th, NULL) != 0 || s.frame_skipped) return 23;
+-    if (wayland_frame_ready(&s)) return 24;
++    if (renders != 6 || mono_ns() - before > 50000000uLL) return 21;
++    s.animating = true;
++    s.next_tick_ns = mono_ns();
++    if (blood_linux_poll(host, 20uLL, ev, 4uLL) != 0uLL) return 22;
++    if (send_callback_done(sv[1], s.frame_cb) != 0) return 23;
++    if (blood_linux_poll(host, 20uLL, ev, 4uLL) != 2uLL) return 24;
++    if (ev[0].kind != EV_TICK || ev[1].kind != EV_RESIZE) return 27;
++    if (blood_linux_can_present(host) != 1uLL) return 28;
++
++    // 6. Closing blocks later presents.
++    (void)ui_shell_core_begin_close(&s.core);
++    if (wayland_frame_ready(&s)) return 29;
+     present(host);
+     if (renders != 6) return 25;
+     wayland_drop_frame(&s);
+-    close(s.wake_fds[0]);
+-    close(s.wake_fds[1]);
+-    s.wake_fds[0] = -1;
+-    s.wake_fds[1] = -1;
+     wl_display_disconnect(s.wl_dpy);
+     close(sv[1]);
+     return renders == 6 ? 0 : 26;
+diff --git a/pkg/ui/window/linux.blood b/pkg/ui/window/linux.blood
+new file mode 100644
+index 0000000..0895906
+--- /dev/null
++++ b/pkg/ui/window/linux.blood
+@@ -0,0 +1,7 @@
++namespace ui
++
++/// Whether a frame would reach the screen now. It wouldn't while the last one is not shown yet, which
++/// lasts as long as the window is covered or on another workspace; `EV_RESIZE` then says when to draw.
++pub fn Window.can_present(w: ui.Window) -> bool needs { ui.LinuxHost } {
++    ui.LinuxHost.can_present(w.core.host_handle()) == 1
++}
