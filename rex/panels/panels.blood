@@ -36,6 +36,11 @@ pub enum Does {
     ChangeFolder { pane: rex.link.PaneId, path: str }
     /// Types the path into the pane.
     InsertPath { pane: rex.link.PaneId, path: str }
+    /// `Panels.ports_read` takes the answers.
+    ReadPorts { pane: rex.link.PaneId }
+    /// This computer listens for a port of the pane's host.
+    ForwardPort { pane: rex.link.PaneId, port: u16, program: str }
+    StopForward(rex.link.ForwardId)
     /// The person said yes to this. Do it without asking again.
     Confirmed(Does)
 }
@@ -70,6 +75,8 @@ pub struct Facts {
     pub places: Vec<rex.client.PlaceRow> = []
     /// Each host's name with the Rex that it runs, such as "Rex 1.0.2 on linux_amd64, API 31".
     pub versions: Vec<(str, str)> = []
+    /// `Client.forwards`.
+    pub forwards: Vec<rex.client.ForwardRow> = []
 }
 
 /// What was clicked with the right button.
@@ -86,6 +93,7 @@ pub enum About {
 enum Panel {
     List(Listing)
     Folders(FolderPanel)
+    Ports(PortPanel)
     Themes(ThemeChooser)
     Question(PickQuestion)
     Menu(MenuPanel)
@@ -123,7 +131,7 @@ pub fn Panels.is_about_pane(p: Panels) -> bool {
         .Menu(menu) => menu.about is .Pane { .. },
         .Confirm(asking) => asking.then == .Run(.ClosePane),
         .Entry(entry) => entry.wanted is .Name { what: .Pane(_), .. },
-        .Folders(_) => true,
+        .Folders(_) | .Ports(_) => true,
         _ => false,
     }
 }
@@ -133,6 +141,7 @@ pub fn Panels.overlay(p: Panels, facts: Facts) -> rex.chrome.Overlay {
     match p.stack[p.stack.len() - 1] {
         .List(listing) => listing.overlay(facts, p.recent),
         .Folders(browser) => browser.overlay(),
+        .Ports(chooser) => chooser.overlay(facts),
         .Themes(chooser) => chooser.overlay(facts),
         .Question(question) => question.overlay(),
         .Menu(menu) => menu.overlay(facts),
@@ -184,6 +193,24 @@ pub fn Panels.folder_read(mut p: Panels, ask: rex.client.FolderAsk, result: Resu
     }
 }
 
+/// Opens the chooser for a port of the focused pane's host, or closes the one on top. False when no pane has the focus.
+pub fn Panels.choose_port(mut p: Panels, facts: Facts, mut does: Vec<Does>) -> bool {
+    let .Some(pane) = facts.pane else { return false }
+    p.show(.Ports(PortPanel.new(pane.0, facts, mut does)))
+    true
+}
+
+/// What is known by now of the ports that `Does.ReadPorts` asked for. False when nothing shows them any more.
+pub fn Panels.ports_read(mut p: Panels, pane: rex.link.PaneId, result: Result<rex.client.PortsFound, str>) -> bool {
+    let .Some(at) = p.stack.find_index({ open => open is .Ports(chooser) && chooser.pane == pane }) else { return false }
+    if p.stack.try_remove(at) is .Some(.Ports(it)) {
+        let chooser = it
+        chooser.answered(result)
+        p.stack.insert(at, .Ports(move chooser)) ?? ()
+    }
+    true
+}
+
 priv fn Panels.show(mut p: Panels, move panel: Panel) {
     p.close_menus()
     let .Some(at) = p.stack.find_index({ open => same_panel(open, panel) }) else {
@@ -203,6 +230,7 @@ priv fn panel_for(command: rex.keys.Command, facts: Facts) -> Option<Panel> {
         .RemoveHost => .Some(.List(Listing.new(.RemoveHost))),
         .ReconnectHost { host: .None } => .Some(.List(Listing.new(.Reconnect))),
         .MovePaneToTab => .Some(.List(Listing.new(.SendPane))),
+        .StopForwarding => .Some(.List(Listing.new(.Forwards))),
         .MoveTabToSession { to: .Choose } => match facts.shown {
             .Session { host, session, window: .Some(window) } => .Some(.List(Listing.new(.SendTab { host, session: session.clone(), window: window.clone() }))),
             _ => .None,
@@ -237,6 +265,7 @@ priv fn same_panel(a: Panel, b: Panel) -> bool {
     match a {
         .List(one) => b is .List(other) && one.kind == other.kind,
         .Folders(one) => b is .Folders(other) && one.pane == other.pane && one.inserts == other.inserts,
+        .Ports(one) => b is .Ports(other) && one.pane == other.pane,
         .Themes(_) => b is .Themes(_),
         .Settings(_) => b is .Settings(_),
         .Entry(one) => b is .Entry(other) && one.wanted == other.wanted,
@@ -290,7 +319,7 @@ priv fn call_of(panel: Panel) -> Option<str> {
     match panel {
         .Question(question) => .Some(question.call_id.clone()),
         .Entry(entry) => if entry.wanted is .Answer { call_id, .. } { .Some(call_id.clone()) } else { .None },
-        .List(_) | .Folders(_) | .Themes(_) | .Menu(_) | .Settings(_) | .Confirm(_) | .Arguments(_) => .None,
+        .List(_) | .Folders(_) | .Ports(_) | .Themes(_) | .Menu(_) | .Settings(_) | .Confirm(_) | .Arguments(_) => .None,
     }
 }
 
@@ -355,6 +384,10 @@ pub fn Panels.pick_text(mut p: Panels, picked: rex.chrome.Picked) {
         .Folders(browser) => {
             browser.picker.query.select(picked.anchor, picked.caret)
             .Folders(move browser)
+        }
+        .Ports(chooser) => {
+            chooser.picker.query.select(picked.anchor, picked.caret)
+            .Ports(move chooser)
         }
         .Themes(chooser) => {
             chooser.picker.query.select(picked.anchor, picked.caret)
@@ -422,6 +455,11 @@ priv fn told(move panel: Panel, input: Input, facts: Facts, mut recent: Vec<str>
             let browser = it
             let after = browser.tell(input, mut does)
             (.Folders(move browser), move after)
+        },
+        .Ports(it) => {
+            let chooser = it
+            let after = chooser.tell(input, facts, mut does)
+            (.Ports(move chooser), move after)
         },
         .Themes(it) => {
             let chooser = it
