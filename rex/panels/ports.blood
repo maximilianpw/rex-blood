@@ -2,44 +2,43 @@ namespace rex.panels
 
 struct PortPanel {
     pane: rex.link.PaneId
-    on: Option<rex.link.HostId>
-    host: str
-    found: rex.client.PortsFound
+    host: Option<rex.link.HostId>
+    host_name: str
+    found: rex.client.PortsFound = rex.client.PortsFound { ports: [], searching: true }
     failure: str = ""
-    picker: Picker
+    picker: Picker = Picker {}
 }
 
 fn PortPanel.new(pane: rex.link.PaneId, facts: Facts, mut does: Vec<Does>) -> PortPanel {
-    let on = shown_host(facts)
-    let host = if on is .Some(id) && host_row(facts, id) is .Some(row) { row.name.clone() } else { "this host" }
     does.push(.ReadPorts { pane })
-    PortPanel { pane, on, host, found: rex.client.PortsFound { ports: [], searching: true }, picker: Picker.new() }
+    PortPanel { pane, host: shown_host(facts), host_name: if shown_row(facts) is .Some(row) { row.name.clone() } else { "this host" } }
 }
 
-fn PortPanel.answered(mut chooser: PortPanel, result: Result<rex.client.PortsFound, str>) {
+fn PortPanel.answered(mut panel: PortPanel, result: Result<rex.client.PortsFound, str>) {
     // Enter is for the port that was selected, also when another one comes in above it.
-    if !chooser.found.searching && !chooser.found.ports.is_empty() && chooser.picker.key.is_empty() && chooser.picker.query.text.is_empty() {
-        chooser.picker.key = "port:${chooser.found.ports[0].port}"
+    let is_untouched = panel.picker.key.is_empty() && panel.picker.query.text.is_empty()
+    if is_untouched && !panel.found.searching && !panel.found.ports.is_empty() {
+        panel.picker.key = "port:${panel.found.ports[0].port}"
     }
     match result {
         .Ok(found) => {
-            chooser.found = found.clone()
-            chooser.failure = ""
+            panel.found = found.clone()
+            panel.failure = ""
         },
         .Err(why) => {
-            chooser.found = rex.client.PortsFound { ports: [], searching: false }
-            chooser.failure = why.clone()
+            panel.found = rex.client.PortsFound { ports: [], searching: false }
+            panel.failure = why.clone()
         },
     }
 }
 
-priv fn PortPanel.items(chooser: PortPanel, facts: Facts) -> Vec<Item> {
+priv fn PortPanel.items(panel: PortPanel, facts: Facts) -> Vec<Item> {
     let items: Vec<Item> = []
-    for row in chooser.found.ports {
-        let forwarded = facts.forwards.find { f => chooser.on is .Some(on) && f.on == on && f.port == row.port }
+    for row in panel.found.ports {
+        let forwarded = facts.forwards.find { f => panel.host == .Some(f.on) && f.port == row.port }
         items.push(Item {
             key: "port:${row.port}",
-            section: if row.here { "In This Pane" } else { "On ${chooser.host}" },
+            section: if row.here { "In This Pane" } else { "On ${panel.host_name}" },
             label: "${row.port}",
             detail: row.program.clone(),
             ending: match forwarded { .Some(f) => "127.0.0.1:${f.listens_at}", .None => "" },
@@ -48,9 +47,15 @@ priv fn PortPanel.items(chooser: PortPanel, facts: Facts) -> Vec<Item> {
             choice: .Port { port: row.port, program: row.program.clone() },
         })
     }
-    if port_typed(chooser.picker.query.text) is .Some(port) && !chooser.found.ports.any({ row => row.port == port }) {
+    if port_typed(panel.picker.query.text) is .Some(port) && !panel.found.ports.any({ row => row.port == port }) {
         items.push(Item {
-            key: "typed", label: "$port", detail: "Another port", keywords: chooser.picker.query.text.trim().clone(), icon: .Link, on_query: true, choice: .Port { port, program: "" }
+            key: "typed",
+            label: "$port",
+            detail: "Another port",
+            keywords: panel.picker.query.text.trim(),
+            icon: .Link,
+            on_query: true,
+            choice: .Port { port, program: "" },
         })
     }
     items
@@ -58,17 +63,21 @@ priv fn PortPanel.items(chooser: PortPanel, facts: Facts) -> Vec<Item> {
 
 priv fn port_typed(text: str) -> Option<u16> {
     let typed = text.trim()
-    if typed.is_empty() || typed.len() > 5 || std.text.skip_bytes(typed, 0, { b => std.text.is_ascii_digit(b) }) < typed.len() { return .None }
-    let number = std.num.parse_u64(typed) ?? 0
+    let is_number = typed.len() <= 5 && std.text.skip_bytes(typed, 0, { b => std.text.is_ascii_digit(b) }) == typed.len()
+    let number = if is_number { std.num.parse_u64(typed) ?? 0 } else { 0 }
     if number == 0 || number > 65535 { .None } else { .Some(number.to_u16()) }
 }
 
-fn PortPanel.overlay(chooser: PortPanel, facts: Facts) -> rex.chrome.Overlay {
-    let empty = if !chooser.failure.is_empty() { chooser.failure.clone() } else if chooser.found.searching { "Looking for ports…" } else {
+fn PortPanel.overlay(panel: PortPanel, facts: Facts) -> rex.chrome.Overlay {
+    let empty = if !panel.failure.is_empty() {
+        panel.failure.clone()
+    } else if panel.found.searching {
+        "Looking for ports…"
+    } else {
         "No program in a terminal there listens on a port."
     }
-    .List(chooser.picker.list(chooser.items(facts), Frame {
-        title: "Forward Port of ${chooser.host}",
+    .List(panel.picker.list(panel.items(facts), Frame {
+        title: "Forward Port of ${panel.host_name}",
         heading: true,
         placeholder: "Type a port or the name of a program",
         hint: "Only programs on this computer can connect.",
@@ -76,13 +85,13 @@ fn PortPanel.overlay(chooser: PortPanel, facts: Facts) -> rex.chrome.Overlay {
     }))
 }
 
-fn PortPanel.handle(mut chooser: PortPanel, input: Input, facts: Facts, mut does: Vec<Does>) -> Next {
-    let items = chooser.items(facts)
-    let chosen = match chooser.picker.handle(input, items, mut does) {
+fn PortPanel.handle(mut panel: PortPanel, input: Input, facts: Facts, mut does: Vec<Does>) -> Next {
+    let items = panel.items(facts)
+    let chosen = match panel.picker.handle(input, items, mut does) {
         .Entered(.Some(item)) | .Clicked(item) => item,
         .Entered(.None) | .Tabbed(_) | .Nothing => return .Stay,
     }
-    if chosen.choice is .Port { port, program } { does.push(.ForwardPort { pane: chooser.pane, port, program: program.clone() }) }
+    if chosen.choice is .Port { port, program } { does.push(.ForwardPort { pane: panel.pane, port, program: program.clone() }) }
     .Close
 }
 
@@ -105,7 +114,8 @@ fn forward_rows(mut form: SettingsForm, facts: Facts) {
     if facts.forwards.is_empty() { return }
     form.section("Forwarded Ports", "Programs on this computer reach them at 127.0.0.1 until the window closes.")
     for f in facts.forwards {
-        let parts = ["127.0.0.1:${f.listens_at}", f.program.clone(), if f.online { "" } else { "Waits for the host" }]
-        form.button("forward:${f.forward.raw}", "Port ${f.port} of ${f.host}", std.text.join([part.clone() for part in parts if !part.is_empty()], " · "), .Button("Stop"), .Do(.StopForward(f.forward)))
+        let help = joined(["127.0.0.1:${f.listens_at}", f.program.clone(), if f.online { "" } else { "Waits for the host" }])
+        form.button("forward:${f.forward.raw}", "Port ${f.port} of ${f.host}", help,
+            .Button("Stop"), .Follow(.Do(.StopForward(f.forward))))
     }
 }

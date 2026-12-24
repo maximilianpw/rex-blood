@@ -16,7 +16,7 @@ struct MenuPanel {
     x: f32
     y: f32
     /// The selected row. Empty until a key or the pointer selects one.
-    key: str
+    key: str = ""
     /// The pane that was clicked, for its menu. Another one may have the focus by the time that a row is chosen.
     closes: Option<rex.client.Closing> = .None
 }
@@ -34,13 +34,15 @@ fn MenuPanel.items(menu: MenuPanel, facts: Facts) -> Vec<Item> {
                 run_item(facts, "Add Host…", .AddHost),
             ],
             [
-                run_item(facts, if facts.config.tabs.position is .Sidebar { "Show Tabs on Top" } else { "Show Tabs in Sidebar" }, .ToggleTabPlacement),
+                run_item(facts, if tabs_in_sidebar(facts) { "Show Tabs on Top" } else { "Show Tabs in Sidebar" }, .ToggleTabPlacement),
                 run_item(facts, "Hide Sidebar", .ToggleSidebar),
             ],
             [run_item(facts, "Settings…", .OpenSettings)],
         ]),
     }
 }
+
+priv fn tabs_in_sidebar(facts: Facts) -> bool { facts.config.tabs.position is .Sidebar }
 
 /// The rows of all groups. A line goes between two groups.
 priv fn in_groups(move groups: Vec<Vec<Item>>) -> Vec<Item> {
@@ -91,27 +93,31 @@ priv fn session_menu(facts: Facts, host: rex.link.HostId, session: str) -> Vec<I
     let .Some(it) = session_row(facts, host, session) else { return [] }
     let online = row.phase is .Online
     let shown = is_shown(facts, host, session)
-    let first: Vec<Item> = [does_item("Rename Session…", .Pencil, online, .AskName(.Session { host, session: session.clone() }))]
-    if !shown { first.insert(0, does_item("Go to Session", .Session, true, .Show { host, session: session.clone(), window: .None })) ?? () }
+    let first: Vec<Item> = []
+    if !shown { first.push(does_item("Go to Session", .Session, true, .Show { host, session: session.clone(), window: .None })) }
+    first.push(does_item("Rename Session…", .Pencil, online, .AskName(.Session { host, session: session.clone() })))
     let make: Vec<Item> = [does_item("New Session", .Plus, online, .NewSession { host })]
     if shown { make.push(run_item(facts, "New Tab", .NewTab)) }
     let fold: Vec<Item> = []
-    if facts.config.tabs.position is .Sidebar && !it.tabs.is_empty() {
-        let folded = facts.state.folded_sessions is .Some(ids) && ids.contains(session)
+    if tabs_in_sidebar(facts) && !it.tabs.is_empty() {
+        let is_folded = facts.state.folded_sessions is .Some(ids) && ids.contains(session)
+        let has_others = facts.hosts.len() > 1 || row.sessions.len() > 1
         let id: Option<str> = .Some(session.clone())
-        fold.push(does_item(if folded { "Expand" } else { "Collapse" }, .Chevron, true, .Run(.FoldSession { session_id: id.clone(), how: if folded { .Expand } else { .Collapse } })))
-        fold.push(does_item("Collapse Others", .Chevron, facts.hosts.len() > 1 || row.sessions.len() > 1, .Run(.FoldSession { session_id: id, how: .CollapseOthers })))
+        fold.push(if is_folded {
+            does_item("Expand", .Chevron, true, .Run(.FoldSession { session_id: id.clone(), how: .Expand }))
+        } else {
+            does_item("Collapse", .Chevron, true, .Run(.FoldSession { session_id: id.clone(), how: .Collapse }))
+        })
+        fold.push(does_item("Collapse Others", .Chevron, has_others, .Run(.FoldSession { session_id: id, how: .CollapseOthers })))
     }
-    in_groups([
-        move first,
-        move make,
-        move fold,
-        [closing(facts, "Close Session", it.asks, online, shown, .CloseSession, .Close(.Session { host, session: session.clone() }))],
-    ])
+    let what: rex.client.Closing = .Session { host, session: session.clone() }
+    in_groups([move first, move make, move fold, [closing(facts, "Close Session", it.asks, online, shown, .CloseSession, .Close(what))]])
 }
 
 /// Closes something. The shortcut is that of `command`, which closes what is on show.
-priv fn closing(facts: Facts, name: str, asks: bool, online: bool, shown: bool, move command: rex.keys.Command, move does: Does) -> Item {
+priv fn closing(
+    facts: Facts, name: str, asks: bool, online: bool, shown: bool, move command: rex.keys.Command, move does: Does
+) -> Item {
     let keys: Vec<str> = if shown { run_item(facts, name, move command).keys } else { [] }
     Item { destructive: true, keys, label: if asks { "$name…" } else { name.clone() }, ..does_item(name, .Close, online, move does) }
 }
@@ -123,31 +129,34 @@ priv fn tab_menu(facts: Facts, host: rex.link.HostId, session: str, window: str)
     let online = row.phase is .Online
     let shown = facts.shown == .Session { host, session: session.clone(), window: .Some(window.clone()) }
     let count = owner.tabs.len()
-    let (back, forth, icons): (str, str, (rex.chrome.Icon, rex.chrome.Icon)) =
-        if facts.config.tabs.position is .Sidebar { ("Move Up", "Move Down", (.MoveUp, .MoveDown)) } else { ("Move Left", "Move Right", (.MoveLeft, .MoveRight)) }
     let earlier: Option<str> = if at > 0 { .Some(owner.tabs[at - 1].window.clone()) } else { .None }
     let later: Option<str> = if at + 2 < count { .Some(owner.tabs[at + 2].window.clone()) } else { .None }
-    let first: Vec<Item> = [does_item("Rename Tab…", .Pencil, online, .AskName(.Tab { host, session: session.clone(), window: window.clone() }))]
+    let move_back: Does = .MoveTab { host, session: session.clone(), window: window.clone(), before: move earlier }
+    let move_on: Does = .MoveTab { host, session: session.clone(), window: window.clone(), before: move later }
+    let (can_go_back, can_go_on) = (online && at > 0, online && at + 1 < count)
+    let moves: Vec<Item> = if tabs_in_sidebar(facts) {
+        [does_item("Move Up", .MoveUp, can_go_back, move_back), does_item("Move Down", .MoveDown, can_go_on, move_on)]
+    } else {
+        [does_item("Move Left", .MoveLeft, can_go_back, move_back), does_item("Move Right", .MoveRight, can_go_on, move_on)]
+    }
+    moves.push(Item {
+        key: "Move to Session…",
+        label: "Move to Session…",
+        icon: .Session,
+        enabled: online && row.sessions.len() > 1,
+        choice: .Pick(.SendTab { host, session: session.clone(), window: window.clone() }),
+    })
+    let tab: rex.client.Named = .Tab { host, session: session.clone(), window: window.clone() }
+    let first: Vec<Item> = [does_item("Rename Tab…", .Pencil, online, .AskName(move tab))]
     if is_shown(facts, host, session) { first.push(run_item(facts, "New Tab", .NewTab)) }
-    in_groups([
-        move first,
-        [
-            does_item(back, icons.0, online && at > 0, .MoveTab { host, session: session.clone(), window: window.clone(), before: move earlier }),
-            does_item(forth, icons.1, online && at + 1 < count, .MoveTab { host, session: session.clone(), window: window.clone(), before: move later }),
-            Item {
-                key: "Move to Session…",
-                label: "Move to Session…",
-                icon: .Session,
-                enabled: online && row.sessions.len() > 1,
-                choice: .Pick(.SendTab { host, session: session.clone(), window: window.clone() }),
-            },
-        ],
-        [closing(facts, "Close Tab", owner.tabs[at].asks, online, shown, .CloseTab, .Close(.Tab { host, session: session.clone(), window: window.clone() }))],
-    ])
+    let what: rex.client.Closing = .Tab { host, session: session.clone(), window: window.clone() }
+    in_groups([move first, move moves, [closing(facts, "Close Tab", owner.tabs[at].asks, online, shown, .CloseTab, .Close(move what))]])
 }
 
 /// The command that closes the focused pane.
-fn pane_closer(facts: Facts) -> Option<rex.client.CommandRow> { facts.commands.find { row => row.command == .Some(.ClosePane) } }
+fn pane_closer(facts: Facts) -> Option<rex.client.CommandRow> {
+    facts.commands.find { row => row.command == .Some(.ClosePane) }
+}
 
 priv fn pane_menu(facts: Facts, selection: bool, link: Option<str>, closes: Option<rex.client.Closing>) -> Vec<Item> {
     let links: Vec<Item> = []
@@ -160,6 +169,8 @@ priv fn pane_menu(facts: Facts, selection: bool, link: Option<str>, closes: Opti
     let close = run_item(facts, "Close Pane", .ClosePane)
     if pane_closer(facts) is .Some(row) { close.label = row.title.clone() }
     if closes is .Some(what) { close.choice = .Do(.Close(what.clone())) }
+    let float = run_item(facts, if facts.floating { "Return to Tiles" } else { "Float Pane" }, .FloatPane)
+    if facts.floating { float.icon = .Tiles }
     in_groups([
         move links,
         [move copy, run_item(facts, "Paste", .Paste), run_item(facts, "Select All", .SelectAll), run_item(facts, "Find…", .OpenSearch)],
@@ -167,7 +178,7 @@ priv fn pane_menu(facts: Facts, selection: bool, link: Option<str>, closes: Opti
             run_item(facts, "Split Right", .SplitPane { side: .Right }),
             run_item(facts, "Split Down", .SplitPane { side: .Down }),
             run_item(facts, "Zoom Pane", .ZoomPane),
-            if facts.floating { Item { icon: .Tiles, ..run_item(facts, "Return to Tiles", .FloatPane) } } else { run_item(facts, "Float Pane", .FloatPane) },
+            move float,
         ],
         [run_item(facts, "Rename Pane…", .RenamePane), run_item(facts, "Clear Pane", .ClearPane)],
         [move close],
@@ -175,7 +186,7 @@ priv fn pane_menu(facts: Facts, selection: bool, link: Option<str>, closes: Opti
 }
 
 /// Its picker, for the rules that menus share with lists.
-priv fn MenuPanel.picker(menu: MenuPanel) -> Picker { Picker { query: rex.chrome.Field.empty(), key: menu.key.clone() } }
+priv fn MenuPanel.picker(menu: MenuPanel) -> Picker { Picker { key: menu.key.clone() } }
 
 fn MenuPanel.overlay(menu: MenuPanel, facts: Facts) -> rex.chrome.Overlay {
     let items = menu.items(facts)

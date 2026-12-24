@@ -51,7 +51,7 @@ struct ListLine {
 
 /// What is typed and selected in a list. Which row that is follows from the items of the moment.
 struct Picker {
-    query: rex.chrome.Field
+    query: rex.chrome.Field = rex.chrome.Field.empty()
     /// The selected item. Empty selects the first.
     key: str = ""
     /// Where it was among the items to choose from, for when it is gone.
@@ -64,8 +64,6 @@ enum PickerEvent {
     Clicked(Item)
     Tabbed(Item)
 }
-
-fn Picker.new() -> Picker { Picker { query: rex.chrome.Field.empty() } }
 
 fn id_of(key: str) -> u64 { std.hash.fnv1a(std.bytes.of_str(key)) }
 
@@ -87,51 +85,38 @@ fn Picker.lines(picker: Picker, items: Vec<Item>) -> Vec<ListLine> {
     lines
 }
 
-priv fn choices(lines: Vec<ListLine>, items: Vec<Item>) -> Vec<u64> {
-    [i for i in 0..lines.len() if lines[i].item is .Some(item) && items[item].enabled]
+/// An item that can be chosen, and its line.
+@derive(Copy)
+priv struct Choosable { line: u64, item: u64 }
+
+priv fn choosable(lines: Vec<ListLine>, items: Vec<Item>) -> Vec<Choosable> {
+    [Choosable { line, item } for line in 0..lines.len() if lines[line].item is .Some(item) && items[item].enabled]
 }
 
-priv fn Picker.place(picker: Picker, lines: Vec<ListLine>, items: Vec<Item>, open: Vec<u64>) -> Option<u64> {
+priv fn Picker.place(picker: Picker, items: Vec<Item>, open: Vec<Choosable>) -> Option<u64> {
     if open.is_empty() { return .None }
-    for i in 0..open.len() {
-        if lines[open[i]].item is .Some(item) && items[item].key == picker.key { return .Some(i) }
-    }
-    .Some(std.num.min(picker.at, open.len() - 1))
-}
-
-fn Picker.selected(picker: Picker, lines: Vec<ListLine>, items: Vec<Item>) -> Option<u64> {
-    let open = choices(lines, items)
-    let place = picker.place(lines, items, open)?
-    .Some(open[place])
+    .Some(open.find_index({ c => items[c.item].key == picker.key }) ?? std.num.min(picker.at, open.len() - 1))
 }
 
 fn Picker.selected_item(picker: Picker, items: Vec<Item>) -> Option<Item> {
-    let lines = picker.lines(items)
-    let line = picker.selected(lines, items)?
-    let item = lines[line].item?
-    .Some(items[item].clone())
+    let open = choosable(picker.lines(items), items)
+    .Some(items[open[picker.place(items, open)?].item].clone())
 }
 
 fn Picker.move_by(mut picker: Picker, motion: Motion, items: Vec<Item>) {
-    let lines = picker.lines(items)
-    let open = choices(lines, items)
-    let .Some(place) = picker.place(lines, items, open) else { return }
-    let to = motion.from(place, open.len() - 1)
-    if lines[open[to]].item is .Some(item) { picker.key = items[item].key.clone() }
-    picker.at = to
+    let open = choosable(picker.lines(items), items)
+    let .Some(place) = picker.place(items, open) else { return }
+    picker.at = motion.from(place, open.len() - 1)
+    picker.key = items[open[picker.at].item].key.clone()
 }
 
 fn Picker.select_id(mut picker: Picker, id: u64, items: Vec<Item>) -> Option<Item> {
-    let lines = picker.lines(items)
-    let open = choices(lines, items)
-    for i in 0..open.len() {
-        if lines[open[i]].item is .Some(item) && id_of(items[item].key) == id {
-            picker.key = items[item].key.clone()
-            picker.at = i
-            return .Some(items[item].clone())
-        }
-    }
-    .None
+    let open = choosable(picker.lines(items), items)
+    let at = open.find_index({ c => id_of(items[c.item].key) == id })?
+    let item = items[open[at].item].clone()
+    picker.key = item.key.clone()
+    picker.at = at
+    .Some(item)
 }
 
 fn Picker.handle(mut picker: Picker, input: Input, items: Vec<Item>, mut does: Vec<Does>) -> PickerEvent {
@@ -142,15 +127,14 @@ fn Picker.handle(mut picker: Picker, input: Input, items: Vec<Item>, mut does: V
             picker.move_by(if back { .Up } else { .Down }, items)
             return .Tabbed(item)
         },
-        .Stroke(stroke) => {
+        .Stroke(_) | .Paste(_) => {
             let before = picker.query.text.clone()
-            let _ = edit(mut picker.query, stroke, mut does)
-            picker.requery(before)
-        },
-        .Paste(text) => {
-            let before = picker.query.text.clone()
-            insert(mut picker.query, text)
-            picker.requery(before)
+            type_into(mut picker.query, input, mut does)
+            // Another query has another best match.
+            if picker.query.text != before {
+                picker.key = ""
+                picker.at = 0
+            }
         },
         .Row { id } => if picker.select_id(id, items) is .Some(item) { return .Clicked(item) },
         .Hover { id } => {
@@ -159,13 +143,6 @@ fn Picker.handle(mut picker: Picker, input: Input, items: Vec<Item>, mut does: V
         .Page { .. } | .Change { .. } | .SearchSettings => {},
     }
     .Nothing
-}
-
-/// Another query has another best match.
-priv fn Picker.requery(mut picker: Picker, before: str) {
-    if picker.query.text == before { return }
-    picker.key = ""
-    picker.at = 0
 }
 
 fn row_of(item: Item, matched: Vec<(u64, u64)>) -> rex.chrome.Row {
@@ -217,6 +194,8 @@ struct Frame {
 
 fn Picker.list(picker: Picker, items: Vec<Item>, move frame: Frame) -> rex.chrome.List {
     let lines = picker.lines(items)
+    let open = choosable(lines, items)
+    let typed = picker.query.text.trim()
     let rows = [
         if line.item is .Some(item) { row_of(items[item], line.matched) } else { heading(line.heading) }
         for line in lines
@@ -228,11 +207,11 @@ fn Picker.list(picker: Picker, items: Vec<Item>, move frame: Frame) -> rex.chrom
         asker: frame.asker,
         query: picker.query.clone(),
         rows,
-        selected: picker.selected(lines, items) ?? lines.len(),
+        selected: match picker.place(items, open) { .Some(place) => open[place].line, .None => lines.len() },
         hint: frame.hint,
         several: frame.several,
         size: frame.size,
         icon: frame.icon,
-        empty: if picker.query.text.trim().is_empty() { frame.empty } else { "Nothing matches “${picker.query.text.trim()}”." },
+        empty: if typed.is_empty() { frame.empty } else { "Nothing matches “$typed”." },
     }
 }

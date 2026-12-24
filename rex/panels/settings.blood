@@ -15,27 +15,25 @@ priv const PAGES: [(Page, str); 9] = [
     (.About, "About"),
 ]
 
+priv fn page_index(page: Page) -> u64 { PAGES[..].find_index({ entry => entry.0 == page }) ?? 0 }
+
 struct SettingsPanel {
-    page: u64 = 0
+    page: Page = .General
     /// The row that the keyboard is on, or 0.
     focused: u64 = 0
     /// What to look for on every page. While there is something, what it finds is on show instead of the page.
-    search: rex.chrome.Field
-    /// Whether a click took the keyboard to `find` on the shortcuts page, which has a search of its own.
+    search: rex.chrome.Field = rex.chrome.Field.empty()
+    /// Whether a click took the keyboard to `search` on the shortcuts page, which has a search of its own.
     search_clicked: bool = false
-    shortcuts: ShortcutSearch
+    shortcuts: ShortcutSearch = ShortcutSearch {}
 }
 
-fn SettingsPanel.new() -> SettingsPanel { SettingsPanel { search: rex.chrome.Field.empty(), shortcuts: ShortcutSearch { text: rex.chrome.Field.empty() } } }
-
-fn SettingsPanel.diagnostics() -> SettingsPanel { SettingsPanel { page: PAGES.len() - 2, ..SettingsPanel.new() } }
-
-fn SettingsPanel.shortcuts() -> SettingsPanel { SettingsPanel { page: PAGES.len() - 3, ..SettingsPanel.new() } }
-
 /// Declares the rows of the page, and carries the change into `state`.
-fn SettingsPanel.form(settings: SettingsPanel, facts: Facts, change: Option<(u64, rex.chrome.Change)>, mut state: rex.config.State) -> SettingsForm {
+fn SettingsPanel.form(
+    settings: SettingsPanel, facts: Facts, change: Option<(u64, rex.chrome.Change)>, mut state: rex.config.State
+) -> SettingsForm {
     let form = SettingsForm { set: facts.set.clone(), change }
-    match PAGES[settings.page].0 {
+    match settings.page {
         .General => general(mut form, facts, mut state),
         .Appearance => appearance(mut form, facts, mut state),
         .Terminal => terminal(mut form, facts, mut state),
@@ -49,32 +47,44 @@ fn SettingsPanel.form(settings: SettingsPanel, facts: Facts, change: Option<(u64
     form
 }
 
+fn SettingsPanel.sections(settings: SettingsPanel, facts: Facts) -> Vec<rex.chrome.Section> {
+    if settings.is_searching() { return [section.clone() for (_, section) in settings.found(facts)] }
+    let state = facts.state.clone()
+    settings.form(facts, .None, mut state).sections
+}
+
+fn SettingsPanel.rows(settings: SettingsPanel, facts: Facts) -> Vec<rex.chrome.Setting> {
+    let rows: Vec<rex.chrome.Setting> = []
+    for section in move settings.sections(facts) { rows.append_move(section.rows) }
+    rows
+}
+
 fn SettingsPanel.overlay(settings: SettingsPanel, facts: Facts) -> rex.chrome.Overlay {
     let problems = count_problems(facts)
-    let pages = [if page.0 == .Diagnostics && problems > 0 { "${page.1} ($problems)" } else { page.1.clone() } for page in PAGES]
-    let shown = rex.chrome.Settings { pages, page: settings.page, focused: settings.focused, sections: [], banner: "", search: settings.search.clone(), searching: settings.search_has_keyboard() }
-    if settings.is_searching() {
-        let found = settings.found(facts)
-        shown.page = PAGES.len()
-        shown.sections = if found.is_empty() {
-            [rex.chrome.Section { title: "", rows: [], note: "No setting matches “${std.text.trim(settings.search.text)}”." }]
-        } else {
-            [section.clone() for (_, section) in found]
-        }
-    } else {
-        let state = facts.state.clone()
-        shown.sections = settings.form(facts, .None, mut state).sections
-        if shown.sections.any({ section => section.rows.any({ row => row.managed }) }) { shown.banner = managed_banner(facts) }
+    let is_searching = settings.is_searching()
+    let sections = settings.sections(facts)
+    if is_searching && sections.is_empty() {
+        sections.push(rex.chrome.Section { title: "", rows: [], note: "No setting matches “${std.text.trim(settings.search.text)}”." })
     }
-    .Settings(shown)
+    let has_managed = sections.any({ section => section.rows.any({ row => row.managed }) })
+    .Settings(rex.chrome.Settings {
+        pages: [if page == .Diagnostics && problems > 0 { "$name ($problems)" } else { name.clone() } for (page, name) in PAGES]
+        page: if is_searching { PAGES.len() } else { page_index(settings.page) }
+        focused: settings.focused
+        sections
+        banner: if has_managed && !is_searching { managed_banner(facts) } else { "" }
+        search: settings.search.clone()
+        searching: settings.search_has_keyboard()
+    })
 }
 
 priv fn managed_banner(facts: Facts) -> str {
-    if facts.config_writable {
-        "Settings marked Managed are set in ${facts.config_path}. Change them there."
+    let how = if facts.config_writable {
+        "Change them there."
     } else {
-        "Settings marked Managed are set in ${facts.config_path}. That file is read-only, so change them where it is made, such as in Home Manager."
+        "That file is read-only, so change them where it is made, such as in Home Manager."
     }
+    "Settings marked Managed are set in ${facts.config_path}. $how"
 }
 
 fn SettingsPanel.handle(mut settings: SettingsPanel, input: Input, facts: Facts, mut does: Vec<Does>) -> Next {
@@ -82,24 +92,33 @@ fn SettingsPanel.handle(mut settings: SettingsPanel, input: Input, facts: Facts,
         settings.handle_search(input, facts, mut does)
         return .Stay
     }
+    // Its search takes the keys that change rows elsewhere.
+    let on_shortcuts = settings.is_shortcuts_page()
     match input {
-        .Page { index } => settings.go_to(index),
+        .Page { index } => settings.go_to(PAGES[index % PAGES.len()].0),
         .Change { id, to } => {
             settings.focused = id
             return settings.change(id, to, facts, mut does)
         },
         .Stroke(.Move(motion)) => settings.move_focus(motion, facts),
-        .Stroke(.Tab { back }) => settings.go_to(if back { settings.page + PAGES.len() - 1 } else { settings.page + 1 }),
+        .Stroke(.Tab { back }) => {
+            let step = if back { PAGES.len() - 1 } else { 1 }
+            settings.go_to(PAGES[(page_index(settings.page) + step) % PAGES.len()].0)
+        },
         .Stroke(.Accept) => return settings.press(.None, facts, mut does),
-        .Stroke(.Edit { key: .Left, .. }) if !settings.is_shortcuts_page() => return settings.press(.Some(.Less), facts, mut does),
-        .Stroke(.Edit { key: .Right, .. }) if !settings.is_shortcuts_page() => return settings.press(.Some(.More), facts, mut does),
-        .Stroke(.Edit { key: .Home, .. }) if !settings.is_shortcuts_page() => settings.move_focus(.First, facts),
-        .Stroke(.Edit { key: .End, .. }) if !settings.is_shortcuts_page() => settings.move_focus(.Last, facts),
-        .Stroke(.Type(" ")) if !settings.is_shortcuts_page() => return settings.press(.None, facts, mut does),
-        .Stroke(stroke) => if settings.search_has_keyboard() { settings.edit_search(stroke, facts, mut does) } else { let _ = edit(mut settings.shortcuts.text, stroke, mut does) },
-        .Paste(text) => if settings.search_has_keyboard() { settings.paste_to_search(text, facts) } else { insert(mut settings.shortcuts.text, text) },
+        .Stroke(.Edit { key: .Left, .. }) if !on_shortcuts => return settings.press(.Some(.Less), facts, mut does),
+        .Stroke(.Edit { key: .Right, .. }) if !on_shortcuts => return settings.press(.Some(.More), facts, mut does),
+        .Stroke(.Edit { key: .Home, .. }) if !on_shortcuts => settings.move_focus(.First, facts),
+        .Stroke(.Edit { key: .End, .. }) if !on_shortcuts => settings.move_focus(.Last, facts),
+        .Stroke(.Type(" ")) if !on_shortcuts => return settings.press(.None, facts, mut does),
+        .Stroke(_) | .Paste(_) => if settings.search_has_keyboard() {
+            settings.type_to_search(input, facts, mut does)
+        } else {
+            type_into(mut settings.shortcuts.text, input, mut does)
+        },
         .SearchSettings => {
-            settings.go_to(settings.page)
+            let page = settings.page
+            settings.go_to(page)
             settings.search_clicked = true
         },
         .Row { .. } | .Hover { .. } => {},
@@ -107,8 +126,8 @@ fn SettingsPanel.handle(mut settings: SettingsPanel, input: Input, facts: Facts,
     .Stay
 }
 
-fn SettingsPanel.go_to(mut settings: SettingsPanel, page: u64) {
-    settings.page = page % PAGES.len()
+fn SettingsPanel.go_to(mut settings: SettingsPanel, page: Page) {
+    settings.page = page
     settings.focused = 0
     settings.search = rex.chrome.Field.empty()
     settings.search_clicked = false
@@ -116,20 +135,11 @@ fn SettingsPanel.go_to(mut settings: SettingsPanel, page: u64) {
     settings.shortcuts.recording = .None
 }
 
-fn SettingsPanel.is_shortcuts_page(settings: SettingsPanel) -> bool { PAGES[settings.page].0 == .Shortcuts }
+fn SettingsPanel.is_shortcuts_page(settings: SettingsPanel) -> bool { settings.page == .Shortcuts }
 
 /// Whether the page wants the next key, whatever it is.
-fn SettingsPanel.listens(settings: SettingsPanel) -> bool { settings.shortcuts.keys is .Some(_) || settings.shortcuts.recording is .Some(_) }
-
-fn SettingsPanel.rows(settings: SettingsPanel, facts: Facts) -> Vec<rex.chrome.Setting> {
-    let rows: Vec<rex.chrome.Setting> = []
-    if settings.is_searching() {
-        for (_, section) in settings.found(facts) { for row in section.rows { rows.push(row.clone()) } }
-        return rows
-    }
-    let state = facts.state.clone()
-    for section in settings.form(facts, .None, mut state).sections { for row in section.rows { rows.push(row.clone()) } }
-    rows
+fn SettingsPanel.listens(settings: SettingsPanel) -> bool {
+    settings.shortcuts.keys is .Some(_) || settings.shortcuts.recording is .Some(_)
 }
 
 fn SettingsPanel.move_focus(mut settings: SettingsPanel, motion: Motion, facts: Facts) {
@@ -165,27 +175,16 @@ priv fn SettingsPanel.change(mut settings: SettingsPanel, id: u64, to: rex.chrom
     let form = settings.form(facts, .Some((id, to)), mut state)
     if form.changed { does.push(.Save(move state)) }
     match form.pressed {
-        .Some(.Text(setting)) => .Open(.Entry(EntryPanel.new(.Setting(setting), setting.text(facts.config)))),
-        .Some(.Theme(choosing)) => .Open(.Themes(ThemePanel.new(choosing, facts))),
-        .Some(.List(kind)) => .Open(.List(ListPanel.new(kind.clone()))),
-        .Some(.Enter(purpose)) => .Open(.Entry(EntryPanel.new(purpose.clone(), ""))),
-        .Some(.Listen(on)) => {
-            settings.shortcuts.keys = if on { .Some([]) } else { .None }
-            .Stay
+        .Some(.Follow(choice)) => return match follow(choice, mut does) {
+            .Replace(panel) | .Open(panel) => .Open(move panel),
+            .Stay | .Close => .Stay,
         },
-        .Some(.Record(recording)) => {
-            settings.shortcuts.recording = .Some(recording.clone())
-            .Stay
-        },
-        .Some(.Recorded(key)) => {
-            settings.shortcuts.press(rex.keys.Chord { key }, facts, mut does)
-            .Stay
-        },
-        .Some(.Ask { confirm, then }) => .Open(.Confirm(ConfirmPanel { confirm: confirm.clone(), then: then.clone() })),
-        .Some(.Do(then)) => {
-            does.push(then.clone())
-            .Stay
-        },
-        .None => .Stay,
+        .Some(.Text(setting)) => return .Open(.Entry(EntryPanel.new(.Setting(setting), setting.text(facts.config)))),
+        .Some(.Theme(choosing)) => return .Open(.Themes(ThemePanel.new(choosing, facts))),
+        .Some(.Listen(on)) => settings.shortcuts.keys = if on { .Some([]) } else { .None },
+        .Some(.Record(recording)) => settings.shortcuts.recording = .Some(recording.clone()),
+        .Some(.Recorded(key)) => settings.shortcuts.press(rex.keys.Chord { key }, facts, mut does),
+        .None => {},
     }
+    .Stay
 }

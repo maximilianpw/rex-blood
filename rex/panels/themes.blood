@@ -3,17 +3,17 @@ namespace rex.panels
 @derive(Copy, Eq, Show)
 enum ThemeFor { Dark, Light, Terminal }
 
-struct ThemeRow { id: str, name: str, dark: bool, from_file: bool }
-
 struct ThemePanel {
     choosing: ThemeFor
     picker: Picker
-    /// The theme of the setting when the chooser opened.
+    /// The theme of the setting when the panel opened.
     before: str
     /// The one the window shows instead.
     tried: Option<str> = .None
-    themes: Vec<ThemeRow>
+    items: Vec<Item>
 }
+
+fn theme_in_use(facts: Facts) -> ThemeFor { if facts.dark { .Dark } else { .Light } }
 
 fn ThemeFor.path(choosing: ThemeFor) -> str {
     match choosing {
@@ -23,100 +23,102 @@ fn ThemeFor.path(choosing: ThemeFor) -> str {
     }
 }
 
-priv fn standard_id(facts: Facts, theme: str) -> str { if facts.themes.find(theme) is .Some(known) { known.id } else { theme.clone() } }
-
 fn ThemePanel.new(choosing: ThemeFor, facts: Facts) -> ThemePanel {
     let setting = match choosing {
         .Dark => facts.config.appearance.dark_theme.clone(),
         .Light => facts.config.appearance.light_theme.clone(),
         .Terminal => if facts.config.appearance.terminal_theme is .Named(name) { name.clone() } else { facts.theme.clone() },
     }
-    let before = standard_id(facts, setting)
-    let themes = [ThemeRow { id: theme.id.clone(), name: theme.name.clone(), dark: theme.dark, from_file: facts.themes.is_from_file(theme.id) } for theme in facts.themes.all()]
-    // Those that suit the setting come first, and those from files after all others.
-    let light_first = choosing == .Light || choosing == .Terminal && !facts.dark
-    themes.sort_by { a, b => a.from_file.cmp(b.from_file).then((a.dark == light_first).cmp(b.dark == light_first)) }
-    let picker = Picker { query: rex.chrome.Field.empty(), key: theme_key(before) }
-    ThemePanel { choosing, picker, before, themes }
+    let before = if facts.themes.find(setting) is .Some(theme) { theme.id } else { setting }
+    ThemePanel { choosing, picker: Picker { key: theme_key(before) }, items: theme_items(choosing, before, facts), before }
 }
 
 priv fn theme_key(id: str) -> str { "theme:$id" }
 
-priv fn ThemePanel.items(chooser: ThemePanel) -> Vec<Item> {
-    let items = [
-        Item {
+/// Those that suit the setting come first, and those from files after all others.
+priv fn theme_items(choosing: ThemeFor, before: str, facts: Facts) -> Vec<Item> {
+    let light_first = choosing == .Light || choosing == .Terminal && !facts.dark
+    let themes = facts.themes.all()
+    themes.sort_by { a, b =>
+        facts.themes.is_from_file(a.id).cmp(facts.themes.is_from_file(b.id)).then((a.dark == light_first).cmp(b.dark == light_first))
+    }
+    let items: Vec<Item> = []
+    for theme in themes {
+        let kind = if theme.dark { "Dark" } else { "Light" }
+        let is_from_file = facts.themes.is_from_file(theme.id)
+        items.push(Item {
             key: theme_key(theme.id),
-            section: if theme.from_file { "From Files" } else if theme.dark { "Dark" } else { "Light" },
+            section: if is_from_file { "From Files" } else { kind.clone() },
             label: theme.name.clone(),
-            detail: if !theme.from_file { "" } else if theme.dark { "Dark" } else { "Light" },
-            checked: if theme.id == chooser.before { .Some(true) } else { .None },
+            detail: if is_from_file { kind } else { "" },
+            checked: if theme.id == before { .Some(true) } else { .None },
             choice: .Theme(theme.id.clone()),
-        }
-        for theme in chooser.themes
-    ]
-    items.push(Item { key: "import", section: "From Files", label: "Import Theme File…", icon: .Plus, choice: .Enter { purpose: .ThemeFile, text: "" } })
+        })
+    }
+    let import: Choice = .Enter { purpose: .ThemeFile, text: "" }
+    items.push(Item { key: "import", section: "From Files", label: "Import Theme File…", icon: .Plus, choice: import })
     items
 }
 
-fn ThemePanel.overlay(chooser: ThemePanel, facts: Facts) -> rex.chrome.Overlay {
-    let title = match chooser.choosing {
+fn ThemePanel.overlay(panel: ThemePanel, facts: Facts) -> rex.chrome.Overlay {
+    let title = match panel.choosing {
         .Dark => "Dark Theme",
         .Light => "Light Theme",
         .Terminal => "Terminal Theme",
     }
-    let hint = if rex.config.is_managed(facts.set, chooser.choosing.path()) {
+    let hint = if rex.config.is_managed(facts.set, panel.choosing.path()) {
         "${rex.config.spoken_file(facts.config_path)} sets this theme. Enter copies the line to change there."
     } else {
         ""
     }
-    .List(chooser.picker.list(chooser.items(), Frame { title, heading: true, hint, empty: "There are no themes." }))
+    .List(panel.picker.list(panel.items, Frame { title, heading: true, hint, empty: "There are no themes." }))
 }
 
 /// Tries the first of the themes that `text` can mean. The text goes into the field, unless a name is spelled so
 /// differently that this would hide it.
-fn ThemePanel.search(mut chooser: ThemePanel, text: str, meant: Vec<str>, mut does: Vec<Does>) {
-    let items = chooser.items()
-    if chooser.themes.find({ theme => meant.contains(theme.id) }) is .Some(first) { chooser.picker.key = theme_key(first.id) }
+fn ThemePanel.search(mut panel: ThemePanel, text: str, meant: Vec<str>, mut does: Vec<Does>) {
+    if panel.items.find({ item => item.choice is .Theme(id) && meant.contains(id) }) is .Some(first) { panel.picker.key = first.key }
     let query = rex.chrome.Field.new(std.text.join(words(text.replace("-", " ").replace("_", " ")), " "))
-    let left = best_first(words(query.text), items)
-    if meant.all({ id => left.any({ line => line.item is .Some(i) && items[i].key == theme_key(id) }) }) { chooser.picker.query = query }
-    chooser.try_selected(items, mut does)
+    let left = best_first(words(query.text), panel.items)
+    let shows_all = meant.all({ id => left.any({ line => line.item is .Some(i) && panel.items[i].key == theme_key(id) }) })
+    if shows_all { panel.picker.query = query }
+    panel.try_selected(mut does)
 }
 
-fn ThemePanel.handle(mut chooser: ThemePanel, input: Input, facts: Facts, mut does: Vec<Does>) -> Next {
-    let items = chooser.items()
-    match chooser.picker.handle(input, items, mut does) {
+fn ThemePanel.handle(mut panel: ThemePanel, input: Input, facts: Facts, mut does: Vec<Does>) -> Next {
+    match panel.picker.handle(input, panel.items, mut does) {
         .Entered(.Some(item)) | .Clicked(item) => {
-            if item.choice is .Theme(id) { chooser.keep(id, facts, mut does) }
-            if chooser.tried.is_some() { does.push(.TryTheme(.None)) }
+            if item.choice is .Theme(id) { panel.keep(id, facts, mut does) }
+            if panel.tried.is_some() { does.push(.TryTheme(.None)) }
             return follow(item.choice, mut does)
         },
         .Entered(.None) | .Tabbed(_) | .Nothing => {},
     }
-    if chooser.choosing != .Terminal { chooser.try_selected(items, mut does) }
+    if panel.choosing != .Terminal { panel.try_selected(mut does) }
     .Stay
 }
 
 /// The window's theme follows the selection. A terminal's alone can't be tried.
-priv fn ThemePanel.try_selected(mut chooser: ThemePanel, items: Vec<Item>, mut does: Vec<Does>) {
-    let wanted: Option<str> = match chooser.picker.selected_item(items) {
-        .Some(item) => if item.choice is .Theme(id) && id != chooser.before { .Some(id.clone()) } else { .None },
-        .None => .None,
+priv fn ThemePanel.try_selected(mut panel: ThemePanel, mut does: Vec<Does>) {
+    let wanted: Option<str> = if panel.picker.selected_item(panel.items) is .Some(Item { choice: .Theme(id), .. }) && id != panel.before {
+        .Some(id.clone())
+    } else {
+        .None
     }
-    if wanted == chooser.tried { return }
-    chooser.tried = wanted.clone()
+    if wanted == panel.tried { return }
+    panel.tried = wanted.clone()
     does.push(.TryTheme(move wanted))
 }
 
-priv fn ThemePanel.keep(chooser: ThemePanel, id: str, facts: Facts, mut does: Vec<Does>) {
-    let path = chooser.choosing.path()
+priv fn ThemePanel.keep(panel: ThemePanel, id: str, facts: Facts, mut does: Vec<Does>) {
+    let path = panel.choosing.path()
     if rex.config.is_managed(facts.set, path) {
         does.push(.Copy(config_line(facts, path, id)))
         return
     }
-    if id == chooser.before { return }
+    if id == panel.before { return }
     let state = facts.state.clone()
-    match chooser.choosing {
+    match panel.choosing {
         .Dark => state.dark_theme = .Some(id.clone()),
         .Light => state.light_theme = .Some(id.clone()),
         .Terminal => state.terminal_theme = .Some(.Named(id.clone())),
@@ -131,8 +133,13 @@ priv fn config_line(facts: Facts, path: str, text: str) -> str {
     for c in text.chars() {
         if c < ' ' || c == 0x7f {
             // Lua 5.1 has no \u, and TOML no escape in decimal.
-            quoted.push(if is_lua { "\\" } else { "\\u" })
-            if is_lua { std.text.push_u64_pad_start(mut quoted, c.to_u64(), 3, std.text.Char('0')) } else { std.text.push_hex_u64(mut quoted, c.to_u64(), 4) }
+            if is_lua {
+                quoted.push("\\")
+                std.text.push_u64_pad_start(mut quoted, c.to_u64(), 3, std.text.Char('0'))
+            } else {
+                quoted.push("\\u")
+                std.text.push_hex_u64(mut quoted, c.to_u64(), 4)
+            }
         } else {
             if c == '"' || c == '\\' { quoted.push("\\") }
             quoted.push(std.text.from_scalar(c))
