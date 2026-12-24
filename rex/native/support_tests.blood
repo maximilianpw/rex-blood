@@ -1,0 +1,106 @@
+namespace rex.native
+
+extern service EncoderSys {
+    fn terminal_new(allocator: u64, mut out: u64, cols: u16, rows: u16) -> i32 = "ghostty_terminal_new";
+    fn terminal_resize(terminal: u64, cols: u16, rows: u16, cell_width: u32, cell_height: u32) -> i32 = "ghostty_terminal_resize";
+    fn terminal_set_u64(terminal: u64, option: i32, mut value: u64) -> i32 = "ghostty_terminal_set";
+    fn encode(terminal: u64, mut into: [u8], mut written: u64) -> i32 = "ghostty_snapshot_encode_buf";
+}
+
+priv const PICTURE_ROOM: i32 = 16
+priv const SCROLLBACK_MAX_BYTES: i32 = 28
+priv const CONTINUATION_MAX_BYTES: i32 = 32
+
+/// With cells of 10 by 20 pixels, as in `client_terminal`.
+fn server_terminal(cols: u16, rows: u16) -> u64 needs { GhosttySys, EncoderSys } {
+    let terminal = 0u64
+    assert EncoderSys.terminal_new(0, mut terminal, cols, rows) == 0
+    assert EncoderSys.terminal_resize(terminal, cols, rows, 10, 20) == 0
+    terminal
+}
+
+fn client_terminal(cols: u16, rows: u16) -> vt.Terminal {
+    let term = vt.Terminal.new(rows.to_u64(), cols.to_u64())
+    term.pixel_size = .Some(vt.PixelSize { width: cols.to_u32() * 10, height: rows.to_u32() * 20 })
+    term
+}
+
+/// A snapshot of a 40x6 terminal that was sent `parts`.
+fn snapshot_of(parts: [Vec<u8>]) -> Vec<u8> needs { GhosttySys, EncoderSys } {
+    let terminal = server_terminal(40, 6)
+    defer GhosttySys.terminal_free(terminal)
+    set_limit(terminal, SCROLLBACK_MAX_BYTES, 1_000_000)
+    set_limit(terminal, CONTINUATION_MAX_BYTES, 1_000_000)
+    for part in parts { GhosttySys.terminal_vt_write(terminal, part) }
+    encoded(terminal)
+}
+
+/// The same with as much room for the pictures of each screen as Rex gives it.
+fn snapshot_with_pictures(input: str) -> Vec<u8> needs { GhosttySys, EncoderSys } {
+    let terminal = server_terminal(40, 6)
+    defer GhosttySys.terminal_free(terminal)
+    // Only the screens that are there already get the room.
+    GhosttySys.terminal_vt_write(terminal, std.bytes.of_str("\x1b[?1049h\x1b[?1049l"))
+    set_limit(terminal, PICTURE_ROOM, 134_217_728)
+    GhosttySys.terminal_vt_write(terminal, std.bytes.of_str(input))
+    encoded(terminal)
+}
+
+priv fn set_limit(terminal: u64, option: i32, limit: u64) needs { EncoderSys } {
+    let value = limit
+    assert EncoderSys.terminal_set_u64(terminal, option, mut value) == 0
+}
+
+priv fn encoded(terminal: u64) -> Vec<u8> needs { EncoderSys } {
+    let out: Vec<u8> = Vec.new()
+    let size = 0u64
+    assert EncoderSys.encode(terminal, mut out[..], mut size) == OUT_OF_SPACE
+    out.resize_u8(size, 0)
+    assert EncoderSys.encode(terminal, mut out[..], mut size) == 0
+    out
+}
+
+fn restored(input: str) -> Restored needs { GhosttySys, EncoderSys, Snapshots } fails { Rejected } {
+    Snapshots.decode(snapshot_of([std.bytes.of_str(input)]))?
+}
+
+/// Ghostty tells an explicit ASCII charset from its initial one, though both draw alike.
+fn without_ascii(vt: Vec<u8>) -> str {
+    str.from_utf8_lossy(vt).replace("\x1b(B", "").replace("\x1b)B", "")
+}
+
+/// A picture of `width` by `height` RGB pixels, which differ with `keys`.
+fn picture(keys: str, width: u64, height: u64) -> str {
+    let seed = std.hash.fnv1a(keys) % 199
+    let pixels = Vec.from_fn<u8>(width * height * 3, { i => ((i * 7 + seed) % 251).to_u8() })
+    "\x1b_Gf=24,s=$width,v=$height,$keys;${std.enc.base64_str(pixels, std.enc.Base64.Standard)}\x1b\\"
+}
+
+/// Random keys that change where a picture is drawn or how large it is.
+fn random_placement(mut t: std.Tape) -> str {
+    let keys = ""
+    for (key, most) in [("c", 24u64), ("r", 12), ("X", 14), ("Y", 25), ("w", 60), ("h", 60), ("C", 1), ("p", 3)] {
+        if t.pick(4) == 0 { keys.push(",$key=${t.uint_span(1, most)}") }
+    }
+    keys
+}
+
+fn random_picture(mut t: std.Tape, keys: str) -> str {
+    picture("$keys,q=2,i=${t.uint_span(1, 4)}${random_placement(mut t)}", t.uint_span(1, 70), t.uint_span(1, 90))
+}
+
+fn pictures_in(snapshot: [u8], on_alternate: bool) -> Pictures {
+    Pictures.choose(read_pictures(snapshot) ?? no_pictures(), on_alternate)
+}
+
+fn program_pieces() -> Vec<str> {
+    [
+        "hello ", "\r\n", "\r\n\r\n\r\n", "\t", "wide 漢字 é "
+        "a line that is longer than the forty columns this terminal has, so it wraps"
+        "\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\", "\x1b]4;3;#112233\x1b\\"
+        "\x1b[3;7H", "\x1b[6;40Hx", "\x1b[2J", "\x1b[2;5r", "\x1b[r", "\x1b[3g", "\x1b7", "\x1b8"
+        "\x1b[1;4;38;5;200m", "\x1b[44m", "\x1b[0m", "\x1b[1\"q", "\x1b(0", "\x1b(B", "\x0e", "\x1b[3 q", "\x1b[>1u"
+        "\x1b[?1049h", "\x1b[?1049h\x1b[H", "\x1b[?1049l", "\x1b[?1047h", "\x1b[?1047l", "\x1b[?47h"
+        "\x1b[?2004h", "\x1b[?25l", "\x1b[?6h", "\x1b[?7l"
+    ]
+}

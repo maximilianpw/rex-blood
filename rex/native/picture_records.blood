@@ -1,0 +1,254 @@
+namespace rex.native
+
+/// The most that a snapshot may list, so that a crafted one can't fill the memory: its records, and the pictures, frames
+/// and placements in them. Two screens full of icons of 32 by 32 pixels stay below it.
+priv const MAX_LISTED: u64 = 262_144
+
+// The records of snapshot version 1, from src/terminal/snapshot in Ghostty.
+priv const RECORD_SCREEN: u16 = 2
+priv const RECORD_PAGE: u16 = 3
+priv const RECORD_HISTORY: u16 = 4
+priv const RECORD_PICTURES: u16 = 8
+priv const RECORD_PIXELS: u16 = 9
+priv const RECORD_PAGE_PLACEMENTS: u16 = 10
+
+priv const FORMAT_RGB: u8 = 0
+priv const FORMAT_RGBA: u8 = 1
+priv const FLAG_AUTOMATIC_ID: u8 = 2
+
+priv const PRIMARY: u64 = 0
+priv const ALTERNATE: u64 = 1
+
+struct ScreenPictures {
+    /// From the oldest to the newest.
+    images: Vec<Image>
+    /// Those that are fixed to a cell, from the highest to the lowest.
+    anchored: Vec<Placement>
+    /// Those that go with a placeholder in the text or with another placement.
+    floating: Vec<Placement>
+}
+
+struct Image {
+    id: u32
+    /// 0 for none.
+    number: u32
+    /// The terminal chose the ID and told nobody.
+    automatic: bool
+    width: u32
+    height: u32
+    format: u8
+    pixels: Span
+    animation: Animation
+}
+
+/// All zeros and no frames for a picture that stands still.
+struct Animation {
+    state: u8 = 0
+    max_loops: u32 = 0
+    current: u32 = 0
+    root_gap: u32 = 0
+    /// Without the first one, which is the picture itself.
+    frames: Vec<Frame> = []
+}
+
+@derive(Copy)
+struct Frame { gap: u32, pixels: Span }
+
+/// Where some pixels are in the snapshot. `len` is 0 until they are found.
+@derive(Copy)
+struct Span { at: u64 = 0, len: u64 = 0 }
+
+struct Placement {
+    image: u32
+    id: PlacementId
+    place: Place
+    /// The keys X, Y, x, y, w, h, c, r and z of the Kitty protocol, in the order of the record.
+    offset_x: u32
+    offset_y: u32
+    source_x: u32
+    source_y: u32
+    source_width: u32
+    source_height: u32
+    cols: u32
+    rows: u32
+    z: i32
+}
+
+@derive(Copy, Eq)
+enum PlacementId {
+    Chosen { id: u32 },
+    /// Known to the terminal only.
+    Automatic { id: u32 },
+}
+
+@derive(Copy, Eq)
+enum Place {
+    /// `below` counts the rows that follow it, down to the end of the screen.
+    Cell { below: u64, col: u16 },
+    Placeholder,
+    Beside { image: u32, id: PlacementId, right: i32, down: i32 },
+}
+
+fn ScreenPictures.new() -> ScreenPictures { ScreenPictures { images: [], anchored: [], floating: [] } }
+
+fn no_pictures() -> [ScreenPictures; 2] { [ScreenPictures.new(), ScreenPictures.new()] }
+
+fn read_pictures(snapshot: [u8]) -> Option<[ScreenPictures; 2]> {
+    let screens = no_pictures()
+    let r = std.bytes.Reader.new(snapshot)
+    r.skip(RECORD_HEADER)?
+    // How many rows a screen has down to the end of each of its pages, from the top. The scrollback follows page by page
+    // from the bottom, so its pages are above all rows counted so far.
+    let pages: [Vec<u64>; 2] = [[], []]
+    let counted = [0u64, 0]
+    let screen = PRIMARY
+    let in_history = false
+    let (page_rows, page_below) = (0u64, 0u64)
+    let pixels: [Map<(u32, u32), Span>; 2] = [Map.new(), Map.new()]
+    let left = MAX_LISTED
+    while !r.is_empty() {
+        if left == 0 { return .None }
+        left -= 1
+        let record = r.u16_le()?
+        let size = r.u32_le()?.to_u64()
+        r.skip(4)?
+        let start = r.pos()
+        let body = std.bytes.Reader.new(r.take(size)?)
+        match record {
+            RECORD_SCREEN | RECORD_HISTORY => {
+                screen = take_screen(mut body)?
+                in_history = record == RECORD_HISTORY
+            }
+            RECORD_PAGE => {
+                body.skip(2)?
+                page_rows = body.u16_le()?.to_u64()
+                page_below = counted[screen]
+                counted[screen] += page_rows
+                if !in_history { pages[screen].push(counted[screen]) }
+            }
+            RECORD_PAGE_PLACEMENTS => {
+                let of = take_screen(mut body)?
+                for _ in 0..take_count(mut body, mut left)? { screens[of].add(take_placement(mut body, [page_rows], page_below, true)?) }
+            }
+            RECORD_PICTURES => {
+                let of = take_screen(mut body)?
+                screens[of].read(mut body, pages[of], mut left)?
+            }
+            RECORD_PIXELS => {
+                let of = take_screen(mut body)?
+                let (image, frame, len) = (body.u32_le()?, body.u32_le()?, body.u64_le()?)
+                if body.remaining() < len { return .None }
+                pixels[of].insert((image, frame), Span { at: start + body.pos(), len })
+            }
+            _ => {}
+        }
+    }
+    for of in [PRIMARY, ALTERNATE] {
+        if screens[of].ids().len() != screens[of].images.len() { return .None }
+        screens[of].find_pixels(pixels[of])
+    }
+    .Some(screens)
+}
+
+priv fn take_screen(mut r: std.bytes.Reader) -> Option<u64> {
+    let key = r.u16_le()?.to_u64()
+    if key > ALTERNATE { .None } else { .Some(key) }
+}
+
+/// How many things a record lists. `.None` when fewer are `left`.
+priv fn take_count(mut r: std.bytes.Reader, mut left: u64) -> Option<u32> {
+    let count = r.u32_le()?
+    if count.to_u64() > left { return .None }
+    left -= count.to_u64()
+    .Some(count)
+}
+
+priv fn ScreenPictures.read(mut s: ScreenPictures, mut r: std.bytes.Reader, pages: Vec<u64>, mut left: u64) -> Option<()> {
+    // The next IDs, which only the terminal itself counts.
+    r.skip(8)?
+    let (images, placements) = (take_count(mut r, mut left)?, take_count(mut r, mut left)?)
+    r.skip(1)?
+    for _ in 0..images { s.images.push(take_image(mut r, mut left)?) }
+    for _ in 0..placements { s.add(take_placement(mut r, pages, 0, false)?) }
+    .Some(())
+}
+
+priv fn take_image(mut r: std.bytes.Reader, mut left: u64) -> Option<Image> {
+    let (id, number, width, height) = (r.u32_le()?, r.u32_le()?, r.u32_le()?, r.u32_le()?)
+    let (format, flags) = (r.u8()?, r.u8()?)
+    r.skip(8)?
+    let animation = if r.u8()? == 0 { Animation {} } else { take_animation(mut r, mut left)? }
+    .Some(Image { id, number, automatic: flags & FLAG_AUTOMATIC_ID != 0, width, height, format, pixels: Span {}, animation: move animation })
+}
+
+priv fn take_animation(mut r: std.bytes.Reader, mut left: u64) -> Option<Animation> {
+    let (state, max_loops) = (r.u8()?, r.u32_le()?)
+    if state > 2 { return .None }
+    r.skip(4)?
+    let (current, root_gap, count) = (r.u32_le()?, r.u32_le()?, take_count(mut r, mut left)?)
+    let frames: Vec<Frame> = []
+    for _ in 0..count {
+        frames.push(Frame { gap: r.u32_le()?, pixels: Span {} })
+        r.skip(8)?
+    }
+    .Some(Animation { state, max_loops, current, root_gap, frames: move frames })
+}
+
+/// `pages` holds where each page ends that it can be on, in rows from the top of the first, and `below` counts the rows
+/// under them all. In the scrollback that is one page, which the record does not name.
+priv fn take_placement(mut r: std.bytes.Reader, pages: Vec<u64>, below: u64, scrollback: bool) -> Option<Placement> {
+    let (image, id) = (r.u32_le()?, take_id(mut r)?)
+    let place: Place = match r.u8()? {
+        0 => {
+            let page = if scrollback { 0 } else { r.u16_le()?.to_u64() }
+            let (row, col) = (r.u16_le()?.to_u64(), r.u16_le()?)
+            let end = pages.get_cloned(page)?
+            let at = if page == 0 { row } else { pages[page - 1] + row }
+            if at >= end { return .None }
+            .Cell { below: below + pages[pages.len() - 1] - 1 - at, col }
+        }
+        1 => .Placeholder
+        2 => .Beside { image: r.u32_le()?, id: take_id(mut r)?, right: r.i32_le()?, down: r.i32_le()? }
+        _ => return .None
+    }
+    .Some(Placement {
+        image, id, place
+        offset_x: r.u32_le()?, offset_y: r.u32_le()?
+        source_x: r.u32_le()?, source_y: r.u32_le()?, source_width: r.u32_le()?, source_height: r.u32_le()?
+        cols: r.u32_le()?, rows: r.u32_le()?, z: r.i32_le()?
+    })
+}
+
+priv fn take_id(mut r: std.bytes.Reader) -> Option<PlacementId> {
+    let (chosen, id) = (r.u8()? == 1, r.u32_le()?)
+    .Some(if chosen { .Chosen { id } } else { .Automatic { id } })
+}
+
+priv fn ScreenPictures.add(mut s: ScreenPictures, move placement: Placement) {
+    if placement.place is .Cell { .. } { s.anchored.push(move placement) } else { s.floating.push(move placement) }
+}
+
+/// `pixels` has them by picture and frame. Frame 1 is the picture itself.
+priv fn ScreenPictures.find_pixels(mut s: ScreenPictures, pixels: Map<(u32, u32), Span>) {
+    for image in mut s.images {
+        image.pixels = pixels.lookup((image.id, 1)) ?? Span {}
+        let number = 2u32
+        for frame in mut image.animation.frames {
+            frame.pixels = pixels.lookup((image.id, number)) ?? Span {}
+            number += 1
+        }
+    }
+}
+
+/// For a snapshot whose pictures make no sense or are too many. libghostty-vt has no limit, and a list of frames alone
+/// can make it take a gigabyte.
+fn without_pictures(snapshot: [u8]) -> Vec<u8> {
+    let rest = snapshot[..RECORD_HEADER].to_vec()
+    let at = RECORD_HEADER
+    while at + RECORD_HEADER <= snapshot.len() {
+        let end = std.num.min(at + RECORD_HEADER + std.bytes.load_u32_le(snapshot, at + 2).to_u64(), snapshot.len())
+        if !(std.bytes.load_u16_le(snapshot, at) is RECORD_PICTURES | RECORD_PIXELS | RECORD_PAGE_PLACEMENTS) { rest.push_bytes(snapshot[at..end]) }
+        at = end
+    }
+    rest
+}

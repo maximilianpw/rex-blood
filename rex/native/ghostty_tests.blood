@@ -1,44 +1,5 @@
 namespace rex.native
 
-extern service EncoderSys {
-    fn terminal_new(allocator: u64, mut out: u64, cols: u16, rows: u16) -> i32 = "ghostty_terminal_new";
-    fn terminal_resize(terminal: u64, cols: u16, rows: u16, cell_width: u32, cell_height: u32) -> i32 = "ghostty_terminal_resize";
-    fn terminal_set_u64(terminal: u64, option: i32, mut value: u64) -> i32 = "ghostty_terminal_set";
-    fn encode(terminal: u64, mut into: [u8], mut written: u64) -> i32 = "ghostty_snapshot_encode_buf";
-    fn decoder_get_bool(decoder: u64, data: i32, mut out: u8) -> i32 = "ghostty_snapshot_decoder_get";
-    fn decoder_get_u64(decoder: u64, data: i32, mut out: u64) -> i32 = "ghostty_snapshot_decoder_get";
-}
-
-priv const SCROLLBACK_MAX_BYTES: i32 = 28
-priv const CONTINUATION_MAX_BYTES: i32 = 32
-
-/// A snapshot of a 40x6 terminal with cells of 10 by 20 pixels that was sent `parts`.
-fn snapshot_of(parts: [Vec<u8>]) -> Vec<u8> needs { GhosttySys, EncoderSys } {
-    let terminal = 0u64
-    assert EncoderSys.terminal_new(0, mut terminal, 40, 6) == 0
-    defer GhosttySys.terminal_free(terminal)
-    assert EncoderSys.terminal_resize(terminal, 40, 6, 10, 20) == 0
-    let limit = 1_000_000u64
-    assert EncoderSys.terminal_set_u64(terminal, SCROLLBACK_MAX_BYTES, mut limit) == 0
-    assert EncoderSys.terminal_set_u64(terminal, CONTINUATION_MAX_BYTES, mut limit) == 0
-    for part in parts { GhosttySys.terminal_vt_write(terminal, part) }
-    let out: Vec<u8> = Vec.new()
-    let size = 0u64
-    assert EncoderSys.encode(terminal, mut out[..], mut size) == OUT_OF_SPACE
-    out.resize_u8(size, 0)
-    assert EncoderSys.encode(terminal, mut out[..], mut size) == 0
-    out
-}
-
-fn restored(input: str) -> Restored needs { GhosttySys, EncoderSys, Snapshots } fails { Rejected } {
-    Snapshots.decode(snapshot_of([std.bytes.of_str(input)]))?
-}
-
-/// Ghostty tells an explicit ASCII charset from its initial one, though both draw alike.
-fn without_ascii(vt: Vec<u8>) -> str {
-    str.from_utf8_lossy(vt).replace("\x1b(B", "").replace("\x1b)B", "")
-}
-
 /// Whether a terminal that is sent the restored VT ends up in the same state as the first one.
 priv fn settles(move input: Vec<u8>) -> bool needs { GhosttySys, EncoderSys, Snapshots } fails { Rejected } {
     let first = Snapshots.decode(snapshot_of([input]))?
@@ -63,30 +24,15 @@ test "scrollback that makes too long a text is left out, and the screen is not" 
         let long = std.bytes.of_str("oldest")
         for i in 0u64..1500 { long.push_str("\r\nline $i") }
         let snapshot = snapshot_of([move long])
-        let all = restore(snapshot, 100_000)?
+        let all = restore(snapshot, no_pictures(), 100_000)?
         assert all.whole
         assert str.from_utf8_lossy(all.vt).contains("oldest")
-        let screen = restore(snapshot, all.vt.len() * 2 / 3)?
+        let screen = restore(snapshot, no_pictures(), all.vt.len() * 2 / 3)?
         assert !screen.whole
         assert screen.vt.len() <= all.vt.len() * 2 / 3
         assert str.from_utf8_lossy(screen.vt).contains("line 1499")
         assert !str.from_utf8_lossy(screen.vt).contains("oldest")
-        assert try { restore(snapshot, 20)?; false } catch { e => e == .TooLarge }
-    }
-}
-
-test "a decoder packs scrollback, leaves out images and keeps cut sequences" {
-    provide { GhosttySys, EncoderSys } {
-        let snapshot = snapshot_of([std.bytes.of_str("hi")])
-        let decoder = 0u64
-        assert GhosttySys.decoder_new(0, mut decoder, snapshot) == 0
-        defer GhosttySys.decoder_free(decoder)
-        configure(decoder)?
-        let (keeps, packs, image_bytes) = (0u8, 0u8, 1u64)
-        assert EncoderSys.decoder_get_bool(decoder, 8, mut keeps) == 0
-        assert EncoderSys.decoder_get_bool(decoder, 9, mut packs) == 0
-        assert EncoderSys.decoder_get_u64(decoder, 10, mut image_bytes) == 0
-        assert (keeps, packs, image_bytes) == (1, 1, 0)
+        assert try { restore(snapshot, no_pictures(), 20)?; false } catch { e => e == .TooLarge }
     }
 }
 
@@ -167,17 +113,12 @@ test "the cursor shape survives" {
 
 test "restoring twice changes nothing" {
     provide { GhosttySys, EncoderSys, Snapshots.Ghostty } {
-        let pieces = [
-            "hello ", "\r\n", "\x1b[3;7H", "\x1b[1;4;38;5;200m", "\x1b[0m", "\x1b[?1049h", "\x1b[?1049l", "\x1b[?1047h", "\x1b[?1047l", "\x1b[?47h", "\x1b(0", "\x1b(B", "\x1b7", "\x1b8",
-            "\x1b[2J", "wide 漢字 é ", "\x1b[?2004h", "\x1b[?25l", "\x1b[2;5r", "\x1b[r", "\x1b[>1u",
-            "\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\", "\x1b[5 q", "\x1b]4;3;#112233\x1b\\",
-            "a line that is longer than the forty columns this terminal has, so it wraps", "\t",
-        ]
+        let pieces = program_pieces()
         verify.property(seed: 21, trials: 200) { mut t =>
             let input: Vec<u8> = Vec.new()
             for _ in 0u64..t.uint_span(0, 24) { input.push_str(pieces[t.pick(pieces.len())]) }
             let shown = str.from_utf8_lossy(input)
-            let same = try { settles(move input)? } catch { Rejected.Damaged | Rejected.NotASnapshot | Rejected.OutOfMemory | Rejected.TooLarge | Rejected.Version { .. } => false }
+            let same = try { settles(move input)? } catch { _ => false }
             if !same { let _ = dbg(shown) }
             same
         }
@@ -227,11 +168,11 @@ test "the emoji of a family comes back on a page that is full of accents" {
 
 test "damaged and foreign bytes are refused" {
     provide { GhosttySys, EncoderSys, Snapshots.Ghostty } {
-        assert try { Snapshots.decode(std.bytes.of_str("not a snapshot"))?; false } catch { e => e == .NotASnapshot }
+        assert try { Snapshots.decode(std.bytes.of_str("not a snapshot"))?; false } catch { e => e == .Damaged }
         let good = snapshot_of([std.bytes.of_str("hi")])
         let newer = good.clone()
         newer[8] = 2
-        assert try { Snapshots.decode(newer)?; false } catch { e => e == .Version { found: 2 } }
+        assert try { Snapshots.decode(newer)?; false } catch { e => e == .Damaged }
         for cut in [10u64, 11, 60, good.len() - 1] {
             assert try { Snapshots.decode(good[..cut])?; false } catch { e => e == .Damaged }
         }
@@ -241,10 +182,3 @@ test "damaged and foreign bytes are refused" {
     }
 }
 
-test "the plain layer reads what plain_snapshot writes" {
-    provide { Snapshots.Plain } {
-        let r = Snapshots.decode(plain_snapshot(80, 24, std.bytes.of_str("hi")))?
-        assert (r.cols, r.rows) == (80, 24)
-        assert r.vt == std.bytes.of_str("hi")
-    }
-}

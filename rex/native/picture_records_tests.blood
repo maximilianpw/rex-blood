@@ -1,0 +1,106 @@
+namespace rex.native
+
+priv const RECORD_FINISH: u16 = 6
+priv const RECORD_CONTINUATION: u16 = 7
+
+priv fn record(kind: u16, parts: [Vec<u8>]) -> Vec<u8> {
+    let body: Vec<u8> = []
+    for part in parts { body.push_bytes(part) }
+    let out = [kind.to_u8(), 0].to_vec()
+    out.push_u32_le(body.len().to_u32())
+    out.push_u32_le(std.hash.crc32c_from(std.hash.crc32c(out), body))
+    out.push_bytes(body)
+    out
+}
+
+/// `snapshot` with more records before the first of `kind`.
+priv fn with_records(snapshot: Vec<u8>, kind: u16, more: Vec<u8>) -> Vec<u8> {
+    let at = RECORD_HEADER
+    while std.bytes.load_u16_le(snapshot, at) != kind { at += RECORD_HEADER + std.bytes.load_u32_le(snapshot, at + 2).to_u64() }
+    let out = snapshot[..at].to_vec()
+    out.push_bytes(more)
+    out.push_bytes(snapshot[at..])
+    out
+}
+
+priv fn zeros(len: u64) -> Vec<u8> { Vec.filled<u8>(len, 0) }
+
+priv fn number(n: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u32_le(n.to_u32())
+    out
+}
+
+/// A record for each picture up to `last`, without pixels.
+priv fn pixels_of(last: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for id in 1..=last { out.push_bytes(record(RECORD_PIXELS, [zeros(2), number(id), zeros(12)])) }
+    out
+}
+
+test "a snapshot that lists more than any terminal has brings no pictures, and takes no memory for them" {
+    provide { GhosttySys, EncoderSys, Snapshots.Ghostty } {
+        let many = 1_000_000u64
+        let good = snapshot_of([std.bytes.of_str("${"\r\n".repeat(2000)}${picture("a=T,i=1", 5, 5)}")])
+        let bare = snapshot_of([std.bytes.of_str("\r\n".repeat(2000))])
+        for i in 0u64..5 {
+            let (start, more) = match i {
+                0 => (RECORD_CONTINUATION, record(RECORD_PICTURES, [zeros(10), number(many), zeros(27 * many + 5)]))
+                1 => (RECORD_CONTINUATION, record(RECORD_PICTURES, [zeros(14), number(many), zeros(52 * many + 1)]))
+                2 => (RECORD_CONTINUATION, record(RECORD_PICTURES, [zeros(10), [1], zeros(3 + 5 + 26), [1], zeros(17), number(many), zeros(12 * many)]))
+                3 => (RECORD_FINISH, record(RECORD_PAGE_PLACEMENTS, [zeros(2), number(many), zeros(50 * many)]))
+                _ => (RECORD_FINISH, pixels_of(many))
+            }
+            let snapshot = with_records(if start == RECORD_FINISH { good } else { bare }, start, more)
+            let _ = Snapshots.decode(snapshot)?
+            let before = std.perf.heap_bytes()
+            let found = pictures_in(snapshot, false)
+            let used = std.perf.heap_bytes() - before
+            assert found.primary.images.is_empty() && used < 40_000_000
+        }
+    }
+}
+
+test "a snapshot whose pictures can't be read brings the text" {
+    provide { GhosttySys, EncoderSys, Snapshots.Ghostty } {
+        let shown = "one${picture("a=T,i=1", 5, 5)}${"\r\n".repeat(2000)}two${picture("a=T,i=2", 5, 5)}"
+        let snapshot = snapshot_of([std.bytes.of_str(shown)])
+        let cut_short = record(RECORD_PICTURES, [zeros(10), number(1000)])
+        let r = Snapshots.decode(with_records(snapshot, RECORD_FINISH, cut_short))?
+        let vt = str.from_utf8_lossy(r.vt)
+        assert vt.contains("one") && vt.contains("two") && !vt.contains("\x1b_G")
+    }
+}
+
+test "a snapshot that lists one picture twice brings none, or its pixels would be sent as often as it likes" {
+    provide { GhosttySys, EncoderSys } {
+        let (one, other) = (0x0A0A0A0Au32, 0x0B0B0B0Bu32)
+        let snapshot = snapshot_of([std.bytes.of_str("${picture("a=T,i=$one", 5, 5)}${picture("a=T,i=$other", 5, 5)}")])
+        assert pictures_in(snapshot, false).primary.images.len() == 2
+        for at in 0..snapshot.len() - 4 {
+            if std.bytes.load_u32_le(snapshot, at) == other { for i in at..at + 4 { snapshot[i] = 0x0A } }
+        }
+        assert pictures_in(snapshot, false).primary.images.is_empty()
+    }
+}
+
+test "damaged picture records do no harm" {
+    provide { GhosttySys, EncoderSys } {
+        let animated = "${picture("a=T,i=1,p=2", 5, 5)}${picture("a=f,i=1,z=90", 5, 5)}\x1b_Ga=p,i=1,p=3,P=1,Q=2\x1b\\\x1b_Ga=p,i=1,U=1\x1b\\"
+        let good = snapshot_of([std.bytes.of_str("$animated${"\r\n".repeat(20)}${picture("a=T,I=4", 9, 9)}\x1b[?1049h$animated")])
+        assert pictures_in(good, true).alternate.floating.len() == 2
+        verify.property(seed: 3, trials: 3000) { mut t =>
+            let bad = good.clone()
+            for _ in 0u64..t.uint_span(1, 6) {
+                let at = t.pick(bad.len())
+                if t.pick(3) == 0 { bad[at] = 0xFF } else { bad[at] = t.pick(256).to_u8() }
+            }
+            if t.pick(4) == 0 { bad.truncate(t.pick(bad.len())) }
+            let found = pictures_in(bad, true)
+            let out: Vec<u8> = Vec.new()
+            found.send(bad, mut out)
+            found.alternate.show_floating(mut out)
+            out.len() < 100_000
+        }
+    }
+}
