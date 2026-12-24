@@ -28,7 +28,13 @@ let
         };
         programs.rex-blood = {
           enable = true;
-          settings = fromTOML (builtins.readFile ../docs/examples/config.toml);
+          settings = pkgs.lib.recursiveUpdate (fromTOML (builtins.readFile ../docs/examples/config.toml)) {
+            appearance.dark_theme = "garden";
+          };
+          themes.garden = ''
+            background = #101418
+            foreground = #d0d8e0
+          '';
         };
       }
     ];
@@ -103,6 +109,7 @@ in
   home-module = pkgs.runCommand "rex-blood-home-module" { } ''
     config=${home.config.home-files}/.config/rex-blood/config.toml
     test -s $config
+    test -s ${home.config.home-files}/.config/rex-blood/themes/garden
     ${home.config.home.path}/bin/rex-blood check-config $config
     touch $out
   '';

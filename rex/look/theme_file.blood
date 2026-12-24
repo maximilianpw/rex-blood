@@ -1,0 +1,301 @@
+namespace rex.look
+
+/// The built-in themes and those from files. One from a file counts instead of a built-in one with its name.
+@derive(Eq, Show)
+pub struct Themes { pub added: Vec<Theme> = [] }
+
+/// The built-in ones first.
+pub fn Themes.all(themes: Themes) -> Vec<Theme> {
+    let taken = [search_key(theme.id) for theme in themes.added]
+    let all = [theme.clone() for theme in rex.look.themes() if !taken.contains(search_key(theme.id)) && !taken.contains(search_key(theme.name))]
+    for theme in themes.added { all.push(theme.clone()) }
+    all
+}
+
+/// By ID or name, as `rex.look.find` reads them.
+pub fn Themes.find(themes: Themes, id_or_name: str) -> Option<Theme> {
+    let wanted = search_key(id_or_name)
+    if themes.added.find_index({ theme => search_key(theme.id) == wanted }) is .Some(at) { return .Some(themes.added[at].clone()) }
+    rex.look.find(id_or_name)
+}
+
+/// False when there is one with this name from a file already.
+pub fn Themes.add(mut themes: Themes, theme: Theme) -> bool {
+    let key = search_key(theme.id)
+    if themes.added.any({ known => search_key(known.id) == key }) { return false }
+    themes.added.push(theme.clone())
+    true
+}
+
+pub fn Themes.is_from_file(themes: Themes, id: str) -> bool { themes.added.any { theme => theme.id == id } }
+
+/// `theme` is `.None` when the file has no background or no text colour.
+@derive(Eq, Show)
+pub struct ThemeFile { pub theme: Option<Theme>, pub problems: Vec<LineProblem> }
+
+/// `line` counts from 1.
+@derive(Eq, Show)
+pub struct LineProblem { pub line: u64, pub message: str }
+
+priv const MOST_PROBLEMS: u64 = 20
+priv const COLOR_WANTED: str = "Use a colour such as #1e1e2e."
+
+/// What a file says about a terminal's colours.
+priv struct Draft {
+    fg: Option<Rgb> = .None
+    bg: Option<Rgb> = .None
+    cursor: Option<Rgb> = .None
+    cursor_text: Option<Rgb> = .None
+    selection_bg: Option<Rgb> = .None
+    selection_fg: Option<Rgb> = .None
+    ansi: [Rgb; 16]
+    /// How many colours the file gave.
+    count: u64 = 0
+    problems: Vec<LineProblem> = []
+}
+
+/// Reads a theme in Ghostty's format, or an iTerm colour file. A line that can't be read is left out. Settings of
+/// Ghostty that aren't colours are passed over.
+pub fn read_theme_file(name: str, text: str) -> ThemeFile {
+    let d = Draft { ansi: unpack(GHOSTTY_ANSI) }
+    let start = text.trim()
+    if start.starts_with("<") { d.read_iterm(text) } else { d.read_ghostty(text) }
+    if d.count == 0 {
+        d.problems = [LineProblem { line: 1, message: "This isn't a Ghostty theme or an iTerm colour file, because there are no colours in it." }]
+    } else if d.bg is .None {
+        d.report(1, "The file has no background colour, so it can't be used.")
+    } else if d.fg is .None {
+        d.report(1, "The file has no text colour, so it can't be used.")
+    }
+    ThemeFile { theme: d.theme(name), problems: d.problems }
+}
+
+/// A theme as a Ghostty theme file, which `read_theme_file` reads back.
+pub fn ghostty_theme(theme: Theme) -> str {
+    let terminal = theme.terminal
+    let lines = ["palette = $color" for color in wire_palette(theme)]
+    let rest = [
+        ("background", terminal.bg), ("foreground", terminal.fg), ("cursor-color", terminal.cursor), ("cursor-text", terminal.cursor_text)
+        ("selection-background", terminal.selection_bg), ("selection-foreground", terminal.selection_fg)
+    ]
+    for (key, color) in rest { lines.push("$key = ${hex(color)}") }
+    "${std.text.join(lines, "\n")}\n"
+}
+
+/// The 16 colours that Ghostty has without a theme.
+priv const GHOSTTY_ANSI: [u32; 16] = [
+    0x1d1f21, 0xcc6666, 0xb5bd68, 0xf0c674, 0x81a2be, 0xb294bb, 0x8abeb7, 0xc5c8c6,
+    0x666666, 0xd54e53, 0xb9ca4a, 0xe7c547, 0x7aa6da, 0xc397d8, 0x70c0b1, 0xeaeaea,
+]
+
+/// Like Ghostty, a selection without colours swaps those of the text.
+priv fn Draft.theme(d: Draft, name: str) -> Option<Theme> {
+    let fg = d.fg?
+    let bg = d.bg?
+    let selection_bg = d.selection_bg ?? fg
+    let selection_fg = d.selection_fg ?? if d.selection_bg is .Some(_) { fg } else { bg }
+    .Some(Theme.from_terminal(name.clone(), name.clone(), TerminalTheme {
+        fg
+        bg
+        cursor: d.cursor ?? fg
+        cursor_text: d.cursor_text ?? bg
+        selection_bg
+        selection_fg: text_in_selection(selection_fg, selection_bg)
+        ansi: d.ansi
+    }))
+}
+
+priv fn Draft.report(mut d: Draft, line: u64, message: str) {
+    if d.problems.len() < MOST_PROBLEMS { d.problems.push(LineProblem { line, message: message.clone() }) }
+}
+
+priv fn Draft.read_ghostty(mut d: Draft, text: str) {
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        let parts = std.text.split_once(line, "=") catch {
+            NotFound { .. } => {
+                d.report(i + 1, "This line has no “=”. Write a name and a colour, such as background = #1e1e2e.")
+                continue
+            }
+        }
+        let key = parts.before.trim()
+        let value = unquoted(parts.after.trim())
+        if key == "palette" { d.read_palette(i + 1, value) } else { d.read_named(i + 1, key, value) }
+    }
+}
+
+priv fn unquoted(text: str) -> str {
+    let inner = std.text.strip_suffix(std.text.strip_prefix(text, "\"") ?? return text.clone(), "\"") ?? return text.clone()
+    inner.trim()
+}
+
+/// `value` is a number and its colour, such as `4=#89b4fa`.
+priv fn Draft.read_palette(mut d: Draft, line: u64, value: str) {
+    let wanted = "Use a number from 0 to 255 and its colour, such as palette = 4=#89b4fa."
+    let parts = std.text.split_once(value, "=") catch {
+        NotFound { .. } => {
+            d.report(line, wanted)
+            return
+        }
+    }
+    let number = std.num.parse_u64(parts.before.trim()) ?? 256
+    let .Some(color) = color_of(parts.after) else {
+        d.report(line, COLOR_WANTED)
+        return
+    }
+    if number > 255 {
+        d.report(line, wanted)
+        return
+    }
+    d.count += 1
+    if number < 16 { d.ansi[number] = color }
+}
+
+priv fn color_of(text: str) -> Option<Rgb> { (try parse_hex(text)).ok() }
+
+@derive(Copy)
+priv enum Part { Text, Background, Cursor, CursorText, Selection, SelectedText }
+
+priv fn Draft.put(mut d: Draft, part: Part, color: Rgb) {
+    d.count += 1
+    match part {
+        .Text => d.fg = .Some(color),
+        .Background => d.bg = .Some(color),
+        .Cursor => d.cursor = .Some(color),
+        .CursorText => d.cursor_text = .Some(color),
+        .Selection => d.selection_bg = .Some(color),
+        .SelectedText => d.selection_fg = .Some(color),
+    }
+}
+
+priv fn Draft.read_named(mut d: Draft, line: u64, key: str, value: str) {
+    let part: Part = match key {
+        "foreground" => .Text,
+        "background" => .Background,
+        "cursor-color" => .Cursor,
+        "cursor-text" => .CursorText,
+        "selection-background" => .Selection,
+        "selection-foreground" => .SelectedText,
+        _ => return,
+    }
+    if value.is_empty() || value == "cell-foreground" || value == "cell-background" { return }
+    if color_of(value) is .Some(color) { d.put(part, color) } else { d.report(line, COLOR_WANTED) }
+}
+
+/// Where the reader is in a property list.
+priv struct Plist {
+    depth: u64 = 0
+    /// The tag whose text comes next.
+    tag: str = ""
+    /// The colour that is being read, and where it began.
+    color: str = ""
+    line: u64 = 1
+    part: str = ""
+    red: Option<f64> = .None
+    green: Option<f64> = .None
+    blue: Option<f64> = .None
+}
+
+/// A property list with a dictionary for each colour, whose parts go from 0 to 1.
+priv fn Draft.read_iterm(mut d: Draft, text: str) {
+    let scanner = xml.Scanner.with_options(xml.Options { max_token_bytes: 65_536, max_attributes: 16 })
+    let bytes: [u8] = text
+    scanner.push(bytes)
+    scanner.finish()
+    let p = Plist {}
+    let line: u64 = 1
+    let seen: u64 = 0
+    loop {
+        let step = scanner.next() catch {
+            xml.Error.Malformed { .. } | xml.Error.Truncated { .. } | xml.Error.TooLarge { .. } | xml.Error.TooManyAttributes { .. } | xml.Error.WrongState { .. } => {
+                d.report(line, "The file isn't whole from here on.")
+                return
+            }
+        }
+        let .Token { token } = step else { return }
+        while seen < token.start {
+            if text.byte(seen) == '\n' { line += 1 }
+            seen += 1
+        }
+        let buffer = scanner.buffer()
+        match token.kind {
+            .StartTag => {
+                if token.named(buffer, "dict") { p.depth += 1 }
+                p.tag = xml.decode(token.local(buffer))
+            }
+            .EndTag => {
+                p.tag = ""
+                if token.named(buffer, "dict") && p.depth > 0 {
+                    if p.depth == 2 { d.end_color(p) }
+                    p.depth -= 1
+                }
+            }
+            .Text => {
+                let content = xml.decode(token.content(buffer))
+                p.take(content, line)
+            }
+            .EmptyTag | .Comment | .Cdata | .Pi | .Declaration => {}
+        }
+    }
+}
+
+priv fn Plist.take(mut p: Plist, content: str, line: u64) {
+    let text = content.trim()
+    if text.is_empty() { return }
+    if p.tag == "key" && p.depth == 1 {
+        p.color = text
+        p.line = line
+        p.red = .None
+        p.green = .None
+        p.blue = .None
+    } else if p.tag == "key" {
+        p.part = text
+    } else if p.tag == "real" || p.tag == "integer" {
+        let share: Option<f64> = (try std.num.parse_f64(text)).ok()
+        match p.part {
+            "Red Component" => p.red = share,
+            "Green Component" => p.green = share,
+            "Blue Component" => p.blue = share,
+            _ => {}
+        }
+    }
+}
+
+priv fn Draft.end_color(mut d: Draft, p: Plist) {
+    let number = ansi_number(p.color)
+    let part: Part = match p.color {
+        "Foreground Color" => .Text,
+        "Background Color" => .Background,
+        "Cursor Color" => .Cursor,
+        "Cursor Text Color" => .CursorText,
+        "Selection Color" => .Selection,
+        "Selected Text Color" => .SelectedText,
+        _ => if number is .Some(_) { .Text } else { return },
+    }
+    let color = match (p.red, p.green, p.blue) {
+        (.Some(r), .Some(g), .Some(b)) if is_share(r) && is_share(g) && is_share(b) => Rgb { r: byte_of(r), g: byte_of(g), b: byte_of(b) },
+        _ => {
+            d.report(p.line, "${p.color} needs a red, a green and a blue component from 0 to 1.")
+            return
+        }
+    }
+    if number is .Some(i) {
+        d.count += 1
+        d.ansi[i] = color
+    } else { d.put(part, color) }
+}
+
+/// The number in `Ansi 4 Color`.
+priv fn ansi_number(name: str) -> Option<u64> {
+    if !name.starts_with("Ansi ") || !name.ends_with(" Color") || name.len() < 12 { return .None }
+    let rest = name["Ansi ".len()..name.len() - " Color".len()]
+    let number = std.num.parse_u64(rest) ?? return .None
+    if number < 16 { .Some(number) } else { .None }
+}
+
+/// iTerm writes colours of a wider space as slightly less than 0 or more than 1.
+priv fn is_share(value: f64) -> bool { value >= -0.5 && value <= 1.5 }
+
+priv fn byte_of(share: f64) -> u8 { std.f64.round(std.num.clamp(share, 0.0, 1.0) * 255.0).to_u8() }

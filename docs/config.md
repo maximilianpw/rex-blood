@@ -1,17 +1,18 @@
 # Configuration
 
-rex-blood has two files.
+rex-blood has two files and two directories of themes.
 
 | File | Who writes it | What is in it |
 |---|---|---|
 | `$XDG_CONFIG_HOME/rex-blood/config.toml` (usually `~/.config/rex-blood/config.toml`) | You, or Nix | Your settings, hosts and shortcuts. rex-blood only reads it, so it can be read-only. |
-| `$XDG_STATE_HOME/rex-blood/state.toml` (usually `~/.local/state/rex-blood/state.toml`) | rex-blood | The window size, recent sessions, folded hosts, whether the bar and the activity filter are on, hosts you added in the app and settings you changed in the app. |
+| `$XDG_STATE_HOME/rex-blood/state.toml` (usually `~/.local/state/rex-blood/state.toml`) | rex-blood | The window size, recent sessions, folded hosts, whether the bar and the activity filter are on, hosts you added in the app, and settings and shortcuts you changed in the app. |
+| `$XDG_CONFIG_HOME/rex-blood/themes/` | You, or Nix | [Themes of your own](#themes-of-your-own), one in each file. |
+| `$XDG_DATA_HOME/rex-blood/themes/` (usually `~/.local/share/rex-blood/themes/`) | rex-blood | Themes that you imported in the app. |
 
 A setting in `config.toml` always wins, and the app can't change it. So leave out what you want to change
-in the app and have remembered, such as `sidebar.open`. Hosts from both files are listed. Shortcuts are only
-in `config.toml`.
+in the app and have remembered, such as `sidebar.open`. Hosts and shortcuts of both files count.
 
-Both files are optional. [`examples/config.toml`](examples/config.toml) has every setting in it.
+All of them are optional. [`examples/config.toml`](examples/config.toml) has every setting in it.
 
 ## When something is wrong
 
@@ -34,7 +35,7 @@ config.toml:9:24: shortcuts.bindings[0].args.index: Use a whole number from 1, o
 - If the file isn't valid TOML, nothing in it applies. You get one message with its place, and everything
   stays as it was.
 
-`rex-blood check-config` lists the mistakes and does nothing else.
+`rex-blood check-config` lists the mistakes in the file and in your themes and does nothing else.
 
 ## state.toml
 
@@ -121,7 +122,7 @@ Every setting can be written under its table or in one line: `[font]` and then `
 | Setting | Default | Use | What it does |
 |---|---|---|---|
 | `notifications.show_in_tabs` | `true` | true or false | Shows on each tab what its agents and programs are doing. |
-| `notifications.show_working_in_tabs` | `false` | true or false | Also says when one is working. Needs `show_in_tabs`. |
+| `notifications.show_working_in_tabs` | `false` | true or false | Also has the word “Working” beside the spinner, which turns either way. Needs `show_in_tabs`. |
 | `notifications.desktop` | `true` | true or false | Desktop notifications. Off turns off all of those below. |
 | `notifications.blocked` | `true` | true or false | Notifies when an agent needs you. |
 | `notifications.error` | `true` | true or false | Notifies when an agent or program fails. |
@@ -144,7 +145,7 @@ Every setting can be written under its table or in one line: `[font]` and then `
 | `terminal.cursor_style` | `"block"` | "block", "bar" or "underline" | The cursor's shape, unless a program sets one. |
 | `terminal.cursor_blink` | `"off"` | "off", "slow", "normal" or "fast" | How fast the cursor blinks. |
 | `terminal.scroll_multiplier` | `1.0` | a number from 0.25 to 5 | 2 scrolls twice as far. |
-| `terminal.links_open_apps` | `"ask_first"` | "ask_first", "always_open" or "never_open" | What a link that opens another app does. Web links always open. |
+| `terminal.links_open_apps` | `"ask_first"` | "ask_first", "always_open" or "never_open" | What a link that opens another app does. Web and mail links always open. |
 | `terminal.images` | `true` | true or false | Shows images that programs draw. Without it their room stays empty. |
 | `terminal.bold_is_bright` | `false` | true or false | Draws bold text in the bright one of its colour. |
 | `terminal.links_open_files` | `"ask_first"` | "ask_first", "always_open" or "never_open" | What a link to a file does. |
@@ -203,6 +204,38 @@ remote_control = true
   for it. It is on, because whoever can use that server's socket can already run programs as you. A server
   given with `--server` or `REX_SERVER` that isn't a socket file counts as another host: to let its programs
   in, list its address here with `remote_control = true`.
+- A host that you added in the app isn't in this file. You can give it another name or address and move it up
+  and down on the Hosts page of the settings and in the host's own menu. With another address it keeps its name,
+  its place and its recent tabs. rex-blood keeps all of that in `state.toml`. For a host that is listed here,
+  both places say that it is set in `config.toml`.
+
+## Themes of your own
+
+A file in `themes/` beside `config.toml` is a theme, and its name is the one for `appearance.dark_theme`,
+`light_theme` and `terminal_theme`. The file can be a link. It is a theme for Ghostty, or one of iTerm2's
+`.itermcolors` files, whose name counts without that ending:
+
+```
+# ~/.config/rex-blood/themes/garden
+background = #101418
+foreground = #d0d8e0
+cursor-color = #e0b070
+selection-background = #304050
+palette = 0=#1b2128
+palette = 1=#d06070
+```
+
+- A theme needs a background and a foreground. What it leaves out is as in Ghostty: its own 16 colours, a
+  cursor with the colour of the text, and a selection that swaps the two.
+- The window's own parts get colours made from the terminal's.
+- **Import Theme File…** in the command palette and in the list of themes copies a file to
+  `$XDG_DATA_HOME/rex-blood/themes/` and uses it. A theme in `themes/` beside `config.toml` counts instead of
+  an imported one with its name, and both count instead of one that comes with rex-blood.
+- rex-blood reads a file again when it changes. It reads at most 200 of them, each up to 64 KiB.
+- A line that can't be used is left out, and Diagnostics names it. Settings that aren't about colours are
+  ignored, so a whole Ghostty config works, too.
+
+To take back an imported theme, delete its file.
 
 ## Shortcuts in detail
 
@@ -235,23 +268,101 @@ action = "session.switch"
   shortcut, remove the keys and bind them again.
 - `replace_defaults = true` starts without any of rex-blood's own shortcuts.
 
+### Changing a shortcut in the app
+
+**Change Shortcut…** in the command palette opens the list of all shortcuts in Settings. Click one, or select it
+with the arrow keys and press Enter, and press the new keys. rex-blood says at once which shortcut has them now.
+Enter saves them and Escape leaves everything as it was. To give a shortcut to an action that has none, type its
+name in the list.
+
+- The first key needs Ctrl or Alt, or it is a function key, or it is held with Shift and types no text. In one of
+  Rex's key modes any key will do. Escape, Enter, Backspace and Delete on their own steer the recording, and the
+  desktop keeps the Super key, so bind those in `config.toml`.
+- With no new key pressed yet, Backspace takes the shortcut away, and Delete takes back what you changed.
+  **Take Back All…** in the list does so for all of them.
+- rex-blood keeps the changes in `state.toml` and never writes `config.toml`. A shortcut from `config.toml` is
+  marked Managed. You can't change it in the app, and its keys can't be given to anything else.
+
 ### Which shortcut wins
 
 When keys are bound in several places, the first of these wins:
 
 | Order | Bound in | For example |
 |---|---|---|
-| 1 | `config.toml` | It binds `alt+t` to `pane.zoom`. `Alt+T` zooms the pane everywhere, whatever the other three say. |
-| 2 | `init.lua` on this computer | It binds `alt+u` to `client.tab.new`, and the host's `init.lua` to `pane.zoom`. `Alt+U` opens a tab. |
-| 3 | `init.lua` on the host that has the session | It binds `alt+d` to `pane.split.down`. In that host's sessions `Alt+D` splits downwards, not to the right as rex-blood has it. |
-| 4 | rex-blood's own shortcuts | Nobody else binds `alt+n`. `Alt+N` makes a session. |
+| 1 | `config.toml` | It binds `alt+t` to `pane.zoom`. `Alt+T` zooms the pane everywhere, whatever the others say. |
+| 2 | The app | In Settings you gave `Alt+Y` to New Tab. It opens a tab, although `init.lua` binds it to `pane.zoom`. |
+| 3 | `init.lua` on this computer | It binds `alt+u` to `client.tab.new`, and the host's `init.lua` to `pane.zoom`. `Alt+U` opens a tab. |
+| 4 | `init.lua` on the host that has the session | It binds `alt+d` to `pane.split.down`. In that host's sessions `Alt+D` splits downwards, not to the right as rex-blood has it. |
+| 5 | rex-blood's own shortcuts | Nobody else binds `alt+n`. `Alt+N` makes a session. |
 
-- For a session on this computer, 2 and 3 are the same file. `client.local_rex_config = false` leaves out 2 for
+- For a session on this computer, 3 and 4 are the same file. `client.local_rex_config = false` leaves out 3 for
   sessions on other hosts, and so does having no Rex server on this computer.
-- Until a server has answered, only 1 and 4 count.
+- Until a server has answered, only 1, 2 and 5 count.
 - Within `config.toml` the later of two bindings with the same keys wins. While Find is open, those with
   `when = "searching"` come before all others.
-- A removal in `config.toml` takes the keys from 2, 3 and 4.
+- A removal in `config.toml` takes the keys from all the others.
+
+### Changing a setting with a shortcut
+
+The official actions called `client.setting` change a setting from a shortcut, the command palette, `rex do` or
+Lua, for every setting that has a counterpart here. They change it for good, as Settings does. One that
+`config.toml` sets stays as it is, and rex-blood says so.
+
+```toml
+[[shortcuts.bindings]]
+keys = "ctrl+alt+l"
+action = "client.setting.interface.toolbar.layout"
+
+[[shortcuts.bindings]]
+keys = "ctrl+alt+]"
+action = "client.setting.interface.pane_padding.horizontal"
+args = { increase = 2 }
+```
+
+- `value` is the new value. Without it a switch turns and a choice goes on to the next one.
+- A number takes `value`, `increase`, `decrease` or `reset = true`, and stays in its range.
+- A status takes `notifications` for its desktop notification, `value` for all it has, and `working` also `tabs`.
+
+| Action, after `client.setting.` | Setting | Values |
+|---|---|---|
+| `notifications.activity.tab_activity` | `notifications.show_in_tabs` | true or false |
+| `notifications.activity.idle_in_activity` | `sidebar.idle_in_activity` | true or false |
+| `notifications.activity.system_notifications` | `notifications.desktop` | true or false |
+| `notifications.activity.status_working` | `notifications.working` | `value`, `notifications` or `tabs` |
+| `notifications.activity.status_blocked` | `notifications.blocked` | `value`, `notifications` |
+| `notifications.activity.status_error` | `notifications.error` | `value`, `notifications` |
+| `notifications.activity.status_done` | `notifications.done` | `value`, `notifications` |
+| `notifications.macos.terminal_notifications` | `notifications.program_messages` | true or false |
+| `interface.appearance.scheme` | `appearance.mode` | `auto`, `light`, `dark` |
+| `interface.toolbar.layout` | `tabs.position` | `above`, `left` |
+| `interface.tab_behavior.fill` | `tabs.fill_width` | true or false |
+| `interface.tab_closing.last_tab` | `tabs.closing_last` | `close_session`, `keep_session` |
+| `interface.undo_close.confirm` | `closing.confirm` | `never`, `automatic`, `always` |
+| `interface.tabs.color` | `tabs.icon_color` | `always`, `never` |
+| `interface.tabs.count` | `tabs.icon_count` | 0 to 5, in steps of 1 |
+| `interface.panes.density` | `panes.density` | `comfortable`, `compact` |
+| `interface.panes.headers` | `panes.headers` | `always_show`, `on_hover`, `hidden` |
+| `interface.pane_padding.horizontal` | `panes.padding` | 0 to 32, in steps of 1 |
+| `interface.pane_padding.vertical` | `panes.padding_vertical` | 0 to 32, in steps of 1 |
+| `interface.pane_padding.color` | `panes.fill_padding` | `off`, `automatic` |
+| `interface.active_panes.active_border` | `panes.highlight_active` | true or false |
+| `interface.splits_focus.autobalance` | `panes.autobalance` | true or false |
+| `interface.splits_focus.focus_follows_mouse` | `panes.focus_follows_mouse` | true or false |
+| `themes.light.palette` | `appearance.light_theme` | text |
+| `themes.dark.palette` | `appearance.dark_theme` | text |
+| `terminal.typography.font` | `font.family` | text |
+| `terminal.typography.size` | `font.size` | 8 to 48, in steps of 0.5 |
+| `terminal.typography.line_height` | `font.line_height` | 0.8 to 2, in steps of 0.05 |
+| `terminal.advanced_fonts.ligatures` | `font.ligatures` | true or false |
+| `terminal.advanced_fonts.fallback_fonts` | `font.fallbacks` | text, with commas between the fonts |
+| `terminal.colors.contrast` | `appearance.improve_contrast` | true or false |
+| `terminal.colors.bold_bright` | `terminal.bold_is_bright` | `off`, `always` |
+| `terminal.cursor.blink` | `terminal.cursor_blink` | `off`, `slow`, `normal`, `fast` |
+| `terminal.cursor.style` | `terminal.cursor_style` | `block`, `bar`, `underline` |
+| `terminal.keyboard.sequence_hints` | `shortcuts.show_hints` | true or false |
+| `terminal.selection.copy_on_select` | `clipboard.copy_on_select` | true or false |
+| `terminal.links.custom_schemes` | `terminal.links_open_apps` | `ask`, `always`, `never` |
+| `terminal.titles.prefer_generated` | `tabs.prefer_generated_titles` | true or false |
 
 ### rex-blood's own shortcuts
 
@@ -345,19 +456,22 @@ The flake's Home Manager module, `homeModules.default`, adds `programs.rex-blood
 `config.toml` as it is, so its names are the ones above. TOML has no `null`, so leave a setting out instead of
 setting it to `null`, and write a shortcut without an action as a removal.
 
-Building your configuration runs `rex-blood check-config` on the file, so a mistake stops
+`themes` is a set of [themes of your own](#themes-of-your-own). Each is a file, such as
+`themes.garden = ./garden.itermcolors`, or the text of one, and its name is the one that `settings` uses.
+
+Building your configuration runs `rex-blood check-config` on the files, so a mistake stops
 `home-manager switch`:
 
 ```
-rex-blood can't use all of programs.rex-blood.settings. Lines and columns are those of the file made from it:
-/nix/store/...-rex-blood-config.toml:2:1: font.siz: There is no such setting. Did you mean font.size?
+rex-blood can't use all of programs.rex-blood's settings and themes. Lines and columns are those of the files made from them:
+/nix/store/...-rex-blood-config/config.toml:2:1: font.siz: There is no such setting. Did you mean font.size?
 ```
 
-Write every path as a string, in double quotes. Nix copies a path of its own kind, such as `./notes`, into its
+Write every path in `settings` as a string, in double quotes. Nix copies a path of its own kind, such as `./notes`, into its
 store, and rex-blood would then use the copy. The module refuses one and says which setting it is.
 
 The module installs the flake's own package. Set `package` to use another one. With `package = null` it
-installs nothing and doesn't check the file.
+installs nothing and doesn't check the files.
 
 ```nix
 let

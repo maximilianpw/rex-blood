@@ -26,6 +26,8 @@ fn SettingsPanel.new() -> SettingsPanel { SettingsPanel { search: ShortcutSearch
 
 fn SettingsPanel.diagnostics() -> SettingsPanel { SettingsPanel { page: PAGES.len() - 2, ..SettingsPanel.new() } }
 
+fn SettingsPanel.shortcuts() -> SettingsPanel { SettingsPanel { page: PAGES.len() - 3, ..SettingsPanel.new() } }
+
 fn SettingsPanel.shows_diagnostics(settings: SettingsPanel) -> bool { PAGES[settings.page].0 == .Diagnostics }
 
 /// Declares the rows of the page, and carries the change into `state`.
@@ -93,12 +95,13 @@ priv fn SettingsPanel.go_to(mut settings: SettingsPanel, page: u64) {
     settings.page = page % PAGES.len()
     settings.focused = 0
     settings.search.keys = .None
+    settings.search.recording = .None
 }
 
-priv fn SettingsPanel.searches(settings: SettingsPanel) -> bool { PAGES[settings.page].0 == .Shortcuts }
+fn SettingsPanel.searches(settings: SettingsPanel) -> bool { PAGES[settings.page].0 == .Shortcuts }
 
 /// Whether the page wants the next key, whatever it is.
-fn SettingsPanel.listens(settings: SettingsPanel) -> bool { settings.search.keys is .Some(_) }
+fn SettingsPanel.listens(settings: SettingsPanel) -> bool { settings.search.keys is .Some(_) || settings.search.recording is .Some(_) }
 
 priv fn SettingsPanel.rows(settings: SettingsPanel, facts: Facts) -> Vec<rex.chrome.Setting> {
     let state = facts.state.clone()
@@ -119,14 +122,13 @@ priv fn SettingsPanel.move_focus(mut settings: SettingsPanel, motion: Motion, fa
 }
 
 /// Changes the row that the keyboard is on: one step to either side, or what a click on it does. On the shortcuts page
-/// Enter begins to listen for keys, as its other rows have nothing to press.
+/// Enter begins to listen for keys while it is on none.
 priv fn SettingsPanel.press(mut settings: SettingsPanel, way: Option<rex.chrome.Change>, facts: Facts, mut does: Vec<Does>) -> After {
-    if settings.searches() {
-        settings.search.keys = .Some([])
+    let rows = settings.rows(facts)
+    let .Some(at) = rows.find_index { row => row.id == settings.focused } else {
+        if settings.searches() { settings.search.keys = .Some([]) }
         return .Stay
     }
-    let rows = settings.rows(facts)
-    let .Some(at) = rows.find_index { row => row.id == settings.focused } else { return .Stay }
     let to: rex.chrome.Change = match rows[at].control {
         .Switch(on) => if way == .Some(if on { .More } else { .Less }) { return .Stay } else { .Toggle },
         .Choice { .. } => way ?? .More,
@@ -149,6 +151,15 @@ priv fn SettingsPanel.change(mut settings: SettingsPanel, id: u64, to: rex.chrom
             settings.search.keys = if on { .Some([]) } else { .None }
             .Stay
         },
+        .Some(.Record(recording)) => {
+            settings.search.recording = .Some(recording.clone())
+            .Stay
+        },
+        .Some(.Recorded(key)) => {
+            settings.search.press(rex.keys.Chord { key }, facts, mut does)
+            .Stay
+        },
+        .Some(.Ask { confirm, then }) => .Open(.Confirm(Confirming { confirm: confirm.clone(), then: then.clone() })),
         .Some(.Do(then)) => {
             does.push(then.clone())
             .Stay
@@ -202,9 +213,10 @@ priv fn appearance(mut board: Board, facts: Facts, mut state: rex.config.State) 
     let config = facts.config
     board.section("Theme")
     board.choice("appearance.mode", "Light or dark", "Automatic follows the light or dark setting of your desktop.", config.appearance.mode, [(.System, "Automatic"), (.Light, "Light"), (.Dark, "Dark")], mut state.mode)
-    board.opens("appearance.dark_theme", "Dark theme", "", .Button(theme_name(config.appearance.dark_theme)), .Theme(.Dark))
-    board.opens("appearance.light_theme", "Light theme", "", .Button(theme_name(config.appearance.light_theme)), .Theme(.Light))
+    board.opens("appearance.dark_theme", "Dark theme", "", .Button(theme_name(facts, config.appearance.dark_theme)), .Theme(.Dark))
+    board.opens("appearance.light_theme", "Light theme", "", .Button(theme_name(facts, config.appearance.light_theme)), .Theme(.Light))
     terminal_theme(mut board, facts, mut state.terminal_theme)
+    board.button("import-theme", "Add a theme", "From a Ghostty theme or an iTerm colour file. It is used at once.", .Button("Import…"), .Do(.Run(.ImportTheme { path: .None })))
     board.switch("appearance.improve_contrast", "Improve text contrast", "Corrects text that can hardly be read on its background.", config.appearance.improve_contrast, mut state.improve_contrast)
     board.section("Window")
     if board.stepper("appearance.background_opacity", "Opacity", "Less than 100% lets the desktop show through.", config.appearance.background_opacity, Steps { least: 0.0, most: 1.0, by: 0.05 }, percent(config.appearance.background_opacity)) is .Some(to) {
@@ -218,7 +230,7 @@ priv fn appearance(mut board: Board, facts: Facts, mut state: rex.config.State) 
 
 priv fn percent(share: f64) -> str { "${std.f64.round(share * 100.0).to_u64()}%" }
 
-priv fn theme_name(name: str) -> str { (rex.look.find(name) ?? rex.look.default_theme(true)).name }
+priv fn theme_name(facts: Facts, name: str) -> str { (facts.themes.find(name) ?? rex.look.default_theme(true)).name }
 
 priv fn terminal_theme(mut board: Board, facts: Facts, mut slot: Option<rex.config.TerminalTheme>) {
     let current = facts.config.appearance.terminal_theme
@@ -230,7 +242,7 @@ priv fn terminal_theme(mut board: Board, facts: Facts, mut slot: Option<rex.conf
         slot = .Some(match to ?? 0 { 0 => .FollowWindow, 1 => .FollowServer, _ => .Named(facts.theme.clone()) })
     }
     if current is .Named(name) {
-        board.opens("appearance.terminal_theme.name", "Terminal theme", "", .Button(theme_name(name)), .Theme(.Terminal))
+        board.opens("appearance.terminal_theme.name", "Terminal theme", "", .Button(theme_name(facts, name)), .Theme(.Terminal))
     }
 }
 
@@ -256,7 +268,7 @@ priv fn terminal(mut board: Board, facts: Facts, mut state: rex.config.State) {
     board.choice("terminal.cursor_blink", "Blinking", "", config.cursor_blink, [(.Off, "Off"), (.Slow, "Slow"), (.Normal, "Normal"), (.Fast, "Fast")], mut state.cursor_blink)
     board.section("Scrolling, Links and Images")
     if board.stepper("terminal.scroll_multiplier", "Scroll speed", "", config.scroll_multiplier, Steps { least: 0.25, most: 5.0, by: 0.25 }, "${number(config.scroll_multiplier)}×") is .Some(to) { state.scroll_multiplier = .Some(to) }
-    board.choice("terminal.links_open_apps", "Links to other apps", "Web links always open. This is about links such as those that start a mail or chat app.", config.links_open_apps, [(.AskFirst, "Ask first"), (.AlwaysOpen, "Open"), (.NeverOpen, "Don't open")], mut state.links_open_apps)
+    board.choice("terminal.links_open_apps", "Links to other apps", "Web and mail links always open. This is about others, such as those that start a chat or a video call.", config.links_open_apps, [(.AskFirst, "Ask first"), (.AlwaysOpen, "Open"), (.NeverOpen, "Don't open")], mut state.links_open_apps)
     board.choice("terminal.links_open_files", "Links to files", "", config.links_open_files, [(.AskFirst, "Ask first"), (.AlwaysOpen, "Open"), (.NeverOpen, "Don't open")], mut state.links_open_files)
     board.switch("terminal.images", "Images", "Shows the pictures that programs draw.", config.images, mut state.images)
     board.section("Keyboard")
@@ -304,7 +316,7 @@ priv fn notifications(mut board: Board, facts: Facts, mut state: rex.config.Stat
     let config = facts.config.notifications
     board.section("In the Window")
     board.switch("notifications.show_in_tabs", "Status on tabs", "What the agents and programs in a tab are doing.", config.show_in_tabs, mut state.show_in_tabs)
-    board.switch("notifications.show_working_in_tabs", "Also while they work", if config.show_in_tabs { "" } else { "Needs status on tabs." }, config.show_working_in_tabs, mut state.show_working_in_tabs)
+    board.switch("notifications.show_working_in_tabs", "The word “Working”", if config.show_in_tabs { "While something works, its tab says so beside the spinner, which turns either way." } else { "Needs status on tabs." }, config.show_working_in_tabs, mut state.show_working_in_tabs)
     board.switch("sidebar.idle_in_activity", "Idle programs in the activity view", "Also lists those that say they have nothing to do.", facts.config.sidebar.idle_in_activity, mut state.idle_in_activity)
     board.section("On the Desktop", if config.desktop { "" } else { "None of these come while desktop notifications are off." })
     board.switch("notifications.desktop", "Desktop notifications", "Only for tabs you aren't looking at.", config.desktop, mut state.desktop_notifications)
@@ -333,6 +345,14 @@ priv fn hosts(mut board: Board, facts: Facts, mut state: rex.config.State) {
     board.button("add-host", "Add a host", "A Rex server on another computer, by its address.", .Button("Add Host…"), .AddHost)
     if facts.hosts.any({ row => added_here(facts, row) }) {
         board.button("remove-host", "Remove a host", "Its sessions keep running.", .Button("Remove Host…"), .List(.RemoveHost))
+    }
+    if !facts.config.hosts.is_empty() { board.section("Names, Addresses and Order", "This computer always comes first.") }
+    for row in facts.hosts {
+        if added_here(facts, row) {
+            board.button("change-host:${row.host.raw}", row.name, address_of(facts, row), .Button("Change…"), .List(.ChangeHost(row.host)))
+        } else if in_file(facts, row) {
+            board.show("change-host:${row.host.raw}", row.name, address_of(facts, row), .Text("Set in config.toml"), true)
+        }
     }
     forward_rows(mut board, facts)
     remote_control(mut board, facts, mut state)

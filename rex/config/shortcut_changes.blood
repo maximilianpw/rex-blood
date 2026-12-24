@@ -1,0 +1,112 @@
+namespace rex.config
+
+/// The name of the layer that `Shortcuts.changed` makes.
+pub const APP_LAYER: str = "Settings"
+
+/// What the person did to one shortcut in the app.
+@derive(Eq, Show)
+pub struct ShortcutChange {
+    pub action: str
+    /// JSON.
+    pub args: str = "{}"
+    pub mode: Option<str> = .None
+    /// The keys that it has without the change. Empty for an action without any.
+    pub from: Vec<str> = []
+    /// Empty when it was taken away.
+    pub to: Vec<str> = []
+}
+
+/// Whether two spellings are the same keys.
+pub fn same_chords(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let one = try rex.keys.Chord.parse(a[i])
+        if a[i] != b[i] && (one.is_err() || one.ok() != (try rex.keys.Chord.parse(b[i])).ok()) { return false }
+    }
+    true
+}
+
+/// Whether two spellings of JSON arguments are the same.
+pub fn same_arguments(a: str, b: str) -> bool {
+    if a == b { return true }
+    let one = try std.json.Value.parse(a)
+    one.is_ok() && one.ok() == (try std.json.Value.parse(b)).ok()
+}
+
+/// Whether `state.toml` can hold arguments. TOML has no `null`.
+pub fn can_keep_arguments(args_json: str) -> bool { args_from_json(args_json) is .Some(_) }
+
+priv fn ShortcutChange.is_about(change: ShortcutChange, other: ShortcutChange) -> bool {
+    change.action == other.action && change.mode == other.mode && same_chords(change.from, other.from) && same_arguments(change.args, other.args)
+}
+
+/// Any other shortcut that was given the same keys in the app loses them.
+pub fn State.change_shortcut(mut state: State, change: ShortcutChange) {
+    state.restore_shortcut(change)
+    if !change.to.is_empty() {
+        for known in mut state.shortcuts { if known.mode == change.mode && same_chords(known.to, change.to) { known.to = [] } }
+    }
+    if !same_chords(change.from, change.to) { state.shortcuts.push(change.clone()) }
+    state.shortcuts.retain { known => !known.from.is_empty() || !known.to.is_empty() }
+}
+
+/// Takes back what `change_shortcut` did to the same shortcut.
+pub fn State.restore_shortcut(mut state: State, change: ShortcutChange) { state.shortcuts.retain { known => !known.is_about(change) } }
+
+priv fn app_layer(changes: Vec<ShortcutChange>) -> rex.wire.KeyLayer {
+    rex.wire.KeyLayer {
+        name: APP_LAYER,
+        bindings: [
+            rex.wire.Binding { keys: change.to.clone(), action: change.action.clone(), args: change.args.clone(), mode: change.mode.clone(), source: APP_LAYER }
+            for change in changes if !change.to.is_empty()
+        ],
+        removals: [
+            rex.wire.Removal { keys: change.from.clone(), action: .Some(change.action.clone()), mode: change.mode.clone() }
+            for change in changes if !change.from.is_empty()
+        ],
+    }
+}
+
+/// `held` with what changed from `before` to `after`. Those in `after` come last, because they win.
+priv fn merged_shortcuts(held: Vec<ShortcutChange>, before: Vec<ShortcutChange>, after: Vec<ShortcutChange>) -> Vec<ShortcutChange> {
+    let merged = State { shortcuts: [change.clone() for change in held if !change.is_among(before) && !change.is_among(after)] }
+    for change in after {
+        if !before.contains(change) {
+            merged.change_shortcut(change)
+        } else if held.find_index({ known => known.is_about(change) }) is .Some(at) { merged.change_shortcut(held[at]) }
+    }
+    merged.shortcuts
+}
+
+priv fn ShortcutChange.is_among(change: ShortcutChange, changes: Vec<ShortcutChange>) -> bool { changes.any { known => known.is_about(change) } }
+
+priv fn read_change(mut row: Row) -> ShortcutChange {
+    allow_keys(mut row, ["action", "args", "mode", "from", "to"])
+    let args: toml.Value = .Table([])
+    if row.table.get("args") is .Some(value) {
+        if value is .Table(_) && fits_json(value) { args = value.clone() } else { row_fault(mut row, "args", .Value, "Use a table of text, numbers, true, false and lists.") }
+    }
+    ShortcutChange {
+        action: needed_text(mut row, "action"),
+        args: toml.encode_json(args, false),
+        mode: row_value<str>(mut row, "mode"),
+        from: changed_keys(mut row, "from"),
+        to: changed_keys(mut row, "to"),
+    }
+}
+
+priv fn changed_keys(mut row: Row, key: str) -> Vec<str> {
+    let keys = row_value<Vec<str>>(mut row, key) ?? []
+    if unusable_chord(keys) is .Some((i, why)) { item_fault(mut row, key, i, why) }
+    keys
+}
+
+priv fn change_text(change: ShortcutChange) -> str {
+    let text = "action = ${quoted(change.action)}\n"
+    if args_from_json(change.args) is .Some(args) && !(args is .Table(entries) && entries.is_empty()) { text.push("${entry_text("args", args)}\n") }
+    if change.mode is .Some(mode) { text.push("mode = ${quoted(mode)}\n") }
+    for (key, keys) in [("from", change.from.clone()), ("to", change.to.clone())] {
+        if !keys.is_empty() { text.push("${entry_text(key, .Array([.Str(chord.clone()) for chord in keys]))}\n") }
+    }
+    text
+}

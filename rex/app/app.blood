@@ -41,6 +41,8 @@ enum Errand {
     SaveState
     /// Reads the config file again.
     ReadConfig
+    /// Copies a theme file to the app's own and uses it.
+    ImportTheme(str)
 }
 
 /// Everything the window knows and decides, apart from the screen it is drawn on.
@@ -55,6 +57,8 @@ pub struct App {
     here: rex.config.State = rex.config.State {}
     /// The config file, the state, and what was changed here.
     config: rex.config.Config
+    themes: rex.look.Themes
+    theme_problems: Vec<rex.panels.Problem>
     theme: rex.look.Theme
     palette: rex.look.Palette
     metrics: rex.look.Metrics
@@ -120,6 +124,8 @@ pub struct Info {
 pub struct Start {
     config_file: rex.config.Parsed
     state: rex.config.State
+    themes: rex.look.Themes = rex.look.Themes {}
+    theme_problems: Vec<rex.panels.Problem> = []
     dark: bool
     width: f32
     height: f32
@@ -130,7 +136,7 @@ pub struct Start {
 
 pub fn App.new(move start: Start, look: rex.screen.Look, now: u64) -> App needs { rex.link.Rex } {
     let config = rex.config.apply(start.config_file.config, start.config_file.set, start.state)
-    let theme = theme_for(config, start.dark, .None)
+    let theme = theme_for(config, start.dark, .None, start.themes)
     let metrics = rex.look.Metrics.new(density(config))
     let palette = rex.look.Palette.new(theme)
     let client = rex.client.Client.new(client_setup(config, start.state, start.server, start.info.client_name), now)
@@ -141,6 +147,8 @@ pub fn App.new(move start: Start, look: rex.screen.Look, now: u64) -> App needs 
         ids: Ids.new()
         config_file: start.config_file
         state: start.state
+        themes: start.themes
+        theme_problems: start.theme_problems
         config
         theme: theme.clone()
         palette: palette.clone()
@@ -160,7 +168,7 @@ pub fn App.new(move start: Start, look: rex.screen.Look, now: u64) -> App needs 
     app.bar = app.state.toolbar ?? true
     app.activity = app.state.activity_only ?? false
     app.by_session = app.state.activity_by_session ?? false
-    app.client.set_colors(wire_colors(app.config, app.theme), now)
+    app.client.set_colors(wire_colors(app.config, app.theme, app.themes), now)
     app.client.set_focused(true, now)
     app.report_problems(now)
     app.restage(now)
@@ -169,11 +177,11 @@ pub fn App.new(move start: Start, look: rex.screen.Look, now: u64) -> App needs 
 
 /// The theme for the window: the one being tried, or the config's for a light or dark desktop. A theme that is gone gives
 /// way to the default of its kind.
-fn theme_for(config: rex.config.Config, desktop_dark: bool, trial: Option<str>) -> rex.look.Theme {
-    if trial is .Some(name) && rex.look.find(name) is .Some(theme) { return theme }
+fn theme_for(config: rex.config.Config, desktop_dark: bool, trial: Option<str>, themes: rex.look.Themes) -> rex.look.Theme {
+    if trial is .Some(name) && themes.find(name) is .Some(theme) { return theme }
     let dark = wants_dark(config, desktop_dark)
     let name = if dark { config.appearance.dark_theme.clone() } else { config.appearance.light_theme.clone() }
-    rex.look.find(name) ?? rex.look.default_theme(dark)
+    themes.find(name) ?? rex.look.default_theme(dark)
 }
 
 fn wants_dark(config: rex.config.Config, desktop_dark: bool) -> bool {
@@ -181,17 +189,17 @@ fn wants_dark(config: rex.config.Config, desktop_dark: bool) -> bool {
 }
 
 /// The theme of the terminals, which may differ from the window's.
-fn terminal_theme_for(config: rex.config.Config, window: rex.look.Theme) -> rex.look.Theme {
+fn terminal_theme_for(config: rex.config.Config, window: rex.look.Theme, themes: rex.look.Themes) -> rex.look.Theme {
     match config.appearance.terminal_theme {
         .FollowWindow | .FollowServer => window.clone(),
-        .Named(name) => rex.look.find(name) ?? window.clone(),
+        .Named(name) => themes.find(name) ?? window.clone(),
     }
 }
 
 /// What programs are told about the colours. `.None` leaves the server's.
-fn wire_colors(config: rex.config.Config, window: rex.look.Theme) -> Option<rex.wire.ask.Theme> {
+fn wire_colors(config: rex.config.Config, window: rex.look.Theme, themes: rex.look.Themes) -> Option<rex.wire.ask.Theme> {
     if config.appearance.terminal_theme is .FollowServer { return .None }
-    let theme = terminal_theme_for(config, window)
+    let theme = terminal_theme_for(config, window, themes)
     .Some(rex.wire.ask.Theme {
         foreground: rex.look.hex(theme.terminal.fg)
         background: rex.look.hex(theme.terminal.bg)
@@ -308,14 +316,21 @@ fn App.reconfigure(mut a: App, now: u64) needs { rex.link.Rex, rex.desktop.Deskt
 }
 
 fn App.retheme(mut a: App, now: u64) needs { rex.link.Rex } {
-    let theme = theme_for(a.config, a.dark, a.trial)
-    a.client.set_colors(wire_colors(a.config, theme), now)
-    if theme.id == a.theme.id && terminal_theme_for(a.config, theme).id == a.look.theme.id { return }
+    let theme = theme_for(a.config, a.dark, a.trial, a.themes)
+    a.client.set_colors(wire_colors(a.config, theme, a.themes), now)
+    if theme == a.theme && terminal_theme_for(a.config, theme, a.themes) == a.look.theme { return }
     a.theme = theme
     a.palette = rex.look.Palette.new(a.theme)
-    a.look.theme = terminal_theme_for(a.config, a.theme)
+    a.look.theme = terminal_theme_for(a.config, a.theme, a.themes)
     for terminal in mut a.terminals { terminal.screen.dress(a.look, now) }
     a.stale = true
+}
+
+/// A theme file changed, came or went.
+fn App.set_themes(mut a: App, files: ThemeFiles, now: u64) needs { rex.link.Rex } {
+    a.themes = files.themes.clone()
+    a.theme_problems = files.shown_problems()
+    a.retheme(now)
 }
 
 /// The config file was read again.

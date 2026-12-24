@@ -1,0 +1,107 @@
+namespace rex.look
+
+priv const GARDEN: str = "# Garden
+palette = 0=#101010
+palette = 4 = 3366ff
+palette = 200=#123456
+background = #0a1a0a
+foreground = \"#e0f0e0\"
+cursor-color = cell-foreground
+font-size = 12
+selection-background = #305030
+"
+
+test "a Ghostty theme file gives a whole theme" {
+    let read = read_theme_file("Garden", GARDEN)
+    assert read.problems == []
+    let .Some(theme) = read.theme else { return std.test.fail_msg("no theme") }
+    assert theme.id == "Garden" && theme.name == "Garden" && theme.dark
+    assert hex(theme.terminal.bg) == "#0a1a0a" && hex(theme.terminal.fg) == "#e0f0e0"
+    assert hex(theme.terminal.ansi[0]) == "#101010" && hex(theme.terminal.ansi[4]) == "#3366ff"
+    // Not in the file.
+    assert hex(theme.terminal.ansi[1]) == "#cc6666"
+    assert theme.terminal.cursor == theme.terminal.fg
+    assert hex(theme.terminal.selection_bg) == "#305030"
+    assert theme.ground == theme.terminal.bg
+}
+
+test "a line that can't be read is named and left out" {
+    let read = read_theme_file("x", "background = #000000\nforeground = #ffffff\n\npalette = 3\npalette = 300=#ffffff\npalette = 2=green\ncursor-color = #12345\nwhat is this\n")
+    assert read.theme.is_some()
+    assert [problem.line for problem in read.problems] == [4, 5, 6, 7, 8]
+    assert read.problems[2].message == COLOR_WANTED
+}
+
+test "a file without a background, a text colour or any colour is no theme" {
+    for (text, part) in [("foreground = #ffffff", "no background"), ("background = #ffffff", "no text colour"), ("# Notes\nIt rains.\n", "no colours"), ("", "no colours"), ("<html></html>", "no colours")] {
+        let read = read_theme_file("x", text)
+        assert read.theme.is_none()
+        assert read.problems.len() == 1 && read.problems[0].message.contains(part)
+    }
+}
+
+test "problems don't pile up" {
+    let text = "background = #000000\nforeground = #ffffff\n"
+    for _ in 0..3000 { text.push("oops\n") }
+    assert read_theme_file("x", text).problems.len() == MOST_PROBLEMS
+}
+
+priv fn iterm_color(name: str, red: str, green: str, blue: str) -> str {
+    "<key>$name</key>\n<dict>\n<key>Alpha Component</key><real>1</real>\n<key>Blue Component</key><real>$blue</real>\n<key>Color Space</key><string>sRGB</string>\n<key>Green Component</key><real>$green</real>\n<key>Red Component</key><real>$red</real>\n</dict>\n"
+}
+
+test "an iTerm colour file gives a whole theme" {
+    let text = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n"
+    text.push(iterm_color("Ansi 1 Color", "1", "0", "0"))
+    text.push(iterm_color("Ansi 1 Color (Dark)", "0", "0", "1"))
+    text.push(iterm_color("Ansi 12 Color", "0.2", "0.4", "0.6"))
+    text.push(iterm_color("Background Color", "1", "1.0001", "-0.0001"))
+    text.push(iterm_color("Foreground Color", "0", "0", "0"))
+    text.push("</dict>\n</plist>\n")
+    let read = read_theme_file("Sun", text)
+    assert read.problems == []
+    let .Some(theme) = read.theme else { return std.test.fail_msg("no theme") }
+    assert !theme.dark
+    assert hex(theme.terminal.bg) == "#ffff00"
+    assert hex(theme.terminal.ansi[1]) == "#ff0000" && hex(theme.terminal.ansi[12]) == "#336699"
+
+    let cut = read_theme_file("Sun", text[0..text.len() - 12])
+    assert cut.theme.is_some() && cut.problems.len() == 1 && cut.problems[0].message == "The file isn't whole from here on."
+    let broken = read_theme_file("Sun", text.replace("<real>0.4</real>", "<real>much</real>"))
+    assert broken.theme.is_some()
+    assert broken.problems.len() == 1 && broken.problems[0].message == "Ansi 12 Color needs a red, a green and a blue component from 0 to 1."
+    assert broken.problems[0].line == 21
+}
+
+test "every theme survives being written as a Ghostty theme" {
+    for theme in themes() {
+        let read = read_theme_file(theme.id, ghostty_theme(theme))
+        assert read.problems == []
+        let .Some(again) = read.theme else { return std.test.fail_msg(theme.id) }
+        assert again.terminal == theme.terminal
+    }
+}
+
+test "any file at all is a theme or not" {
+    let pieces = ["palette = ", "background=", "foreground = ", "#ffffff", "4=", "\n", "=", "\"", "<dict>", "</dict>", "<key>", "</key>", "Ansi 3 Color", "Red Component", "<real>", "1e999", "nan", "</real>", "<", "&#0;", "é", "\u{0}", "<![CDATA["]
+    verify.property(seed: 5, trials: 400) { mut t =>
+        let text = if t.pick(2) == 0 { "" } else { "<plist><dict>" }
+        for _ in 0..t.pick(40) { text.push(pieces[t.pick(pieces.len())]) }
+        let read = read_theme_file("any", text)
+        read.problems.len() <= MOST_PROBLEMS
+    }
+}
+
+test "a theme from a file comes after the built-in ones, and instead of the one with its name" {
+    let garden = read_theme_file("My Garden", GARDEN).theme ?? default_theme(false)
+    let dracula = read_theme_file("Dracula", GARDEN).theme ?? default_theme(false)
+    let none = Themes {}
+    assert none.all() == themes() && none.find("my garden").is_none()
+    let some = Themes { added: [garden.clone(), dracula.clone()] }
+    let all = some.all()
+    assert all.len() == themes().len() + 1
+    assert all[all.len() - 2] == garden
+    assert some.find("my-garden") == .Some(garden) && some.find("dracula") == .Some(dracula)
+    assert some.find("nord") == find("nord")
+    assert some.is_from_file("My Garden") && !some.is_from_file("nord")
+}

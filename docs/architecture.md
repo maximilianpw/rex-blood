@@ -241,7 +241,9 @@ isn't taken for another's. A notification that isn't shown within 10 seconds nev
 ## Config and state
 
 `$XDG_CONFIG_HOME/rex-blood/config.toml` belongs to the person and is only read, so it can be a link into
-the Nix store. `$XDG_STATE_HOME/rex-blood/state.toml` is the app's own. See [config.md](config.md).
+the Nix store. `$XDG_STATE_HOME/rex-blood/state.toml` is the app's own. Theme files are in `themes/` beside
+`config.toml` and in `$XDG_DATA_HOME/rex-blood/themes`. `ThemeFiles` reads them again when one changes, on the
+same beat as `config.toml`, and `rex.look.read_theme_file` makes themes of them. See [config.md](config.md).
 
 Every window has its own process, and all of them write the same `state.toml`. To save, a window locks
 `state.toml.lock`, reads the file again, puts in what it changed since it last read or saved, and replaces the

@@ -5,7 +5,8 @@
 1. rex-blood's defaults
 2. `init.lua` on the host that has the session
 3. `init.lua` on this computer
-4. rex-blood's own config
+4. what was changed in the app, on the Shortcuts page of Settings
+5. rex-blood's own config
 
 The host resolves its own keymap with our defaults under it. The result goes to this computer's Rex server as
 a lower layer, and that server puts its real config on top. For sessions on this computer, layers 2 and 3 are
@@ -21,3 +22,11 @@ that is what a person expects from their own keyboard. Sending the host's keymap
 lets removals in the local config work, because the local server evaluates them itself. `exclusive` is lost on
 the way, so rex-blood copies it from the keymap that declared the mode. A Lua function on this computer can't
 run for a remote pane, because `client.key` reaches only the pane's own server; the key then goes to the pane.
+
+**Changes made in the app.** Layer 4 is made from `[[shortcuts.changed]]` in `state.toml`. Each entry says which
+action it is about, the keys it had and the keys it has now. The layer takes the old keys from that action and
+binds the new ones. It is above `init.lua`, because someone who changes a shortcut in the app expects the change
+to count, wherever the shortcut came from. It is below the config, because nothing in the app may change what the
+file sets ([0010](0010-managed-settings.md)). So the page refuses keys that the file binds or frees, rather than
+saving a shortcut that never works. An entry keeps the old keys so that one change can be taken back without
+touching the others.

@@ -1,0 +1,56 @@
+namespace rex.config
+
+priv fn after(state: State, action: str, args: str) -> State fails { Unfit } {
+    let next = state.clone()
+    if rex.keys.Command.parse("client.setting.$action", args) is .Some(.ChangeSetting(changes)) {
+        for change in changes { next = next.with_setting(apply(Config {}, [], next), change)? }
+    }
+    next
+}
+
+test "every official action for a setting changes one that is here" {
+    let known = [setting.path.clone() for setting in settings()]
+    for info in rex.keys.catalogue() {
+        if !info.name.starts_with("client.setting.") { continue }
+        let schema = std.json.Value.parse(info.args_schema)?
+        let words = schema.get("properties")?.get("value")?.get_view("enum")
+        let given: Vec<str> = if words is .Some(list) {
+            [std.json.encode(list.at(i)?.as_str() ?? "") for i in 0..list.len()]
+        } else if info.needs_args { [if schema.get("properties")?.get_view("increase") is .Some(_) { "10" } else { "\"Invented\"" }] } else { ["true", "false"] }
+        for value in given {
+            let changes = if rex.keys.Command.parse(info.name, "{\"value\":$value}") is .Some(.ChangeSetting(found)) { found } else { [] }
+            assert !changes.is_empty()
+            for change in changes {
+                assert known.contains(change.path)
+                let state = State {}.with_setting(Config {}, change)?
+                assert apply(Config {}, [], state) != Config {} || valued_json(values_of(Config {}), change.path) != .None
+            }
+        }
+    }
+}
+
+test "a switch turns, and a choice goes round" {
+    let on = after(State {}, "terminal.selection.copy_on_select", "{}")?
+    let off = after(on, "terminal.selection.copy_on_select", "{}")?
+    assert on.copy_on_select != off.copy_on_select && off.copy_on_select == .Some(Config {}.clipboard.copy_on_select)
+    let state = State { cursor_blink: .Some(.Fast) }
+    assert after(state, "terminal.cursor.blink", "{}")?.cursor_blink == .Some(.Off)
+}
+
+test "a number goes by steps from the value in force to the ends" {
+    assert after(State {}, "terminal.typography.size", "{\"increase\":2}")?.font_size == .Some(15.5)
+    assert after(State {}, "interface.tabs.count", "{\"increase\":100}")?.tab_icon_count == .Some(5)
+    assert after(State { pane_padding: .Some(10.0) }, "interface.pane_padding.vertical", "{\"decrease\":1}")?.pane_padding_vertical == .Some(9.0)
+    assert after(State { font_size: .Some(20.0), line_height: .Some(1.5) }, "terminal.typography.size", "{\"reset\":true}")? == State { line_height: .Some(1.5) }
+}
+
+test "changing one setting leaves the rest as it is, and what doesn't fit is refused" {
+    let state = State {
+        hosts: [Host { name: "A", address: "http://a.example:7297" }]
+        recent: [Visit { host: "http://a.example:7297", session_id: "s" }]
+        shortcuts: [ShortcutChange { action: "client.close", to: ["f6"] }]
+        font_size: .Some(20.0)
+    }
+    assert after(state, "interface.appearance.scheme", "{\"value\":\"dark\"}")? == State { mode: .Some(.Dark), ..state.clone() }
+    assert (try state.with_setting(Config {}, rex.keys.SettingChange { path: "font.size", to: .Put("\"big\"") })).is_err()
+}
