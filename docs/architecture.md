@@ -167,7 +167,9 @@ One terminal of a session in the terminal that the person is in. `Attach` is a s
   takes it from another client. Until then a larger one is cut to the rows around its cursor, and clicks aren't
   sent while these aren't the first ones.
 - Ctrl+] in a paste belongs to it. After a second of silence it leaves all the same. A paste that the connection cut
-  isn't gone on with, or its lines could run as commands. The program gets the end of it instead.
+  isn't gone on with, or its lines could run as commands. The program gets the end of it instead. It gets a second
+  end when the first may have been lost, because a shell takes every key for a part of the paste until then.
+- Input that didn't reach the program is dropped, and the last row says so until the next key.
 - The end waits for the answer to `disown_block`, for a second at most. The next client in line gets the terminal and
   sets its size.
 
