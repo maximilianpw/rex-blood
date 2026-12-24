@@ -72,6 +72,37 @@ It takes care of what no caller should have to know:
 - An address counts as good once a Rex server has said hello there. One that is silent makes way for the next
   one of the same name. Terminals use the address that the host's control connection is on.
 
+## Forwarded ports
+
+`rex.link.Tunnels` keeps the forwards of one host, next to its `Machine` on the same thread and poller. The
+window sees `Command.Forward` and `ForwardEvent`, `Client.forwards` and nothing of what follows.
+
+What Rex does, as tried with 1.0.1:
+
+- `session.new_block` with the flavour `com.superlogical.tunnel.dial` and `options` of `host`, `port` and
+  `client_address` makes a block that no window shows, but `rex forward ls` does. It belongs to the client that
+  made it, and only that one can use it.
+- For each connection the client asks `data.connect` for a ticket, with `data_ref_id` `conn:NAME`, where no two
+  have the same name, and the subprotocol `rex.data.bytes.v1`. The socket opens and says hello like a
+  terminal's. Then every binary message is bytes of the connection.
+- An empty message ends its direction, as a FIN does. When both have ended, the server closes with 1000.
+  Anything else is a reset: 1001 when the host's program refused or broke off, 4000 when the block was closed.
+- The server gives a block up when its owner is gone for good, but a `block.close` that is followed at once by
+  the end of the connection isn't carried out. So the goodbye waits for the answer, for a second at most.
+
+What we make of it:
+
+- A forward listens on 127.0.0.1 only. When the port is taken there or on `::1`, where browsers look first, it
+  listens on any free one.
+- `Relay` is one connection as a state machine without a socket. It holds at most 256 KiB for either side and
+  what one read brought. A side that has that much waiting isn't read, so a slow reader slows the sender.
+- All forwards of all hosts together carry 256 connections. The next ones wait in the listeners' queues.
+  After 1 MiB in one turn of the worker, the terminals come first.
+- When the host's connection is lost, the connections are reset. The listener stays, and who connects waits
+  there until the host is back with a new block. A forward that wasn't ready yet is given up, and the window says so.
+- `com.superlogical.terminal.ports` tells of one terminal only. The chooser asks up to 100 terminals of the
+  host, and again after `ports_changed`, for as long as it is open.
+
 ## A pane, from the server to the screen
 
 Ticket, terminal socket, Ghostty snapshot, `Snapshots.decode`, VT into Blood's `vt`, then the live stream.
