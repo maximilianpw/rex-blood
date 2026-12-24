@@ -1,0 +1,103 @@
+namespace rex.link
+
+/// What the program's own thread, `work` and `help` pass to each other.
+priv struct Desk {
+    orders: Vec<Order>,
+    jobs: Vec<Job>,
+    events: Vec<Event>,
+    /// Terminal contents and output waiting in `events`, by pane.
+    unread: Vec<(PaneId, u64)>,
+    /// The doorbell rang and nobody drained since.
+    rung: bool,
+    /// A pane has so much unread output that its socket isn't read.
+    choked: bool,
+    helpers: u64,
+    looking_up: u64,
+    decoding: u64,
+    closing: bool,
+    left: bool,
+    poller: Option<std.sys.Poller>,
+}
+
+priv enum Order {
+    Open { host: HostId, endpoint: rex.wire.Endpoint, preferred: Option<str> },
+    Close { host: HostId },
+    Command { host: HostId, command: Command },
+    Found { name: str, found: Result<Vec<str>, str> },
+    Decoded { opening: u64, pane: PaneId, attempt: u64, contents: Result<rex.native.Restored, rex.native.Rejected> },
+}
+
+/// Joins `Rex.Live` to the threads behind it: one that runs `work` and some that run `help`.
+// Its parts are linear, so it is too. Saying so would stop it from crossing to another thread (Blood 0.0.19).
+pub struct Bridge {
+    priv desk: std.sync.Shared<std.sync.Mutex<Vec<Desk>>>,
+    priv waker: std.sys.Waker,
+    /// Wakes one helper for each thing sent, which stands for one of `Desk.jobs`.
+    priv job_bell: std.sync.Shared<std.sync.Channel<()>>,
+}
+
+priv const WAKE: std.sys.Token = std.sys.Token { raw: 0 }
+
+pub fn Bridge.open() -> Bridge needs { std.sys.Poll } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    let waker = poller.waker(WAKE)?
+    let desk = Desk {
+        orders: Vec.new(), jobs: Vec.new(), events: Vec.new(), unread: Vec.new(), rung: false, choked: false
+        helpers: 0, looking_up: 0, decoding: 0, closing: false, left: false, poller: .Some(move poller)
+    }
+    let desks: Vec<Desk> = Vec.with_capacity(1)
+    desks.push(move desk)
+    Bridge { desk: std.sync.Shared.new_mutex(move desks), waker: move waker, job_bell: std.sync.Shared.new(std.sync.Channel.unbounded<()>()) }
+}
+
+pub fn Bridge.share(b: Bridge) -> Bridge {
+    Bridge { desk: b.desk.share(), waker: b.waker.share(), job_bell: b.job_bell.share() }
+}
+
+pub fn Bridge.release(move b: Bridge) {
+    let Bridge { desk, waker, job_bell } = move b
+    std.sync.Shared.release_mutex(move desk)
+    std.sys.Waker.release(move waker)
+    std.sync.Shared.release_with(move job_bell) { move bell => bell.release() }
+}
+
+/// Tells the worker to say goodbye to every host, and the helpers to take no more jobs.
+pub fn Bridge.close(b: Bridge) {
+    std.sync.Shared.with_mutex(b.desk) { mut d => d[0].closing = true }
+    b.waker.wake()
+    b.job_bell.with { bell => bell.close() }
+}
+
+/// Whether the goodbyes are out, so the program can end.
+pub fn Bridge.has_left(b: Bridge) -> bool {
+    std.sync.Shared.with_mutex(b.desk) { mut d => d[0].left }
+}
+
+/// Whether a helper is inside a job, so that joining it would take a while.
+pub fn Bridge.is_busy(b: Bridge) -> bool {
+    std.sync.Shared.with_mutex(b.desk) { mut d => d[0].looking_up + d[0].decoding > 0 }
+}
+
+fn Bridge.order(b: Bridge, move order: Order) {
+    std.sync.Shared.with_mutex(b.desk) { mut d => d[0].orders.push(move order) }
+    b.waker.wake()
+}
+
+/// Hosts reached over real sockets, by the threads that run `work` and `help` on the same bridge.
+pub layer Rex.Live(bridge: Bridge): Rex {
+    fn open(host: HostId, endpoint: rex.wire.Endpoint, preferred_session: Option<str>) {
+        bridge.order(.Open { host, endpoint: endpoint.clone(), preferred: preferred_session.clone() })
+    }
+    fn close(host: HostId) { bridge.order(.Close { host }) }
+    fn send(host: HostId, move command: Command) { bridge.order(.Command { host, command: move command }) }
+    fn drain(mut events: Vec<Event>) {
+        let was_choked = std.sync.Shared.with_mutex(bridge.desk) { mut d =>
+            let fresh = std.mem.replace(mut d[0].events, Vec.new())
+            for event in move fresh { events.push(move event) }
+            d[0].unread.clear()
+            d[0].rung = false
+            std.mem.replace(mut d[0].choked, false)
+        }
+        if was_choked { bridge.waker.wake() }
+    }
+}
