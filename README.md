@@ -73,7 +73,7 @@ uses Super.
 | `Alt+F`, `Alt+Shift+C` | Find, copy mode |
 | `Alt+,` | Settings, with all shortcuts |
 
-[docs/config.md](docs/config.md#rex-bloods-own-shortcuts) has the whole list. Shortcuts, key modes and actions from Rex's `init.lua` work as they do in the official client.
+[docs/shortcuts.md](docs/shortcuts.md#rex-bloods-own-shortcuts) has the whole list. Shortcuts, key modes and actions from Rex's `init.lua` work as they do in the official client.
 [Decision 3](docs/decisions/0003-keymap-precedence.md) says which one wins when two have the same keys.
 
 ## Configure
@@ -81,7 +81,7 @@ uses Super.
 Everything has a default. [docs/config.md](docs/config.md) describes `~/.config/rex-blood/config.toml`, which can be a read-only file from
 Nix. rex-blood reads it again when it changes, and keeps the last good value of a setting with a mistake in it.
 
-You can also write the config [in Lua](docs/config.md#the-config-in-lua), in `~/.config/rex-blood/init.lua`, with the functions
+You can also write the config [in Lua](docs/config-lua.md), in `~/.config/rex-blood/init.lua`, with the functions
 that you know from Rex's own `init.lua`:
 
 ```lua
