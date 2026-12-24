@@ -1,5 +1,23 @@
 namespace rex.chrome
 
+/// Where the panes go in a window this large.
+pub fn stage(width: f32, height: f32, bar: bool, sidebar: Option<f32>, metrics: rex.look.Metrics) -> rex.model.Area {
+    let margin = metrics.panes.margin
+    let left = match sidebar { .Some(w) => sidebar_width(w, width, metrics), .None => 0.0 }
+    let top = if bar { metrics.bar.height } else { margin }
+    rex.model.Area {
+        x: left + margin
+        y: top
+        w: std.num.max(width - left - 2.0 * margin, 0.0)
+        h: std.num.max(height - top - margin, 0.0)
+    }
+}
+
+priv fn stage_of(scene: Scene) -> rex.model.Area {
+    let sidebar: Option<f32> = match scene.sidebar { .Some(bar) => .Some(bar.width), .None => .None }
+    stage(scene.width, scene.height, scene.bar is .Some(bar) && !bar.over, sidebar, scene.metrics)
+}
+
 /// Floating panes lie over the others, whatever their place in the scene.
 priv fn draw_panes(mut v: ui.View<Intent>, scene: Scene, terminal: |mut ui.View<Intent>, u64, f32| -> ()) {
     for floating in [false, true] {
@@ -27,7 +45,7 @@ priv fn draw_pane(mut v: ui.View<Intent>, scene: Scene, pane: Pane, terminal: |m
     let p = scene.palette
     let a = pane.area
     let body = rect(pane.body.x - a.x, pane.body.y - a.y, pane.body.w, pane.body.h)
-    let card = v.style(ground(scene, p.bar.fill, ui.Style {
+    let card = v.style(surface_style(scene, p.bar.fill, ui.Style {
         radius: pane_radius(scene, pane)
         clip_children: true
         overlay: pane.floating
@@ -39,7 +57,7 @@ priv fn draw_pane(mut v: ui.View<Intent>, scene: Scene, pane: Pane, terminal: |m
     v.stack_at("pane", pane.id, at(a.x, a.y)) { mut v =>
         if pane.floating { cast_shadow(mut v, scene, a.w, a.h, p.floating_shadow, m.floating_shadow_y, m.floating_shadow_blur) }
         v.stack("card", fixed(a.w, a.h, card)) { mut v =>
-            tint(mut v, scene, body, scene.ground)
+            tint_surface(mut v, scene, body, scene.ground)
             v.stack("place", at(body.x, body.y)) { mut v =>
                 let clip = v.style(ui.Style { clip_children: true })
                 v.stack("body", fixed(body.w, body.h, clip)) { mut v =>
@@ -98,7 +116,7 @@ fn outline_of(scene: Scene, pane: Pane) -> Option<rex.look.Rgb> {
 
 priv fn draw_veil(mut v: ui.View<Intent>, scene: Scene, pane: Pane, body: ui.Rect) {
     let veil = rex.look.Wash { color: scene.palette.veil.color, alpha: pane.fade }
-    let style = v.style(ui.Style { bg: .Some(glaze(veil, scene.palette.ink)) })
+    let style = v.style(ui.Style { bg: .Some(wash_over(veil, scene.palette.ink)) })
     v.stack("veil", at(body.x, body.y)) { mut v => v.rect("over", fixed(body.w, body.h, style)) }
 }
 
@@ -147,95 +165,6 @@ priv fn draw_note(mut v: ui.View<Intent>, scene: Scene, note: str, body: ui.Rect
     }
 }
 
-/// How high a pane's header is, or 0 while there is none in sight. It lies over the terminal when the
-/// body has the whole area.
-priv fn header_height(scene: Scene, pane: Pane) -> f32 {
-    let Some(header) = pane.header else { return 0.0 }
-    if header.on_hover && !header.revealed && scene.peeking != .Some(pane.id) { return 0.0 }
-    let m = scene.metrics.header
-    let above = pane.body.y - pane.area.y
-    if above >= m.height { above } else { m.height }
-}
-
-priv fn draw_header(mut v: ui.View<Intent>, scene: Scene, pane: Pane, header: Header) {
-    let m = scene.metrics.header
-    let p = scene.palette.header
-    let h = header_height(scene, pane)
-    let w = pane.area.w
-    let buttons_x = header_buttons_x(pane, m)
-    let over = pane.body.y - pane.area.y < m.height
-    let fill = if over { p.floating.on(scene.palette.bar.fill) } else if pane.focused { p.fill_focused } else { p.fill }
-    let ink = if header.faded { p.muted_faded } else { scene.palette.ink }
-    let icon_ink = if header.faded { p.icon_faded } else { p.muted }
-    let strip = v.style(ui.Style { bg: .Some(solid(fill).with_alpha(if over { 1.0 } else { scene.opacity })) })
-    v.stack("header", at(0.0, 0.0)) { mut v =>
-        v.stack("strip", fixed(w, h, strip)) { mut v =>
-            v.on_click(.Pick { id: pane.id })
-            v.describe(selectable(pane.focused), spoken(header.name, pane.word))
-            block(mut v, rect(0.0, h - 1.0, w, 1.0), solid(p.border), 0.0)
-            let here = v.scope_id()
-            let shows_buttons = header.on_hover || pane.focused || scene.pointed == .Some(pane.id) || v.hover_within(here)
-            let acts = if shows_buttons { header_acts(pane, header, m) } else { [] }
-            let text_x = pane.body.x - pane.area.x + name_indent(scene)
-            let x = text_x
-            if header.icon != .None { x += m.icon_slot + m.gap - 1.0 }
-            let name_w = width_of(mut v, scene, header.name, scene.metrics.text.pane_name)
-            let right = if acts.is_empty() { w - text_x } else { buttons_x - m.gap }
-            write(mut v, scene, header.name, rect(x, 0.0, std.num.min(name_w + 1.0, right - x), h), scene.metrics.text.pane_name, ink)
-            if pane.word is .Some(word) {
-                let word_ink = word_ink(word, p.status, p.muted)
-                let word_w = width_of(mut v, scene, word.text(), scene.metrics.text.pane_name)
-                let word_x = x + name_w + m.gap + 2.0
-                if word_x + word_w <= right {
-                    write(mut v, scene, word.text(), rect(word_x, 0.0, word_w + 1.0, h), scene.metrics.text.pane_name, word_ink)
-                } else if word_x + DOT <= right {
-                    dot(mut v, word_x, h, word_ink)
-                }
-            }
-            let tinted = !header.faded && scene.tinted.covers(if pane.focused { .FocusedPane } else { .OpenTab })
-            draw_one_icon(mut v, w, h, header.icon, text_x, m.icon, program_ink(tinted, header.icon, p.hues, icon_ink))
-            for i in 0..acts.len() {
-                let act = acts[i].0
-                let hover = if act == .Close { p.close_hover } else { p.button_hover }
-                let look = ButtonLook {
-                    icon: 14.0
-                    radius: m.button_radius
-                    ink: icon_ink
-                    hover: raised(scene, hover.on(fill), fill)
-                    pressed: raised(scene, hover.on(hover.on(fill)), fill)
-                }
-                let slot = buttons_x + i.to_f32() * m.button + (m.button - m.button_fill) / 2.0
-                icon_button(mut v, "act${i}", rect(slot, middle(h, m.button_fill), m.button_fill, m.button_fill), look, acts[i].1, acts[i].2, .Some(.PaneAct { id: pane.id, act }))
-            }
-        }
-        v.on_input { move ev => row_input(ev, pane.id, buttons_x) }
-    }
-}
-
-/// The buttons that fit, from the left.
-priv fn header_acts(pane: Pane, header: Header, m: rex.look.HeaderMetrics) -> Vec<(PaneAct, Icon, str)> {
-    let fits_more = pane.area.w >= 200.0
-    let fits_all = pane.area.w >= 200.0 + m.button
-    let acts: Vec<(PaneAct, Icon, str)> = []
-    if pane.floating && fits_more {
-        acts.push((.Minimize, .Minimize, "Minimize"))
-        acts.push((.Float, .Tiles, "Return to tiles"))
-    } else if fits_more {
-        acts.push((.SplitRight, .SplitRight, "Split to the right"))
-        acts.push((.SplitDown, .SplitDown, "Split below"))
-        if fits_all { acts.push((.Float, .Float, "Let it float")) }
-    }
-    acts.push(if header.zoomed { (.Zoom, .Restore, "Leave full size") } else { (.Zoom, .Zoom, "Fill the tab") })
-    acts.push((.Close, .Close, "Close the pane"))
-    acts
-}
-
-/// Where the buttons of a pane's header start, from the left of the pane.
-priv fn header_buttons_x(pane: Pane, m: rex.look.HeaderMetrics) -> f32 {
-    let count = match pane.header { .Some(header) => header_acts(pane, header, m).len(), .None => return pane.area.w }
-    pane.area.w - m.padding_right - count.to_f32() * m.button
-}
-
 /// The line between two panes, in the middle of the seam.
 priv fn draw_divider(mut v: ui.View<Intent>, scene: Scene, divider: Divider, index: u64) {
     let area = divider_line(divider, scene.metrics.panes)
@@ -276,41 +205,6 @@ priv fn draw_empty(mut v: ui.View<Intent>, scene: Scene, empty: Empty) {
             if empty.action is .Some((label, act)) {
                 v.spacer("gap3", .Fill, .Fixed { pt: 18.0 })
                 word_button(mut v, scene, "act", label, .Main, scene.palette.bar.fill, .Act(act))
-            }
-        }
-    }
-}
-
-/// Panes that were put away, as capsules in the bottom right corner of the stage.
-priv fn draw_minimized(mut v: ui.View<Intent>, scene: Scene) {
-    let p = scene.palette
-    for i in 0..scene.minimized.len() {
-        let pane = scene.minimized[i]
-        let area = capsule_area(scene, i)
-        let fill = p.popover.fill.on(p.bar.fill)
-        v.stack_at("capsule", pane.id, at(area.x, area.y)) { mut v =>
-            let style = v.style(ui.Style {
-                overlay: true
-                blocks_input: false
-                radius: area.h / 2.0
-                bg: .Some(solid(fill))
-                hover_bg: .Some(solid(p.popover.hover))
-                border_w: 1.0
-                border: .Some(solid(p.popover.border))
-                shadow_blur: 12.0
-                shadow_dy: 4.0
-                shadow_alpha: p.shadow.alpha_over(p.bar.fill) * 0.7
-            })
-            v.stack("hit", fixed(area.w, area.h, style)) { mut v =>
-                v.on_click(.Restore { id: pane.id })
-                v.describe(0, "Restore ${spoken(pane.name, pane.word, pane.working)}")
-                let text = scene.metrics.text
-                let state = State { word: pane.word, working: pane.working }
-                let end = RowEnd { right: area.w - CAPSULE_RIGHT, h: area.h, style: text.sidebar_status, beside: text.pane_name }
-                let _left = write_state(mut v, scene, state, end, p.popover.status, p.popover.muted)
-                let name_w = area.w - CAPSULE_LEFT - capsule_state_width(pane) - CAPSULE_RIGHT
-                write(mut v, scene, pane.name, rect(CAPSULE_LEFT, 0.0, name_w, area.h), text.pane_name, p.ink)
-                draw_one_icon(mut v, area.w, area.h, .Float, 11.0, 13.0, p.popover.muted)
             }
         }
     }

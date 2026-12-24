@@ -11,8 +11,8 @@ Copyright (c) 2026 shuv
 - `theme.blood`: making a window's colours from a terminal's, from `src/chrome_theme/derive.rs`.
 - `color.blood`: OKLab, contrast and the ways a colour is moved until it reads, from `src/color.rs`. Rex Rune adapted
   its OKLab transforms from Reeper.
-- `hosts.blood`: host colours, from `src/color.rs`.
-- `palette.blood`: tints, surfaces and contrast floors, from `src/app/theme.rs`.
+- `host_colors.blood`: host colours, from `src/color.rs`.
+- `palette.blood` and `surfaces.blood`: tints, surfaces and contrast floors, from `src/app/theme.rs`.
 - `metrics.blood`: sizes, from `src/app`.
 
 ## Blood

@@ -1,13 +1,22 @@
 namespace rex.chrome
 
+/// The width the sidebar gets when it asks for `wanted`, in whole points.
+pub fn sidebar_width(wanted: f32, window_width: f32, metrics: rex.look.Metrics) -> f32 {
+    std.f32.round(std.num.clamp(wanted, metrics.sidebar.min_width, metrics.sidebar.limit(window_width)))
+}
+
+priv fn sidebar_edge(scene: Scene) -> f32 {
+    match scene.sidebar { .Some(bar) => sidebar_width(bar.width, scene.width, scene.metrics), .None => 0.0 }
+}
+
 priv fn draw_sidebar(mut v: ui.View<Intent>, scene: Scene, bar: Sidebar) {
     let m = scene.metrics.sidebar
     let p = scene.palette.sidebar
     let edge = sidebar_edge(scene)
     let strip = scene.metrics.bar.height
-    let panel = v.style(ground(scene, p.fill, ui.Style { clip_children: true }))
+    let panel = v.style(surface_style(scene, p.fill, ui.Style { clip_children: true }))
     v.stack("sidebar", fixed(edge, scene.height, panel)) { mut v =>
-        tint(mut v, scene, rect(0.0, 0.0, edge, scene.height), p.fill)
+        tint_surface(mut v, scene, rect(0.0, 0.0, edge, scene.height), p.fill)
         block(mut v, rect(edge - m.border, 0.0, m.border, scene.height), solid(p.border), 0.0)
         block(mut v, rect(0.0, scene.height - m.footer_height, edge - m.border, 1.0), solid(p.border), 0.0)
         if scene.bar is .Some(_) && scene.metrics.panes.gap == 0.0 {
@@ -31,9 +40,9 @@ priv fn draw_sidebar(mut v: ui.View<Intent>, scene: Scene, bar: Sidebar) {
                 draw_side_rows(mut v, scene, bar, side_row_width(scene))
             }
         }
-        let reel = Reel { offset: scene.scrolled.sidebar, view, length: side_list_length(scene, bar) }
-        draw_reel(mut v, scene, "more", rect(0.0, top, edge - m.border, view), reel, if scene.opacity < 1.0 { ui.Color.clear() } else { solid(p.fill) }, p.muted)
-        if drop_place(scene, bar) is .Some(y) && y >= top && y <= top + view {
+        let range = ScrollRange { offset: scene.scrolled.sidebar, view, length: side_list_length(scene, bar) }
+        draw_scroll_hints(mut v, scene, "more", rect(0.0, top, edge - m.border, view), range, if scene.opacity < 1.0 { ui.Color.clear() } else { solid(p.fill) }, p.muted)
+        if drop_line_y(scene, bar) is .Some(y) && y >= top && y <= top + view {
             // Painted by the sidebar itself it would lie under the list.
             v.stack("drop", at(m.padding_side, y - 1.0)) { mut v =>
                 v.rect("line", fixed(side_row_width(scene), 2.0, v.style(ui.Style { blocks_input: false, bg: .Some(solid(scene.palette.accent)) })))
@@ -59,18 +68,10 @@ priv fn side_row_width(scene: Scene) -> f32 {
     sidebar_edge(scene) - m.border - 2.0 * m.padding_side
 }
 
-priv const SIDE_TOP: f32 = 6.0
-
-priv fn side_list_length(scene: Scene, bar: Sidebar) -> f32 {
-    let end = SIDE_TOP - scene.metrics.sidebar.row_gap
-    for place in side_places(scene, bar, 0.0) { end = place.y + place.h }
-    end + scene.metrics.sidebar.padding_side
-}
+priv const SIDE_ICON: f32 = 14.0
 
 /// From the left of a row to its text. Everything the sidebar says starts there.
 priv fn side_text_x(m: rex.look.SidebarMetrics) -> f32 { m.row_padding + SIDE_ICON + m.row_inner_gap }
-
-priv const SIDE_ICON: f32 = 14.0
 
 /// The row beside the top bar, with the buttons that are about the list.
 priv fn draw_sidebar_strip(mut v: ui.View<Intent>, scene: Scene, bar: Sidebar, edge: f32) {
@@ -80,8 +81,8 @@ priv fn draw_sidebar_strip(mut v: ui.View<Intent>, scene: Scene, bar: Sidebar, e
         icon: m.icon
         radius: m.control_radius
         ink: p.muted
-        hover: raised(scene, p.hover, p.fill)
-        pressed: raised(scene, p.current, p.fill)
+        hover: layer_over(scene, p.hover, p.fill)
+        pressed: layer_over(scene, p.current, p.fill)
     }
     let y = middle(m.height, m.control)
     let plus = edge - m.margin - m.control
@@ -95,7 +96,7 @@ priv fn draw_sidebar_strip(mut v: ui.View<Intent>, scene: Scene, bar: Sidebar, e
     v.stack("heading", at(0.0, 0.0)) { mut v =>
         write(mut v, scene, if on { "Activity" } else { "Sessions" }, rect(title_x, 0.0, title_end - title_x, m.height), scene.metrics.text.sidebar_heading, scene.palette.ink)
     }
-    let lit = ButtonLook { fill: .Some(raised(scene, p.current, p.fill)), ink: scene.palette.ink, ..look }
+    let lit = ButtonLook { fill: .Some(layer_over(scene, p.current, p.fill)), ink: scene.palette.ink, ..look }
     if bar.activity_button != 0 {
         let area = rect(pulse, y, m.control, m.control)
         icon_button(mut v, "activity", area, if on { lit } else { look }, .Activity, activity_tip(bar), .Some(.Pick { id: bar.activity_button }))
@@ -118,342 +119,6 @@ priv fn draw_filter(mut v: ui.View<Intent>, scene: Scene, filter: Field, area: u
     }
 }
 
-/// A row of the list, by its place in the sidebar.
-@derive(Copy, Eq, Show)
-priv enum SideRow {
-    /// Above the host or the group with this place.
-    Gap { above: u64 }
-    Host { host: u64 }
-    Note { host: u64 }
-    Session { host: u64, session: u64 }
-    Tab { host: u64, session: u64, tab: u64 }
-    Group { group: u64 }
-    Doing { group: u64, row: u64 }
-}
-
-priv fn side_rows(bar: Sidebar) -> Vec<SideRow> {
-    let rows: Vec<SideRow> = []
-    if bar.activity is .Some(activity) {
-        for i in 0..activity.groups.len() {
-            if i > 0 { rows.push(.Gap { above: i }) }
-            rows.push(.Group { group: i })
-            for j in 0..activity.groups[i].rows.len() { rows.push(.Doing { group: i, row: j }) }
-        }
-        return rows
-    }
-    for i in 0..bar.hosts.len() {
-        let host = bar.hosts[i]
-        if i > 0 && host.titled { rows.push(.Gap { above: i }) }
-        if host.titled { rows.push(.Host { host: i }) }
-        if !host.note.is_empty() && host.link != .Online { rows.push(.Note { host: i }) }
-        if host.folded { continue }
-        for j in 0..host.sessions.len() {
-            rows.push(.Session { host: i, session: j })
-            for k in 0..host.sessions[j].tabs.len() { rows.push(.Tab { host: i, session: j, tab: k }) }
-        }
-    }
-    rows
-}
-
-priv fn side_height(scene: Scene, bar: Sidebar, row: SideRow) -> f32 {
-    let m = scene.metrics.sidebar
-    match row {
-        .Gap { .. } => m.group_gap - 2.0 * m.row_gap
-        .Host { .. } => m.host_row
-        .Note { host } => note_lines(scene, bar.hosts[host].note).to_f32() * NOTE_LINE + 5.0
-        .Session { .. } => m.session_row
-        .Tab { .. } => m.tab_row
-        .Group { .. } => GROUP
-        .Doing { .. } => m.tall_row
-    }
-}
-
-@derive(Copy)
-priv struct SidePlace { row: SideRow, y: f32, h: f32 }
-
-/// Every row, in sight or not. `top` is where the list begins.
-priv fn side_places(scene: Scene, bar: Sidebar, top: f32) -> Vec<SidePlace> {
-    let y = top + SIDE_TOP
-    let places: Vec<SidePlace> = []
-    for row in side_rows(bar) {
-        let h = side_height(scene, bar, row)
-        places.push(SidePlace { row, y, h })
-        y += h + scene.metrics.sidebar.row_gap
-    }
-    places
-}
-
-/// Rows this far out of sight are drawn too, so that a frame that is late for the wheel has them.
-priv const SIDE_SPARE: f32 = 80.0
-
-/// Draws the rows in sight and holds the place of the others.
-priv fn draw_side_rows(mut v: ui.View<Intent>, scene: Scene, bar: Sidebar, w: f32) {
-    let top = side_list_top(scene, bar)
-    let bottom = top + side_list_height(scene, bar)
-    let gap = scene.metrics.sidebar.row_gap
-    let skipped: f32 = 0.0
-    let part: u64 = 0
-    for place in side_places(scene, bar, top - scene.scrolled.sidebar) {
-        let near = place.y + place.h >= top - SIDE_SPARE && place.y <= bottom + SIDE_SPARE
-        // A row that is held has to hear when it is let go.
-        let held = scene.dragged is .Some(d) && side_row_id(bar, place.row) == .Some(d.id)
-        if !near && !held {
-            skipped += place.h + gap
-            continue
-        }
-        if skipped > 0.0 {
-            v.spacer("away$part", .Fill, .Fixed { pt: skipped - gap })
-            part += 1
-            skipped = 0.0
-        }
-        draw_side_row(mut v, scene, bar, place.row, w)
-    }
-    if skipped > 0.0 { v.spacer("away$part", .Fill, .Fixed { pt: skipped - gap }) }
-}
-
-priv fn draw_side_row(mut v: ui.View<Intent>, scene: Scene, bar: Sidebar, row: SideRow, w: f32) {
-    match row {
-        .Gap { above } => v.spacer("gap$above", .Fill, .Fixed { pt: side_height(scene, bar, row) })
-        .Host { host } => draw_host(mut v, scene, bar.hosts[host], w, bar.hosts.len() > 1)
-        .Note { host } => draw_host_note(mut v, scene, bar.hosts[host], w, side_height(scene, bar, row))
-        .Session { host, session } => draw_session(mut v, scene, bar, bar.hosts[host], bar.hosts[host].sessions[session], w)
-        .Tab { host, session, tab } => {
-            let tabs = bar.hosts[host].sessions[session].tabs
-            let last = tab + 1 == tabs.len()
-            let lands_here = last && lands_last(scene) && tabs.any({ t => is_dragged(scene, t.id) })
-            draw_nested_tab(mut v, scene, tabs[tab], is_marked(bar, tabs[tab].id, tabs[tab].current), w, tab == 0, last, lands_here)
-        }
-        .Group { group } => if bar.activity is .Some(activity) { draw_group(mut v, scene, activity.groups[group].title, group, w) }
-        .Doing { group, row: i } => if bar.activity is .Some(activity) { draw_doing(mut v, scene, activity.groups[group].rows[i], w) }
-    }
-}
-
-/// Whether a row has the pill. While the filter is open that is the row that Enter goes to.
-priv fn is_marked(bar: Sidebar, id: u64, current: bool) -> bool {
-    if bar.filter is .Some(_) { bar.chosen == .Some(id) } else { current }
-}
-
-/// Where the line goes that says where a dragged session or host would land.
-priv fn drop_place(scene: Scene, bar: Sidebar) -> Option<f32> {
-    let dragged = scene.dragged?
-    if dragged.kind == .Tab || dragged.before == dragged.id { return .None }
-    let end: Option<f32> = .None
-    let own = false
-    for place in side_places(scene, bar, side_list_top(scene, bar) - scene.scrolled.sidebar) {
-        let id = side_row_id(bar, place.row)
-        let above = place.y - scene.metrics.sidebar.row_gap / 2.0
-        if dragged.before != 0 && id == .Some(dragged.before) { return .Some(above) }
-        if dragged.kind == .Session && !(place.row is .Session { .. } | .Tab { .. }) { own = false }
-        if id == .Some(dragged.id) { own = true }
-        if dragged.kind == .Host || own { end = .Some(place.y + place.h + scene.metrics.sidebar.row_gap / 2.0) }
-    }
-    end
-}
-
-priv fn draw_host(mut v: ui.View<Intent>, scene: Scene, host: Host, w: f32, movable: bool) {
-    let m = scene.metrics.sidebar
-    let p = scene.palette.sidebar
-    let online = host.link == .Online
-    let style = v.style(ui.Style { radius: m.row_radius, hover_bg: .Some(raised(scene, p.hover, p.fill)) })
-    v.stack_ix(host.id, fixed(w, m.host_row, style)) { mut v =>
-        v.on_click(.Pick { id: host.id })
-        if movable { v.on_drag { ev => drop_of(scene, host.id, ev) } }
-        let state = if host.folded { State { word: host.word, working: host.working } } else { State {} }
-        v.describe(if host.folded { 0u8 } else { ui.EXPANDED }, if online { spoken(host.name, state.word, state.working) } else { "${host.name}, ${link_text(host.link)}" })
-        let x = side_text_x(m)
-        let ink = if online && !is_dragged(scene, host.id) { scene.palette.ink } else { p.stale }
-        let right = w - m.row_padding
-        let text = scene.metrics.text
-        let room = right - x - 16.0 - m.gap - width_of(mut v, scene, std.text.upper(host.name), text.sidebar_group)
-        let end = RowEnd { right, h: m.host_row, room, style: text.sidebar_status, beside: text.sidebar_group }
-        if !online {
-            let word_ink = if host.link == .Refused { p.status.danger } else { p.status.warning }
-            right = write_ending(mut v, scene, link_text(host.link), end, word_ink) - m.gap
-        } else if host.folded {
-            let left = write_state(mut v, scene, state, end, p.status, p.muted)
-            if left < right {
-                right = left - m.gap
-            } else if !host.sessions.is_empty() {
-                right = write_ending(mut v, scene, "${host.sessions.len()}", end, p.muted) - m.gap
-            }
-        }
-        let here = v.scope_id()
-        let hovered = v.is_hovered(here)
-        let name_end = write_capitals(mut v, scene, host.name, rect(x, 0.0, right - x - 16.0, m.host_row), text.sidebar_group, ink)
-        let glyph = if online { p.hosts[host.hue % 8] } else { p.stale }
-        v.canvas_static(ART, ui.Size { w, h: m.host_row }) { mut c =>
-            draw_icon(mut c, .Host, m.row_padding, middle(m.host_row, SIDE_ICON), SIDE_ICON, glyph)
-            if host.folded || hovered {
-                draw_icon(mut c, if host.folded { .Chevron } else { .ChevronDown }, name_end + 3.0, middle(m.host_row, 12.0), 12.0, p.muted)
-            }
-        }
-    }
-    v.on_input { move ev => menu_input(ev, host.id) }
-}
-
-priv fn link_text(link: Link) -> str {
-    match link { .Online => "Online", .Connecting => "Connecting", .Offline => "Offline", .Refused => "Refused" }
-}
-
-priv fn menu_input(ev: ui.InputEvent, id: u64) -> ui.Reply<Intent> {
-    match ev.kind {
-        .Down { button: .Right, .. } => .Send(.OpenMenu { id, x: ev.rect.x + ev.x, y: ev.rect.y + ev.y })
-        _ => .Pass
-    }
-}
-
-priv fn draw_host_note(mut v: ui.View<Intent>, scene: Scene, host: Host, w: f32, h: f32) {
-    let m = scene.metrics.sidebar
-    v.stack_at("note", host.id, fixed(w, h, ui.StyleId.none())) { mut v =>
-        v.describe(0, host.note)
-        let x = side_text_x(m)
-        let style = scene.metrics.text.sidebar_count
-        let lines = first_lines(mut v, scene, host.note, style, w - x - m.row_padding, note_lines(scene, host.note))
-        write_lines(mut v, scene, lines, rect(x, 0.0, w - x - m.row_padding, NOTE_LINE), style, scene.palette.sidebar.muted)
-    }
-}
-
-priv const NOTE_LINE: f32 = 15.0
-
-/// How many lines a host's note gets. It is estimated, because `settle` has no font to measure with.
-priv fn note_lines(scene: Scene, note: str) -> u64 {
-    let m = scene.metrics.sidebar
-    let room = side_row_width(scene) - side_text_x(m) - m.row_padding
-    std.num.min(estimated_lines(note, scene.metrics.text.sidebar_count.size, scene.faces, room), 3)
-}
-
-/// From the left of a session's row to the button that folds it, which shows in the place of its icon.
-priv const FOLD_X: f32 = 5.0
-
-priv fn draw_session(mut v: ui.View<Intent>, scene: Scene, bar: Sidebar, host: Host, session: Session, w: f32) {
-    let m = scene.metrics.sidebar
-    let p = scene.palette.sidebar
-    let h = m.session_row
-    let marked = is_marked(bar, session.id, session.current && session.tabs.is_empty())
-    v.stack_ix(session.id, fixed(w, h, ui.StyleId.none())) { mut v =>
-        v.on_click(.Pick { id: session.id })
-        v.on_drag { ev => drop_of(scene, session.id, ev) }
-        let open = if session.folded == .Some(false) { ui.EXPANDED } else { 0u8 }
-        v.describe(open | selectable(session.current), spoken(session.name, session.word, session.working))
-        let here = v.scope_id()
-        let hovered = v.hover_within(here) && !(scene.dragged is .Some(_))
-        row_fill(mut v, scene, rect(0.0, 0.0, w, h), marked, hovered)
-        if lands_in(scene, session.id) { mark_landing(mut v, scene, rect(0.0, 0.0, w, h), p.fill, m.row_radius) }
-        let muted = if host.link == .Online { p.muted } else { p.stale }
-        let ink = if is_dragged(scene, session.id) { p.stale } else if session.current || marked { scene.palette.ink } else { muted }
-        let name_style = if session.current { scene.metrics.text.sidebar_row_current } else { scene.metrics.text.sidebar_row }
-        let x = side_text_x(m)
-        let right = w - m.row_padding
-        // Under the button for a new session, which has the same middle.
-        let plus_x = w + m.border + m.padding_side - scene.metrics.bar.margin - (scene.metrics.bar.control + m.row_button) / 2.0
-        if offers_new_tab(scene, session) { right = plus_x - 4.0 }
-        // Under it the tabs say it themselves.
-        if session.tabs.is_empty() {
-            let room = right - x - m.gap - width_of(mut v, scene, session.name, name_style)
-            let end = RowEnd { right, h, room, style: scene.metrics.text.sidebar_status, beside: name_style }
-            let left = write_state(mut v, scene, State { word: session.word, working: session.working }, end, p.status, p.muted)
-            if left < right {
-                right = left - m.gap
-            } else if session.tab_count > 1 {
-                right = write_ending(mut v, scene, "${session.tab_count}", end, muted) - m.gap
-            }
-        }
-        write(mut v, scene, session.name, rect(x, 0.0, right - x, h), name_style, ink)
-        let under = if marked { p.current } else if hovered { p.hover } else { p.fill }
-        let folds = session.folded is .Some(folded) && (folded || hovered)
-        if session.folded is .Some(folded) && folds {
-            let area = rect(FOLD_X, middle(h, m.row_button), m.row_button, m.row_button)
-            let icon: Icon = if folded { .Chevron } else { .ChevronDown }
-            icon_button(mut v, "fold", area, button_over(scene, under, 12.0, 6.0, muted), icon, fold_text(folded), .Some(.Fold { id: session.id }))
-        } else {
-            draw_one_icon(mut v, w, h, .Session, m.row_padding, SIDE_ICON, ink)
-        }
-        if offers_new_tab(scene, session) {
-            let area = rect(plus_x, middle(h, m.row_button), m.row_button, m.row_button)
-            icon_button(mut v, "new", area, button_over(scene, under, SIDE_ICON, 6.0, p.muted), .Plus, NEW_TAB, .Some(.Act(.NewTab)))
-        }
-    }
-    let words = if offers_new_tab(scene, session) { w - m.row_button - m.row_padding } else { w }
-    let from = if session.folded is .Some(_) { FOLD_X + m.row_button } else { 0.0 }
-    v.on_input { move ev => row_input(ev, session.id, words, from) }
-}
-
-/// Whether the button for a new tab is in the row of this session and not in the top bar.
-priv fn offers_new_tab(scene: Scene, session: Session) -> bool {
-    session.current && !(scene.bar is .Some(bar) && bar.tabs is .Some(_))
-}
-
-/// The session in whose row the button for a new tab is. None while its host is folded or no sidebar is open.
-priv fn session_with_new_tab(scene: Scene) -> Option<u64> {
-    let bar = scene.sidebar?
-    for host in bar.hosts {
-        if host.folded { continue }
-        for session in host.sessions { if offers_new_tab(scene, session) { return .Some(session.id) } }
-    }
-    .None
-}
-
-/// A double click renames, except on the buttons, which are before `from` and where the row's `words` end.
-/// Whoever presses a button twice means the button.
-priv fn row_input(ev: ui.InputEvent, id: u64, words: f32, from: f32 = 0.0) -> ui.Reply<Intent> {
-    match ev.kind {
-        .Down { button: .Left, clicks: 2 } if ev.x >= from && ev.x < words => .Send(.Rename { id })
-        _ => menu_input(ev, id)
-    }
-}
-
-priv fn row_fill(mut v: ui.View<Intent>, scene: Scene, area: ui.Rect, current: bool, hovered: bool) {
-    let p = scene.palette.sidebar
-    let radius = scene.metrics.sidebar.row_radius
-    if current {
-        outlined_block(mut v, area, raised(scene, p.current, p.fill), radius, 1.0, solid(p.current_border))
-    } else if hovered {
-        block(mut v, area, raised(scene, p.hover, p.fill), radius)
-    }
-}
-
-priv fn drop_line(mut v: ui.View<Intent>, scene: Scene, pill: ui.Rect, y: f32) {
-    block(mut v, rect(pill.x, y - 1.0, pill.w, 2.0), solid(scene.palette.accent), 0.0)
-}
-
-priv fn draw_nested_tab(mut v: ui.View<Intent>, scene: Scene, tab: Tab, marked: bool, w: f32, first: bool, last: bool, lands_here: bool) {
-    let m = scene.metrics.sidebar
-    let p = scene.palette.sidebar
-    let h = m.tab_row
-    let pill = rect(m.tab_indent, 0.0, w - m.tab_indent, h)
-    v.stack_ix(tab.id, fixed(w, h, ui.StyleId.none())) { mut v =>
-        v.on_click(.Pick { id: tab.id })
-        v.on_drag { ev => drop_of(scene, tab.id, ev) }
-        v.describe(selectable(tab.current), spoken(tab.name, tab.word, tab.working))
-        let here = v.scope_id()
-        let hovered = v.hover_within(here) && !(scene.dragged is .Some(_))
-        let guide_top = if first { -4.0 } else { -m.row_gap }
-        block(mut v, rect(m.guide_x, guide_top, 1.0, h - guide_top - (if last { 4.0 } else { 0.0 })), solid(p.border), 0.0)
-        row_fill(mut v, scene, pill, marked, hovered)
-        if lands_before(scene, tab.id) { drop_line(mut v, scene, pill, -m.row_gap / 2.0) }
-        if takes_pane(scene, tab.id) { mark_landing(mut v, scene, pill, p.fill, m.row_radius) }
-        if lands_here { drop_line(mut v, scene, pill, h + m.row_gap / 2.0) }
-        let ink = if is_dragged(scene, tab.id) { p.stale } else if tab.current || marked { scene.palette.ink } else { p.muted }
-        v.stack("pill", at(pill.x, 0.0)) { mut v =>
-            v.stack("content", fixed(pill.w, h, ui.StyleId.none())) { mut v =>
-                draw_tab_content(mut v, scene, tab, TabPlace {
-                    room: nested_room(scene, pill.w)
-                    h
-                    hovered
-                    ink
-                    muted: p.muted
-                    under: if marked { p.current } else if hovered { p.hover } else { p.fill }
-                    name: if tab.current { scene.metrics.text.tab_active } else { scene.metrics.text.tab }
-                    word: scene.metrics.text.sidebar_status
-                    status: p.status
-                    hues: p.hosts
-                })
-            }
-        }
-    }
-    v.on_input { move ev => tab_input(ev, tab, w) }
-}
-
 priv fn draw_footer(mut v: ui.View<Intent>, scene: Scene, bar: Sidebar, edge: f32) {
     let m = scene.metrics.sidebar
     let p = scene.palette.sidebar
@@ -465,7 +130,7 @@ priv fn draw_footer(mut v: ui.View<Intent>, scene: Scene, bar: Sidebar, edge: f3
             let count_x = write_ending(mut v, scene, count_text(bar), end, p.muted)
             let label_w = width_of(mut v, scene, "Add host", styles.sidebar_footer)
             v.stack("add", at(m.padding_side, middle(h, 26.0) + 1.0)) { mut v =>
-                let style = v.style(ui.Style { radius: 7.0, hover_bg: .Some(raised(scene, p.hover, p.fill)), pressed_bg: .Some(raised(scene, p.current, p.fill)) })
+                let style = v.style(ui.Style { radius: 7.0, hover_bg: .Some(layer_over(scene, p.hover, p.fill)), pressed_bg: .Some(layer_over(scene, p.current, p.fill)) })
                 let text_x = side_text_x(m)
                 let w = std.num.min(text_x + label_w + m.row_padding, count_x - m.gap - m.padding_side)
                 v.stack("hit", fixed(w, 26.0, style)) { mut v =>
@@ -510,6 +175,8 @@ priv fn draw_edge(mut v: ui.View<Intent>, scene: Scene, edge: f32) {
     }
 }
 
+priv const CLOSING_PULL: f32 = 80.0
+
 /// Pulled well below the narrowest width, the sidebar closes.
 priv fn pull_edge(ev: ui.DragEvent, scene: Scene) -> Option<Intent> {
     let m = scene.metrics.sidebar
@@ -520,5 +187,3 @@ priv fn pull_edge(ev: ui.DragEvent, scene: Scene) -> Option<Intent> {
         _ => .None
     }
 }
-
-priv const CLOSING_PULL: f32 = 80.0
