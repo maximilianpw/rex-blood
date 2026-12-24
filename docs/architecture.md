@@ -136,6 +136,15 @@ change whose result is certain enough to show at once: another tab or focus, zoo
 pane's place, bringing one back. It goes away when the server refuses it, when a view with its revision comes,
 or after 8 seconds. New, closed and moved panes appear when the server has them.
 
+The order of the sessions is each server's, and a session dragged elsewhere (`Client.move_session`) is such a wish
+too. The order of the hosts (`Client.order_hosts`) is this app's own.
+
+A host that the person disconnected is `Phase.Parted`: nobody connects it again until they ask for that. Two hosts
+may have one name, so whatever names a host goes by its address. `Client.kept` is what the client wants remembered:
+the disconnected hosts, the muted tabs and the order of the hosts. The app puts it in `state.toml` whenever it
+changes and hands it back with `Setup.kept` at the next start. A muted tab is forgotten once its host is connected
+and no longer has it.
+
 After every event `settle` compares what is shown with what was asked for: it attaches to the session, opens
 the terminals of the tab, claims and sizes them, and marks their status as seen. The 24 terminals shown last
 stay attached, so going back to one is instant.
@@ -162,7 +171,9 @@ that it is done once the server has closed it, and after 9 seconds that nobody h
 The server keeps for undo only what a client closes in a session it is attached to, and only for that
 connection. A tab or a session in the background is therefore attached to first and closed once that is
 answered. When attaching fails it stays open. Undo offers only what this connection closed, and for no longer
-than the server keeps it. The message that something has closed names the shortcut in force for undo.
+than the server keeps it. A server with API 33 or newer is told how long that should be (`closing.undo`), at most 10
+minutes. An older one, and one that hasn't said which it has, counts as keeping it for a minute. The message that
+something has closed names the shortcut in force for undo.
 
 With `tabs.closing_last = "close_session"` closing the last tab or its last pane is closing the session, with that
 question and that undo. A session whose programs have all ended by themselves is closed as well. One whose last tab
@@ -200,6 +211,10 @@ See [decision 3](decisions/0003-keymap-precedence.md). Every host has its own ke
 connects and whenever a server says its config changed. Until it is there, and when a server says nothing for
 8 seconds, rex-blood's own shortcuts work alone.
 
+`ctrl+t` is the key that types a t, and `ctrl+[KeyT]` the one where a US keyboard has it (`Key.Place`). A press says
+both, and matches either. A window can't ask what is on a key, so `rex.keys.Layout` learns it from each press
+(`Client.learn_key`), and shortcuts are shown by that. Until a key says otherwise the keyboard counts as a US one.
+
 A server knows no shortcuts that work only while Find is open, but it says which layer each one came from. So
 those from `config.toml` are in a layer of their own, `rex.keys.SEARCH_LAYER`.
 
@@ -218,6 +233,7 @@ all of them have said what they have.
 - Other programs may run actions in the window (`rex -C LABEL do ACTION`) when they are clients of this
   computer's own server ([decision 12](decisions/0012-remote-control.md)), and those of another host only with
   `remote_control` at that host. Being refused shows in the window, once a minute per host. The answer comes after a check that the pane and the session they name are there and that the action can run.
+  What the window itself couldn't do, such as a theme that isn't there, it says with `Client.window_failed`.
 - The status of a program comes from events. What happened before a connection is read once per terminal, the
   session on show first, at most 3 reads at a time per host. A read that fails is tried again, later each time,
   and after an `event_dropped` everything is read again. An answer never undoes an event that came after the
@@ -228,8 +244,12 @@ all of them have said what they have.
 - The program in the focused pane is told that it got or lost the focus (`block.event` focus) when the window, the
   tab or the pane changes. A panel over the window changes nothing.
 - `TabRow`, `PaneRow` and `MinimizedRow` carry what the program says about its state, and the first two also its
-  name and since when. The start is known only for a state that an event told. A `HostRow` sums up its sessions,
-  and keeps why the host was away while it is connecting again.
+  name and since when. The start is known only for a state that an event told. A `TabRow` has an `Agent` for each pane
+  whose program told its state. `notifications.show_in_tabs` takes away the marks (`word`, `progress`, `unread`)
+  and nothing else, so the activity view shows everything either way. A muted tab has no marks and no agents. A
+  `HostRow` sums up its sessions, and keeps why the host was away while it is connecting again.
+- What is unread is known pane by pane: looking at a tab reads the panes that are on show in it.
+- Servers are told the client's name when it connects, and at once when `client.label` changes.
 - Only the focused pane of the focused window may set the clipboard. A question for it (OSC 52 with `?`) comes in the
   bytes of the terminal and no server answers it, so `Screen` hears it and `rex/app/clipboard.blood` answers, for the
   same pane only. While one question waits for the person, others are dropped. An Enter within 0.6 seconds was typed
