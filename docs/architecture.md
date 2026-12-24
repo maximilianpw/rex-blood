@@ -94,13 +94,16 @@ What Rex does, as tried with 1.0.1:
   followed at once by the end of the connection isn't carried out. So the goodbye waits for the answer, for a
   second at most. What a killed rex-blood left is closed with the next forward in that session. That may be
   the block of one that is only away, but it makes a new one anyway.
+- The same `idempotency_key` gives the same block again for a short time. A client that comes back with its
+  reconnect token still owns it. Another one can't use it, so the client's ID is part of the key.
 
 What we make of it:
 
 - A forward listens on 127.0.0.1 only. When the port is taken there or on `::1`, where browsers look first, it
   listens on any free one.
 - `Relay` is one connection as a state machine without a socket. It holds at most 256 KiB for either side and
-  what one read brought. A side that has that much waiting isn't read, so a slow reader slows the sender.
+  what one read brought. A side that has that much waiting isn't read, so a slow reader slows the sender. What
+  waits for a program that reads nothing is dropped with its forward, and the program sees a reset.
 - All forwards of all hosts together carry 256 connections. The next ones wait in the listeners' queues.
   After 1 MiB in one turn of the worker, the terminals come first.
 - When the host's connection is lost, the connections are reset. The listener stays, and who connects waits
@@ -139,13 +142,14 @@ pane's place, bringing one back. It goes away when the server refuses it, when a
 or after 8 seconds. New, closed and moved panes appear when the server has them.
 
 The order of the sessions is each server's, and a session dragged elsewhere (`Client.move_session`) is such a wish
-too. The order of the hosts (`Client.order_hosts`) is this app's own.
+too. When moves cross, the client asks for the server's list again, and that one counts. The order of the hosts
+(`Client.order_hosts`) is this app's own.
 
-A host that the person disconnected is `Phase.Parted`: nobody connects it again until they ask for that. Two hosts
-may have one name, so whatever names a host goes by its address. `Client.kept` is what the client wants remembered:
-the disconnected hosts, the muted tabs and the order of the hosts. The app puts it in `state.toml` whenever it
-changes and hands it back with `Setup.kept` at the next start. A muted tab is forgotten once its host is connected
-and no longer has it.
+A host that the person disconnected is `Phase.Parted`: nobody connects it again until they ask for that or add it
+anew. Two hosts may have one name, so whatever names a host goes by its address. `Client.kept` is what the client
+wants remembered: the disconnected hosts, the muted tabs and the order of the hosts. The app puts it in
+`state.toml` whenever it changes and hands it back with `Setup.kept` at the next start. A muted tab is forgotten
+once its host is connected and no longer has it.
 
 After every event `settle` compares what is shown with what was asked for: it attaches to the session, opens
 the terminals of the tab, claims and sizes them, and marks their status as seen. The 24 terminals shown last
@@ -262,7 +266,8 @@ all of them have said what they have.
 
 A pasted image, and files that are pasted, dropped or chosen, go to the host of the pane, which types their paths
 there. `rex.app` (`transfers.blood`) asks for a ticket when the worker is ready for the next file, since one lasts
-60 seconds, and `rex.transfer` carries the bytes.
+60 seconds, and `rex.transfer` carries the bytes. A transfer remembers its terminal by its `Spot`, because a pane can be
+given up or its tab moved to another session before the last file has gone.
 
 `upload_begin` and `download_begin` want a `ref` with a new UUID, `upload:UUID` or `download:UUID`, and answer with a
 ticket. The stream is a WebSocket to `/api/data` with the subprotocol `rex.data.bytes.v1`. Its HELLO, WELCOME and REJECT
