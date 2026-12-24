@@ -65,7 +65,7 @@ Every setting can be written under its table or in one line: `[font]` and then `
 | `font.size` | `14.5` | a number from 8 to 48 | In points, which are 1/72 inch. |
 | `font.weight` | `500` | a whole number from 1 to 1000 | 400 is regular, 500 medium, 700 bold. |
 | `font.bold_weight` | none | a whole number from 1 to 1000 | The weight of bold text. Left out, it is 300 more than `font.weight`, up to 900. |
-| `font.fallbacks` | `[]` | a list of text, such as ["one", "two"] | Fonts to try, in order, for characters the font lacks. |
+| `font.fallbacks` | `[]` | a list of text, such as ["one", "two"] | Fonts to try, in order, for characters the font lacks. Emoji come from a colour font first. |
 | `font.line_height` | `1.0` | a number from 0.8 to 2 | A multiple of the font's own row height. |
 
 ### Appearance
