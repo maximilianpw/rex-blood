@@ -1,0 +1,191 @@
+namespace rex.panels
+
+priv fn entry_of(p: Panels, facts: Facts) -> rex.chrome.Entry {
+    match p.overlay(facts) {
+        .Entry(entry) => entry,
+        _ => rex.chrome.Entry { title: "not an entry", label: "", field: rex.chrome.Field.empty(), placeholder: "", accept: "", problem: "" },
+    }
+}
+
+priv fn input_prompt(value: str) -> rex.wire.Prompt {
+    rex.wire.Prompt { call_id: "call-1", title: "Branch name", placeholder: "main", confirm: "", kind: .Input { value: value.clone() } }
+}
+
+priv fn pick_prompt(multiple: bool, allow_other: bool, ticked: str = "") -> rex.wire.Prompt {
+    let items: Vec<rex.wire.PromptItem> = [
+        rex.wire.PromptItem { id: "alpha", title: "Alpha", selected: ticked == "alpha" },
+        rex.wire.PromptItem { id: "beta", title: "Beta", subtitle: "Slower", selected: ticked == "beta" },
+        rex.wire.PromptItem { id: "gamma", title: "Gamma" },
+    ]
+    rex.wire.Prompt { call_id: "call-2", title: "Which servers?", placeholder: "", confirm: "Restart", kind: .Pick { items, multiple, allow_other } }
+}
+
+priv fn asked(prompt: rex.wire.Prompt) -> Panels {
+    let p = Panels.new()
+    p.ask(prompt)
+    p
+}
+
+priv fn answer(call_id: str, answer: rex.client.Answer) -> Vec<Does> { [.Answer { call_id: call_id.clone(), answer: answer.clone() }] }
+
+test "renaming starts with the name selected, and typing replaces it" {
+    let facts = sample_facts()
+    let p = opened(.RenameTab, facts)
+    assert entry_of(p, facts).field.text == "server log"
+    let _ = p.type_text(" logs  ", facts)
+    assert p.tap("enter", facts)? == [.Rename { what: .Tab { host: host_id(1), session: "s1", window: "w2" }, label: "logs" }]
+    assert !p.is_open()
+    let same = opened(.RenameTab, facts)
+    assert same.tap("enter", facts)?.is_empty()
+    assert !same.is_open()
+}
+
+test "an empty name brings back a tab's own, but a session needs one" {
+    let facts = sample_facts()
+    let p = opened(.RenameTab, facts)
+    let _ = p.tap("backspace", facts)?
+    assert p.tap("enter", facts)? == [.Rename { what: .Tab { host: host_id(1), session: "s1", window: "w2" }, label: "" }]
+    let q = opened(.RenameSession, facts)
+    let _ = q.tap("backspace", facts)?
+    assert entry_of(q, facts).problem == ""
+    assert q.tap("enter", facts)?.is_empty()
+    assert entry_of(q, facts).problem == "A session needs a name."
+    let _ = q.type_text("site", facts)
+    assert entry_of(q, facts).problem == ""
+    assert q.tap("enter", facts)? == [.Rename { what: .Session { host: host_id(1), session: "s1" }, label: "site" }]
+}
+
+test "a tab that is closed while it is being renamed says so" {
+    let facts = sample_facts()
+    let p = opened(.RenameTab, facts)
+    let _ = p.type_text("logs", facts)
+    facts.hosts[0].sessions[0].tabs.truncate(1)
+    assert p.tap("enter", facts)?.is_empty()
+    assert entry_of(p, facts).problem == "This tab is closed now."
+}
+
+test "a host is added by address, then name" {
+    let facts = sample_facts()
+    let p = opened(.AddHost, facts)
+    assert entry_of(p, facts).placeholder == "http://server.example:7297"
+    assert p.tap("enter", facts)?.is_empty()
+    assert entry_of(p, facts).problem != ""
+    let _ = p.type_text("http://build.example:7297", facts)
+    assert p.tap("enter", facts)?.is_empty()
+    assert entry_of(p, facts).problem == "Build box already has this address."
+    let _ = p.tap("ctrl+a", facts)?
+    let does: Vec<Does> = []
+    p.paste(" http://attic.example:7300\n", facts, mut does)
+    assert p.tap("enter", facts)?.is_empty()
+    assert entry_of(p, facts).label == "Name"
+    assert entry_of(p, facts).field.text == "attic.example"
+    let _ = p.type_text("Workshop", facts)
+    assert p.tap("enter", facts)?.is_empty()
+    assert entry_of(p, facts).problem == "There is already a host called Workshop."
+    let _ = p.tap("ctrl+a", facts)?
+    let _ = p.type_text("Attic", facts)
+    assert p.tap("enter", facts)? == [.AddHost { name: "Attic", address: "http://attic.example:7300" }]
+    assert !p.is_open()
+}
+
+test "a typed answer goes back exactly as it is" {
+    let facts = sample_facts()
+    let p = asked(input_prompt("fix/"))
+    let entry = entry_of(p, facts)
+    assert entry.title == "Branch name"
+    assert entry.accept == "Continue"
+    let _ = p.type_text(" a ", facts)
+    assert p.tap("enter", facts)? == answer("call-1", .Text("fix/ a "))
+    let empty = asked(input_prompt(""))
+    assert empty.tap("enter", facts)? == answer("call-1", .Text(""))
+    let dismissed = asked(input_prompt("fix/"))
+    assert dismissed.tap("escape", facts)? == answer("call-1", .Cancelled)
+}
+
+test "one item is picked with Enter or a click" {
+    let facts = sample_facts()
+    let p = asked(pick_prompt(false, false))
+    let list = list_of(p, facts)
+    assert labels(list.rows) == ["Alpha", "Beta", "Gamma"]
+    assert list.rows[1].detail == "Slower"
+    let _ = p.tap("down", facts)?
+    assert p.tap("enter", facts)? == answer("call-2", .Chosen(["beta"]))
+    let q = asked(pick_prompt(false, false))
+    assert q.told_intent(.Row { id: list.rows[2].id }, facts) == answer("call-2", .Chosen(["gamma"]))
+}
+
+test "several items go back in their own order" {
+    let facts = sample_facts()
+    let p = asked(pick_prompt(true, false))
+    let rows = list_of(p, facts).rows
+    assert p.told_intent(.Row { id: rows[2].id }, facts).is_empty()
+    let _ = p.tap("ctrl+home", facts)?
+    let _ = p.tap("tab", facts)?
+    let list = list_of(p, facts)
+    assert [row.checked for row in list.rows] == [.Some(true), .Some(false), .Some(true)]
+    assert list.hint == "Tab selects. Enter: Restart (2 selected)"
+    let _ = p.type_text("beta", facts)
+    assert p.tap("enter", facts)? == answer("call-2", .Chosen(["alpha", "gamma"]))
+}
+
+test "with nothing ticked, Enter takes the selected item, unless all were unticked" {
+    let facts = sample_facts()
+    let p = asked(pick_prompt(true, false))
+    assert p.tap("enter", facts)? == answer("call-2", .Chosen(["alpha"]))
+    let q = asked(pick_prompt(true, false, "beta"))
+    assert list_of(q, facts).rows[1].checked == .Some(true)
+    assert q.tap("enter", facts)? == answer("call-2", .Chosen(["beta"]))
+    let none = asked(pick_prompt(true, false, "alpha"))
+    let _ = none.tap("tab", facts)?
+    assert none.tap("enter", facts)? == answer("call-2", .Chosen([]))
+}
+
+test "what was typed can be the answer when the question allows it" {
+    let facts = sample_facts()
+    let p = asked(pick_prompt(false, true))
+    let _ = p.type_text("delta", facts)
+    assert labels(list_of(p, facts).rows) == ["Use \"delta\""]
+    assert p.tap("enter", facts)? == answer("call-2", .Text("delta"))
+    let q = asked(pick_prompt(false, true))
+    let _ = q.type_text("gam", facts)
+    assert labels(list_of(q, facts).rows) == ["Gamma", "Use \"gam\""]
+    let closed = asked(pick_prompt(false, false))
+    let _ = closed.type_text("delta", facts)
+    assert list_of(closed, facts).rows.is_empty()
+    assert closed.tap("enter", facts)?.is_empty()
+}
+
+test "a question that ends elsewhere closes without an answer" {
+    let facts = sample_facts()
+    let p = asked(pick_prompt(true, false))
+    p.ask(input_prompt(""))
+    p.ended("call-2")
+    assert entry_of(p, facts).title == "Branch name"
+    p.ended("call-1")
+    assert !p.is_open()
+    let does: Vec<Does> = []
+    p.close_all(mut does)
+    assert does.is_empty()
+}
+
+test "a question waits until what is being typed is done" {
+    let facts = sample_facts()
+    let p = opened(.RenameTab, facts)
+    let _ = p.type_text("lo", facts)
+    p.ask(input_prompt(""))
+    p.ask(input_prompt(""))
+    let _ = p.type_text("gs", facts)
+    assert p.tap("enter", facts)? == [.Rename { what: .Tab { host: host_id(1), session: "s1", window: "w2" }, label: "logs" }]
+    assert entry_of(p, facts).title == "Branch name"
+    let does: Vec<Does> = []
+    p.close_all(mut does)
+    assert does == answer("call-1", .Cancelled)
+}
+
+test "questions that arrive together are asked in turn" {
+    let facts = sample_facts()
+    let p = asked(input_prompt(""))
+    p.ask(pick_prompt(false, false))
+    assert p.tap("escape", facts)? == answer("call-1", .Cancelled)
+    assert p.tap("escape", facts)? == answer("call-2", .Cancelled)
+}
