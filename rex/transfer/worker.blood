@@ -8,6 +8,8 @@ priv struct Desk {
     rung: bool
     closing: bool
     left: bool
+    /// The files that are still coming in.
+    unfinished: Vec<str>
     poller: Option<std.sys.Poller>
 }
 
@@ -22,9 +24,10 @@ const WAKE: std.sys.Token = std.sys.Token { raw: 0 }
 
 pub fn Bridge.open() -> Bridge needs { std.sys.Poll } fails { std.sys.IoError } {
     let poller = std.sys.Poll.open()?
+    errdefer { let _ = (try std.sys.Poll.close(mut poller)).is_ok() }
     let waker = poller.waker(WAKE)?
     let desks: Vec<Desk> = Vec.with_capacity(1)
-    desks.push(Desk { orders: Vec.new(), events: Vec.new(), rung: false, closing: false, left: false, poller: .Some(move poller) })
+    desks.push(Desk { orders: Vec.new(), events: Vec.new(), rung: false, closing: false, left: false, unfinished: Vec.new(), poller: .Some(move poller) })
     Bridge { desk: std.sync.Shared.new_mutex(move desks), waker: move waker }
 }
 
@@ -42,14 +45,37 @@ pub fn Bridge.close(b: Bridge) {
     b.waker.wake()
 }
 
-/// Whether nothing half-finished is left. It can take long when a name is being looked up or a disk hangs.
+/// Whether nothing half-finished is left. It can take long when a disk hangs.
 pub fn Bridge.has_left(b: Bridge) -> bool { std.sync.Shared.with_mutex(b.desk) { mut d => d[0].left } }
 
+/// Removes the files that are still coming in, for a program that ends before `has_left`.
+pub fn Bridge.remove_unfinished(b: Bridge) needs { std.sys.Fs } {
+    let paths = std.sync.Shared.with_mutex(b.desk) { mut d => std.mem.take(mut d[0].unfinished) }
+    for path in paths { let _ = (try std.sys.Fs.remove(path)).is_ok() }
+}
+
+/// Takes no more orders, and closes the pipes of those that nobody got to.
+priv fn Bridge.leave(b: Bridge) needs { std.sys.Fs } {
+    let orders = std.sync.Shared.with_mutex(b.desk) { mut d =>
+        d[0].left = true
+        std.mem.take(mut d[0].orders)
+    }
+    for order in orders { order.close_pipes() }
+}
+
+priv fn Order.close_pipes(order: Order) needs { std.sys.Fs } {
+    let .Open { files, .. } = order else { return }
+    for file in files { if file is .Pipe { fd, .. } { std.sys.Fs.close_quiet(std.os.from_raw(fd)) } }
+}
+
 /// Files over real sockets, by the thread that runs `work` on the same bridge.
-pub layer Carrier.Live(bridge: Bridge): Carrier {
+pub layer Carrier.Live(bridge: Bridge): Carrier needs { std.sys.Fs } {
     fn ask(move order: Order) {
-        std.sync.Shared.with_mutex(bridge.desk) { mut d => d[0].orders.push(move order) }
-        bridge.waker.wake()
+        let taken = std.sync.Shared.with_mutex(bridge.desk) { mut d =>
+            if !d[0].left { d[0].orders.push(order.clone()) }
+            !d[0].left
+        }
+        if taken { bridge.waker.wake() } else { order.close_pipes() }
     }
     fn drain(mut events: Vec<Event>) {
         std.sync.Shared.with_mutex(bridge.desk) { mut d =>
@@ -60,23 +86,31 @@ pub layer Carrier.Live(bridge: Bridge): Carrier {
     }
 }
 
-/// Moves files until `Bridge.close`. Give it a thread of its own: it reads files and looks up names, and both can block.
+/// Moves files until `Bridge.close`. Give it a thread of its own: reading and writing files can block.
 ///
 /// `caller` is the thread that forked this. When no other thread could be had, `fork` runs its work
 /// on the caller, where this would never end, so it returns false at once.
 pub fn work(move bridge: Bridge, caller: u64) -> bool
-    needs { Bell, std.sys.Poll, std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc }
+    needs { Bell, Addresses, std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc }
 {
     defer Bridge.release(move bridge)
-    if std.perf.thread_id() == caller { return false }
     let taken = std.sync.Shared.with_mutex(bridge.desk) { mut d => std.mem.replace(mut d[0].poller, .None) }
     let .Some(poller) = move taken else { return false }
+    if std.perf.thread_id() == caller {
+        bridge.leave()
+        let _ = (try std.sys.Poll.close(mut poller)).is_ok()
+        return false
+    }
     let hauls: Vec<Haul> = Vec.new()
     let next_number = 1u64
     let ready: Vec<std.sys.PollEvent> = Vec.new()
     let buffer = std.bytes.Bytes.with_capacity(65536)
     loop {
-        let (orders, closing) = std.sync.Shared.with_mutex(bridge.desk) { mut d => (std.mem.replace(mut d[0].orders, Vec.new()), d[0].closing) }
+        let orders: Vec<Order> = Vec.new()
+        let closing = std.sync.Shared.with_mutex(bridge.desk) { mut d =>
+            if !d[0].closing { orders = std.mem.take(mut d[0].orders) }
+            d[0].closing
+        }
         if closing { break }
         let events: Vec<Event> = Vec.new()
         for order in move orders { take_order(mut hauls, mut next_number, order, mut events) }
@@ -88,7 +122,7 @@ pub fn work(move bridge: Bridge, caller: u64) -> bool
             if haul.deadline() is .Some(at) { next = .Some(std.num.min(next ?? at, at)) }
         }
         drop_ended(mut hauls)
-        if hand_over(bridge, move events) { Bell.ring() }
+        if hand_over(bridge, hauls, move events) { Bell.ring() }
 
         let timeout: Option<u64> = match next { .Some(at) => .Some(at - std.num.min(now, at)), .None => .None }
         let count = try { std.sys.Poll.wait(mut poller, mut ready, timeout)? } catch { std.sys.IoError { .. } => 0 }
@@ -99,16 +133,16 @@ pub fn work(move bridge: Bridge, caller: u64) -> bool
             for i in 0u64..hauls.len() { if hauls[i].number == event.token.raw { hauls[i].on_ready(event, then, mut buffer, mut heard) } }
         }
         drop_ended(mut hauls)
-        if hand_over(bridge, move heard) { Bell.ring() }
+        if hand_over(bridge, hauls, move heard) { Bell.ring() }
     }
     for haul in move hauls { haul.release() }
-    std.sync.Shared.with_mutex(bridge.desk) { mut d => d[0].left = true }
+    bridge.leave()
     let closed = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false }
     closed
 }
 
 priv fn take_order(mut hauls: Vec<Haul>, mut next_number: u64, order: Order, mut events: Vec<Event>)
-    needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc }
+    needs { Addresses, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc }
 {
     match order {
         .Open { id, files } => {
@@ -118,14 +152,12 @@ priv fn take_order(mut hauls: Vec<Haul>, mut next_number: u64, order: Order, mut
             hauls.push(move haul)
         }
         .Send { id, at, endpoint, ticket } => if hauls.find_index({ h => h.id == id }) is .Some(i) {
-            let found = addresses_of(endpoint)
-            hauls[i].send(at, found, endpoint, ticket, a_seed(), std.sys.Clock.now(), mut events)
+            hauls[i].send(at, endpoint, ticket, a_seed(), std.sys.Clock.now(), mut events)
         }
         .Receive { id, endpoint, ticket, folder, name } => {
             let haul = Haul.new(id, next_number)
             next_number += 1
-            let found = addresses_of(endpoint)
-            haul.receive(folder, name, found, endpoint, ticket, a_seed(), std.sys.Clock.now(), mut events)
+            haul.receive(folder, name, endpoint, ticket, a_seed(), std.sys.Clock.now(), mut events)
             hauls.push(move haul)
         }
         .Cancel { id } => if hauls.find_index({ h => h.id == id }) is .Some(i) && hauls.try_remove(i) is .Some(gone) { gone.release() }
@@ -146,21 +178,13 @@ priv fn a_seed() -> u64 needs { std.sys.Random } {
     seed
 }
 
-/// Where to connect, best first. Nothing for a Unix socket.
-fn addresses_of(endpoint: rex.wire.Endpoint) -> Result<Vec<std.sys.SocketAddr>, str> needs { std.sys.Dns } {
-    let .Tcp { host: name, port } = endpoint else { return .Ok(Vec.new()) }
-    let literal: Option<std.sys.SocketAddr> = try { .Some(std.sys.SocketAddr.parse_ip(name, port)?) } catch { std.Malformed { .. } => .None }
-    if literal is .Some(address) { return .Ok([address]) }
-    let looked_up = try std.sys.Dns.resolve(name)
-    let texts: Vec<str> = match looked_up { .Ok(texts) => texts, .Err(_) => Vec.new() }
-    let found: Vec<std.sys.SocketAddr> = try { std.sys.SocketAddr.from_dns(texts, port)? } catch { std.Malformed { .. } => Vec.new() }
-    if found.is_empty() { .Err("The name $name couldn't be looked up.") } else { .Ok(found) }
-}
-
-/// Whether the bell has to ring for `events`.
-priv fn hand_over(bridge: Bridge, move events: Vec<Event>) -> bool {
-    if events.is_empty() { return false }
+/// Tells what is coming in, and what happened. Whether the bell has to ring for that.
+priv fn hand_over(bridge: Bridge, hauls: Vec<Haul>, move events: Vec<Event>) -> bool {
+    let unfinished: Vec<str> = []
+    for haul in hauls { for line in haul.lines { if line.way is .Down { path, .. } { unfinished.push(path.clone()) } } }
     std.sync.Shared.with_mutex(bridge.desk) { mut d =>
+        d[0].unfinished = unfinished
+        if events.is_empty() { return false }
         for event in move events { add_event(mut d[0].events, move event) }
         !std.mem.replace(mut d[0].rung, true)
     }

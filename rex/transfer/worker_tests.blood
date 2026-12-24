@@ -10,16 +10,6 @@ test "only the newest word on how far a transfer is waits to be drained" {
     assert events == [.Sent { id: 1, at: 0 }, .Moved { id: 1, bytes: 99 }, .Moved { id: 2, bytes: 99 }]
 }
 
-test "addresses that are numbers aren't looked up, and a name that isn't found is a sentence" {
-    provide { NoNames } {
-        assert addresses_of(.Tcp { host: "192.0.2.7", port: 7639 }) == .Ok([std.sys.SocketAddr.parse_ip("192.0.2.7", 7639)?])
-        assert addresses_of(.Tcp { host: "box.example", port: 7639 }) == .Err("The name box.example couldn't be looked up.")
-        assert addresses_of(.Unix { path: "/x" }) == .Ok([])
-    }
-}
-
-priv layer NoNames: std.sys.Dns { fn resolve(host: str) -> Vec<str> fails { std.sys.DnsError } { [] } }
-
 priv layer Bell.Waking(waker: std.sys.Waker): Bell { fn ring() { waker.wake() } }
 
 /// Waits at most ten seconds for something other than how far a transfer is.
@@ -39,7 +29,7 @@ priv fn play(folder: str, whole: Vec<u8>, over: std.sync.Shared<std.sync.Atomic<
 {
     let silent = Depot.offers(whole)
     silent.mood = .IsSilent
-    let place = try { Place.open(folder, [Depot.wants(whole.len()), Depot.offers(whole), move silent])? } catch { _ => { assert false; return [] } }
+    let place = try { Place.open(folder, [Depot.wants(whole.len()), Depot.offers(whole), silent.clone(), silent])? } catch { _ => { assert false; return [] } }
     while !over.with({ o => o.load(.Acquire) }) {
         place.serve()
         std.sys.Clock.sleep(std.time.millis(1))
@@ -52,7 +42,7 @@ priv fn play(folder: str, whole: Vec<u8>, over: std.sync.Shared<std.sync.Atomic<
 test "the worker carries files over real sockets, tells how far it is and leaves nothing half-finished" {
     provide {
         std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live
-        NoNames, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks
+        NoAddress, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks
     } {
         let folder = std.r#test.TempDir.with_prefix("rex-transfer")?
         defer std.r#test.TempDir.close_quiet(move folder)
@@ -83,8 +73,18 @@ test "the worker carries files over real sockets, tells how far it is and leaves
                     Carrier.ask(.Cancel { id: 1 })
                     Carrier.ask(.Receive { id: 2, endpoint: endpoint.clone(), ticket: "AQIDBAUGBwgJCgsMDQ4PEA", folder: into.clone(), name: "b" })
                     assert (try next_event(mut poller)) == .Ok(.Received { id: 2, path: "$into/b" })
-                    Carrier.ask(.Receive { id: 3, endpoint, ticket: "AQIDBAUGBwgJCgsMDQ4PEA", folder: into.clone(), name: "c" })
+                    Carrier.ask(.Receive { id: 3, endpoint: endpoint.clone(), ticket: "AQIDBAUGBwgJCgsMDQ4PEA", folder: into.clone(), name: "c" })
                     while !is_there("$into/c") { std.sys.Clock.sleep(std.time.millis(1)) }
+                    // As at an end that can't wait for the worker.
+                    let tries = 0u64
+                    while is_there("$into/c") && tries < 10_000 {
+                        bridge.remove_unfinished()
+                        std.sys.Clock.sleep(std.time.millis(1))
+                        tries += 1
+                    }
+                    assert !is_there("$into/c") && is_there("$into/b")
+                    Carrier.ask(.Receive { id: 4, endpoint, ticket: "AQIDBAUGBwgJCgsMDQ4PEA", folder: into.clone(), name: "d" })
+                    while !is_there("$into/d") { std.sys.Clock.sleep(std.time.millis(1)) }
                 }
                 bridge.close()
                 assert worker.join() is .Ok(true)
@@ -95,5 +95,43 @@ test "the worker carries files over real sockets, tells how far it is and leaves
         }
         assert std.sys.Fs.read("$into/b")? == whole
         assert std.sys.Fs.list(into)?.len() == 1
+    }
+}
+
+test "a pipe that nobody gets to is closed, and so is the poller when there is no thread" {
+    provide {
+        std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live
+        NoAddress, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks
+    } {
+        let folder = std.r#test.TempDir.with_prefix("rex-transfer")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let place = Place.open(folder.path(), [])?
+        defer place.close()
+        let caller = std.perf.thread_id()
+        for has_thread in [true, false] {
+            let bridge = Bridge.open()?
+            defer bridge.release()
+            let (early, one) = place.pipe()?
+            defer std.sys.Net.close_quiet(move early)
+            let (late, two) = place.pipe()?
+            defer std.sys.Net.close_quiet(move late)
+            provide { Bell.Waking(bridge.waker), Carrier.Live(bridge) } {
+                Carrier.ask(.Open { id: 1, files: [.Path("/none.txt"), .Pipe { fd: one, name: "pasted-image.png" }] })
+                // The window closes before the worker looks.
+                bridge.close()
+                if has_thread {
+                    scope {
+                        let worker = fork { work(bridge.share(), caller) }
+                        // Joining at once could run it here.
+                        while !bridge.has_left() { std.sys.Clock.sleep(std.time.millis(1)) }
+                        assert worker.join() is .Ok(true)
+                    }
+                } else { assert !work(bridge.share(), caller) }
+                assert is_unread(early) && bridge.has_left()
+                Carrier.ask(.Open { id: 2, files: [.Pipe { fd: two, name: "pasted-image.png" }] })
+                assert is_unread(late)
+            }
+            assert std.sync.Shared.with_mutex(bridge.desk) { mut d => d[0].poller is .None }
+        }
     }
 }

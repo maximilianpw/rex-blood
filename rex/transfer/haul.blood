@@ -21,15 +21,13 @@ struct Pipe { fd: Option<std.os.Fd>, name: str, bytes: Vec<u8>, watched: bool, u
 
 /// The connection that carries a file.
 struct Line {
-    host: str
-    ticket: rex.wire.Ticket
+    endpoint: rex.wire.Endpoint
     stream: ByteStream
-    addresses: Vec<std.sys.SocketAddr>
-    /// Which address to try next.
-    next: u64
     fd: Option<std.os.Fd>
     connected: bool
-    /// When to try the next address.
+    /// When to ask for the host's address again. It has none while its other connections are down.
+    ask_at: u64
+    /// By when it has to be connected.
     dial_until: u64
     /// What the poller watches: 0 nothing, 1 reading, 2 writing, 3 both.
     watched: u8
@@ -47,6 +45,7 @@ const SECOND: u64 = 1_000_000_000
 priv const TELL_EVERY: u64 = SECOND / 5
 const PIPE_TIME: u64 = 10 * SECOND
 priv const DIAL_TIME: u64 = 8 * SECOND
+priv const ASK_EVERY: u64 = SECOND / 10
 /// How much one transfer moves before the others get a turn.
 priv const TURN: u64 = 1_048_576
 
@@ -91,11 +90,12 @@ fn Haul.fail_with(mut h: Haul, why: str, mut events: Vec<Event>) {
 /// Opens what is to be sent. Says `Ready` at once unless a pipe is among it.
 fn Haul.open(mut h: Haul, sources: Vec<Source>, now: u64, mut events: Vec<Event>) needs { std.sys.Fs } {
     for source in sources {
-        if h.over { continue }
         match source {
-            .Path(path) => match open_file(path) {
-                .Ok(held) => h.files.push(move held)
-                .Err(why) => h.fail_with(why, mut events)
+            .Path(path) => if !h.over {
+                match open_file(path) {
+                    .Ok(held) => h.files.push(move held)
+                    .Err(why) => h.fail_with(why, mut events)
+                }
             }
             .Pipe { fd, name } => h.take_pipe(std.os.from_raw(fd), name, now)
         }
@@ -139,19 +139,18 @@ priv fn open_file(path: str) -> Result<Held, str> needs { std.sys.Fs } {
 }
 
 /// Starts to send file `at`.
-fn Haul.send(mut h: Haul, at: u64, addresses: Result<Vec<std.sys.SocketAddr>, str>, endpoint: rex.wire.Endpoint, ticket: str, seed: u64, now: u64, mut events: Vec<Event>)
-    needs { std.sys.Fs, std.sys.Net, std.os.Libc }
+fn Haul.send(mut h: Haul, at: u64, endpoint: rex.wire.Endpoint, ticket: str, seed: u64, now: u64, mut events: Vec<Event>)
+    needs { Addresses, std.sys.Fs, std.sys.Net, std.os.Libc }
 {
     if h.over || at >= h.files.len() { return }
-    h.connect(addresses, endpoint, ticket, .Up { at }, seed, now, mut events)
+    h.connect(endpoint, ticket, .Up { at }, seed, now, mut events)
 }
 
-fn Haul.receive(
-    mut h: Haul, folder: str, name: str, addresses: Result<Vec<std.sys.SocketAddr>, str>, endpoint: rex.wire.Endpoint, ticket: str, seed: u64, now: u64
-    mut events: Vec<Event>
-) needs { std.sys.Fs, std.sys.Net, std.os.Libc } {
+fn Haul.receive(mut h: Haul, folder: str, name: str, endpoint: rex.wire.Endpoint, ticket: str, seed: u64, now: u64, mut events: Vec<Event>)
+    needs { Addresses, std.sys.Fs, std.sys.Net, std.os.Libc }
+{
     match create_file(folder, safe_name(name)) {
-        .Ok((file, path)) => h.connect(addresses, endpoint, ticket, .Down { file: move file, path }, seed, now, mut events)
+        .Ok((file, path)) => h.connect(endpoint, ticket, .Down { file: move file, path }, seed, now, mut events)
         .Err(why) => h.fail_with(why, mut events)
     }
 }
@@ -175,30 +174,19 @@ priv fn create_file(folder: str, name: str) -> Result<(std.os.Fd, str), str> nee
     .Err("$folder has too many files called $name.")
 }
 
-priv fn Haul.connect(
-    mut h: Haul, addresses: Result<Vec<std.sys.SocketAddr>, str>, endpoint: rex.wire.Endpoint, ticket: str, move way: Way, seed: u64, now: u64
-    mut events: Vec<Event>
-) needs { std.sys.Fs, std.sys.Net, std.os.Libc } {
+priv fn Haul.connect(mut h: Haul, endpoint: rex.wire.Endpoint, ticket: str, move way: Way, seed: u64, now: u64, mut events: Vec<Event>)
+    needs { Addresses, std.sys.Fs, std.sys.Net, std.os.Libc }
+{
     let host = match endpoint {
         .Unix { .. } => "localhost"
         .Tcp { host: name, port } => if name.contains(":") { "[$name]:$port" } else { "$name:$port" }
     }
     let parsed: Option<rex.wire.Ticket> = try { .Some(rex.wire.Ticket.parse(ticket)?) } catch { rex.wire.Malformed { .. } => .None }
-    let blank = parsed ?? rex.wire.Ticket { bytes: [0u8; 16] }
+    let stream = ByteStream.new(host, parsed ?? rex.wire.Ticket { bytes: [0u8; 16] }, way is .Up { .. }, seed)
+    if parsed is .None { stream.on_closed("The Rex server sent something rex-blood can't read.") }
     let line = Line {
-        host, ticket: blank, stream: ByteStream.new(host, blank, way is .Up { .. }, seed), addresses: Vec.new(), next: 0, fd: .None, connected: false
-        dial_until: now + DIAL_TIME, watched: 0, way: move way, told: 0, told_at: now
-    }
-    match (parsed, addresses) {
-        (.None, _) => line.stream.on_closed("The Rex server sent something rex-blood can't read.")
-        (_, .Err(why)) => line.stream.on_closed(why)
-        (_, .Ok(found)) => {
-            line.addresses = found.clone()
-            match endpoint {
-                .Unix { path } => line.open_unix(path, now)
-                .Tcp { .. } => line.next_address(now)
-            }
-        }
+        endpoint: endpoint.clone(), stream: move stream, fd: .None, connected: false, ask_at: now, dial_until: now + DIAL_TIME, watched: 0, way: move way
+        told: 0, told_at: now
     }
     if h.lines.try_pop() is .Some(old) { old.release() }
     h.lines.push(move line)
@@ -218,39 +206,42 @@ priv fn Line.open_unix(mut l: Line, path: str, now: u64) needs { std.os.Libc, st
 }
 
 priv fn Line.put_socket(mut l: Line, move fd: std.os.Fd) needs { std.sys.Net } {
-    // Closing the old one takes it out of the poller as well.
     if std.mem.replace(mut l.fd, .Some(move fd)) is .Some(old) { std.sys.Net.close_quiet(move old) }
-    l.watched = 0
-    l.connected = false
 }
 
-/// The ticket is good for one hello, so another address can only be tried before that.
-priv fn Line.next_address(mut l: Line, now: u64) needs { std.sys.Net } {
-    while l.next < l.addresses.len() {
-        let address = l.addresses[l.next]
-        l.next += 1
-        let started: Option<std.os.TcpConnectStart> = try { .Some(std.sys.Net.connect_start(address)?) } catch { std.sys.IoError { .. } => .None }
-        l.dial_until = now + DIAL_TIME
-        match move started {
-            .Some(.Connected { fd }) => {
-                l.put_socket(move fd)
-                l.connected = true
-                l.stream.on_open(now)
-                return
-            }
-            .Some(.InProgress { fd }) => {
-                l.put_socket(move fd)
-                return
-            }
-            .None => {}
+priv fn Line.open_tcp(mut l: Line, address: std.sys.SocketAddr, now: u64) needs { std.sys.Net } {
+    let started: Option<std.os.TcpConnectStart> = try { .Some(std.sys.Net.connect_start(address)?) } catch { std.sys.IoError { .. } => .None }
+    match move started {
+        .Some(.Connected { fd }) => {
+            l.put_socket(move fd)
+            l.connected = true
+            l.stream.on_open(now)
         }
+        .Some(.InProgress { fd }) => {
+            l.put_socket(move fd)
+            l.dial_until = now + DIAL_TIME
+        }
+        .None => l.stream.on_closed(UNREACHABLE)
     }
-    l.stream.on_closed("The host can't be reached.")
 }
+
+/// Sees to it that there is a connection, which can take a while.
+priv fn Line.connect(mut l: Line, now: u64) needs { Addresses, std.sys.Net, std.os.Libc } {
+    if l.connected || l.stream.is_over() { return }
+    if now >= l.dial_until {
+        l.stream.on_closed(UNREACHABLE)
+        return
+    }
+    if l.fd is .Some(_) || now < l.ask_at { return }
+    l.ask_at = now + ASK_EVERY
+    if l.endpoint is .Unix { path } { l.open_unix(path, now) } else if Addresses.address_of(l.endpoint) is .Some(address) { l.open_tcp(address, now) }
+}
+
+priv const UNREACHABLE: str = "The host can't be reached."
 
 /// Something that the poller watches for this transfer is ready.
 fn Haul.on_ready(mut h: Haul, event: std.sys.PollEvent, now: u64, mut buffer: std.bytes.Bytes, mut events: Vec<Event>)
-    needs { std.sys.Fs, std.sys.Net, std.os.Libc }
+    needs { Addresses, std.sys.Fs, std.sys.Net, std.os.Libc }
 {
     if h.over { return }
     h.read_pipe(mut buffer, mut events)
@@ -289,14 +280,12 @@ fn Haul.read_pipe(mut h: Haul, mut buffer: std.bytes.Bytes, mut events: Vec<Even
 }
 
 priv fn Line.connect_done(mut l: Line, now: u64) needs { std.sys.Net } {
-    let done = match l.fd {
-        .Some(fd) => try { std.sys.Net.connect_finish(fd)?; true } catch { std.sys.IoError { .. } => false }
-        .None => false
-    }
+    let .Some(fd) = l.fd else { return }
+    let done = try { std.sys.Net.connect_finish(fd)?; true } catch { std.sys.IoError { .. } => false }
     if done {
         l.connected = true
         l.stream.on_open(now)
-    } else { l.next_address(now) }
+    } else { l.stream.on_closed(UNREACHABLE) }
 }
 
 priv fn Line.read(mut l: Line, mut buffer: std.bytes.Bytes, now: u64) needs { std.sys.Fs, std.sys.Net } {
@@ -332,7 +321,7 @@ priv fn Line.save(mut l: Line, bytes: [u8]) needs { std.sys.Fs } {
 }
 
 /// Moves what can be moved without waiting, and tells how it stands.
-fn Haul.look_after(mut h: Haul, now: u64, mut events: Vec<Event>) needs { std.sys.Fs, std.sys.Net, std.os.Libc } {
+fn Haul.look_after(mut h: Haul, now: u64, mut events: Vec<Event>) needs { Addresses, std.sys.Fs, std.sys.Net, std.os.Libc } {
     if h.over { return }
     if !h.pipes.is_empty() && now >= h.pipes[0].until {
         h.fail_with("The program that filled the clipboard doesn't answer.", mut events)
@@ -340,7 +329,7 @@ fn Haul.look_after(mut h: Haul, now: u64, mut events: Vec<Event>) needs { std.sy
     }
     if h.lines.is_empty() { return }
     h.lines[0].stream.on_tick(now)
-    if !h.lines[0].connected && !h.lines[0].stream.is_over() && now >= h.lines[0].dial_until { h.lines[0].next_address(now) }
+    h.lines[0].connect(now)
     if h.lines[0].connected { h.lines[0].pump(h.files, now) }
     let id = h.id
     match h.lines[0].stream.phase() {
@@ -356,11 +345,21 @@ fn Haul.look_after(mut h: Haul, now: u64, mut events: Vec<Event>) needs { std.sy
         }
         .Failed { why } => h.fail_with(why, mut events)
         _ => if h.lines[0].stream.count != h.lines[0].told && now >= h.lines[0].told_at + TELL_EVERY {
-            h.lines[0].told = h.lines[0].stream.count
             h.lines[0].told_at = now
-            events.push(.Moved { id, bytes: h.lines[0].told })
+            let arrived = h.lines[0].arrived()
+            if arrived > h.lines[0].told {
+                h.lines[0].told = arrived
+                events.push(.Moved { id, bytes: arrived })
+            }
         }
     }
+}
+
+/// How much of the file is on the other side. The kernel alone can hold megabytes that a slow host has yet to get.
+priv fn Line.arrived(l: Line) -> u64 needs { std.os.Libc } {
+    if l.way is .Down { .. } { return l.stream.count }
+    let waiting = l.stream.unsent().len() + (match l.fd { .Some(fd) => rex.link.held_by_kernel(fd), .None => 0 })
+    l.stream.count - std.num.min(waiting, l.stream.count)
 }
 
 priv fn Line.pump(mut l: Line, files: Vec<Held>, now: u64) needs { std.sys.Fs, std.sys.Net } {
@@ -403,7 +402,7 @@ fn Haul.deadline(h: Haul) -> Option<u64> {
     let next: Option<u64> = .None
     for pipe in h.pipes { next = .Some(pipe.until) }
     for line in h.lines {
-        next = if line.connected { line.stream.deadline() } else { .Some(line.dial_until) }
+        next = if line.connected { line.stream.deadline() } else if line.fd is .Some(_) { .Some(line.dial_until) } else { .Some(line.ask_at) }
         if line.stream.count != line.told { next = .Some(std.num.min(next ?? std.u64.MAX, line.told_at + TELL_EVERY)) }
     }
     next
