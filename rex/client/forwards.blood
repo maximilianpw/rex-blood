@@ -65,6 +65,10 @@ priv enum SearchState {
     Known
 }
 
+/// A server can say that a link was clicked, as often as it likes.
+priv const MAX_FORWARDS: u64 = 64
+priv const MAX_WAITING_LINKS: u64 = 8
+priv const LONGEST_LINK: u64 = 8192
 /// Another terminal's ports aren't looked for. They can be typed.
 priv const MAX_SEARCHED: u64 = 100
 
@@ -105,15 +109,22 @@ pub fn Client.follow_local(mut c: Client, spot: Spot, address: str, now: u64, mu
 
 priv fn Client.start_forward(mut c: Client, spot: Spot, port: u16, program: str, followed: Option<LocalLink>) needs { rex.link.Rex } {
     let .Some(i) = c.host_at(spot.host) else { return }
-    if c.forwards.find_index({ f => f.host == spot.host && f.port == port }) is .Some(at) {
-        let listens_at = c.forwards[at].listens_at
-        if followed is .Some(link) {
-            if listens_at is .Some(here) { c.effects.push(.OpenLocal { url: link.at(here) }) } else { c.forwards[at].links.push(link.clone()) }
-        } else if listens_at is .Some(here) { c.say(.Info, "Port $port of ${c.hosts[i].name} is at 127.0.0.1:$here already.") }
+    let known = c.forwards.find_index { f => f.host == spot.host && f.port == port }
+    if !c.hosts[i].is_online() && (known is .None || followed is .Some(_)) {
+        c.say(.Error, "Port $port of ${c.hosts[i].name} can't be reached, because the host isn't connected.")
         return
     }
-    if !c.hosts[i].is_online() {
-        c.say(.Error, "Port $port of ${c.hosts[i].name} can't be forwarded, because the host isn't connected.")
+    if known is .Some(at) {
+        match (c.forwards[at].listens_at, followed) {
+            (.Some(here), .Some(link)) => c.effects.push(.OpenLocal { url: link.at(here) })
+            (.Some(here), .None) => c.say(.Info, "Port $port of ${c.hosts[i].name} is at 127.0.0.1:$here already.")
+            (.None, .Some(link)) => if !c.forwards[at].links.contains(link) && c.forwards[at].links.len() < MAX_WAITING_LINKS { c.forwards[at].links.push(link.clone()) }
+            (.None, .None) => {}
+        }
+        return
+    }
+    if c.forwards.len() >= MAX_FORWARDS {
+        c.say(.Error, "Port $port of ${c.hosts[i].name} can't be forwarded, because $MAX_FORWARDS ports are already. Stop one of them first.")
         return
     }
     let id = rex.link.ForwardId { raw: c.next_forward }
@@ -276,6 +287,7 @@ struct LocalLink {
 fn LocalLink.at(link: LocalLink, port: u16) -> str { "${link.before}${link.host}:$port${link.after}" }
 
 fn read_local(address: str) -> Option<LocalLink> {
+    if address.len() > LONGEST_LINK || std.bytes.of_str(address).any({ b => b < 32 || b == 127 }) { return .None }
     let start = (address.find("://") ?? return .None) + 3
     let default: u16 = match std.text.ascii_lower_str(address[..start - 3].clone()) { "http" => 80, "https" => 443, _ => return .None }
     // Browsers take a backslash for a slash.
