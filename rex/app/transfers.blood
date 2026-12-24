@@ -95,7 +95,7 @@ fn App.host_name(a: App, pane: rex.link.PaneId) -> Option<str> {
     a.name_of(spot.host)
 }
 
-priv fn App.name_of(a: App, host: rex.link.HostId) -> Option<str> {
+fn App.name_of(a: App, host: rex.link.HostId) -> Option<str> {
     for row in a.client.hosts() { if row.host == host { return .Some(if row.local { "this computer" } else { row.name.clone() }) } }
     .None
 }
@@ -188,7 +188,7 @@ pub fn App.on_transfer(mut a: App, move event: rex.transfer.Event, now: u64) nee
             let name = rex.model.clean_text(rex.transfer.leaf(path), 80)
             if a.end_transfer(id) is .Some(_) {
                 a.say("$name is in ${a.transfers.folder} now.", .Success, now)
-                a.errands.push(.Open(rex.transfer.address_of(path)))
+                if starts_program(path) { a.say_unopened(path, now) } else { a.errands.push(.OpenFetched(path)) }
             } else { a.say("$name had arrived before it was cancelled. It is in ${a.transfers.folder}.", .Info, now) }
         }
         .Failed { id, why } => if a.end_transfer(id) is .Some(ended) {
@@ -238,8 +238,10 @@ fn App.on_passage(mut a: App, id: u64, move result: Result<rex.client.Passage, s
                 if a.end_transfer(id) is .Some(ended) { a.say("${ended.failure()}. It is bigger than 2 GiB.", .Error, now) }
                 return
             }
-            a.transfers.under_way[i].files = [rex.transfer.Named { name: rex.transfer.safe_name(passage.name), size: passage.size }]
-            a.errands.push(.Carry(.Receive { id, endpoint: passage.endpoint, ticket: passage.ticket, folder: a.transfers.folder.clone(), name: passage.name }))
+            // The person agreed to a file of this name. The server may answer with any other.
+            let name = a.transfers.under_way[i].files[0].name.clone()
+            a.transfers.under_way[i].files = [rex.transfer.Named { name: name.clone(), size: passage.size }]
+            a.errands.push(.Carry(.Receive { id, endpoint: passage.endpoint, ticket: passage.ticket, folder: a.transfers.folder.clone(), name }))
         }
     }
 }
@@ -260,6 +262,23 @@ fn App.takes_files(a: App) -> Option<rex.link.PaneId> {
     if a.terminals[i].screen.is_searching() || a.terminals[i].screen.is_copying() { .None } else { .Some(a.terminals[i].pane) }
 }
 
+/// Files or an image from the clipboard, for the pane. What is typed while another one opens waits for that, but files
+/// don't, so nobody gets them then. False when there are no files in the list.
+fn App.paste_files(mut a: App, pane: rex.link.PaneId, list: str, now: u64) -> bool {
+    if a.client.is_awaiting() && !rex.transfer.listed_files(list).is_empty() {
+        a.say(TOO_EARLY, .Warning, now)
+        return true
+    }
+    a.send_listed(a.client.spot_of(pane), list, now)
+}
+
+fn App.paste_image(mut a: App, pane: rex.link.PaneId, fd: i32, now: u64) {
+    let image: Vec<rex.transfer.Source> = [.Pipe { fd, name: "pasted-image.png" }]
+    if a.client.is_awaiting() { a.refuse(image, TOO_EARLY, now) } else { a.send_files(pane, image, now) }
+}
+
+priv const TOO_EARLY: str = "Nothing was sent, because the pane that has the focus next is still on its way. Paste again when it is there."
+
 /// Whether the pane's terminal runs on this computer.
 fn App.is_here(a: App, pane: rex.link.PaneId) -> bool {
     let .Some(spot) = a.client.spot_of(pane) else { return false }
@@ -267,7 +286,11 @@ fn App.is_here(a: App, pane: rex.link.PaneId) -> bool {
 }
 
 /// Lets the person choose files for the focused terminal.
-fn App.choose_files(mut a: App) needs { rex.desktop.Desktop } {
+fn App.choose_files(mut a: App, now: u64) needs { rex.desktop.Desktop } {
+    if a.transfers.choosing is .Some(_) {
+        a.say("A dialog for files is open already. What you choose in it goes to the terminal that it was opened for.", .Info, now)
+        return
+    }
     a.transfers.choosing = match a.client.focused_pane() { .Some(pane) => a.client.spot_of(pane), .None => .None }
     if a.transfers.choosing is .Some(_) { rex.desktop.Desktop.choose_files("Insert files") }
 }
@@ -281,34 +304,23 @@ fn App.chosen(mut a: App, addresses: Vec<str>, now: u64) {
     let _ = a.send_listed(chosen_for, list, now)
 }
 
-/// A question of ours, where a server's custom action has its own number.
-priv const PATH_CALL: str = "rex-blood.insert-file"
-
 /// Without a dialog of the desktop, a path has to do.
 fn App.ask_for_path(mut a: App) {
     if a.transfers.choosing is .None { return }
     let prompt = rex.wire.Prompt {
-        call_id: PATH_CALL, title: "Insert a file", placeholder: "The path of a file on this computer", confirm: "Insert", kind: .Input { value: "" }
+        call_id: "", title: "Insert a file", placeholder: "The path of a file on this computer", confirm: "Insert", kind: .Input { value: "" }
     }
-    let facts = a.facts_now()
-    // No host asks this.
-    a.panels.ask(rex.link.HostId { raw: std.u32.MAX }, prompt, facts)
+    a.ask(OURS, prompt)
 }
 
-/// The answer to `ask_for_path`. False when it is for somebody else.
-fn App.path_given(mut a: App, call_id: str, answer: rex.client.Answer, now: u64) -> bool {
-    if call_id != PATH_CALL { return false }
+/// The answer to `ask_for_path`.
+fn App.path_given(mut a: App, answer: rex.client.Answer, now: u64) {
     let given = match answer { .Text(text) => text.trim().clone(), _ => "" }
     if given.starts_with("file:") { given = rex.transfer.path_of(given) ?? "" }
     if given.starts_with("~/") && !a.transfers.home.is_empty() { given = "${a.transfers.home}${given[1..]}" }
     let chosen_for = std.mem.take(mut a.transfers.choosing)
-    if given.is_empty() || chosen_for is .None { return true }
-    if !given.starts_with("/") {
-        a.say("Nothing was sent. The path has to begin with / or ~/.", .Warning, now)
-        return true
-    }
-    a.send_to(chosen_for, [.Path(given)], now)
-    true
+    if given.is_empty() || chosen_for is .None { return }
+    if given.starts_with("/") { a.send_to(chosen_for, [.Path(given)], now) } else { a.say("Nothing was sent. The path has to begin with / or ~/.", .Warning, now) }
 }
 
 /// Something from another program is over the window, or has left it.
