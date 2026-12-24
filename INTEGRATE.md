@@ -17,8 +17,12 @@ priv fn own_layers(config: rex.config.Config) -> Vec<rex.wire.KeyLayer> { config
 2. Then drop the old form in `rex/keys/table.blood`: `|| binding.source == OWN_LAYER` in `Table.build`, and the
    second sentence of the comment on `OWN_LAYER`. Delete the test "the client's own layer can say when among the
    arguments" in `rex/keys/matcher_tests.blood`.
-3. Test in `rex/client` that a server's action with `when = "searching"` is sent with its arguments as written,
-   and that its keys go to the pane while Find is closed.
+3. The test "the server puts rex-blood's shortcuts together with those of its config" in
+   `rex/client/keymaps_tests.blood` looks for `"when":"searching"` in the request. It should look for a layer called
+   `rex.keys.SEARCH_LAYER`. Add one where a server's action has `when = .Searching`: it is sent with its arguments
+   as written, and its keys go to the pane while Find is closed.
+
+I tried 1, 2 and the first half of 3 in a copy, and the whole suite and the linter pass.
 
 `docs/config.md` and `docs/architecture.md` describe the state after this change.
 
