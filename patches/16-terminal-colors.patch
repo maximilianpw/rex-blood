@@ -1,10 +1,11 @@
-Terminal: with PaneState.bold_is_bright, bold text in one of the first eight colours takes the bright one, on
-a reversed cell too.
+`min_contrast` changes text only, so that box drawing, blocks, braille and Powerline signs keep their exact
+colour. `PaneState.bold_is_bright` shows bold text in the bright colours.
 
-diff -ruN a/pkg/ui/terminal/render.blood b/pkg/ui/terminal/render.blood
+diff --git a/pkg/ui/terminal/render.blood b/pkg/ui/terminal/render.blood
+index c868da8..9a4a426 100644
 --- a/pkg/ui/terminal/render.blood
 +++ b/pkg/ui/terminal/render.blood
-@@ -112,14 +112,24 @@
+@@ -112,14 +112,24 @@ priv fn rn_resolve_color(palette: vt.Palette, color: vt.Color, fallback: Srgb) -
      }
  }
  
@@ -30,7 +31,39 @@ diff -ruN a/pkg/ui/terminal/render.blood b/pkg/ui/terminal/render.blood
      let bg0: Srgb = rn_resolve_color(palette, style.bg(), base_bg)
      let is_rev: bool = style.has_attr(vt.ATTR_REVERSE)
      let fg1: Srgb = if is_rev { bg0 } else { fg0 }
-@@ -1314,12 +1324,14 @@
+@@ -133,6 +143,13 @@ priv fn rn_resolve_run_colors(
+     (fg3, bg1)
+ }
+ 
++/// Shapes that programs join to the background of a neighbouring cell, so they keep the exact colour
++/// whatever `min_contrast` asks of text: legacy computing and the Powerline range. The ones in
++/// `is_cell_art` are drawn elsewhere, by the same rule.
++priv fn rn_is_shape(cp: u32) -> bool {
++    (cp >= 0xe0b0u32 && cp <= 0xe0d7u32) || (cp >= 0x1fb00u32 && cp <= 0x1fbffu32) || (cp >= 0x1cc00u32 && cp <= 0x1cebfu32)
++}
++
+ priv fn rn_underline_style(u: vt.Underline) -> UnderlineStyle {
+     match u {
+         .None => UnderlineStyle.None,
+@@ -984,6 +1001,7 @@ priv fn rn_emit_pinned_run<Msg>(
+     line_size: vt.LineSize,
+     font: ui.Font,
+     fg: Srgb,
++    shape_fg: Srgb,
+     is_dim: bool,
+     method: ui.tokens.WidthMethod,
+     unmerged_ri: [u64],
+@@ -1019,7 +1037,8 @@ priv fn rn_emit_pinned_run<Msg>(
+             if state.color_emoji_icons && rn_is_color_emoji(glyph) {
+                 deferred.push(RnDeferredChild.Emoji { x, span_w: step.to_f32() * step_cw, cluster: move glyph, is_dim })
+             } else {
+-                let ink: Srgb = rn_effective_cell_ink(cur_col, step, fg, block_cursor_col, cursor_text, sel_span, state.selection_fg_override)
++                let own: Srgb = if rn_is_shape(cp) { shape_fg } else { fg }
++                let ink: Srgb = rn_effective_cell_ink(cur_col, step, own, block_cursor_col, cursor_text, sel_span, state.selection_fg_override)
+                 rn_emit_text_at(mut v, x, step.to_f32() * step_cw + step_cw * 4.0, text_h, slide_y, glyph, font, ink)
+             }
+             cur_col += step
+@@ -1305,12 +1324,14 @@ priv fn rn_emit_row<Msg>(
              }
  
              // `vt.Snapshot` omits reversed cells whose foreground is `Color.Default`; paint them using `base_fg`.
@@ -47,7 +80,7 @@ diff -ruN a/pkg/ui/terminal/render.blood b/pkg/ui/terminal/render.blood
                      })
                  }
              }
-@@ -1390,13 +1402,13 @@
+@@ -1381,13 +1402,14 @@ priv fn rn_emit_row<Msg>(
                      continue
                  }
                  let r_end: u64 = if run.end_col > vis_cols { vis_cols } else { run.end_col }
@@ -58,12 +91,13 @@ diff -ruN a/pkg/ui/terminal/render.blood b/pkg/ui/terminal/render.blood
                  let run_w: f32 = span_cols.to_f32() * step_cw
  
                  if run.pinned {
--                    let (shape_fg, _) = rn_resolve_run_colors(state.snap_palette, 1.0, run.style, base_fg, base_bg)
+-                    rn_collect_pinned_cell_art(mut v, run, row_idx, vis_cols, step_cw, ch, fg, method, unmerged_ri, wide_pua, state.media, mut vec_prims)
 +                    let (shape_fg, _) = rn_resolve_run_colors(state.snap_palette, 1.0, state.bold_is_bright, run.style, base_fg, base_bg)
-                     rn_collect_pinned_cell_art(mut v, run, row_idx, vis_cols, step_cw, ch, shape_fg, method, unmerged_ri, wide_pua, state.media, mut vec_prims)
++                    rn_collect_pinned_cell_art(mut v, run, row_idx, vis_cols, step_cw, ch, shape_fg, method, unmerged_ri, wide_pua, state.media, mut vec_prims)
                  }
                  let skip_deco: bool = run.pinned && state.media.virtual_runs.len() > 0u64 && rn_run_is_all_placeholder(state.media, row_idx, run.start_col, r_end)
-@@ -1441,10 +1453,10 @@
+                 if !skip_deco {
+@@ -1432,9 +1454,10 @@ priv fn rn_emit_row<Msg>(
                  if run.end_col <= run.start_col || run.start_col >= vis_cols || run.style.has_attr(vt.ATTR_HIDDEN) {
                      continue
                  }
@@ -71,12 +105,19 @@ diff -ruN a/pkg/ui/terminal/render.blood b/pkg/ui/terminal/render.blood
 +                let (fg, _) = rn_resolve_run_colors(state.snap_palette, state.min_contrast, state.bold_is_bright, run.style, base_fg, base_bg)
                  let font: ui.Font = rn_font_for_style(state, run.style, row_font_pt)
                  if run.pinned {
--                    let (shape_fg, _) = rn_resolve_run_colors(state.snap_palette, 1.0, run.style, base_fg, base_bg)
 +                    let (shape_fg, _) = rn_resolve_run_colors(state.snap_palette, 1.0, state.bold_is_bright, run.style, base_fg, base_bg)
                      rn_emit_pinned_run(
                          mut v,
                          mut deferred,
-@@ -1663,7 +1675,7 @@
+@@ -1452,6 +1475,7 @@ priv fn rn_emit_row<Msg>(
+                         line_size,
+                         font,
+                         fg,
++                        shape_fg,
+                         run.style.has_attr(vt.ATTR_DIM),
+                         method,
+                         unmerged_ri,
+@@ -1652,7 +1676,7 @@ fn rn_collect_want_glyphs(state: PaneState, mut out: Vec<WantGlyphTex>) {
                  continue
              }
              let r_end: u64 = if run.end_col > vis_cols { vis_cols } else { run.end_col }
@@ -85,10 +126,38 @@ diff -ruN a/pkg/ui/terminal/render.blood b/pkg/ui/terminal/render.blood
              let n: u64 = run.text.len()
              let at: u64 = 0u64
              let cur_col: u64 = run.start_col
-diff -ruN a/pkg/ui/terminal/session.blood b/pkg/ui/terminal/session.blood
+diff --git a/pkg/ui/terminal/render_tests.blood b/pkg/ui/terminal/render_tests.blood
+index 70643c4..a043458 100644
+--- a/pkg/ui/terminal/render_tests.blood
++++ b/pkg/ui/terminal/render_tests.blood
+@@ -641,3 +641,22 @@ test "view_pane honors bg_alpha, dim_alpha, cursor_blink_enabled, and multi-pane
+     assert sh2.core.fb.runs.len() >= 2u64
+     w2.close()
+ }
++
++test "min_contrast moves text and leaves box drawing and Powerline shapes in the program's exact colour" {
++    let s: PaneState = PaneState.new(3u64, 20u64, .Light)
++    s.min_contrast = 4.5
++    rnt_feed(mut s, "\x1b[?25l\x1b[38;2;255;255;0mé─\u{e0b0}\u{e0bc}")
++    let w: ui.Scene<u8> = ui.Scene.open<u8>(128u64, 300.0, 120.0)
++    w.prefer(.Instant)
++    let sh: ui.Window = ui.Window.headless(.Light)
++    let app: RntApp = RntApp { pane: move s }
++    let _ = w.step_with(app, mut sh, ui.OutlineText { advance: 8.4 }, rnt_app_draw)
++    assert sh.core.fb.runs.len() == 2u64
++    assert sh.core.fb.runs[0u64].rgba[0u64] < 200u8
++    assert sh.core.fb.runs[1u64].rgba == [255u8, 255u8, 0u8, 255u8]
++    assert sh.core.fb.quads.any({ q =>
++        let fill = std.simd.f16x4.to_array(q.fill)
++        fill[0].to_f32() == 1.0 && fill[1].to_f32() == 1.0 && fill[2].to_f32() == 0.0 && fill[3].to_f32() == 1.0
++    })
++    w.close()
++}
+diff --git a/pkg/ui/terminal/session.blood b/pkg/ui/terminal/session.blood
+index 0b17bea..f0da589 100644
 --- a/pkg/ui/terminal/session.blood
 +++ b/pkg/ui/terminal/session.blood
-@@ -183,6 +183,7 @@
+@@ -174,6 +174,7 @@ pub struct PaneState {
      platform: HostPlatform,
      option_as_alt: vt.OptionAsAlt,
      min_contrast: f32,

@@ -1,10 +1,8 @@
-Rex places the text of a session with libghostty-vt, so a picture has to take the same room here:
-the cursor after it, its size in cells, its automatic ID, and what clearing the screen removes. The
-test rex/native/agreement_tests.blood compares the two. A picture that a snapshot brings back comes
-in one command, so one may be as long as in Ghostty. Drop a part when Blood's pkg/vt does the same.
+A Kitty picture takes the same room as in libghostty-vt, with which Rex places the text around it, and one huge
+picture or thousands of tiny ones stay fast. rex/native/agreement_tests.blood compares the two.
 
 diff --git a/pkg/vt/feed.blood b/pkg/vt/feed.blood
-index 2dc55a7..8385bbd 100644
+index 2dc55a7..e0705e0 100644
 --- a/pkg/vt/feed.blood
 +++ b/pkg/vt/feed.blood
 @@ -269,26 +269,20 @@ priv fn feed_apply_kitty_result(
@@ -47,11 +45,24 @@ index 2dc55a7..8385bbd 100644
          if s.has_double_width {
              s.cursor.col = screen_clamp_col_dw(s, s.cursor.row, s.cursor.col)
          }
+@@ -1964,6 +1958,12 @@ priv fn feed_active(mut s: Screen, mut modes: Modes, mut p: Parser, mut sink: Te
+                 }
+                 if i >= n { return n }
+             }
++            if (p.state is .SosPmApcString) && p.str_kind == 2u8 {
++                let e: u64 = scan_osc_payload(data, i, n)
++                p.str_push_run(data[i..e], KITTY_MAX_CHUNK_BYTES)
++                i = e
++                if i >= n { return n }
++            }
+             feed_one_byte(mut s, mut modes, mut p, mut sink, mut palette, pixel_size, data[i])
+             i += 1u64
+             if !(sink.action is .None) { return i }
 diff --git a/pkg/vt/kitty/graphics.blood b/pkg/vt/kitty/graphics.blood
-index 2aa050a..582fe3c 100644
+index 2aa050a..eaa7a71 100644
 --- a/pkg/vt/kitty/graphics.blood
 +++ b/pkg/vt/kitty/graphics.blood
-@@ -16,14 +16,16 @@ pub const KITTY_MAX_PIXELS: u64 = 64u64 * 1024u64 * 1024u64
+@@ -16,14 +16,19 @@ pub const KITTY_MAX_PIXELS: u64 = 64u64 * 1024u64 * 1024u64
  /// Maximum number of frames per image including the root frame.
  pub const KITTY_MAX_FRAMES: u64 = 1024u64
  
@@ -59,6 +70,9 @@ index 2aa050a..582fe3c 100644
 -pub const KITTY_MAX_CHUNK_BYTES: u64 = 32u64 * 1024u64 * 1024u64
 +/// Maximum buffered base64 bytes accepted across a single chunked (`m=1`) transmission (65 MiB, like one APC in libghostty-vt).
 +pub const KITTY_MAX_CHUNK_BYTES: u64 = 65u64 * 1024u64 * 1024u64
++
++/// Maximum images stored per `KittyGraphicsStore`, however small they are. The oldest one makes room.
++pub const KITTY_MAX_IMAGES: u64 = 4096u64
  
  /// Maximum concurrent Kitty placements stored per `KittyGraphicsStore`.
  pub const KITTY_MAX_PLACEMENTS: u64 = 32_768u64
@@ -70,21 +84,19 @@ index 2aa050a..582fe3c 100644
  priv const KG_I32_MAX_U64: u64 = 2147483647u64
  priv const KG_I32_MIN_MAG: u64 = 2147483648u64
  
-@@ -1755,51 +1757,47 @@ priv fn kg_promote_frame_to_rgba(
+@@ -1755,8 +1760,9 @@ priv fn kg_promote_frame_to_rgba(
      idx
  }
  
 -priv fn kg_alloc_image_id(mut st: KittyGraphicsStore) -> u32 {
 -    let start: u32 = if st.next_id == 0u32 { 1u32 } else { st.next_id }
 +priv fn kg_alloc_image_id(mut st: KittyGraphicsStore, numbered: bool) -> u32 {
-+    let start: u32 = if numbered { 1u32 } else { st.next_id }
++    if numbered { return kg_lowest_free_id(st) }
++    let start: u32 = st.next_id
      let cand: u32 = start
      while st.get_image(cand) is .Some(_) {
          cand = if cand == std.u32.MAX { 1u32 } else { cand + 1u32 }
-         if cand == start { break }
-     }
--    st.next_id = if cand == std.u32.MAX { 1u32 } else { cand + 1u32 }
-+    if !numbered { st.next_id = if cand == std.u32.MAX { 1u32 } else { cand + 1u32 } }
+@@ -1766,40 +1772,46 @@ priv fn kg_alloc_image_id(mut st: KittyGraphicsStore) -> u32 {
      cand
  }
  
@@ -92,6 +104,16 @@ index 2aa050a..582fe3c 100644
 -    if num == 0u32 || den == 0u64 { return 0u32 }
 -    let q: u64 = (num.to_u64() - 1u64) / den + 1u64
 -    if q > KG_U32_MAX_U64 { std.u32.MAX } else { q.to_u32() }
++priv fn kg_lowest_free_id(st: KittyGraphicsStore) -> u32 {
++    let n: u64 = st.images.len()
++    let taken: Vec<bool> = [false for _ in 0..n]
++    for image in st.images {
++        let id: u64 = image.id.to_u64()
++        if id <= n { taken[id - 1u64] = true }
++    }
++    ((taken.find_index({ is_taken => !is_taken }) ?? n) + 1u64).to_u32()
++}
++
 +priv fn kg_scale_u32(value: u32, num: u32, den: u32) -> u32 {
 +    if den == 0u32 { return 0u32 }
 +    let rounded: u64 = (value.to_u64() * num.to_u64() + den.to_u64() / 2u64) / den.to_u64()
@@ -151,7 +173,7 @@ index 2aa050a..582fe3c 100644
  }
  
  priv fn kg_find_parent_placement(
-@@ -1907,33 +1905,15 @@ priv fn kg_place_image(
+@@ -1907,33 +1919,15 @@ priv fn kg_place_image(
      let avail_h: u32 = if cmd.src_y < img_h { img_h - cmd.src_y } else { 0u32 }
      let src_h: u32 = if cmd.src_h > 0u32 && cmd.src_h < avail_h { cmd.src_h } else { avail_h }
  
@@ -192,7 +214,7 @@ index 2aa050a..582fe3c 100644
  
      let placement: KittyPlacement = KittyPlacement {
          image_id,
-@@ -1944,8 +1924,8 @@ priv fn kg_place_image(
+@@ -1944,8 +1938,8 @@ priv fn kg_place_image(
          src_y: cmd.src_y,
          src_w,
          src_h,
@@ -203,7 +225,7 @@ index 2aa050a..582fe3c 100644
          cols: disp_cols,
          rows: disp_rows,
          req_cols: cmd.cols,
-@@ -2006,7 +1986,7 @@ priv fn kg_exec_transmit_decoded(
+@@ -2006,9 +2000,10 @@ priv fn kg_exec_transmit_decoded(
          }
          cmd.image_id
      } else {
@@ -211,8 +233,11 @@ index 2aa050a..582fe3c 100644
 +        kg_alloc_image_id(mut st, cmd.image_number != 0u32)
      }
      kg_evict_except(mut st, 0u32, byte_size)?
++    if st.images.len() >= KITTY_MAX_IMAGES { kg_remove_image_at(mut st, 0u64, 0u32, true) }
      let rgen: u64 = kg_next_gen(mut st)
-@@ -2823,7 +2803,7 @@ pub fn KittyGraphicsStore.with_limit(max_bytes: u64) -> KittyGraphicsStore {
+     let agen: u64 = kg_next_gen(mut st)
+     let img: KittyImage = KittyImage {
+@@ -2823,7 +2818,7 @@ pub fn KittyGraphicsStore.with_limit(max_bytes: u64) -> KittyGraphicsStore {
          placements: Vec.new<KittyPlacement>(),
          max_bytes,
          used: 0u64,
@@ -221,7 +246,7 @@ index 2aa050a..582fe3c 100644
          completed_loops: Vec.new<u32>(),
          rev: 0u64,
          next_gen: 1u64,
-@@ -3016,6 +2996,14 @@ pub fn KittyGraphicsStore.clear_screen(mut st: KittyGraphicsStore, alt_screen: b
+@@ -3016,6 +3011,14 @@ pub fn KittyGraphicsStore.clear_screen(mut st: KittyGraphicsStore, alt_screen: b
      }
  }
  
@@ -236,7 +261,7 @@ index 2aa050a..582fe3c 100644
  /// Drops all images, placements, and pending chunk state.
  pub fn KittyGraphicsStore.clear_all(mut st: KittyGraphicsStore) {
      if st.images.len() > 0u64 || st.placements.len() > 0u64 {
-@@ -3025,7 +3013,7 @@ pub fn KittyGraphicsStore.clear_all(mut st: KittyGraphicsStore) {
+@@ -3025,7 +3028,7 @@ pub fn KittyGraphicsStore.clear_all(mut st: KittyGraphicsStore) {
      st.placements.clear()
      st.completed_loops.clear()
      st.used = 0u64
@@ -246,7 +271,7 @@ index 2aa050a..582fe3c 100644
  }
  
 diff --git a/pkg/vt/kitty_graphics_tests.blood b/pkg/vt/kitty_graphics_tests.blood
-index a49aea6..f6b47cd 100644
+index a49aea6..0b314c6 100644
 --- a/pkg/vt/kitty_graphics_tests.blood
 +++ b/pkg/vt/kitty_graphics_tests.blood
 @@ -430,15 +430,15 @@ test "query, quiet suppression, ID/number assignment, placement, virtual, relati
@@ -303,8 +328,61 @@ index a49aea6..f6b47cd 100644
  }
  
  test "overlapping same-frame compose returns EINVAL without mutation or promotion" {
+@@ -1606,4 +1606,50 @@ test "external Kitty transfer derives raw size without S= and trims trailing pag
+     assert kg_test_starts_with(short_reps[0u64], "\x1b_Gi=8;EINVAL:")
+     assert short_reps[0u64].contains("pixel data length mismatch")
+     assert t.sink.kitty.get_image(8u32) is .None
+-}
+\ No newline at end of file
++}
++test "thousands of tiny numbered images take the lowest free ids, and the oldest make room" {
++    let st: KittyGraphicsStore = KittyGraphicsStore.new()
++    for _ in 0u64..KITTY_MAX_IMAGES { let _ = kg_test_put_1x1(mut st, "a=t,I=7,f=32,s=1,v=1,q=2") }
++    assert st.image_count() == KITTY_MAX_IMAGES
++    assert st.find_by_number(7u32) == .Some(KITTY_MAX_IMAGES.to_u32())
++    let _ = kg_test_exec(mut st, b"a=d,d=I,i=9")
++    let _ = kg_test_put_1x1(mut st, "a=t,I=8,f=32,s=1,v=1,q=2")
++    assert st.find_by_number(8u32) == .Some(9u32)
++    let _ = kg_test_put_1x1(mut st, "a=t,I=8,f=32,s=1,v=1,q=2")
++    assert st.image_count() == KITTY_MAX_IMAGES && st.get_image(1u32) is .None
++}
++
++test "a Kitty command is the same however its bytes arrive, with stray control bytes in it" {
++    let pixels: str = std.enc.base64_str(Vec.filled<u8>(3u64 * 40u64 * 40u64, 9u8), .Standard)
++    for middle in ["", "\r\n", "\x7f", "\x18", "\x1b[31m"] {
++        let bytes: str = "a\x1b_Ga=T,q=2,i=5,f=24,s=40,v=40;${pixels[0..3000]}$middle${pixels[3000..]}\x1b\\b"
++        let whole: Terminal = Terminal.new(6u64, 20u64)
++        whole.feed_str(bytes)
++        assert whole.kitty_image_count() == (if middle is "\x18" | "\x1b[31m" { 0u64 } else { 1u64 })
++        for size in [1u64, 31, 64, 65, 2999] {
++            let cut: Terminal = Terminal.new(6u64, 20u64)
++            let at: u64 = 0u64
++            while at < bytes.len() {
++                let end: u64 = std.num.min(at + size, bytes.len())
++                cut.feed(std.bytes.of_str(bytes)[at..end])
++                at = end
++            }
++            assert cut.kitty_image_count() == whole.kitty_image_count()
++            assert cut.cursor() == whole.cursor()
++            for row in 0u64..6u64 { assert cut.row_text(row) == whole.row_text(row) }
++        }
++    }
++}
++
++test "a run of bytes overflows the string buffer exactly when its bytes one by one do" {
++    for (first, second) in [(3u64, 5u64), (3u64, 6u64), (8u64, 0u64), (8u64, 1u64), (0u64, 9u64), (20u64, 1u64)] {
++        let single: Parser = Parser.new()
++        let run: Parser = Parser.new()
++        for len in [first, second] {
++            for _ in 0u64..len { single.str_push(7u8, 8u64) }
++            run.str_push_run(Vec.filled<u8>(len, 7u8), 8u64)
++        }
++        assert run.str_overflow == single.str_overflow
++        assert run.str_buf.view_of() == single.str_buf.view_of()
++    }
++}
 diff --git a/pkg/vt/ops.blood b/pkg/vt/ops.blood
-index 2b600aa..3f53711 100644
+index 5ae5af5..136e2cc 100644
 --- a/pkg/vt/ops.blood
 +++ b/pkg/vt/ops.blood
 @@ -2985,6 +2985,11 @@ priv fn screen_dispatch_csi(mut s: Screen, mut modes: Modes, csi: CsiParams, mut
@@ -319,6 +397,48 @@ index 2b600aa..3f53711 100644
              } else if mode == 3u64 && s.has_scrollback {
                  let sb_before: u64 = s.scrollback_len()
                  s.pages.drop_oldest(s.rows)
+diff --git a/pkg/vt/parser.blood b/pkg/vt/parser.blood
+index 43cc718..e99191e 100644
+--- a/pkg/vt/parser.blood
++++ b/pkg/vt/parser.blood
+@@ -252,17 +252,31 @@ pub fn Parser.str_clear(mut p: Parser) {
+ pub fn Parser.str_push(mut p: Parser, b: u8, limit: u64) {
+     if p.str_overflow { return }
+     if p.str_buf.len() >= limit {
+-        p.str_overflow = true
+-        if p.str_buf.cap() > PARSER_STR_SHRINK_CAP {
+-            p.str_buf = std.bytes.Bytes.new()
+-        } else {
+-            p.str_buf.clear()
+-        }
++        p.str_give_up()
+         return
+     }
+     p.str_buf.push_byte(b)
+ }
+ 
++/// Append a run of bytes, with the same outcome as `str_push` for each of them.
++pub fn Parser.str_push_run(mut p: Parser, run: [u8], limit: u64) {
++    if p.str_overflow { return }
++    if p.str_buf.len() + run.len() > limit {
++        p.str_give_up()
++        return
++    }
++    p.str_buf.push_bytes(run)
++}
++
++priv fn Parser.str_give_up(mut p: Parser) {
++    p.str_overflow = true
++    if p.str_buf.cap() > PARSER_STR_SHRINK_CAP {
++        p.str_buf = std.bytes.Bytes.new()
++    } else {
++        p.str_buf.clear()
++    }
++}
++
+ /// Map a byte in `0x60..=0x7E` through DEC Special Graphics when active.
+ pub fn map_dec_graphics(cp: u32) -> u32 {
+     match cp {
 diff --git a/pkg/vt/protocol_wiring_tests.blood b/pkg/vt/protocol_wiring_tests.blood
 index 0b320d9..cb7e03b 100644
 --- a/pkg/vt/protocol_wiring_tests.blood
