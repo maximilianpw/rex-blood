@@ -1,0 +1,132 @@
+namespace rex.chrome
+
+/// A tiled pane that is carried by its header, and where it lands when it is let go now.
+@derive(Copy, Eq, Show)
+pub struct Carry { pub pane: u64, pub onto: Option<Landing> }
+
+/// Never the pane that is carried.
+@derive(Copy, Eq, Show)
+pub enum Landing {
+    /// Beside a pane, which gives up half of its place on that side.
+    Beside { pane: u64, side: rex.model.Toward }
+    /// The two panes change places.
+    Swap { pane: u64 }
+    /// In another tab of the session on show.
+    Tab { tab: u64 }
+}
+
+/// Where a tab on top is in the window.
+@derive(Copy, Eq, Show)
+pub struct TabSpot { pub id: u64, pub area: rex.model.Area }
+
+/// Marks a pane as carried, for a picture that is about to be drawn.
+pub fn Scene.carry(mut scene: Scene, pane: u64, onto: Option<Landing>) {
+    scene.carried = .Some(Carry { pane, onto })
+    for shown in mut scene.panes { if shown.id == pane { shown.fade = std.num.max(shown.fade, CARRIED_FADE) } }
+}
+
+/// The alpha of the veil over what is carried.
+priv const CARRIED_FADE: f32 = 0.55
+
+/// Where a carried pane lands when it is let go at this point.
+pub fn landing_at(scene: Scene, carried: u64, x: f32, y: f32) -> Option<Landing> {
+    if !(scene.overlay is .None) || over_a_popup(scene, x, y) { return .None }
+    if is_over_chrome(scene, x, y) { return .Some(.Tab { tab: other_tab_at(scene, x, y)? }) }
+    let pane = scene.panes[pane_at(scene, x, y)?]
+    if pane.id == carried { return .None }
+    let Some(side) = side_near(pane.area, x, y) else { return .Some(.Swap { pane: pane.id }) }
+    // The only tiled pane stays, or nothing would be left under the floating ones.
+    if pane.floating && !scene.panes.any({ other => !other.floating && other.id != carried }) { return .None }
+    .Some(.Beside { pane: pane.id, side })
+}
+
+/// How much of a pane along each of its edges stands for a split on that side.
+priv const EDGE_SHARE: f32 = 0.25
+
+/// The nearest edge of an area that the point is in, or `.None` in the middle.
+priv fn side_near(area: rex.model.Area, x: f32, y: f32) -> Option<rex.model.Toward> {
+    let across = (x - area.x) / area.w
+    let down = (y - area.y) / area.h
+    let near = EDGE_SHARE
+    let found: Option<rex.model.Toward> = .None
+    for (side, share) in [(rex.model.Toward.Left, across), (.Right, 1.0 - across), (.Up, down), (.Down, 1.0 - down)] {
+        if share < near {
+            near = share
+            found = .Some(side)
+        }
+    }
+    found
+}
+
+/// The part of a pane that a split on that side takes.
+priv fn half_of(area: rex.model.Area, side: rex.model.Toward) -> rex.model.Area {
+    let w = std.num.min(std.f32.ceil(area.w / 2.0), area.w)
+    let h = std.num.min(std.f32.ceil(area.h / 2.0), area.h)
+    match side {
+        .Left => rex.model.Area { w, ..area }
+        .Right => rex.model.Area { x: area.x + area.w - w, w, ..area }
+        .Up => rex.model.Area { h, ..area }
+        .Down => rex.model.Area { y: area.y + area.h - h, h, ..area }
+    }
+}
+
+/// The tab there, on top or in the sidebar, if it is another one of the session on show.
+priv fn other_tab_at(scene: Scene, x: f32, y: f32) -> Option<u64> {
+    if scene.bar is .Some(bar) && bar.tabs is .Some(tabs) && scene.strip.find({ spot => spot.area.contains(x, y) }) is .Some(spot) {
+        return if bar.link == .Online && tabs.any({ tab => tab.id == spot.id && !tab.current }) { .Some(spot.id) } else { .None }
+    }
+    let bar = scene.sidebar?
+    let top = side_list_top(scene, bar)
+    let left = scene.metrics.sidebar.padding_side
+    if x < left || x >= left + side_row_width(scene) || y < top || y >= top + side_list_height(scene, bar) { return .None }
+    let place = side_places(scene, bar, scene.scrolled.sidebar).find({ place => y >= place.y && y < place.y + place.h })?
+    let .Tab { host, session, tab } = place.row else { return .None }
+    let home = bar.hosts[host].sessions[session]
+    if home.current && bar.hosts[host].link == .Online && !home.tabs[tab].current { .Some(home.tabs[tab].id) } else { .None }
+}
+
+/// Where the tabs on top were drawn. Only a carried pane can land on them, so nobody looks otherwise.
+priv fn tab_spots(scene: Scene, w: ui.Scene<Intent>) -> Vec<TabSpot> {
+    if scene.carried is .None { return [] }
+    let .Some(bar) = scene.bar else { return [] }
+    let .Some(tabs) = bar.tabs else { return [] }
+    let spots: Vec<TabSpot> = []
+    for tab in tabs {
+        if w.rect_of(strip_id().index(tab.id).child("tab")) is .Some(area) {
+            spots.push(TabSpot { id: tab.id, area: rex.model.Area { x: area.x, y: area.y, w: area.w, h: area.h } })
+        }
+    }
+    spots
+}
+
+priv fn draw_landing(scene: Scene, mut v: ui.View<Intent>) {
+    let .Some(carry) = scene.carried else { return }
+    for pane in scene.panes {
+        if carry.onto is .Some(.Beside { pane: id, side }) && id == pane.id { draw_place(scene, pane, half_of(pane.area, side), mut v) }
+        if carry.onto == .Some(.Swap { pane: pane.id }) { draw_place(scene, pane, pane.area, mut v) }
+    }
+}
+
+priv fn draw_place(scene: Scene, pane: Pane, area: rex.model.Area, mut v: ui.View<Intent>) {
+    let m = scene.metrics.panes
+    let p = scene.palette.pane
+    v.stack("landing", at(area.x, area.y)) { mut v =>
+        let style = v.style(ui.Style {
+            overlay: pane.floating
+            blocks_input: false
+            radius: if pane.floating { m.floating_radius } else { m.radius }
+            bg: .Some(glaze(p.drop, scene.ground))
+            border_w: 1.5
+            border: .Some(solid(p.drop_border))
+        })
+        v.rect("place", fixed(area.w, area.h, style))
+    }
+}
+
+/// Whether letting go now moves the carried pane to this tab.
+priv fn takes_pane(scene: Scene, tab: u64) -> bool { scene.carried is .Some(carry) && carry.onto == .Some(.Tab { tab }) }
+
+/// Around a tab that the carried pane would go to. `under` is the colour of what the tab lies on.
+priv fn mark_landing(mut v: ui.View<Intent>, scene: Scene, area: ui.Rect, under: rex.look.Rgb, radius: f32) {
+    outlined_block(mut v, area, glaze(scene.palette.pane.drop, under), radius, 1.5, solid(scene.palette.accent))
+}
