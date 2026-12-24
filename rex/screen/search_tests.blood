@@ -1,0 +1,182 @@
+namespace rex.screen
+
+priv fn press(mut s: Screen, k: rex.keys.Key, mods: rex.keys.Mods) {
+    let acts: Vec<Act> = []
+    s.search_key(rex.keys.Press { key: k, mods }, 0, mut acts)
+    assert acts == []
+}
+
+priv fn do_command(mut s: Screen, command: rex.keys.Command) {
+    let acts: Vec<Act> = []
+    assert s.run(command, 0, mut acts)
+}
+
+/// A screen with the find bar open and a query typed.
+priv fn finding(cols: u16, rows: u16, contents: str, query: str) -> Screen {
+    let s = screen_with(cols, rows, contents)
+    do_command(mut s, .OpenSearch)
+    assert s.is_searching()
+    let acts: Vec<Act> = []
+    for p in typed_as(query) { s.search_key(p, 0, mut acts) }
+    s
+}
+
+test "the search starts at the newest match and steps back from there" {
+    let s = finding(20, 3, "foo 1\r\nfoo 2\r\nbar\r\nfoo 3 foo", "foo")
+    assert s.find.count_text() == "1 of 4"
+    press(mut s, .Enter, rex.keys.Mods {})
+    assert s.find.count_text() == "2 of 4"
+    press(mut s, .F3, rex.keys.Mods {})
+    press(mut s, .Up, rex.keys.Mods {})
+    assert s.find.count_text() == "4 of 4" && s.top_row() == 0
+    press(mut s, .Enter, rex.keys.Mods {})
+    assert s.find.count_text() == "1 of 4"
+    press(mut s, .Enter, rex.keys.Mods { shift: true })
+    assert s.find.count_text() == "4 of 4"
+    do_command(mut s, .PreviousMatch)
+    assert s.find.count_text() == "3 of 4"
+    do_command(mut s, .NextMatch)
+    assert s.find.count_text() == "4 of 4"
+}
+
+test "a capital makes the search tell cases apart" {
+    let s = finding(20, 3, "foo Foo FOO", "foo")
+    assert s.find.count_text() == "1 of 3"
+    press(mut s, .Char('u'), rex.keys.Mods { ctrl: true })
+    assert s.find.count_text() == ""
+    s.search_text("Foo")
+    assert s.find.count_text() == "1 of 1"
+    s.search_text("x")
+    assert s.find.count_text() == "No matches" && s.match_spans().is_empty()
+}
+
+test "Escape closes the bar and leaves the position, and Find next opens it again" {
+    let s = finding(20, 3, lines_of(60), "line 7")
+    let top = s.top_row()
+    assert top < 8 && top + 3 > 7
+    press(mut s, .Escape, rex.keys.Mods {})
+    assert !s.is_searching() && s.top_row() == top && s.match_spans().is_empty()
+    do_command(mut s, .NextMatch)
+    assert s.is_searching() && s.find.count_text() == "1 of 1"
+    do_command(mut s, .CloseSearch)
+    assert !s.is_searching()
+}
+
+test "a short selection is what to look for" {
+    let s = screen_with(20, 3, "alpha beta alpha")
+    s.select(selection_between(Place { row: 0, col: 0 }, Place { row: 0, col: 4 }, .Char))
+    do_command(mut s, .OpenSearch)
+    assert s.find.field.text == "alpha" && s.find.field.whole && s.find.count_text() == "1 of 2"
+    s.search_text("beta")
+    assert s.find.field.text == "beta" && s.find.count_text() == "1 of 1"
+}
+
+test "matches show where they are, over the end of a row too" {
+    let s = finding(6, 3, "ab cdefgh cde", "cdefg")
+    assert s.match_spans() == [MatchSpan { row: 0, from: 3, to: 6, current: true }, MatchSpan { row: 1, from: 0, to: 2, current: true }]
+}
+
+test "matches stay on their text while output comes, and new ones are found" {
+    let s = finding(20, 3, "foo\r\nbar", "foo")
+    s.feed("\r\nfoo\r\nend", SECOND)
+    let acts: Vec<Act> = []
+    assert (s.deadline(SECOND) ?? 0) == SECOND + 100_000_000
+    s.tick(SECOND + 50_000_000, mut acts)
+    assert s.find.found.len() == 1
+    s.tick(SECOND + 100_000_000, mut acts)
+    assert s.is_dirty()
+    s.settle()
+    assert s.find.count_text() == "2 of 2"
+}
+
+test "a screen nobody sees doesn't search what it prints" {
+    let s = finding(20, 3, "foo", "foo")
+    let acts: Vec<Act> = []
+    for i in 0..20u64 {
+        s.feed("\r\nfoo", i * SECOND)
+        s.tick(i * SECOND + 200_000_000, mut acts)
+    }
+    assert s.find.found.len() == 1
+    s.settle()
+    assert s.find.found.len() == 21
+}
+
+test "matches of the screen before aren't shown over a full-screen program" {
+    let s = finding(20, 3, "foo foo", "foo")
+    s.feed("\u{1b}[?1049hother", SECOND)
+    s.settle()
+    assert s.match_spans().is_empty()
+}
+
+priv fn press_on(area: rex.model.Area) -> Pointer { .Pressed { button: .Left, x: area.x + area.w / 2.0, y: area.y + area.h / 2.0 } }
+
+test "the bar's buttons work and the rest of it keeps clicks from the terminal" {
+    let s = finding(60, 10, "foo foo foo", "foo")
+    let places = s.find_places()
+    let acts: Vec<Act> = []
+    s.pointer(press_on(places.older), rex.keys.Mods {}, 0, mut acts)
+    assert s.find.count_text() == "2 of 3" && s.cursor_shape() == .Pointer
+    s.pointer(press_on(places.newer), rex.keys.Mods {}, 0, mut acts)
+    assert s.find.count_text() == "1 of 3"
+    s.pointer(press_on(places.field), rex.keys.Mods {}, 0, mut acts)
+    assert s.cursor_shape() == .Text && !s.has_selection()
+    s.pointer(press_on(places.close), rex.keys.Mods {}, 0, mut acts)
+    assert !s.is_searching() && acts == []
+}
+
+test "the bar moves when it would hide the current match, and fits a narrow terminal" {
+    let s = finding(60, 10, "\u{1b}[1;55Hfoo", "foo")
+    assert s.find_places().bar.y > 100.0
+    let narrow = finding(12, 10, "foo", "bar")
+    let places = narrow.find_places()
+    assert places.bar.x >= 0.0 && places.bar.x + places.bar.w <= 12.0 * CELL_W + 2.0 * PAD && places.field.w >= 0.0
+}
+
+test "the usual editing keys work in the bar" {
+    let f = Field {}
+    f.insert("one two\u{7}\r\n")
+    assert f.text == "one two"
+    let edits: [(rex.keys.Key, rex.keys.Mods, str, u64)] = [
+        (.Left, rex.keys.Mods {}, "one two", 6), (.Backspace, rex.keys.Mods {}, "one to", 5), (.Home, rex.keys.Mods {}, "one to", 0),
+        (.Delete, rex.keys.Mods {}, "ne to", 0), (.Right, rex.keys.Mods { ctrl: true }, "ne to", 2), (.End, rex.keys.Mods {}, "ne to", 5),
+        (.Char('w'), rex.keys.Mods { ctrl: true }, "ne ", 3), (.Char('a'), rex.keys.Mods { ctrl: true }, "ne ", 3), (.Backspace, rex.keys.Mods {}, "", 0),
+        (.Backspace, rex.keys.Mods {}, "", 0), (.Left, rex.keys.Mods {}, "", 0), (.Delete, rex.keys.Mods {}, "", 0),
+    ]
+    for (k, mods, text, at) in edits {
+        assert f.edit(rex.keys.Press { key: k, mods })
+        assert f.text == text && f.at == at
+    }
+    f.insert("日本")
+    let _ = f.edit(key(.Backspace))
+    assert f.text == "日" && f.at == 3
+}
+
+test "an input method composes in the bar while it is open" {
+    let s = finding(40, 3, "にほん", "")
+    s.compose("にほ", 6)
+    assert s.pane.ime == ui.terminal.ImeState.Inactive && s.find.field.composing == "にほ"
+    assert s.caret() is .Some(area) && area.y == s.find_places().field.y
+    s.search_text("にほん")
+    assert s.find.count_text() == "1 of 1" && s.find.field.composing == ""
+}
+
+test "any typing keeps the bar's text and matches sound" {
+    verify.property(seed: 21, trials: 200) { mut t =>
+        let s = finding(12, 4, lines_of(t.pick(30) + 1), "")
+        let sound = true
+        let acts: Vec<Act> = []
+        let named: [rex.keys.Key] = [.Enter, .Backspace, .Delete, .Left, .Right, .Up, .Down, .Home, .End, .F3, .Char('a'), .Char('w'), .Char('u'), .Escape]
+        for _ in 0..t.pick(50) {
+            match t.pick(4) {
+                0 => s.search_text(["li", "ne", " ", "1", "é", "日本", "L"][t.pick(7)]),
+                1 => s.feed(["\r\nline 9", "\u{1b}[3J", "\u{1b}[?1049h", "\u{1b}[?1049l", "\u{1b}[2J"][t.pick(5)], 0),
+                2 => s.search_key(rex.keys.Press { key: named[t.pick(named.len)], mods: rex.keys.Mods { ctrl: t.pick(2) == 0, shift: t.pick(4) == 0 } }, 0, mut acts),
+                _ => { let _ = s.run([rex.keys.Command.NextMatch, rex.keys.Command.PreviousMatch, rex.keys.Command.OpenSearch, rex.keys.Command.EnterCopyMode][t.pick(4)], 0, mut acts) }
+            }
+            if t.pick(2) == 0 { s.settle() }
+            sound = sound && s.find.field.at <= s.find.field.text.len() && (s.find.current is .None || (s.find.current ?? 0) < s.find.found.len())
+            for span in s.match_spans() { sound = sound && span.row < 4 && span.from < span.to && span.to <= 12 }
+        }
+        sound
+    }
+}
