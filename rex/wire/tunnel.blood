@@ -1,0 +1,79 @@
+namespace rex.wire
+
+/// Subprotocol of the socket that carries one connection through a tunnel.
+pub const BYTES_PROTOCOL: str = "rex.data.bytes.v1"
+
+/// The longest message the server takes on such a socket is 64 KiB. Rex's own clients send half of that.
+pub const BYTES_MESSAGE: u64 = 32_768
+
+/// A TCP port that a program in a terminal listens on.
+@derive(Eq, Show)
+pub struct Port {
+    pub number: u16
+    /// The program's name, or empty when the server can't tell.
+    pub program: str = ""
+}
+
+/// The answer to `com.superlogical.terminal.ports`.
+@derive(Eq, Show)
+pub struct Ports {
+    /// By number, each once, however many addresses it has.
+    pub ports: Vec<Port>
+    /// Whether some may be missing.
+    pub partial: bool
+}
+
+pub fn read_ports(v: std.json.Value) -> Ports fails { Malformed } {
+    let names: Vec<(u64, str)> = []
+    let processes = present(v, "processes")
+    for i in 0..count(processes, "processes")? {
+        let process = at(processes, i)?
+        names.push((need_u64(process, "pid")?, process_name(process)?))
+    }
+    let ports: Vec<Port> = []
+    let list = present(v, "ports")
+    for i in 0..count(list, "ports")? {
+        let entry = at(list, i)?
+        let number = need_u64(entry, "port")?
+        if number > 65535 { fail wrong("port") }
+        if number == 0 || need_str(entry, "protocol")? != "tcp" || ports.any({ p => p.number.to_u64() == number }) { continue }
+        let pid = opt_u64(entry, "pid")?
+        let program = match names.find({ known => pid == Option.Some(known.0) }) { .Some(known) => known.1.clone(), .None => "" }
+        ports.push(Port { number: number.to_u16(), program: if has_control(program) { "" } else { program } })
+    }
+    ports.sort_by({ a, b => a.number.cmp(b.number) })
+    Ports { ports, partial: need_str(v, "status")? != "ok" || opt_bool(v, "truncated")? }
+}
+
+/// The answer to `session.new_block`.
+pub fn read_new_block(v: std.json.Value) -> str fails { Malformed } { need_id(v, "block_id")? }
+
+namespace rex.wire.ask
+
+/// The ports that programs in the terminal listen on.
+pub fn ports(session: str, block: str) -> rex.wire.Request { terminal("ports", session, block) { mut _w => } }
+
+/// A block that connects to `port` of its own computer for each stream its owner opens. No window shows it.
+/// `listens_at` is for people who look at it. Asking again with the same `key` makes no second one.
+pub fn new_tunnel(session: str, port: u16, listens_at: str, key: str) -> rex.wire.Request {
+    in_session("session.new_block", session) { mut w =>
+        w.field_str("flavor", "com.superlogical.tunnel.dial")
+        w.field_str("label", "rex-blood $listens_at")
+        w.key("options")
+        w.begin_object()
+        w.field_str("host", "localhost")
+        w.field_u64("port", port.to_u64())
+        w.field_str("client_address", listens_at)
+        w.end_object()
+        w.field_str("idempotency_key", key)
+    }
+}
+
+/// A ticket for a new stream through a tunnel. No two streams of a tunnel may have the same `name`.
+pub fn tunnel_stream(session: str, block: str, name: str) -> rex.wire.Request {
+    in_session("data.connect", session) { mut w =>
+        w.field_str("block_id", block)
+        w.field_str("data_ref_id", "conn:$name")
+        w.field_str("subprotocol", rex.wire.BYTES_PROTOCOL)
+    }
+}

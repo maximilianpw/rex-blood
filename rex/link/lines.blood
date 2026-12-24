@@ -11,7 +11,10 @@ pub struct Desked {
     /// Sockets that wait for the host's address.
     looking: Vec<u64>,
     route: Route,
+    tunnels: Tunnels,
     closing: bool,
+    /// Until when the goodbye waits for the server to close the tunnels.
+    parting: Option<u64>,
 }
 
 /// An open or opening socket.
@@ -47,12 +50,15 @@ fn Desked.new(host: HostId, opening: u64, move endpoint: rex.wire.Endpoint, iden
         lines: Vec.new()
         looking: Vec.new()
         route: Route {}
+        tunnels: Tunnels.new(address, seed ^ 0x9E37_79B9_7F4A_7C15)
         closing: false
+        parting: .None
     }
 }
 
 fn Desked.release(move h: Desked) needs { std.sys.Net } {
-    let Desked { lines, .. } = move h
+    let Desked { lines, tunnels, .. } = move h
+    tunnels.release()
     for line in move lines {
         let Line { fd, .. } = move line
         std.sys.Net.close_quiet(move fd)
@@ -61,12 +67,20 @@ fn Desked.release(move h: Desked) needs { std.sys.Net } {
 
 fn Desked.leave(mut h: Desked, now: u64) {
     if h.closing { return }
-    h.machine.leave(now)
-    h.looking.clear()
     h.closing = true
+    h.looking.clear()
+    h.tunnels.leave()
+    h.join_tunnels(now)
+    if h.tunnels.is_settled() { h.machine.leave(now) } else { h.parting = .Some(now + LEAVE_TIMEOUT) }
 }
 
-fn Desked.has_left(h: Desked) -> bool { h.closing && h.lines.is_empty() && h.machine.has_left() }
+fn Desked.has_left(h: Desked) -> bool { h.closing && h.parting is .None && h.lines.is_empty() && h.tunnels.count() == 0 && h.machine.has_left() }
+
+/// When `turn` next has something to do by itself.
+fn Desked.deadline(h: Desked) -> Option<u64> {
+    let next = std.num.min(std.num.min(h.machine.deadline() ?? std.u64.MAX, h.tunnels.deadline()), h.parting ?? std.u64.MAX)
+    if next == std.u64.MAX { .None } else { .Some(next) }
+}
 
 /// Does what the machine asks for. Returns a name to look up when it needs one.
 fn Desked.turn(mut h: Desked, mut poller: std.sys.Poller, unread: Vec<(PaneId, u64)>, now: u64) -> Option<str>
@@ -74,6 +88,11 @@ fn Desked.turn(mut h: Desked, mut poller: std.sys.Poller, unread: Vec<(PaneId, u
 {
     h.machine.on_unread(unread, now)
     h.machine.on_tick(now)
+    h.join_tunnels(now)
+    if h.parting is .Some(until) && (now >= until || h.tunnels.is_settled()) {
+        h.parting = .None
+        h.machine.leave(now)
+    }
     let wanted: Option<str> = .None
     for socket in std.mem.replace(mut h.machine.dials, Vec.new()) {
         match h.endpoint {
@@ -123,6 +142,7 @@ fn Desked.turn(mut h: Desked, mut poller: std.sys.Poller, unread: Vec<(PaneId, u
         }
         h.watch(mut poller, i, wants)
     }
+    h.tunnels.turn(mut poller, h.opening, h.endpoint, h.online_address(), now)
     wanted
 }
 
@@ -182,6 +202,10 @@ fn Desked.on_found(mut h: Desked, found: Result<Vec<str>, str>, now: u64) needs 
 
 fn Desked.on_ready(mut h: Desked, event: std.sys.PollEvent, mut buffer: std.bytes.Bytes, now: u64) needs { std.sys.Net } {
     let socket = event.token.raw & 0xFFFF_FFFF
+    if socket & TUNNEL_SOCKETS != 0 {
+        h.tunnels.on_ready(socket, mut buffer, now)
+        return
+    }
     let .Some(i) = h.line_of(socket) else { return }
     if !h.lines[i].connected {
         let done = try { std.sys.Net.connect_finish(h.lines[i].fd)?; true } catch { std.sys.IoError { .. } => false }
