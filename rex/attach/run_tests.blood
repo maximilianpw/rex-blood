@@ -1,0 +1,122 @@
+namespace rex.attach
+
+priv const OUTPUT_FD: i32 = 98
+priv const SIGNAL_FD: i32 = 99
+
+test "REX_BLOCK counts only in programs that keep the mark from the terminal" {
+    let cases = [
+        ("TMUX", true), ("STY", true), ("ZELLIJ", true), ("NVIM", true), ("VIM_TERMINAL", true), ("INSIDE_EMACS", true)
+        ("SSH_TTY", false), ("SUDO_USER", false), ("TERM_PROGRAM", false)
+    ]
+    for (name, counts) in cases {
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set(name, "1")
+            assert own_block_without_mark() is .None
+            std.sys.Env.Test.set("REX_BLOCK", "block:web")
+            assert own_block_without_mark() == if counts { .Some("block:web") } else { .None }
+        }
+    }
+}
+
+priv layer LoggingTty: std.sys.Tty needs { std.sys.Stdio } {
+    fn winsize(fd: std.os.Fd) -> std.sys.Winsize { std.sys.Winsize { rows: 24, cols: 80, x_pixels: 0, y_pixels: 0 } }
+    fn raw_mode(fd: std.os.Fd) -> std.sys.TtyMode fails { std.sys.IoError } {
+        std.sys.Stdio.write_out(std.bytes.of_str("<raw>"))?
+        std.sys.TtyMode { words: [0; 9] }
+    }
+    fn restore(fd: std.os.Fd, mode: std.sys.TtyMode) fails { std.sys.IoError } { std.sys.Stdio.write_out(std.bytes.of_str("<restored>"))? }
+}
+
+priv layer LoggingOutput: TerminalOutput needs { std.sys.Stdio } {
+    fn write(bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        std.sys.Stdio.write_out(bytes)?
+        bytes.len
+    }
+    fn discard_unread() { let _ = (try std.sys.Stdio.write_out(std.bytes.of_str("<discarded>"))).is_ok() }
+    fn fd() -> i32 { OUTPUT_FD }
+}
+
+priv layer HalfOutput(breaks: bool): TerminalOutput needs { std.sys.Stdio } {
+    fn write(bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        let taken = if std.bytes.starts_with(bytes, std.bytes.of_str(ENTER)) { 12u64 } else if std.bytes.starts_with(bytes, std.bytes.of_str(LEAVE)) { bytes.len } else { 0 }
+        std.sys.Stdio.write_out(bytes[0..taken])?
+        if breaks && taken == 12 { fail std.sys.io(.Denied, "") }
+        taken
+    }
+    fn discard_unread() { let _ = (try std.sys.Stdio.write_out(std.bytes.of_str("<discarded>"))).is_ok() }
+    fn fd() -> i32 { OUTPUT_FD }
+}
+
+priv layer LoggingPoll: std.sys.Poll needs { std.sys.Poll, std.sys.Stdio } {
+    fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
+        if std.sys.test_poll_interest(p, OUTPUT_FD) == .Some(std.sys.Interest.of(.Writable)) { std.sys.Stdio.write_out(std.bytes.of_str("<watched>"))? }
+        std.sys.Poll.wait(mut p, mut out, timeout_ns)?
+    }
+    ..
+}
+
+test "a signal ends attach as its key does, and the terminal is itself again" {
+    provide { std.sys.Stdio.Capture, std.sys.Poll.Test, LoggingPoll, std.sys.Clock.Test, rex.link.Rex.Memory() } {
+        provide { LoggingTty, LoggingOutput } {
+            let poller = std.sys.Poll.open()?
+            std.sys.Poll.register(mut poller, SIGNAL_FD, SIGNALS, std.sys.Interest.of(.Readable))?
+            std.sys.test_poll_ready(mut poller, SIGNAL_FD, std.sys.ReadySet.of(.Readable))?
+            let a = attached()
+            assert in_raw_mode(mut a, mut poller)? == .Detached
+            let told = std.sys.Stdio.Capture.stdout_text()?
+            assert told.starts_with("<raw>$ENTER") && told.contains("hello") && told.ends_with("$LEAVE<restored>")
+            assert !told.contains("<watched>")
+            std.sys.Poll.close(mut poller)?
+        }
+    }
+}
+
+test "a terminal that takes only half of the first bytes is itself again too" {
+    for breaks in [true, false] {
+        provide { std.sys.Stdio.Capture, std.sys.Poll.Test, LoggingPoll, std.sys.Clock.Test, rex.link.Rex.Memory() } {
+            provide { LoggingTty, HalfOutput(breaks) } {
+                let poller = std.sys.Poll.open()?
+                std.sys.Poll.register(mut poller, SIGNAL_FD, SIGNALS, std.sys.Interest.of(.Readable))?
+                std.sys.test_poll_ready(mut poller, SIGNAL_FD, std.sys.ReadySet.of(.Readable))?
+                let a = attached()
+                assert (try in_raw_mode(mut a, mut poller)).is_ok() == !breaks
+                let watched = if breaks { "" } else { "<watched>" }
+                assert std.sys.Stdio.Capture.stdout_text()? == "<raw>${ENTER[..12]}$watched<discarded>$LEAVE<restored>"
+                std.sys.Poll.close(mut poller)?
+            }
+        }
+    }
+}
+
+priv layer SlowOutput: TerminalOutput needs { std.sys.Stdio, rex.link.RexControl } {
+    fn write(bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        let text = str.from_utf8_lossy(bytes)
+        if text.contains("hello") && !text.contains("news") { rex.link.RexControl.happen(.Pane { pane: PANE, event: .Output(rex.attach.bytes("news")) }) }
+        let taken = std.num.min(bytes.len, 100)
+        std.sys.Stdio.write_out(bytes[0..taken])?
+        taken
+    }
+    fn discard_unread() {}
+    fn fd() -> i32 { OUTPUT_FD }
+}
+
+priv layer SignalOnceIdle: std.sys.Poll needs { std.sys.Poll } {
+    fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
+        if !std.sys.test_poll_registered(p, OUTPUT_FD) { std.sys.test_poll_ready(mut p, SIGNAL_FD, std.sys.ReadySet.of(.Readable))? }
+        std.sys.Poll.wait(mut p, mut out, timeout_ns)?
+    }
+    ..
+}
+
+test "a picture that needed several writes is followed by the next at once" {
+    provide { std.sys.Stdio.Capture, std.sys.Poll.Test, SignalOnceIdle, std.sys.Clock.Test, rex.link.Rex.Memory() } {
+        provide { LoggingTty, SlowOutput } {
+            let poller = std.sys.Poll.open()?
+            std.sys.Poll.register(mut poller, SIGNAL_FD, SIGNALS, std.sys.Interest.of(.Readable))?
+            let a = attached()
+            assert in_raw_mode(mut a, mut poller)? == .Detached
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("hellonews")
+            std.sys.Poll.close(mut poller)?
+        }
+    }
+}

@@ -1,0 +1,54 @@
+namespace rex.attach
+
+/// The terminal around `attach`, written to without ever waiting for it.
+service TerminalOutput {
+    /// Writes as much of `bytes` as the terminal takes now and says how much that was.
+    fn write(bytes: [u8]) -> u64 fails { std.sys.IoError }
+    fn discard_unread()
+    fn fd() -> i32
+}
+
+/// `raw` is from `open_output`, or a write could wait.
+layer TerminalOutput.Live(raw: i32): TerminalOutput needs { std.os.Libc, rex.native.TtySys } {
+    fn write(bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        loop {
+            try { return std.os.Libc.write(raw, bytes)?.to_u64() } catch {
+                std.os.Errno { code } => {
+                    if code == std.os.EAGAIN { return 0 }
+                    if code != std.os.EINTR { fail std.sys.io_of(code, "<stdout>") }
+                }
+            }
+        }
+    }
+    fn discard_unread() { rex.native.forget_output(raw) }
+    fn fd() -> i32 { raw }
+}
+
+/// Std has no public names for these.
+const O_NOCTTY: i32 = 0x100
+priv const F_DUPFD_CLOEXEC: i32 = 1030
+
+/// Opens the terminal of `raw` once more, because `O_NONBLOCK` on `raw` would be the shell's too. `su` closes
+/// `/proc/self/fd/1`, and `su -c` takes `/dev/tty` away as well. Only then is it a copy of `raw`, which can wait.
+fn open_output(paths: [str], raw: i32) -> std.os.Fd needs { std.os.Libc } fails { std.sys.IoError } {
+    let flags = std.os.O_WRONLY | std.os.O_NONBLOCK | std.os.O_CLOEXEC | O_NOCTTY
+    for path in paths { if (try std.os.Libc.open(path, flags, 0)) is .Ok(opened) { return std.os.from_raw(opened) } }
+    try { std.os.from_raw(std.os.Libc.fcntl(raw, F_DUPFD_CLOEXEC, 3)?) } catch { std.os.Errno { code } => fail std.sys.io_of(code, "<stdout>") }
+}
+
+struct Frame { text: str, sent: u64 = 0 }
+
+fn Frame.is_sent(f: Frame) -> bool { f.sent == f.text.len() }
+
+fn Frame.send(mut f: Frame) needs { TerminalOutput } fails { std.sys.IoError } {
+    if !f.is_sent() { f.sent += TerminalOutput.write(std.bytes.of_str(f.text)[f.sent..])? }
+}
+
+/// When the terminal has read nothing for a while, what it still has to read makes room. `LEAVE` is made for a frame
+/// that breaks off.
+fn Frame.leave(f: Frame) needs { TerminalOutput } {
+    let leave = std.bytes.of_str(LEAVE)
+    if f.is_sent() && (try TerminalOutput.write(leave)) == .Ok(leave.len()) { return }
+    TerminalOutput.discard_unread()
+    let _ = (try TerminalOutput.write(leave)).is_ok()
+}

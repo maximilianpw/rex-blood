@@ -1,32 +1,49 @@
-namespace rex.app
+namespace rex.attach
 
-/// Rings by waking a poller.
-pub layer Bell(waker: std.sys.Waker): rex.link.Doorbell {
+layer PollerDoorbell(waker: std.sys.Waker): rex.link.Doorbell {
     fn ring() { waker.wake() }
 }
 
 priv const BELL: std.sys.Token = std.sys.Token { raw: 0 }
 priv const KEYS: std.sys.Token = std.sys.Token { raw: 1 }
-priv const SIGNALS: std.sys.Token = std.sys.Token { raw: 2 }
-priv const PAPER: std.sys.Token = std.sys.Token { raw: 3 }
+const SIGNALS: std.sys.Token = std.sys.Token { raw: 2 }
+priv const OUTPUT: std.sys.Token = std.sys.Token { raw: 3 }
 /// How often to look whether the terminal's size changed. Blood can't watch SIGWINCH.
 priv const SIZE_CHECK: u64 = 200_000_000
-/// How long the end waits until the terminal is given back.
-priv const LEAVE_WAIT: u64 = 1_000_000_000
-/// For a terminal that doesn't know its size.
-priv const USUAL_SIZE: ScreenSize = ScreenSize { cols: 80, rows: 24, cell_width: 0, cell_height: 0 }
+priv const LEAVE_TIMEOUT: u64 = 1_000_000_000
+priv const DEFAULT_SIZE: ScreenSize = ScreenSize { cols: 80, rows: 24, cell_width: 0, cell_height: 0 }
 
-/// Runs until the terminal ends, the person leaves or a signal asks for the end. The connection's threads are ready before and
-/// stopped after. When one of them is still looking up a name by then, this ends the program itself.
-pub fn attach(move options: AttachOptions, identity: rex.link.Identity) -> Outcome
+/// Returns the program's exit status. `.None` as the theme leaves the terminal the server's colours.
+pub fn run(move server: rex.wire.Endpoint, move session_name_or_id: Option<str>, move theme: Option<rex.wire.ask.Theme>, identity: rex.link.Identity) -> u8
+    needs {
+        rex.native.Snapshots, rex.native.TtySys, std.sys.Env, std.sys.Poll, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random
+        std.sys.Tty, std.sys.Stdio, std.sys.Signals, std.os.Libc, std.tasks.Tasks
+    }
+{
+    let mark = "rex-blood-${std.sys.Clock.now()}"
+    for byte in std.sys.Random.bytes(8) ?? [] { mark.push("-$byte") }
+    let outcome = try attach(Options { server, session_name_or_id, theme, own_block: own_block_without_mark(), mark }, identity)
+    report(outcome)
+}
+
+/// Each of these names is set by a program that draws anew what is printed in its terminals, so the mark gets lost
+/// there. Everywhere else the mark decides, because a window inherits the `REX_BLOCK` of where it was opened.
+fn own_block_without_mark() -> Option<str> needs { std.sys.Env } {
+    let redraws = ["TMUX", "STY", "ZELLIJ", "NVIM", "VIM_TERMINAL", "INSIDE_EMACS"].any({ name => std.sys.Env.var_non_empty(name) is .Some(_) })
+    if redraws { std.sys.Env.var_non_empty("REX_BLOCK") } else { .None }
+}
+
+/// Runs until the terminal ends, the person leaves or a signal asks for the end. When one of the connection's threads
+/// is still looking up a name by then, this ends the program itself.
+priv fn attach(move options: Options, identity: rex.link.Identity) -> Outcome
     needs {
         rex.native.Snapshots, rex.native.TtySys, std.sys.Poll, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random
         std.sys.Tty, std.sys.Stdio, std.sys.Signals, std.os.Libc, std.tasks.Tasks
     }
     fails { std.sys.IoError }
 {
-    let paper = open_paper(["/proc/self/fd/1", "/dev/tty"], 1)?
-    defer { let _ = (try std.os.close(move paper)).is_ok() }
+    let output = open_output(["/proc/self/fd/1", "/dev/tty"], 1)?
+    defer { let _ = (try std.os.close(move output)).is_ok() }
     // The threads that start later leave these signals to this one.
     let signals = std.sys.Signals.open([.Int, .Term, .Hup, .Quit])?
     defer { let _ = (try std.sys.Signals.close(move signals)).is_ok() }
@@ -39,7 +56,7 @@ pub fn attach(move options: AttachOptions, identity: rex.link.Identity) -> Outco
     defer bridge.release()
     let caller = std.perf.thread_id()
     let outcome: Result<Outcome, std.sys.IoError> = .Ok(.Detached)
-    provide { Bell(waker) } {
+    provide { PollerDoorbell(waker) } {
         scope {
             let worker = fork { rex.link.work(bridge.share(), identity, caller) }
             let helpers: Vec<std.tasks.Task<(), std.tasks.NoError>> = [
@@ -49,8 +66,8 @@ pub fn attach(move options: AttachOptions, identity: rex.link.Identity) -> Outco
                 fork { rex.link.help(bridge.share(), caller) },
             ]
             provide { rex.link.Rex.Live(bridge) } {
-                let a = Attach.new(move options, USUAL_SIZE)
-                outcome = provide { TtyPaper(paper.borrow().raw_fd()) } { try on_terminal(mut a, mut poller) }
+                let a = Attach.new(move options, DEFAULT_SIZE)
+                outcome = provide { TerminalOutput.Live(output.borrow().raw_fd()) } { try in_raw_mode(mut a, mut poller) }
                 // A signal would end every wait from here on.
                 if std.sys.Signals.poll_fd(signals) is .Some(fd) { let _ = (try std.sys.Poll.deregister_fd(mut poller, fd)).is_ok() }
                 give_back(mut a, mut poller)
@@ -64,64 +81,56 @@ pub fn attach(move options: AttachOptions, identity: rex.link.Identity) -> Outco
     outcome?
 }
 
-/// Says how it ended and returns the program's exit status.
-fn report(outcome: Result<Outcome, std.sys.IoError>) -> u8 needs { std.sys.Stdio } {
-    match outcome {
-        .Ok(.Detached) => 0,
-        .Ok(.Ended { why }) => {
-            std.sys.Stdio.eprintln(why)
-            0
-        }
-        .Ok(.Failed { why }) => {
-            std.sys.Stdio.eprintln(why)
-            1
-        }
-        .Err(error) => {
-            std.sys.Stdio.eprintln("This terminal can't be used: ${error.path}")
-            1
-        }
+priv fn report(outcome: Result<Outcome, std.sys.IoError>) -> u8 needs { std.sys.Stdio } {
+    let (why, status): (str, u8) = match outcome {
+        .Ok(.Detached) => return 0,
+        .Ok(.Ended { why }) => (why.clone(), 0),
+        .Ok(.Failed { why }) => (why.clone(), 1),
+        .Err(error) => ("This terminal can't be used: ${error.path}", 1),
     }
+    std.sys.Stdio.eprintln(why)
+    status
 }
 
 /// Has the terminal in raw mode and on its alternate screen for as long as it runs.
-fn on_terminal(mut a: Attach, mut poller: std.sys.Poller) -> Outcome
-    needs { rex.link.Rex, std.sys.Poll, std.sys.Clock, std.sys.Tty, std.sys.Stdio, Paper }
+fn in_raw_mode(mut a: Attach, mut poller: std.sys.Poller) -> Outcome
+    needs { rex.link.Rex, std.sys.Poll, std.sys.Clock, std.sys.Tty, std.sys.Stdio, TerminalOutput }
     fails { std.sys.IoError }
 {
     let keyboard = std.os.from_raw(0)
     defer { let _ = std.os.into_raw(move keyboard) }
     let mode = std.sys.Tty.raw_mode(keyboard)?
     defer { let _ = (try std.sys.Tty.restore(keyboard, mode)).is_ok() }
-    let page = Page { text: ENTER }
-    let outcome = try show(mut a, mut poller, keyboard, mut page)
-    page.leave()
+    let frame = Frame { text: ENTER.clone() }
+    let outcome = try show(mut a, mut poller, keyboard, mut frame)
+    frame.leave()
     outcome?
 }
 
-priv fn show(mut a: Attach, mut poller: std.sys.Poller, keyboard: std.os.Fd, mut page: Page) -> Outcome
-    needs { rex.link.Rex, std.sys.Poll, std.sys.Clock, std.sys.Tty, std.sys.Stdio, Paper }
+priv fn show(mut a: Attach, mut poller: std.sys.Poller, keyboard: std.os.Fd, mut frame: Frame) -> Outcome
+    needs { rex.link.Rex, std.sys.Poll, std.sys.Clock, std.sys.Tty, std.sys.Stdio, TerminalOutput }
     fails { std.sys.IoError }
 {
-    page.send()?
+    frame.send()?
     std.sys.Poll.register_fd(mut poller, keyboard.borrow(), KEYS, std.sys.Interest.of(.Readable))?
     defer { let _ = (try std.sys.Poll.deregister_fd(mut poller, keyboard.borrow())).is_ok() }
     let is_watched = false
-    defer { let _ = (try std.sys.Poll.deregister(mut poller, Paper.fd())).is_ok() }
+    defer { let _ = (try std.sys.Poll.deregister(mut poller, TerminalOutput.fd())).is_ok() }
 
     let ready: Vec<std.sys.PollEvent> = Vec.new()
     let typed = std.bytes.Bytes.new()
-    a.on_size(measure(keyboard)?)
+    a.on_size(terminal_size(keyboard)?)
     while a.outcome is .None {
-        page.send()?
+        frame.send()?
         // A terminal that is behind gets the newest picture next and none of those in between.
-        if page.is_out() && std.mem.replace(mut a.dirty, false) {
-            page = Page { text: a.draw() }
-            page.send()?
+        if frame.is_sent() && std.mem.replace(mut a.dirty, false) {
+            frame = Frame { text: a.draw() }
+            frame.send()?
         }
-        if is_watched == page.is_out() {
+        if is_watched == frame.is_sent() {
             is_watched = !is_watched
-            if is_watched { std.sys.Poll.register(mut poller, Paper.fd(), PAPER, std.sys.Interest.of(.Writable))? }
-            else { std.sys.Poll.deregister(mut poller, Paper.fd())? }
+            if is_watched { std.sys.Poll.register(mut poller, TerminalOutput.fd(), OUTPUT, std.sys.Interest.of(.Writable))? }
+            else { std.sys.Poll.deregister(mut poller, TerminalOutput.fd())? }
         }
         let now = std.sys.Clock.now()
         let until = std.num.min(a.deadline() ?? std.u64.MAX, now + SIZE_CHECK)
@@ -137,7 +146,7 @@ priv fn show(mut a: Attach, mut poller: std.sys.Poller, keyboard: std.os.Fd, mut
             a.on_input(typed.view_of(), now)
         }
         a.on_tick(now)
-        a.on_size(measure(keyboard)?)
+        a.on_size(terminal_size(keyboard)?)
     }
     a.outcome.clone() ?? .Detached
 }
@@ -152,7 +161,7 @@ priv fn take_events(mut a: Attach) needs { rex.link.Rex } {
 priv fn give_back(mut a: Attach, mut poller: std.sys.Poller) needs { rex.link.Rex, std.sys.Poll, std.sys.Clock } {
     a.leave()
     let ready: Vec<std.sys.PollEvent> = Vec.new()
-    let until = std.sys.Clock.now() + LEAVE_WAIT
+    let until = std.sys.Clock.now() + LEAVE_TIMEOUT
     while !a.has_left() {
         let now = std.sys.Clock.now()
         if now >= until { return }
@@ -161,8 +170,8 @@ priv fn give_back(mut a: Attach, mut poller: std.sys.Poller) needs { rex.link.Re
     }
 }
 
-priv fn measure(terminal: std.os.Fd) -> ScreenSize needs { std.sys.Tty } fails { std.sys.IoError } {
+priv fn terminal_size(terminal: std.os.Fd) -> ScreenSize needs { std.sys.Tty } fails { std.sys.IoError } {
     let std.sys.Winsize { rows, cols, x_pixels, y_pixels } = std.sys.Tty.winsize(terminal)?
-    if cols == 0 || rows == 0 { return USUAL_SIZE }
+    if cols == 0 || rows == 0 { return DEFAULT_SIZE }
     ScreenSize { cols, rows, cell_width: x_pixels / cols, cell_height: y_pixels / rows }
 }

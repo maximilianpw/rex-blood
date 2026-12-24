@@ -1,0 +1,168 @@
+namespace rex.attach
+
+/// The smallest `max_message_bytes` is 65536, and JSON makes at most six bytes of one.
+const MAX_WRITE: u64 = 8192
+/// How long an Escape waits for the rest of a key's sequence. Alt with `[`, `]`, `O` or `P` looks like the start of one.
+const ESCAPE_WAIT: u64 = 20_000_000
+/// How long anything longer waits for its rest. Nobody types that, and over a network it can come in parts.
+const SEQUENCE_WAIT: u64 = 1_000_000_000
+/// After this much silence in a paste, the key that leaves is one and no part of it.
+priv const PASTE_PAUSE: u64 = 1_000_000_000
+/// `terminal.write` itself may overtake another write. Actions keep their order.
+priv const WRITE: str = "com.superlogical.terminal.write"
+
+/// Sends what the person typed, pasted or clicked, up to the key that leaves. Input for a terminal that isn't
+/// live is dropped, never kept for later.
+fn Attach.on_input(mut a: Attach, bytes: [u8], now: u64) needs { rex.link.Rex } {
+    if bytes.len == 0 { return }
+    let is_leaving = bytes.len == 1 && bytes[0] == LEAVE_KEY
+    if a.within == .Paste && is_leaving && now >= a.last_input_at + PASTE_PAUSE {
+        a.outcome = .Some(.Detached)
+        return
+    }
+    if !is_leaving { a.last_input_at = now }
+    a.unfinished_input.push_bytes(bytes)
+    a.read_input(false)
+}
+
+/// When `on_tick` next has something to do.
+fn Attach.deadline(a: Attach) -> Option<u64> {
+    let waiting = a.unfinished_input
+    if a.within == .Answer { return .Some(a.last_input_at + SEQUENCE_WAIT) }
+    if a.within == .Paste || waiting.is_empty() || waiting[0] != ESCAPE { return .None }
+    .Some(a.last_input_at + if waiting.len() < 3 { ESCAPE_WAIT } else { SEQUENCE_WAIT })
+}
+
+fn Attach.on_tick(mut a: Attach, now: u64) needs { rex.link.Rex } {
+    if !(a.deadline() is .Some(at) && now >= at) { return }
+    if a.within == .Answer { a.within = .Nothing }
+    a.read_input(true)
+}
+
+priv struct Batch {
+    bytes: Vec<u8> = []
+    /// The start of the paste went out in an earlier request.
+    paste_had_begun: bool
+    ends_paste: bool = false
+    takes_over: bool = false
+    has_dropped: bool = false
+}
+
+/// `is_all` says that nothing belongs to the end of the input any more.
+priv fn Attach.read_input(mut a: Attach, is_all: bool) needs { rex.link.Rex } {
+    let input = std.mem.take(mut a.unfinished_input)
+    let batch = Batch { paste_had_begun: a.paste_sent != .Nothing }
+    let at = 0u64
+    while at < input.len() {
+        let rest = input[at..]
+        let (kind, len) = match first_part(rest, a.within) {
+            .Some(part) => part,
+            .None => {
+                if !is_all { break }
+                (if is_cut_answer(rest) { InputKind.Answer } else { InputKind.Typed }, rest.len)
+            }
+        }
+        if kind == .Leave {
+            a.outcome = .Some(.Detached)
+            at = input.len()
+            break
+        }
+        a.read_part(kind, rest[..len], mut batch)
+        at += len
+    }
+    a.unfinished_input.push_bytes(input[at..])
+    if batch.takes_over && !a.owned && !a.awaits(.Take) { a.claim(.Take) }
+    if batch.has_dropped || batch.takes_over && a.trouble is .Some(_) {
+        a.trouble = if batch.has_dropped { .Some(UNSENT.clone()) } else { .None }
+        a.dirty = true
+    }
+    a.send_batch(mut batch)
+}
+
+priv fn Attach.read_part(mut a: Attach, kind: InputKind, part: [u8], mut batch: Batch) needs { rex.link.Rex } {
+    match kind {
+        .PasteStart => a.within = .Paste,
+        .AnswerPart => a.within = .Answer,
+        .PasteEnd | .Answer => a.within = .Nothing,
+        .Typed | .Press | .Pointer | .Focus | .Pasted | .Leave => {}
+    }
+    if !a.takes_input() || kind == .Pasted && a.paste_sent != .Start {
+        if kind is .Typed | .PasteStart | .Pasted { batch.has_dropped = true }
+        return
+    }
+    if kind is .Typed | .Press | .PasteStart {
+        batch.takes_over = true
+        if a.paste_sent == .CutOff { a.end_paste(std.bytes.of_str(PASTE_END), mut batch) }
+    }
+    match kind {
+        .Typed | .Pasted => batch.bytes.push_bytes(part),
+        .Press | .Pointer => if a.paste_sent == .Nothing { a.add_mouse_report(part, mut batch) }
+        .Focus => if a.owned && a.paste_sent == .Nothing { batch.bytes.push_bytes(part) }
+        .PasteStart => {
+            batch.bytes.push_bytes(part)
+            a.paste_sent = .Start
+        }
+        .PasteEnd => if a.paste_sent != .Nothing { a.end_paste(part, mut batch) }
+        .Answer | .AnswerPart | .Leave => {}
+    }
+}
+
+priv fn Attach.end_paste(mut a: Attach, end: [u8], mut batch: Batch) {
+    batch.bytes.push_bytes(end)
+    batch.ends_paste = true
+    a.paste_sent = .Nothing
+}
+
+priv fn Attach.add_mouse_report(mut a: Attach, part: [u8], mut batch: Batch) needs { rex.link.Rex } {
+    if a.screen is .Some(screen) {
+        // The program would take clicks for other rows than the person.
+        if top_row(screen, a.size) > 0 { return }
+        if screen.modes().mouse_encoding == .Sgr && part[2] == '<' {
+            batch.bytes.push_bytes(part)
+            return
+        }
+    }
+    let .Some(report) = mouse_report(part) else { return }
+    a.send_batch(mut batch)
+    a.send_mouse(report)
+}
+
+priv fn Attach.send_batch(mut a: Attach, mut batch: Batch) needs { rex.link.Rex } {
+    // A whole paste in one request arrives with its end or not at all.
+    let is_split_paste = batch.ends_paste && (batch.paste_had_begun || batch.bytes.len() > MAX_WRITE)
+    a.send_text(batch.bytes[..], if is_split_paste { .PasteEnd } else { .Input })
+    batch.bytes.clear()
+    batch.paste_had_begun = false
+    batch.ends_paste = false
+}
+
+/// In as many requests as it takes. The last of them is asked as `last`.
+fn Attach.send_text(mut a: Attach, bytes: [u8], last: Asked) needs { rex.link.Rex } {
+    let .Some(target) = a.target.clone() else { return }
+    let at = 0u64
+    while at < bytes.len {
+        let end = std.num.min(at + MAX_WRITE, bytes.len)
+        if end < bytes.len { end = std.bytes.utf8_safe_prefix_len(bytes, end) }
+        let w = std.json.Writer.new()
+        w.object() { mut w => w.field_str("data", str.from_utf8_lossy(bytes[at..end])) }
+        at = end
+        let request = rex.wire.ask.client_action(WRITE, w.finish(), .Key, target.session, .Some(target.block.clone()), [], .None) catch {
+            std.json.Bad { .. } => return
+        }
+        a.send_input(if at == bytes.len { last } else { .Input }, request)
+    }
+}
+
+/// The server knows in which form the program reads the mouse, and text can't carry the bytes of the oldest one.
+priv fn Attach.send_mouse(mut a: Attach, report: MouseReport) needs { rex.link.Rex } {
+    let .Some(target) = a.target.clone() else { return }
+    a.send_input(.Input, match report {
+        .Button { action, x, y, mods } => rex.wire.ask.mouse(target.session, target.block, action, x, y, mods),
+        .Wheel { delta_x, delta_y, x, y } => rex.wire.ask.wheel(target.session, target.block, x, y, delta_x, delta_y),
+    })
+}
+
+priv fn Attach.send_input(mut a: Attach, asked: Asked, move request: rex.wire.Request) needs { rex.link.Rex } {
+    let id = a.new_call(asked)
+    rex.link.Rex.send(HOST, .Input { pane: PANE, id, request })
+}

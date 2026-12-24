@@ -1,0 +1,334 @@
+namespace rex.attach
+
+struct Options {
+    server: rex.wire.Endpoint
+    session_name_or_id: Option<str>
+    theme: Option<rex.wire.ask.Theme>
+    own_block: Option<str>
+    /// Every picture carries it. A terminal that prints it is the one this runs in.
+    mark: str
+}
+
+const ITSELF: str = "This command runs in that terminal, which can't show itself. Name another session."
+
+@derive(Eq, Show)
+enum Outcome {
+    Detached
+    Ended { why: str }
+    Failed { why: str }
+}
+
+@derive(Copy, Eq, Show)
+struct ScreenSize { cols: u16, rows: u16, cell_width: u16, cell_height: u16 }
+
+@derive(Eq, Show)
+struct Target { session: str, block: str }
+
+@derive(Copy, Eq, Show)
+enum Asked {
+    View, Line, Take, Resize, Theme, Input
+    /// Input with the end of a paste that began in an earlier request.
+    PasteEnd
+    Disown
+}
+
+/// What the program was told of a paste.
+@derive(Copy, Eq, Show)
+enum PasteSent {
+    Nothing
+    Start
+    /// The start, and the connection dropped then. The program still waits for the end.
+    CutOff
+}
+
+/// Everything `attach` knows, apart from any socket or terminal.
+struct Attach {
+    options: Options
+    size: ScreenSize
+    asked_size: Option<ScreenSize> = .None
+    client: str = ""
+    target: Option<Target> = .None
+    owned: bool = false
+    why_offline: Option<str> = .None
+    is_streaming: bool = false
+    screen: Option<vt.Terminal> = .None
+    /// The last bytes that the terminal printed, in which `mark` can have begun.
+    printed: Vec<u8> = []
+    trouble: Option<str> = .None
+    outcome: Option<Outcome> = .None
+    /// The beginning of a key, a click or an answer.
+    unfinished_input: Vec<u8> = []
+    /// Of anything but the key that leaves.
+    last_input_at: u64 = 0
+    within: Within = .Nothing
+    paste_sent: PasteSent = .Nothing
+    drawn_modes: str = ""
+    dirty: bool = true
+    calls: Vec<(u64, Asked)> = []
+    next_call: u64 = 1
+}
+
+const HOST: rex.link.HostId = rex.link.HostId { raw: 1 }
+const PANE: rex.link.PaneId = rex.link.PaneId { raw: 1 }
+const UNSENT: str = "Some of what you typed or pasted didn't reach the program."
+
+fn Attach.new(move options: Options, size: ScreenSize) -> Attach needs { rex.link.Rex } {
+    rex.link.Rex.open(HOST, options.server, .None)
+    Attach { options: move options, size }
+}
+
+priv fn Attach.call(mut a: Attach, asked: Asked, move request: rex.wire.Request) needs { rex.link.Rex } {
+    let id = a.new_call(asked)
+    rex.link.Rex.send(HOST, .Call { id, request: move request })
+}
+
+fn Attach.new_call(mut a: Attach, asked: Asked) -> u64 {
+    let id = a.next_call
+    a.next_call += 1
+    a.calls.push((id, asked))
+    id
+}
+
+fn Attach.awaits(a: Attach, asked: Asked) -> bool { a.calls.any({ call => call.1 == asked }) }
+
+fn Attach.takes_input(a: Attach) -> bool { a.why_offline is .None && a.is_streaming }
+
+/// What the last row says instead of the terminal's own text.
+fn Attach.note(a: Attach) -> Option<str> {
+    if a.target is .None { return .None }
+    if a.why_offline is .Some(why) { return .Some("$why Input is off. Ctrl+] leaves. Trying again.") }
+    if !a.is_streaming && a.screen is .Some(_) { return .Some("The connection to this terminal dropped. Input is off. Ctrl+] leaves. Trying again.") }
+    a.trouble.clone()
+}
+
+fn Attach.on_event(mut a: Attach, move event: rex.link.Event) needs { rex.link.Rex } {
+    let took_input = a.takes_input()
+    match move event {
+        .Host { state, .. } => a.on_host(move state),
+        .Answered { id, result, .. } => {
+            let .Some(at) = a.calls.find_index { call => call.0 == id } else { return }
+            let .Some((_, asked)) = a.calls.try_remove(at) else { return }
+            a.on_answer(asked, move result)
+        }
+        .Server { event: .Session { session_id, event: .OwnerChanged { block_id, owner } }, .. } => {
+            if a.target == .Some(Target { session: session_id, block: block_id }) { a.on_owner(owner) }
+        }
+        .Server { .. } | .Forward { .. } => {}
+        .Pane { event: pane_event, .. } => a.on_pane(move pane_event),
+    }
+    // The server refuses a claim that comes before its answer to `session.attach`. The stream begins only after that.
+    if !took_input && a.takes_input() { a.claim(.Request) }
+}
+
+priv fn Attach.on_host(mut a: Attach, move state: rex.link.HostState) needs { rex.link.Rex } {
+    match move state {
+        .Connecting => {}
+        .Online(bootstrap) => {
+            a.client = bootstrap.client_id.clone()
+            a.why_offline = .None
+            a.dirty = true
+            if a.target is .None { a.follow(choose_terminal(bootstrap, a.options.session_name_or_id)) }
+        }
+        .Waiting { why, .. } => {
+            if a.target is .None { a.outcome = .Some(.Failed { why }) } else {
+                a.why_offline = .Some(why)
+                a.on_owner(.None)
+                a.cut_off_paste()
+            }
+        }
+        .Unsupported { why } => a.outcome = .Some(.Failed { why }),
+    }
+}
+
+@derive(Eq, Show)
+enum Choice {
+    Terminal(Target)
+    NeedsView { session: str }
+    Nothing { why: str }
+}
+
+fn choose_terminal(known: rex.wire.Bootstrap, session_name_or_id: Option<str>) -> Choice {
+    let session = match session_name_or_id {
+        .Some(name) => {
+            let .Some(found) = known.sessions.find { s => s.label == name || s.session_id == name } else {
+                return .Nothing { why: "There is no session called $name." }
+            }
+            found.session_id.clone()
+        }
+        .None => match known.selected {
+            .Some(view) => view.session_id.clone(),
+            .None => return .Nothing { why: "The server has no sessions." },
+        },
+    }
+    if known.selected is .Some(view) && view.session_id == session { return focused_terminal(view) }
+    for view in known.attached { if view.session_id == session { return focused_terminal(view) } }
+    .NeedsView { session }
+}
+
+priv fn focused_terminal(view: rex.wire.View) -> Choice {
+    let active = view.active_window_id ?? ""
+    let .Some(tab) = view.tabs.find { t => t.window_id == active } else { return .Nothing { why: "The session ${view.label} has no tabs." } }
+    for layer in tab.layers {
+        for block in layer.blocks {
+            if (tab.focused_block_id ?? "") != block.block_id { continue }
+            if block.creator_name != rex.wire.TERMINAL_CREATOR { return .Nothing { why: "The focused pane of ${view.label} isn't a terminal." } }
+            return .Terminal(Target { session: view.session_id.clone(), block: block.block_id.clone() })
+        }
+    }
+    .Nothing { why: "The active tab of ${view.label} has no focused pane." }
+}
+
+priv fn Attach.follow(mut a: Attach, move choice: Choice) needs { rex.link.Rex } {
+    match move choice {
+        .Terminal(target) => {
+            if a.options.own_block == .Some(target.block.clone()) {
+                a.outcome = .Some(.Failed { why: ITSELF })
+                return
+            }
+            a.target = .Some(target.clone())
+            rex.link.Rex.send(HOST, .Attach { pane: PANE, session: target.session, block: target.block })
+        }
+        .NeedsView { session } => a.call(.View, rex.wire.ask.view(session)),
+        .Nothing { why } => a.outcome = .Some(.Failed { why }),
+    }
+}
+
+/// Only what the person does takes the terminal from another client. Looking at it doesn't.
+fn Attach.claim(mut a: Attach, how: rex.wire.ask.Claim) needs { rex.link.Rex } {
+    let .Some(target) = a.target.clone() else { return }
+    let .Some(request) = rex.wire.ask.own_blocks(target.session, [target.block], how) else { return }
+    a.call(if how == .Take { .Take } else { .Line }, move request)
+}
+
+priv fn Attach.on_owner(mut a: Attach, owner: Option<str>) needs { rex.link.Rex } {
+    let owned = owner == .Some(a.client.clone())
+    if owned == a.owned { return }
+    a.owned = owned
+    a.asked_size = .None
+    if !owned { return }
+    a.send_size()
+    let .Some(target) = a.target.clone() else { return }
+    if a.options.theme is .Some(theme) { a.call(.Theme, rex.wire.ask.set_theme(target.session, target.block, theme)) }
+}
+
+priv fn Attach.on_answer(mut a: Attach, asked: Asked, move result: Result<std.json.Value, rex.link.CallError>) needs { rex.link.Rex } {
+    match (asked, move result) {
+        (.Line | .Take, .Ok(value)) => {
+            let owners = rex.wire.read_owned(value) catch { rex.wire.Malformed { .. } => return }
+            let block = if a.target is .Some(target) { target.block.clone() } else { "" }
+            for one in owners { if one.block_id == block { a.on_owner(one.owner) } }
+        }
+        (.View, .Ok(value)) => a.follow(try { focused_terminal(rex.wire.read_view(value)?) } catch {
+            rex.wire.Malformed { why } => .Nothing { why: "The server's answer made no sense: $why." }
+        }),
+        (.View, .Err(error)) => a.outcome = .Some(.Failed { why: error_text(error) }),
+        (.Resize | .Theme | .Input | .PasteEnd, .Ok(_)) | (.Disown, _) => {}
+        (.Input | .PasteEnd, .Err(error)) => {
+            a.trouble = .Some(match error {
+                .NotSent | .TooLong => UNSENT.clone(),
+                .Lost => "Some of what you typed or pasted may not have reached the program.",
+                .Refused(_) => error_text(error),
+            })
+            a.dirty = true
+            // A program that never gets the end of a paste takes every key for a part of it. A second end does less harm.
+            if a.paste_sent == .Start || asked == .PasteEnd && a.paste_sent == .Nothing { a.paste_sent = .CutOff }
+        }
+        // Losing the connection has its own note, and the next one claims again.
+        (.Line | .Take | .Resize | .Theme, .Err(.Lost | .NotSent)) => {}
+        (.Line | .Take | .Resize | .Theme, .Err(error)) => {
+            a.trouble = .Some(error_text(error))
+            a.dirty = true
+        }
+    }
+}
+
+priv fn error_text(error: rex.link.CallError) -> str {
+    match error {
+        .Refused(refusal) => "The server said no: ${refusal.message}",
+        .Lost => "The server didn't answer.",
+        .NotSent => "The connection dropped.",
+        .TooLong => "That is too long for the server.",
+    }
+}
+
+priv fn Attach.on_pane(mut a: Attach, move event: rex.link.PaneEvent) {
+    a.dirty = true
+    match move event {
+        .Attaching | .Interrupted => {
+            a.is_streaming = false
+            a.cut_off_paste()
+        }
+        .Restored { cols, rows, vt: contents, .. } => {
+            let screen = vt.Terminal.new(rows.to_u64(), cols.to_u64())
+            feed_unanswered(mut screen, contents)
+            a.screen = .Some(move screen)
+            a.is_streaming = true
+        }
+        .Output(bytes) => a.on_output(bytes),
+        .Resized(size) => if a.screen.take() is .Some(screen) {
+            screen.resize(size.rows.to_u64(), size.cols.to_u64())
+            a.screen = .Some(move screen)
+        }
+        .Resumed => a.is_streaming = true,
+        .Exited { code } => a.outcome = .Some(.Ended { why: "The program ended with code $code." }),
+        .Ended { why } => a.outcome = .Some(.Ended { why: if why.is_empty() { "The terminal closed." } else { why } }),
+    }
+}
+
+priv fn Attach.on_output(mut a: Attach, bytes: [u8]) {
+    let mark = std.bytes.of_str(a.options.mark)
+    a.printed.push_bytes(bytes)
+    // Every picture would be news to draw, for ever.
+    if std.bytes.find(a.printed, 0, a.printed.len(), mark) < a.printed.len() {
+        a.outcome = .Some(.Failed { why: ITSELF })
+        return
+    }
+    a.printed.drop_front(a.printed.len() - std.num.min(a.printed.len(), mark.len() - 1))
+    if a.screen.take() is .Some(screen) {
+        feed_unanswered(mut screen, bytes)
+        a.screen = .Some(move screen)
+    }
+}
+
+/// The server answers what the program asks its terminal, so what this terminal would say is dropped.
+priv fn feed_unanswered(mut screen: vt.Terminal, bytes: [u8]) {
+    screen.feed(bytes)
+    let events: Vec<vt.Event> = []
+    screen.drain_events(mut events)
+}
+
+fn Attach.on_size(mut a: Attach, size: ScreenSize) needs { rex.link.Rex } {
+    if size == a.size { return }
+    a.size = size
+    a.dirty = true
+    a.send_size()
+}
+
+/// Only an owner may ask, because the server obeys anyone when a terminal has no owner.
+priv fn Attach.send_size(mut a: Attach) needs { rex.link.Rex } {
+    if !a.owned || a.asked_size == .Some(a.size) { return }
+    let .Some(target) = a.target.clone() else { return }
+    let size = a.size
+    a.asked_size = .Some(size)
+    // A terminal of one column has no room for a wide character.
+    let cols = std.num.max(size.cols, 2)
+    a.call(.Resize, rex.wire.ask.resize(target.session, target.block, cols, size.rows, size.cell_width, size.cell_height))
+}
+
+/// The rest of a paste that the program got half of must not go on later as if nothing had happened.
+priv fn Attach.cut_off_paste(mut a: Attach) {
+    if a.paste_sent == .Start { a.paste_sent = .CutOff }
+    a.dirty = true
+}
+
+/// Gives the terminal back. Rex 1.0.1 doesn't carry out what the end of the connection follows at once, so that has
+/// to wait until `has_left`.
+fn Attach.leave(mut a: Attach) needs { rex.link.Rex } {
+    if a.paste_sent != .Nothing && a.takes_input() { a.send_text(std.bytes.of_str(PASTE_END), .Input) }
+    a.paste_sent = .Nothing
+    let .Some(target) = a.target.clone() else { return }
+    let .Some(request) = rex.wire.ask.disown_blocks(target.session, [target.block]) else { return }
+    a.call(.Disown, move request)
+}
+
+fn Attach.has_left(a: Attach) -> bool { !a.awaits(.Disown) }

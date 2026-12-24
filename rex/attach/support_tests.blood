@@ -1,0 +1,125 @@
+namespace rex.attach
+
+fn options(move session: Option<str>) -> Options {
+    Options { server: .Unix { path: "/run/rex.sock" }, session_name_or_id: session, theme: .None, own_block: .None, mark: "rex-blood-7" }
+}
+
+fn bytes(text: str) -> Vec<u8> {
+    let v: Vec<u8> = Vec.new()
+    v.push_str(text)
+    v
+}
+
+const SECOND: u64 = 1_000_000_000
+const SMALL: ScreenSize = ScreenSize { cols: 80, rows: 24, cell_width: 9, cell_height: 18 }
+
+fn view(session: str, label: str, creator: str) -> rex.wire.View {
+    let block = rex.wire.Block { block_id: "block:$label", creator_name: creator.clone() }
+    let layer = rex.wire.Layer {
+        layer_id: "layer:1", kind: .Tiled, bounds: rex.wire.Frac {}, minimized: false
+        layout: .Some(.Leaf { block_id: "block:$label" }), blocks: [block]
+    }
+    let tab = rex.wire.Tab {
+        window_id: "window:1", label: "", focused_block_id: .Some("block:$label"), zoomed_block_id: .None
+        tiled_zoomed_block_id: .None, layers: [layer]
+    }
+    rex.wire.View { revision: 1, session_id: session.clone(), label: label.clone(), active_window_id: .Some("window:1"), tabs: [tab] }
+}
+
+fn bootstrap() -> rex.wire.Bootstrap {
+    rex.wire.Bootstrap {
+        client_id: "client:me"
+        sessions: [
+            rex.wire.SessionName { session_id: "session:1", label: "web" },
+            rex.wire.SessionName { session_id: "session:2", label: "logs" },
+            rex.wire.SessionName { session_id: "session:3", label: "notes" },
+        ]
+        selected: .Some(view("session:1", "web", rex.wire.TERMINAL_CREATOR))
+        attached: [view("session:3", "notes", "com.example.browser")]
+    }
+}
+
+fn methods() -> Vec<str> needs { rex.link.RexControl } {
+    let names: Vec<str> = Vec.new()
+    for asked in rex.link.RexControl.asked() {
+        names.push(match asked {
+            .Command { command: .Call { request, .. }, .. } => request.method.clone(),
+            .Command { command: .Input { request, .. }, .. } => "input ${request.method}",
+            .Command { command: .Attach { .. }, .. } => "attach",
+            .Command { command: .Detach { .. } | .Reconnect | .Forward { .. } | .StopForwarding { .. }, .. } => "other",
+            .Open { .. } => "open",
+            .Close { .. } => "close",
+        })
+    }
+    names
+}
+
+fn tell(mut a: Attach, move event: rex.link.Event) needs { rex.link.Rex, rex.link.RexControl } {
+    rex.link.RexControl.happen(move event)
+    let events: Vec<rex.link.Event> = Vec.new()
+    rex.link.Rex.drain(mut events)
+    for heard in move events { a.on_event(move heard) }
+}
+
+fn go_online(mut a: Attach) needs { rex.link.Rex, rex.link.RexControl } {
+    tell(mut a, .Host { host: HOST, state: .Online(bootstrap()) })
+}
+
+fn go_offline(mut a: Attach) needs { rex.link.Rex, rex.link.RexControl } {
+    tell(mut a, .Host { host: HOST, state: .Waiting { retry_at: 1, why: "The connection dropped." } })
+}
+
+fn restore(mut a: Attach, contents: str, cols: u16 = 80, rows: u16 = 24) needs { rex.link.Rex, rex.link.RexControl } {
+    tell_pane(mut a, .Restored { cols, rows, vt: bytes(contents), exact: true })
+}
+
+fn send_keys(mut a: Attach, text: str) needs { rex.link.Rex } { a.on_input(std.bytes.of_str(text), SECOND) }
+
+fn tell_pane(mut a: Attach, move event: rex.link.PaneEvent) needs { rex.link.Rex, rex.link.RexControl } {
+    tell(mut a, .Pane { pane: PANE, event: move event })
+}
+
+fn answer(mut a: Attach, id: u64, move result: Result<std.json.Value, rex.link.CallError> = .Ok(.Null)) needs { rex.link.Rex, rex.link.RexControl } {
+    tell(mut a, .Answered { host: HOST, id, result: move result })
+}
+
+fn answer_claim(mut a: Attach, id: u64, owner: str) needs { rex.link.Rex, rex.link.RexControl } {
+    let owners = std.json.decode_value_bytes("{\"blocks\":[{\"block_id\":\"block:web\",\"owner\":\"$owner\"}]}", 64) catch { std.json.Bad { .. } => .Null }
+    answer(mut a, id, .Ok(move owners))
+}
+
+fn attached(owner: str = "client:me", cols: u16 = 80, rows: u16 = 24, contents: str = "hello") -> Attach needs { rex.link.Rex, rex.link.RexControl } {
+    let a = Attach.new(options(.None), SMALL)
+    go_online(mut a)
+    restore(mut a, contents, cols, rows)
+    answer_claim(mut a, 1, owner)
+    let _ = rex.link.RexControl.asked()
+    a
+}
+
+fn written() -> Vec<str> needs { rex.link.RexControl } {
+    let texts: Vec<str> = []
+    for asked in rex.link.RexControl.asked() {
+        let .Command { command: .Input { request, .. }, .. } = asked else { continue }
+        let text = try { std.json.decode_value_bytes(request.payload, 64)?.get("args")?.get("data")?.as_str() ?? "" } catch { std.json.Bad { .. } | std.NotFound { .. } => "a request that makes no sense" }
+        texts.push(text.clone())
+    }
+    texts
+}
+
+fn typed(mut a: Attach, text: str, now: u64 = SECOND) -> str needs { rex.link.Rex, rex.link.RexControl } {
+    a.on_input(std.bytes.of_str(text), now)
+    together(written())
+}
+
+fn together(parts: Vec<str>) -> str {
+    let whole = ""
+    for part in parts { whole.push(part) }
+    whole
+}
+
+fn shown(text: str, cols: u64 = 80, rows: u64 = 24) -> vt.Terminal {
+    let outer = vt.Terminal.new(rows, cols)
+    outer.feed_str(text)
+    outer
+}

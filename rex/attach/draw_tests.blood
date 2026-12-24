@@ -1,0 +1,81 @@
+namespace rex.attach
+
+test "no mode of the program's changes how it is drawn or outlasts it" {
+    let nasty = "\x1b[?1h\x1b=\x1b[?2004h\x1b[?1004h\x1b[?1002h\x1b[?1006h\x1b[5 q\x1b[5;20r\x1b[?69h\x1b[10;30s\x1b[?6h\x1b[?7l\x1b[?2027l\x1b)0\x1b(0\x0e\x1b[1;31;44mqqq\x1b]8;;https://example.com\x1b\\link"
+    provide { rex.link.Rex.Memory() } {
+        let a = attached("client:me", 80, 24, "top\r\n$nasty")
+        tell_pane(mut a, .Interrupted)
+        let outer = shown("$ENTER${a.draw()}${a.draw()}")
+        let .Some(screen) = a.screen else {
+            assert false
+            return
+        }
+        for row in 0u64..23 { assert outer.row_text(row) == screen.row_text(row) }
+        assert outer.row_text(23).starts_with("The connection to this terminal dropped.")
+        assert outer.modes().mouse_tracking == .Button && outer.modes().bracketed_paste
+        outer.feed_str("${LEAVE}lq")
+        let fresh = shown("lq")
+        let (left, plain) = (outer.modes(), fresh.modes())
+        assert left == plain
+        assert outer.row_text(0) == "lq"
+        assert outer.primary.g0 == fresh.primary.g0 && outer.primary.g1 == fresh.primary.g1 && outer.primary.active_charset == fresh.primary.active_charset
+        assert outer.primary.scroll_top == 0 && outer.primary.scroll_bottom == 23
+        assert outer.style_at(0, 0).is_default()
+    }
+}
+
+test "wherever writing a frame breaks off, leaving puts everything back" {
+    provide { rex.link.Rex.Memory() } {
+        let a = attached("client:me", 20, 5, "\x1b[?1h\x1b=\x1b[?2004h\x1b[?1004h\x1b[?1003h\x1b[?1006h\x1b[5 q\x1b[1;4:3;31mdé\x1b]8;id=1;https://example.com\x1b\\link")
+        let frame = "$ENTER${a.draw()}"
+        let fresh = shown("ok", 20, 5)
+        for cut in 0u64..frame.len() + 1 {
+            let outer = vt.Terminal.new(5, 20)
+            outer.feed(std.bytes.of_str(frame)[0..cut])
+            outer.feed_str("${LEAVE}\rok")
+            let (left, plain) = (outer.modes(), fresh.modes())
+            assert left == plain
+            assert outer.row_text(0) == "ok" && outer.style_at(0, 0).is_default() && outer.hyperlink_at(0, 0) is .None
+            assert outer.cursor().shape == fresh.cursor().shape && outer.cursor().visible
+        }
+    }
+}
+
+test "the terminal around it looks like the program's, with its styles, links and wide characters" {
+    provide { rex.link.Rex.Memory() } {
+        let line = "a  \x1b[1;4:3;58;2;1;2;3;38;5;200;45mb\x1b[0;7;92mc \x1b[0m日本 e\u{301} \x1b]8;id=1;https://example.com/a\x1b\\link\x1b]8;;\x1b\\ end\r\n\x1b[48;5;17m\x1b[K"
+        let a = attached("client:me", 80, 24, line)
+        let outer = shown(a.draw())
+        let .Some(screen) = a.screen else {
+            assert false
+            return
+        }
+        for row in 0u64..24 {
+            assert outer.row_text(row) == screen.row_text(row)
+            for col in 0u64..80 {
+                assert outer.style_at(row, col) == screen.style_at(row, col)
+                assert outer.hyperlink_at(row, col) == screen.hyperlink_at(row, col)
+            }
+        }
+        assert outer.cursor().row == 1 && outer.cursor().col == 0 && outer.cursor().visible
+    }
+}
+
+test "a terminal that is larger than the one around it is cut to it, around the cursor" {
+    provide { rex.link.Rex.Memory() } {
+        let long = "0123456789".repeat(16)
+        let a = attached("client:other", 160, 50, "${long}first\r\nsecond")
+        let outer = shown(a.draw())
+        assert outer.row_text(0) == "0123456789".repeat(8) && outer.row_text(1) == "first" && outer.row_text(2) == "second"
+        assert outer.scrollback_len() == 0
+        tell_pane(mut a, .Output(bytes("\x1b[40;79H日\x1b[?1000h\x1b[?1006h\x1b[40;1Hlast")))
+        outer = shown(a.draw())
+        assert outer.row_text(23).starts_with("last")
+        assert outer.cursor().row == 23 && outer.cursor().col == 4
+        // It would be a click on another row, so all it does is to take the terminal.
+        send_keys(mut a, "\x1b[<0;10;5M")
+        assert methods() == ["session.own_block"]
+        tell_pane(mut a, .Output(bytes("\x1b[40;100H")))
+        assert !a.draw().contains("\x1b[?25h")
+    }
+}

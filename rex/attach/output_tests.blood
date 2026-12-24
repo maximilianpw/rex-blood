@@ -1,0 +1,61 @@
+namespace rex.attach
+
+priv fn new_terminal() -> (i32, str) needs { std.os.Libc } fails { std.os.Errno } {
+    let front = std.os.Libc.open("/dev/ptmx", std.os.O_RDWR | std.os.O_CLOEXEC, 0)?
+    let value = std.os.SockValue { bytes: [0; 128] }
+    // TIOCSPTLCK with 0 unlocks the other end, and TIOCGPTN says its number.
+    let _ = std.os.Libc.ioctl(front, 0x40045431, mut value)?
+    let _ = std.os.Libc.ioctl(front, 0x80045430, mut value)?
+    (front, "/dev/pts/${std.os.SockValue.load_u32_le(value, 0)}")
+}
+
+priv fn read_until(front: i32, end: str) -> str needs { std.os.Libc } fails { std.os.Errno } {
+    let seen: Vec<u8> = []
+    let part: [u8; 4096] = [0; 4096]
+    while !std.bytes.ends_with(seen, std.bytes.of_str(end)) {
+        let ready = std.os.poll_batch(front, std.os.POLLIN)
+        if std.os.Libc.poll(mut ready, std.ffi.CNfds.from_u64(1), 5000)? == 0 { break }
+        let count = std.os.Libc.read(front, mut part)?.to_u64()
+        seen.push_bytes(part[0..count])
+    }
+    str.from_utf8_lossy(seen)
+}
+
+test "a terminal that reads nothing never makes attach wait, and LEAVE is the last that it gets" {
+    provide { std.os.Libc, rex.native.TtySys } {
+        let (front, path) = new_terminal()?
+        defer { let _ = (try std.os.close(std.os.from_raw(front))).is_ok() }
+        let shells = std.os.from_raw(std.os.Libc.open(path, std.os.O_RDWR | std.os.O_CLOEXEC | O_NOCTTY, 0)?)
+        defer { let _ = (try std.os.close(move shells)).is_ok() }
+        let output = open_output([path], shells.borrow().raw_fd())?
+        defer { let _ = (try std.os.close(move output)).is_ok() }
+        assert std.os.Libc.fcntl(output.borrow().raw_fd(), std.os.F_GETFL, 0)? & std.os.O_NONBLOCK != 0
+        assert std.os.Libc.fcntl(shells.borrow().raw_fd(), std.os.F_GETFL, 0)? & std.os.O_NONBLOCK == 0
+        provide { TerminalOutput.Live(output.borrow().raw_fd()) } {
+            let frame = Frame { text: "x".repeat(1_000_000) }
+            let sent = 1u64
+            while frame.sent != sent {
+                sent = frame.sent
+                frame.send()?
+            }
+            assert !frame.is_sent()
+            frame.leave()
+            let seen = read_until(front, LEAVE)?
+            assert seen.ends_with(LEAVE) && seen.len() < sent
+        }
+    }
+}
+
+test "a terminal that can't be opened again is written to all the same, and stays as the shell has it" {
+    provide { std.os.Libc, rex.native.TtySys } {
+        let (front, path) = new_terminal()?
+        defer { let _ = (try std.os.close(std.os.from_raw(front))).is_ok() }
+        let shells = std.os.from_raw(std.os.Libc.open(path, std.os.O_RDWR | std.os.O_CLOEXEC | O_NOCTTY, 0)?)
+        defer { let _ = (try std.os.close(move shells)).is_ok() }
+        let output = open_output(["/nowhere/1", "/nowhere/2"], shells.borrow().raw_fd())?
+        defer { let _ = (try std.os.close(move output)).is_ok() }
+        provide { TerminalOutput.Live(output.borrow().raw_fd()) } { assert TerminalOutput.write(std.bytes.of_str("hello"))? == 5 }
+        assert std.os.Libc.fcntl(shells.borrow().raw_fd(), std.os.F_GETFL, 0)? & std.os.O_NONBLOCK == 0
+        assert read_until(front, "hello")? == "hello"
+    }
+}

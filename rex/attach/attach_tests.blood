@@ -1,0 +1,152 @@
+namespace rex.attach
+
+test "attach takes the selected session, one by its label, or looks up a view it lacks" {
+    assert choose_terminal(bootstrap(), .None) == .Terminal(Target { session: "session:1", block: "block:web" })
+    assert choose_terminal(bootstrap(), .Some("session:1")) == .Terminal(Target { session: "session:1", block: "block:web" })
+    assert choose_terminal(bootstrap(), .Some("logs")) == .NeedsView { session: "session:2" }
+    assert choose_terminal(bootstrap(), .Some("gone")) == .Nothing { why: "There is no session called gone." }
+    assert choose_terminal(bootstrap(), .Some("notes")) == .Nothing { why: "The focused pane of notes isn't a terminal." }
+}
+
+test "attach doesn't show the terminal that it runs in" {
+    provide { rex.link.Rex.Memory() } {
+        for (own_block, is_shown) in [("block:web", false), ("block:other", true)] {
+            let a = Attach.new(Options { own_block: .Some(own_block.clone()), ..options(.None) }, SMALL)
+            go_online(mut a)
+            assert a.outcome is .None == is_shown
+            assert methods().contains("attach") == is_shown
+        }
+    }
+}
+
+test "attach knows its own picture in whatever pieces the terminal prints it" {
+    provide { rex.link.Rex.Memory() } {
+        for size in 1u64..40 {
+            let a = attached()
+            let other = attached()
+            other.options.mark = "rex-blood-8"
+            for (picture, is_own) in [(other.draw(), false), (a.draw(), true)] {
+                let at = 0u64
+                while at < picture.len() && a.outcome is .None {
+                    let end = std.num.min(at + size, picture.len())
+                    tell_pane(mut a, .Output(bytes(picture[at..end])))
+                    at = end
+                }
+                assert a.outcome == if is_own { .Some(.Failed { why: ITSELF }) } else { .None }
+            }
+        }
+    }
+}
+
+test "attach claims the terminal before it asks for a size, and gives it back at the end" {
+    provide { rex.link.Rex.Memory() } {
+        let a = Attach.new(options(.None), SMALL)
+        assert methods() == ["open"]
+        go_online(mut a)
+        a.on_size(ScreenSize { cols: 90, ..SMALL })
+        assert methods() == ["attach"]
+        restore(mut a, "hello")
+        assert methods() == ["session.own_block"]
+        answer_claim(mut a, 1, "client:me")
+        assert methods() == ["com.superlogical.terminal.resize"]
+        a.on_size(ScreenSize { cols: 90, ..SMALL })
+        assert methods().is_empty()
+        a.leave()
+        assert methods() == ["session.disown_block"] && !a.has_left()
+        answer(mut a, 3)
+        assert a.has_left()
+    }
+}
+
+test "attach claims the terminal once both of its connections are there, whichever comes back last" {
+    provide { rex.link.Rex.Memory() } {
+        let a = attached()
+        for stream_drops in [false, true] {
+            go_offline(mut a)
+            if stream_drops {
+                tell_pane(mut a, .Interrupted)
+                tell_pane(mut a, .Resumed)
+            }
+            assert methods().is_empty()
+            go_online(mut a)
+            assert methods() == ["session.own_block"]
+        }
+        go_offline(mut a)
+        tell_pane(mut a, .Attaching)
+        go_online(mut a)
+        assert methods().is_empty()
+        restore(mut a, "hello")
+        assert methods() == ["session.own_block"]
+    }
+}
+
+test "the end waits for no server that has gone" {
+    provide { rex.link.Rex.Memory() } {
+        let a = attached()
+        a.leave()
+        answer(mut a, a.next_call - 1, .Err(.Lost))
+        assert a.has_left()
+    }
+}
+
+test "attach shows what the terminal prints and stops at the key that leaves" {
+    provide { rex.link.Rex.Memory() } {
+        let a = attached()
+        tell_pane(mut a, .Output(bytes(" there")))
+        assert shown(a.draw()).row_text(0) == "hello there"
+        assert typed(mut a, "ls\r\x1dnot this") == "ls\r"
+        assert a.outcome == .Some(.Detached)
+    }
+}
+
+test "looking at a terminal that another client has doesn't take it, and doing something in it does" {
+    provide { rex.link.Rex.Memory() } {
+        let a = Attach.new(options(.None), SMALL)
+        go_online(mut a)
+        restore(mut a, "\x1b[?1004h\x1b[?1003h\x1b[?1006h")
+        let asked = rex.link.RexControl.asked()
+        let .Command { command: .Call { request, .. }, .. } = asked[asked.len() - 1] else {
+            assert false
+            return
+        }
+        assert request.method == "session.own_block" && request.payload.contains("\"request\"")
+        answer_claim(mut a, 1, "client:other")
+        a.on_size(ScreenSize { cols: 100, ..SMALL })
+        assert methods().is_empty()
+        // Moving, letting go, the wheel and a late answer go through or not, but take nothing.
+        for text in ["\x1b[<35;10;5M", "\x1b[<0;10;5m", "\x1b[<64;10;5M"] { assert typed(mut a, text) == text }
+        send_keys(mut a, "\x1b[M\x23!!")
+        assert methods() == ["input block.event"]
+        for text in ["\x1b[I", "\x1b[O", "\x1b[24;1R", "\x1b[?62;22c"] { assert typed(mut a, text) == "" }
+        assert !a.awaits(.Take)
+        send_keys(mut a, "\x1b[<0;10;5M")
+        assert methods() == ["session.own_block", "input client.action"]
+        send_keys(mut a, "x")
+        assert methods() == ["input client.action"]
+        let id = a.calls.find { call => call.1 == .Take } ?? (0, .Take)
+        answer_claim(mut a, id.0, "client:me")
+        assert methods() == ["com.superlogical.terminal.resize"]
+        assert typed(mut a, "\x1b[I") == "\x1b[I"
+    }
+}
+
+test "attach gets the size once the client that had the terminal leaves" {
+    provide { rex.link.Rex.Memory() } {
+        let a = attached("client:other")
+        let passed: rex.wire.SessionEvent = .OwnerChanged { block_id: "block:web", owner: .Some("client:me") }
+        tell(mut a, .Server { host: HOST, event: .Session { session_id: "session:1", event: passed } })
+        assert methods() == ["com.superlogical.terminal.resize"]
+        let taken: rex.wire.SessionEvent = .OwnerChanged { block_id: "block:web", owner: .Some("client:other") }
+        tell(mut a, .Server { host: HOST, event: .Session { session_id: "session:1", event: taken } })
+        a.on_size(ScreenSize { cols: 100, ..SMALL })
+        assert methods().is_empty()
+    }
+}
+
+test "what the terminal here would answer to the program doesn't pile up" {
+    provide { rex.link.Rex.Memory() } {
+        let a = attached()
+        for _ in 0..100 { tell_pane(mut a, .Output(bytes("\x1bP1000p\x1b\\\x07\x1b[c"))) }
+        assert a.screen is .Some(screen) && screen.sink.events.is_empty()
+    }
+}
