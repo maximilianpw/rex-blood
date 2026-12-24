@@ -2,7 +2,7 @@ namespace rex.client
 
 /// What the host that the person chooses is for.
 @derive(Copy, Eq, Show)
-enum HostUse { NewSession, Disconnect }
+enum HostUse { NewSession, Connect, Disconnect }
 
 /// A question that the client itself asks, beside those of the servers.
 struct Choosing { call_id: str, purpose: HostUse }
@@ -20,6 +20,7 @@ priv fn Client.ask_for_host(mut c: Client, purpose: HostUse, title: str, hosts: 
         rex.wire.PromptItem {
             id: "${c.hosts[i].id.raw}"
             title: c.hosts[i].name.clone()
+            subtitle: if hosts.any({ other => other != i && c.hosts[other].name == c.hosts[i].name }) { c.hosts[i].address() } else { "" }
             detail: if c.current == .Some(c.hosts[i].id) { "On show" } else { "" }
         }
         for i in hosts
@@ -46,6 +47,7 @@ fn Client.choose_host(mut c: Client, call_id: str, answer: Answer, now: u64) -> 
     let .Some(i) = c.hosts.find_index { host => "${host.id.raw}" == id } else { return true }
     match purpose {
         .NewSession => c.create_session(c.hosts[i].id, .None, now)
+        .Connect => c.connect(i)
         .Disconnect => c.disconnect(i)
     }
     c.settle(now)
@@ -58,21 +60,61 @@ fn Client.new_session_on_host(mut c: Client, now: u64) needs { rex.link.Rex } {
     if online.len() == 1 { c.create_session(c.hosts[online[0]].id, .None, now) } else { c.ask_for_host(.NewSession, "New session on which host?", online) }
 }
 
+/// The host with this address, or else every one of this name.
+priv fn Client.hosts_called(c: Client, name: str) -> Vec<u64> {
+    if !name.is_empty() && c.hosts.find_index({ host => host.address() == name }) is .Some(i) { return [i] }
+    [i for i in 0..c.hosts.len() if c.hosts[i].name == name]
+}
+
+/// `.None` asks which.
 fn Client.disconnect_host(mut c: Client, wanted: Option<str>) needs { rex.link.Rex } {
-    let connected = [i for i in 0..c.hosts.len() if c.hosts[i].can_part()]
     let .Some(name) = wanted else {
-        c.ask_for_host(.Disconnect, "Disconnect which host?", connected)
+        c.ask_for_host(.Disconnect, "Disconnect which host?", [i for i in 0..c.hosts.len() if c.hosts[i].can_part()])
         return
     }
-    match connected.find({ i => c.hosts[i].is_called(name) }) {
-        .Some(i) => c.disconnect(i)
-        .None => c.say(.Info, if c.hosts.any({ host => host.is_called(name) }) { "$name is disconnected already." } else { "There is no host called $name." })
+    let connected = [i for i in c.hosts_called(name) if c.hosts[i].can_part()]
+    if connected.is_empty() { c.say(.Info, if c.hosts_called(name).is_empty() { "There is no host called $name." } else { "$name is disconnected already." }) } else if connected.len() == 1 {
+        c.disconnect(connected[0])
+    } else { c.ask_for_host(.Disconnect, "Disconnect which $name?", connected) }
+}
+
+/// `.None` tries every host that isn't connected, but for those that the person disconnected. When there are
+/// only those, it asks which.
+fn Client.reconnect(mut c: Client, wanted: Option<str>) needs { rex.link.Rex } {
+    let .Some(name) = wanted else {
+        let away = [i for i in 0..c.hosts.len() if !c.hosts[i].is_online() && c.hosts[i].can_part()]
+        for i in away { rex.link.Rex.send(c.hosts[i].id, .Reconnect) }
+        if away.is_empty() { c.ask_for_host(.Connect, "Connect which host?", [i for i in 0..c.hosts.len() if c.hosts[i].phase is .Parted]) }
+        return
+    }
+    let away = [i for i in c.hosts_called(name) if !c.hosts[i].is_online()]
+    if away.is_empty() { c.say(.Info, if c.hosts_called(name).is_empty() { "There is no host called $name." } else { "$name is connected already." }) } else if away.len() == 1 {
+        c.connect(away[0])
+    } else { c.ask_for_host(.Connect, "Connect which $name?", away) }
+}
+
+priv fn Client.connect(mut c: Client, i: u64) needs { rex.link.Rex } {
+    if c.hosts[i].phase is .Parted { c.connect_parted(i) } else if c.hosts[i].endpoint is .Some(_) { rex.link.Rex.send(c.hosts[i].id, .Reconnect) } else {
+        c.say(.Warning, c.hosts[i].unreachable())
     }
 }
 
-fn Host.is_called(host: Host, name: str) -> bool { host.name == name || !name.is_empty() && host.address() == name }
+priv fn Host.unreachable(host: Host) -> str {
+    let why = match host.phase { .Unsupported { why } => why.clone(), _ => "" }
+    std.text.trim("${host.name} can't be connected. $why")
+}
 
-fn Host.can_part(host: Host) -> bool { host.endpoint is .Some(_) && !host.parted }
+/// Why another program can't connect or disconnect the host that it calls `name`. It can't be asked which.
+fn Client.host_fault(c: Client, name: str, connects: bool) -> Option<str> {
+    let clean = rex.model.clean_text(name, 100)
+    let called = c.hosts_called(name)
+    if called.is_empty() { return .Some("There is no host called $clean.") }
+    let meant = [i for i in called if if connects { !c.hosts[i].is_online() } else { c.hosts[i].can_part() }]
+    if meant.len() > 1 { return .Some("Several hosts are called $clean. Use the address of one: ${std.text.join([c.hosts[i].address() for i in meant], ", ")}.") }
+    if connects && meant.len() == 1 && c.hosts[meant[0]].endpoint is .None { .Some(c.hosts[meant[0]].unreachable()) } else { .None }
+}
+
+fn Host.can_part(host: Host) -> bool { host.endpoint is .Some(_) && !(host.phase is .Parted) }
 
 /// Leaves a host alone until the person connects it again. What runs there goes on. The host gets another ID,
 /// so that what the old connection still says means nothing.
@@ -88,8 +130,7 @@ priv fn Client.disconnect(mut c: Client, i: u64) needs { rex.link.Rex } {
     c.calls.retain { asked => asked.host != id }
     rex.link.Rex.close(id)
     c.renumber(i)
-    c.hosts[i].parted = true
-    c.hosts[i].phase = .Unsupported { why: "You disconnected this host." }
+    c.hosts[i].phase = .Parted
     c.hosts[i].trouble = ""
     c.hosts[i].instance = ""
     c.hosts[i].sessions.clear()
@@ -100,11 +141,9 @@ priv fn Client.disconnect(mut c: Client, i: u64) needs { rex.link.Rex } {
     c.touch()
 }
 
-/// Connects a host again that the person disconnected.
-fn Client.connect_parted(mut c: Client, i: u64) needs { rex.link.Rex } {
+priv fn Client.connect_parted(mut c: Client, i: u64) needs { rex.link.Rex } {
     let .Some(endpoint) = c.hosts[i].endpoint.clone() else { return }
     c.renumber(i)
-    c.hosts[i].parted = false
     c.hosts[i].phase = .Connecting
     rex.link.Rex.open(c.hosts[i].id, endpoint, c.remembered(endpoint.format()))
     c.touch()
