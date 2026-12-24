@@ -45,8 +45,8 @@ You don't need to touch this file, and rex-blood keeps it safe:
   you did in another. When you change the same setting in two windows, the later change is kept. A window that
   is open already doesn't take over changes from another one.
 - `state.toml.lock` beside it is how the windows take turns. It is always empty and does no harm.
-- If the file is damaged, rex-blood uses what it can still read, says so, and keeps the file as it was in
-  `state.toml.broken` before it writes a new one. Only the newest damaged file is kept.
+- If the file is damaged, rex-blood uses what it can still read, says so, and copies the file as it was to
+  `state.toml.broken`. Only the newest damaged file is kept.
 - `version` says which rex-blood can write the file. One from a later rex-blood is read as far as this one
   understands it and never written, so what you change in the app is then lost when the window closes.
 
@@ -201,14 +201,15 @@ remote_control = true
 - Two hosts can't have the same address.
 - `remote_control = true` lets that server and its other clients run actions in this one, such as closing a
   tab. It is off unless you turn it on, because it trusts everyone who can use that server. While it is off
-  and a program there tries, a message in the window says so.
+  and a program there tries, a message in the window says so. That server's own `init.lua` can then do less here
+  too: see [What another host's config can't do](#what-another-hosts-config-cant-do).
 - This computer's own server is always there. You don't list it, and `client.remote_control` is the setting
   for it. It is on, because whoever can use that server's socket can already run programs as you. A server
   given with `--server` or `REX_SERVER` that isn't a socket file counts as another host: to let its programs
   in, list its address here with `remote_control = true`.
 - A host that you added in the app isn't in this file. You can give it another name or address and move it up
   and down on the Hosts page of the settings and in the host's own menu. With another address it keeps its name,
-  its place and its recent tabs. rex-blood keeps all of that in `state.toml`. For a host that is listed here,
+  its place and its recent sessions. rex-blood keeps all of that in `state.toml`. For a host that is listed here,
   both places say that it is set in `config.toml`.
 
 ## Themes of your own
@@ -230,9 +231,10 @@ palette = 1=#d06070
 - A theme needs a background and a foreground. What it leaves out is as in Ghostty: its own 16 colours, a
   cursor with the colour of the text, and a selection that swaps the two.
 - The window's own parts get colours made from the terminal's.
-- **Import Theme File…** in the command palette and in the list of themes copies a file to
-  `$XDG_DATA_HOME/rex-blood/themes/` and uses it. A theme in `themes/` beside `config.toml` counts instead of
-  an imported one with its name, and both count instead of one that comes with rex-blood.
+- **Import Theme File…** in the command palette and in the list of themes reads a Ghostty or iTerm2 file, writes
+  its colours as a Ghostty theme to `$XDG_DATA_HOME/rex-blood/themes/` and uses that. A theme in `themes/`
+  beside `config.toml` counts instead of an imported one with its name, and both count instead of one that comes
+  with rex-blood.
 - rex-blood reads a file again when it changes. It reads at most 200 of them, each up to 64 KiB.
 - A line that can't be used is left out, and Diagnostics names it. Settings that aren't about colours are
   ignored, so a whole Ghostty config works, too. So are colours 16 to 255 of its palette.
@@ -308,6 +310,29 @@ When keys are bound in several places, the first of these wins:
   `when = "searching"` come before all others.
 - A removal in `config.toml` takes the keys from all the others.
 
+### What another host's config can't do
+
+Whoever runs a server elsewhere writes its `init.lua`. Unless the host is listed with `remote_control = true`, that
+file reaches the sessions of its own host and not much more:
+
+| What it wants | From a shortcut | After an action of its own |
+|---|---|---|
+| Something with its own sessions, tabs and panes | yes | yes, while one of its sessions is on show |
+| Paste, open an address, change a setting, import a theme from a file | no | no |
+| Anything else in the window, such as going to another host's session, opening a window, choosing a theme or closing one | only with Ctrl, Alt or Super, a function key, or in a key mode | no |
+
+- A key that you write with or that moves the cursor therefore never does something outside that host's sessions.
+- Diagnostics names each shortcut that was left out. A message says what was left out of an action.
+  One answer can have at most 32 things done.
+- To have such a shortcut all the same, bind it in this computer's `config.toml` or `init.lua`, which may do anything.
+- A shortcut there that names an action of this computer's `init.lua` runs the host's own action of that name.
+- Of one server, 500 shortcuts count, with at most 5 keys each.
+
+A link that a program says you clicked opens at once only within 2 seconds after you pressed a key or a button in its
+pane. Otherwise you see the whole address and decide. A file that you open from another computer is saved under the name
+you agreed to. If opening it could start a program, as with `.desktop`, `.AppImage`, `.sh` or `.jar`, rex-blood says where
+it lies and leaves the rest to you.
+
 ### Changing a setting with a shortcut
 
 The official actions called `client.setting` change a setting from a shortcut, `rex do` or Lua, for nearly every
@@ -334,7 +359,7 @@ args = { increase = 2 }
 | `notifications.activity.tab_activity` | `notifications.show_in_tabs` | true or false |
 | `notifications.activity.idle_in_activity` | `sidebar.idle_in_activity` | true or false |
 | `notifications.activity.system_notifications` | `notifications.desktop` | true or false |
-| `notifications.activity.status_working` | `notifications.working` | `value`, `notifications` or `tabs` |
+| `notifications.activity.status_working` | `notifications.working`, `notifications.show_working_in_tabs` | `value`, `notifications` or `tabs` |
 | `notifications.activity.status_blocked` | `notifications.blocked` | `value`, `notifications` |
 | `notifications.activity.status_error` | `notifications.error` | `value`, `notifications` |
 | `notifications.activity.status_done` | `notifications.done` | `value`, `notifications` |
@@ -372,8 +397,9 @@ args = { increase = 2 }
 
 ### rex-blood's own shortcuts
 
-You can write the keys in `config.toml` as they are here, or in lower case. Only the plus key is different:
-`Alt+Plus` is `alt++`.
+You can write the keys in `config.toml` as they are here, or in lower case, with two exceptions. `Alt+Plus` is
+`alt++`. `Alt+0` to `Alt+9` are bound by their place on the keyboard, so that they work on every layout: to
+remove `Alt+1`, write `alt+[Digit1]`.
 
 | Keys | What it does | Action |
 |---|---|---|
