@@ -1,44 +1,41 @@
 namespace rex.app
 
-/// An app and a window that nobody sees, put together like `Window.listen` and `Window.present` do it.
+/// An app in a window that nobody sees.
 priv struct Rig {
     desk: Desk
-    scene: ui.Scene<rex.chrome.Intent>
-    host: ui.Window
-    memory: rex.chrome.Memory
+    window: Window
     /// How many carried panes were asked to move.
     carried: u64 = 0
     wrong: str = ""
 }
 
 priv fn a_rig(config: str) -> Rig needs { ui.WindowHost, rex.link.Rex, rex.link.RexControl, rex.desktop.Desktop } {
-    let scene = ui.Scene.open<rex.chrome.Intent>(4096, 1000.0, 640.0)
-    scene.prefer(.Instant)
-    Rig { desk: desk(config), scene: move scene, host: ui.Window.headless(.Dark), memory: rex.chrome.Memory.new() }
+    let d = desk(config)
+    d.app.stale = true
+    Rig { desk: move d, window: unseen_window() }
 }
 
 priv fn Rig.hear(mut r: Rig, event: ui.engine.HostEvent, text: str = "") needs { rex.link.Rex, rex.desktop.Desktop } {
-    let now = r.desk.now
-    if event.kind == ui.engine.EV_KEY || event.kind == ui.engine.EV_TEXT { r.memory.hush(mut r.desk.app.picture, mut r.scene) }
-    let heard = r.desk.app.hear(event, text, now)
-    if heard == .Done && event.kind != ui.engine.EV_RESIZE { return }
-    let (x, y) = r.desk.app.pointer ?? (0.0, 0.0)
-    if event.kind == ui.engine.EV_DOWN { r.scene.input_with(mut r.desk.app, .Tick { now_ns: now }, draw, take_intent) }
-    if event.input(x, y) is .Some(input) { r.scene.input_with(mut r.desk.app, input, draw, take_intent) }
-    r.desk.app.on_intents(now)
-    rex.chrome.settle(mut r.memory, mut r.desk.app.picture, mut r.scene, now, mods_of(event).shift)
-    if r.memory.take_picked() is .Some(picked) { r.desk.app.pick_text(picked) }
+    r.window.hear(mut r.desk.app, event, text, r.desk.now)
 }
 
-priv fn Rig.draw(mut r: Rig) needs { ui.WindowHost } {
-    r.desk.compose()
-    rex.chrome.settle(mut r.memory, mut r.desk.app.picture, mut r.scene, r.desk.now)
-    for terminal in mut r.desk.app.terminals { terminal.screen.settle() }
-    if r.memory.deadline() is .Some(at) && at <= r.desk.now { rex.chrome.settle(mut r.memory, mut r.desk.app.picture, mut r.scene, r.desk.now) }
-    let _ = rex.chrome.peek(mut r.memory, mut r.desk.app.picture, r.desk.app.pointer, !(r.desk.app.grip is .None), r.desk.now)
-    r.scene.invalidate()
-    let _ = r.scene.step_with(r.desk.app, mut r.host, ui.OutlineText {}, draw)
-    for terminal in mut r.desk.app.terminals { terminal.screen.presented() }
+/// Draws until nothing is due any more, which takes two frames at most, and looks whether the picture is then as it should be.
+priv fn Rig.show(mut r: Rig) needs { ui.WindowHost, rex.link.Rex, rex.desktop.Desktop } {
+    let _ = r.window.tick(mut r.desk.app, r.desk.now)
+    r.desk.app.tick(r.desk.now)
+    if !r.desk.app.stale {
+        let drawn = r.desk.app.picture.clone()
+        r.desk.compose()
+        r.desk.app.picture = drawn
+    }
+    if r.desk.undrawn != "" { r.wrong = r.desk.undrawn.clone() }
+    if r.desk.show_in(mut r.window) > 2 { r.wrong = "The window goes on drawing." }
+    r.desk.composed = .Some(r.desk.unsettled())
+    if r.desk.app.lands_elsewhere() { r.wrong = "A carried pane isn't marked where it would land." }
+    let strip = r.desk.app.picture.strip.clone()
+    rex.chrome.settle(mut r.window.scrolled, mut r.desk.app.picture, mut r.window.scene, r.desk.now)
+    if r.desk.app.picture.strip != strip { r.wrong = "The tabs on top aren't where the picture has them." }
+    if r.window.scrolled.deadline() is .Some(at) && at <= r.desk.now { r.wrong = "The window never sleeps." }
 }
 
 priv const NAMED: [(i32, u32); 18] = [
@@ -259,6 +256,9 @@ priv fn Rig.disturb(mut r: Rig, mut t: std.Tape) needs { ui.WindowHost, rex.link
     }
 }
 
+/// Often with tabs on top, which move when the window changes.
+priv fn a_place_to_carry(mut t: std.Tape) -> str { CONFIGS[if t.pick(2) == 0 { CONFIGS.len() - 1 } else { t.pick(CONFIGS.len()) }].clone() }
+
 /// Takes a pane by its header and moves it about, while something may come between.
 priv fn Rig.carry(mut r: Rig, mut t: std.Tape) needs { ui.WindowHost, rex.link.Rex, rex.link.RexControl, rex.desktop.Desktop } {
     if r.desk.app.picture.panes.is_empty() { return }
@@ -272,34 +272,42 @@ priv fn Rig.carry(mut r: Rig, mut t: std.Tape) needs { ui.WindowHost, rex.link.R
             0 => r.hear(named(ui.engine.HOST_KEY_ESCAPE, 1, 0u32)),
             1 => r.hear(at(ui.engine.EV_DOWN, x, y, 1)),
             2 => rex.link.RexControl.happen(.Host { host: r.desk.host, state: a_host_state(mut t, r.desk.now) }),
-            3 => r.desk.app.command([rex.keys.Command.NextTab, .ZoomPane, .TogglePalette, .FloatPane, .ToggleSidebar][t.pick(5)].clone(), r.desk.now),
-            4 => r.hear(at(ui.engine.EV_RESIZE, t.pick(1500).to_f32(), t.pick(900).to_f32())),
+            3 => r.desk.app.command([rex.keys.Command.NextTab, .ZoomPane, .TogglePalette, .FloatPane][t.pick(4)].clone(), r.desk.now),
+            8 | 9 | 10 => r.desk.app.command([rex.keys.Command.ToggleSidebar, .ToggleToolbar][t.pick(2)].clone(), r.desk.now),
+            4 | 11 => r.hear(at(ui.engine.EV_RESIZE, t.pick(1500).to_f32(), t.pick(900).to_f32())),
             5 => r.hear(at(ui.engine.EV_SCROLL, 0.0, t.pick(200).to_f32() - 100.0)),
+            6 | 7 => if r.desk.app.client.focused_pane() is .Some(pane) { r.desk.app.send_files(pane, [.Path("/a/x")], r.desk.now - SECOND) }
             _ => {}
         }
-        if t.pick(2) == 0 { r.desk.run() }
-        if t.pick(2) == 0 { r.draw() }
+        if t.pick(2) == 0 { r.desk.pass_on() }
+        if t.pick(2) == 0 { r.show() }
     }
     if t.pick(8) == 0 { return }
-    r.desk.run()
+    r.desk.pass_on()
     let _ = r.desk.asked("")
     let (x, y) = r.desk.app.pointer ?? (0.0, 0.0)
     r.hear(at(ui.engine.EV_UP, x, y))
-    r.desk.run()
+    r.desk.pass_on()
     let asked = r.desk.asked("session.")
     r.carried += asked.count({ line => line.contains("move_block") || line.contains("swap_blocks") })
     if asked.count({ line => line.contains("move_block") || line.contains("swap_blocks") }) > 1 { r.wrong = "One drop asked for more than one thing." }
 }
 
-/// A point in the sidebar, in one of the panes, or anywhere and also a little outside the window.
+/// A point in the sidebar, in one of the panes, on a tab on top or a notice, or anywhere and also a little outside the window.
 priv fn Rig.somewhere(r: Rig, mut t: std.Tape) -> (f32, f32) {
     let panes = r.desk.app.picture.panes
-    match t.pick(4) {
+    let strip = r.desk.app.picture.strip
+    if !strip.is_empty() && t.pick(2) == 0 {
+        let area = strip[t.pick(strip.len())].area
+        return (area.x + area.w * t.pick(100).to_f32() / 100.0, area.y + 4.0)
+    }
+    match t.pick(5) {
         0 => (t.pick(236).to_f32(), t.pick(300).to_f32())
         1 | 2 if !panes.is_empty() => {
             let area = panes[t.pick(panes.len())].area
             (area.x + area.w * t.pick(100).to_f32() / 100.0, area.y + area.h * t.pick(100).to_f32() / 100.0)
         }
+        3 if !r.desk.app.picture.notices.is_empty() => (r.desk.app.width - 20.0 - t.pick(200).to_f32(), 50.0 + t.pick(60).to_f32())
         _ => (t.pick(1100).to_f32() - 40.0, t.pick(700).to_f32() - 30.0)
     }
 }
@@ -339,21 +347,22 @@ test "whatever people, programs and servers do, the window goes on and comes to 
             let sound = true
             for _ in 0..60 {
                 r.disturb(mut t)
-                r.desk.run()
+                r.desk.pass_on()
+                r.show()
                 r.desk.now += [0u64, SECOND / 100, SECOND / 3, 20 * SECOND][t.pick(4)]
-                r.desk.run()
-                r.draw()
-                assert r.desk.undrawn == ""
+                r.desk.pass_on()
+                r.show()
+                assert r.wrong == ""
                 for errand in move std.mem.take(mut r.desk.app.errands) {
                     if move errand is .ReadForProgram { pane, question } { r.desk.app.read_for_program(pane, question, "text", r.desk.now) }
                 }
-                if !r.carries_soundly() || !r.wrong.is_empty() { sound = false }
+                if !r.carries_soundly() { sound = false }
                 for pane in r.desk.app.picture.panes { if !(pane.body.w >= 0.0 && pane.body.h >= 0.0) { sound = false } }
                 for _ in 0..3 { r.desk.app.tick(r.desk.now) }
                 // A deadline that stays in the past would keep the window from ever sleeping.
                 if r.desk.app.deadline(r.desk.now) is .Some(at) && at <= r.desk.now { sound = false }
             }
-            r.scene.close()
+            r.window.close()
             sound
         }
     }
@@ -363,21 +372,22 @@ test "panes that are carried about while everything else goes on land, and nothi
     provide { ui.WindowHost, rex.link.Rex.Memory(), rex.desktop.Desktop.Memory() } {
         let landed = 0u64
         verify.property(seed: 5150, trials: 50) { mut t =>
-            let r = a_rig(CONFIGS[t.pick(CONFIGS.len())])
+            let r = a_rig(a_place_to_carry(mut t))
             let sound = true
             for _ in 0..8 {
                 r.carry(mut t)
-                r.desk.run()
+                r.desk.pass_on()
                 r.desk.now += [0u64, SECOND / 100, SECOND][t.pick(3)]
-                r.draw()
-                if !r.carries_soundly() || !r.wrong.is_empty() { sound = false }
+                r.show()
+                assert r.wrong == ""
+                if !r.carries_soundly() { sound = false }
                 if !r.desk.app.client.can(.MovePane { to: .Left }) || r.desk.app.panels.is_open() {
-                    r.scene.close()
+                    r.window.close()
                     landed += r.carried
-                    r = a_rig(CONFIGS[t.pick(CONFIGS.len())])
+                    r = a_rig(a_place_to_carry(mut t))
                 }
             }
-            r.scene.close()
+            r.window.close()
             landed += r.carried
             sound
         }

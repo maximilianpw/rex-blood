@@ -1,12 +1,13 @@
 Window.set_transparent lets what lies behind a window show through where a frame isn't opaque. The
-frame is then drawn into a sheet of its own and handed over the way compositors blend, and a window
-that never asks draws as before.
+frame is then drawn into a sheet of its own and handed over the way compositors blend. Where the
+surface can have alpha, its buffers always do, and Wayland's opaque region says whether something
+shows through.
 
 diff --git a/pkg/ui/host/abi.blood b/pkg/ui/host/abi.blood
-index 6f02385..938db99 100644
+index 68d38bb..03fb531 100644
 --- a/pkg/ui/host/abi.blood
 +++ b/pkg/ui/host/abi.blood
-@@ -524,6 +524,7 @@ pub extern service LinuxHost {
+@@ -532,6 +532,7 @@ pub extern service LinuxHost {
      fn set_app_id(host: u64, id: [u8]) -> u64 = "blood_linux_set_app_id"
      fn set_fullscreen(host: u64, on: u64) -> u64 = "blood_linux_set_fullscreen"
      fn is_fullscreen(host: u64) -> u64 = "blood_linux_is_fullscreen"
@@ -47,22 +48,18 @@ index fa47998..45e21ae 100644
  // edges; a diagonal never double blends when a gradient spans two triangles.
  @group(0) @binding(8) var<storage, read> triangles: array<TriInst>;
 diff --git a/pkg/ui/linux/shell_linux.c b/pkg/ui/linux/shell_linux.c
-index 253ddb9..da1e8be 100644
+index 4b9483e..d3ba7bc 100644
 --- a/pkg/ui/linux/shell_linux.c
 +++ b/pkg/ui/linux/shell_linux.c
-@@ -1135,6 +1135,11 @@ static uint64_t present_scene(
-     uint64_t us = ui_gpu_render_scene(s->gpu, tris, (uint32_t)(tri_count < UINT32_MAX ? tri_count : UINT32_MAX), quads, qn, runs, rn, text_bytes, text_len, strokes, sn, images, in, clips, cn, (float)sidebar_w_milli / 256.0f);
-     // No frame, no commit: the compositor will never answer this request.
-     if (us == 0 && s->kind == UI_SURFACE_WAYLAND) wayland_drop_frame(s);
-+    if (us != 0 && s->uncover_next) {
-+        wayland_uncover_next(s, false);
-+        wl_surface_damage(s->wl_surf, 0, 0, INT32_MAX, INT32_MAX);
-+        wl_surface_commit(s->wl_surf);
-+    }
-     if (s->kind == UI_SURFACE_WAYLAND && wl_display_flush(s->wl_dpy) < 0 && errno != EAGAIN) {
-         shell_die(s);
+@@ -1126,6 +1126,7 @@ static uint64_t present_scene(
+         uint32_t w = s->w_pt, h = s->h_pt;
+         if (!wayland_frame_ready(s) || s->w_pt != w || s->h_pt != h) return 0;
+         wayland_request_frame(s);
++        if (!s->region_sent) wayland_set_opaque(s, !s->see_through);
      }
-@@ -1228,6 +1233,17 @@ uint64_t blood_linux_is_fullscreen(uint64_t host) {
+     uint32_t qn = (uint32_t)(quad_count < UINT32_MAX ? quad_count : UINT32_MAX);
+     uint32_t rn = (uint32_t)(run_count < UINT32_MAX ? run_count : UINT32_MAX);
+@@ -1228,6 +1229,17 @@ uint64_t blood_linux_is_fullscreen(uint64_t host) {
      return s && s->fullscreen ? 1u : 0u;
  }
  
@@ -72,7 +69,7 @@ index 253ddb9..da1e8be 100644
 +    if (!s || s->dead || !ui_gpu_see_through(s->gpu, want)) return 0;
 +    if (s->see_through == want) return 1;
 +    s->see_through = want;
-+    if (s->kind == UI_SURFACE_WAYLAND) wayland_uncover_next(s, want);
++    s->region_sent = false;
 +    ui_linux_request_repaint(s);
 +    return 1;
 +}
@@ -80,7 +77,7 @@ index 253ddb9..da1e8be 100644
  // Brings the window forward with a token another program got from the person's input.
  uint64_t blood_linux_activate(uint64_t host, const uint8_t *token, uint64_t token_len) {
      BORROW_SHELL(s, host);
-@@ -1957,6 +1973,7 @@ uint64_t blood_linux_can_present(uint64_t host) { (void)host; return 0; }
+@@ -1957,6 +1969,7 @@ uint64_t blood_linux_can_present(uint64_t host) { (void)host; return 0; }
  uint64_t blood_linux_set_app_id(uint64_t host, const uint8_t *id, uint64_t id_len) { (void)host; (void)id; (void)id_len; return 0; }
  uint64_t blood_linux_set_fullscreen(uint64_t host, uint64_t on) { (void)host; (void)on; return 0; }
  uint64_t blood_linux_is_fullscreen(uint64_t host) { (void)host; return 0; }
@@ -89,7 +86,7 @@ index 253ddb9..da1e8be 100644
  uint64_t blood_linux_request_token(uint64_t host) { (void)host; return 0; }
  uint64_t blood_linux_take_token(uint64_t host, uint8_t *out, uint64_t cap) { (void)host; (void)out; (void)cap; return 0; }
 diff --git a/pkg/ui/linux/shell_linux.h b/pkg/ui/linux/shell_linux.h
-index 384f116..3ead717 100644
+index 384f116..33b4303 100644
 --- a/pkg/ui/linux/shell_linux.h
 +++ b/pkg/ui/linux/shell_linux.h
 @@ -153,6 +153,8 @@ typedef struct LinuxShell {
@@ -97,7 +94,7 @@ index 384f116..3ead717 100644
      uint32_t              wl_comp_ver;
      int32_t               wl_buffer_scale;
 +    bool                  see_through;
-+    bool                  uncover_next;
++    bool                  region_sent;
      struct xdg_wm_base   *xdg_base;
      struct zxdg_decoration_manager_v1 *deco_mgr;
      struct zxdg_toplevel_decoration_v1 *deco;
@@ -105,7 +102,7 @@ index 384f116..3ead717 100644
  UI_LINUX_INTERNAL void     wayland_dispatch_pending(LinuxShell *s);
  UI_LINUX_INTERNAL void     wayland_fit_buffer(LinuxShell *s);
  UI_LINUX_INTERNAL void     wayland_exact_resizes(const LinuxShell *s, HostEvent *ev, uint64_t n);
-+UI_LINUX_INTERNAL void     wayland_uncover_next(LinuxShell *s, bool on);
++UI_LINUX_INTERNAL void     wayland_set_opaque(LinuxShell *s, bool on);
  UI_LINUX_INTERNAL void     wayland_request_frame(LinuxShell *s);
  UI_LINUX_INTERNAL void     wayland_drop_frame(LinuxShell *s);
  UI_LINUX_INTERNAL bool     wayland_frame_shown(LinuxShell *s);
@@ -132,46 +129,45 @@ index 38704e1..4f99e94 100644
  uint32_t ui_gpu_upload_image(UiGpu *g, uint32_t image, const uint8_t *rgba, uint64_t len, uint32_t w, uint32_t h);
  void     ui_gpu_release_image(UiGpu *g, uint32_t image);
 diff --git a/pkg/ui/linux/wayland_linux.c b/pkg/ui/linux/wayland_linux.c
-index 78805d3..7a5b7f5 100644
+index 84a175a..d019398 100644
 --- a/pkg/ui/linux/wayland_linux.c
 +++ b/pkg/ui/linux/wayland_linux.c
-@@ -1349,6 +1349,18 @@ static void frame_done(void *d, struct wl_callback *cb, uint32_t t) {
+@@ -1356,6 +1356,18 @@ static void frame_done(void *d, struct wl_callback *cb, uint32_t t) {
  }
  static const struct wl_callback_listener frame_l = { .done = frame_done };
  
-+// wlroots draws nothing under an opaque window, and doesn't look again when only the kind of its
-+// buffers changes: what is behind stays black until the opaque region changes too. So the first
-+// see-through frame claims to be opaque, and present_scene takes that back right after it. It damages
-+// the window with it, because a new region alone repaints nothing.
-+UI_LINUX_INTERNAL void wayland_uncover_next(LinuxShell *s, bool on) {
-+    s->uncover_next = on;
++// Frames have alpha wherever the surface offers it, so this region is what tells the compositor that
++// nothing shows through. It takes effect with the next frame. Changing the kind of buffer instead can
++// leave what is behind black: for good in wlroots, which doesn't look at that again, and until the
++// next frame in Hyprland.
++UI_LINUX_INTERNAL void wayland_set_opaque(LinuxShell *s, bool on) {
 +    struct wl_region *all = on ? wl_compositor_create_region(s->wl_comp) : NULL;
 +    if (all) wl_region_add(all, 0, 0, INT32_MAX, INT32_MAX);
 +    wl_surface_set_opaque_region(s->wl_surf, all);
 +    if (all) wl_region_destroy(all);
++    s->region_sent = true;
 +}
 +
  // Asks to be told when the compositor has shown the next commit.
  UI_LINUX_INTERNAL void wayland_request_frame(LinuxShell *s) {
      s->frame_cb = wl_surface_frame(s->wl_surf);
 diff --git a/pkg/ui/linux/wgpu_linux.c b/pkg/ui/linux/wgpu_linux.c
-index 7b1e500..33091be 100644
+index 7b1e500..dfaa1da 100644
 --- a/pkg/ui/linux/wgpu_linux.c
 +++ b/pkg/ui/linux/wgpu_linux.c
-@@ -89,6 +89,12 @@ struct UiGpu {
+@@ -89,6 +89,11 @@ struct UiGpu {
      WGPUTextureFormat   surface_fmt;
      WGPUTextureFormat   view_fmt;
      WGPUCompositeAlphaMode alpha_mode;
 +    // While what lies behind the window shows through it, a frame is drawn into 'sheet', and sheet_pso
 +    // lays that on the target the way a compositor blends.
-+    bool                has_alpha_mode;
 +    bool                see_through;
 +    Image               sheet;
 +    WGPURenderPipeline  sheet_pso;
      bool                surface_ok;
      bool                surface_configured;
      bool                headless;
-@@ -250,6 +256,27 @@ static WGPURenderPipeline make_pso(UiGpu *g, WGPUPipelineLayout pl, const char *
+@@ -250,6 +255,27 @@ static WGPURenderPipeline make_pso(UiGpu *g, WGPUPipelineLayout pl, const char *
      return make_pso_with_blend(g, pl, vs, fs, blend);
  }
  
@@ -199,43 +195,37 @@ index 7b1e500..33091be 100644
  static WGPUBuffer make_buffer(UiGpu *g, WGPUBufferUsage usage, uint64_t size) {
      WGPUBufferDescriptor bd = WGPU_BUFFER_DESCRIPTOR_INIT;
      bd.usage = usage | WGPUBufferUsage_CopyDst;
-@@ -264,7 +291,7 @@ static WGPUTextureFormat srgb_of(WGPUTextureFormat f) {
+@@ -263,8 +289,9 @@ static WGPUTextureFormat srgb_of(WGPUTextureFormat f) {
+     return f;
  }
  
- // Picks the swapchain format (an sRGB one, or an 8-bit one drawn through an sRGB view of it) and
+-// Picks the swapchain format (an sRGB one, or an 8-bit one drawn through an sRGB view of it) and
 -// an opaque alpha mode, before any pipeline is made for that format.
-+// an opaque alpha mode, before any pipeline is made for that format. Notes whether it could be see-through.
++// Picks the swapchain format (an sRGB one, or an 8-bit one drawn through an sRGB view of it) and the
++// alpha mode, before any pipeline is made for that format. The mode stays: a window that can turn
++// see-through has alpha from the start.
  static void choose_surface_format(UiGpu *g) {
      WGPUSurfaceCapabilities caps = WGPU_SURFACE_CAPABILITIES_INIT;
      if (wgpuSurfaceGetCapabilities(g->surface, g->adapter, &caps) != WGPUStatus_Success) return;
-@@ -282,7 +309,8 @@ static void choose_surface_format(UiGpu *g) {
+@@ -281,8 +308,8 @@ static void choose_surface_format(UiGpu *g) {
+         g->view_fmt = srgb_of(pick);
      }
      g->alpha_mode = WGPUCompositeAlphaMode_Auto;
-     for (size_t i = 0; i < caps.alphaModeCount; i++) {
+-    for (size_t i = 0; i < caps.alphaModeCount; i++) {
 -        if (caps.alphaModes[i] == WGPUCompositeAlphaMode_Opaque) { g->alpha_mode = WGPUCompositeAlphaMode_Opaque; break; }
-+        if (caps.alphaModes[i] == WGPUCompositeAlphaMode_Opaque) g->alpha_mode = WGPUCompositeAlphaMode_Opaque;
-+        if (caps.alphaModes[i] == WGPUCompositeAlphaMode_Premultiplied) g->has_alpha_mode = true;
++    for (size_t i = 0; i < caps.alphaModeCount && g->alpha_mode != WGPUCompositeAlphaMode_Premultiplied; i++) {
++        if (caps.alphaModes[i] == WGPUCompositeAlphaMode_Opaque || caps.alphaModes[i] == WGPUCompositeAlphaMode_Premultiplied) g->alpha_mode = caps.alphaModes[i];
      }
      wgpuSurfaceCapabilitiesFreeMembers(caps);
  }
-@@ -323,7 +351,7 @@ static bool configure_targets(UiGpu *g) {
-     cfg.height = ph;
-     cfg.viewFormatCount = g->view_fmt != g->surface_fmt ? 1 : 0;
-     cfg.viewFormats = &g->view_fmt;
--    cfg.alphaMode = g->alpha_mode;
-+    cfg.alphaMode = g->see_through ? WGPUCompositeAlphaMode_Premultiplied : g->alpha_mode;
-     cfg.presentMode = WGPUPresentMode_Fifo;
-     wgpuSurfaceConfigure(g->surface, &cfg);
-     g->px_w = pw; g->px_h = ph;
-@@ -612,18 +640,20 @@ void ui_gpu_resize_exact(UiGpu *g, uint32_t width_pt, uint32_t height_pt, float
+@@ -612,18 +639,19 @@ void ui_gpu_resize_exact(UiGpu *g, uint32_t width_pt, uint32_t height_pt, float
      configure_targets(g);
  }
  
 +bool ui_gpu_see_through(UiGpu *g, bool on) {
-+    if (!g || (on && !g->headless && !g->has_alpha_mode)) return false;
++    if (!g || (on && !g->headless && g->alpha_mode != WGPUCompositeAlphaMode_Premultiplied)) return false;
 +    if (g->see_through == on) return true;
 +    g->see_through = on;
-+    g->surface_ok = false;
 +    if (!on) drop_image(&g->sheet);
 +    return true;
 +}
@@ -255,7 +245,7 @@ index 7b1e500..33091be 100644
  // External slots are disjoint from persistent still images, including auto allocation.
  static uint32_t image_index(uint32_t id) {
      uint32_t slot = id & ~UI_IMAGE_EXTERNAL;
-@@ -659,15 +689,7 @@ uint32_t ui_gpu_upload_image(UiGpu *g, uint32_t image, const uint8_t *rgba, uint
+@@ -659,15 +687,7 @@ uint32_t ui_gpu_upload_image(UiGpu *g, uint32_t image, const uint8_t *rgba, uint
      lay.rowsPerImage = h;
      WGPUExtent3D ext = { w, h, 1 };
      wgpuQueueWriteTexture(g->queue, &dst, rgba, (size_t)w * h * 4u, &lay, &ext);
@@ -272,7 +262,7 @@ index 7b1e500..33091be 100644
      drop_image(&g->images[slot]);
      g->images[slot] = im;
      return image ? image : slot + 1;
-@@ -886,6 +908,45 @@ static WGPUTextureView acquire(UiGpu *g, WGPUTexture *frame_tex) {
+@@ -886,6 +906,45 @@ static WGPUTextureView acquire(UiGpu *g, WGPUTexture *frame_tex) {
      return NULL;
  }
  
@@ -318,7 +308,7 @@ index 7b1e500..33091be 100644
  static uint64_t present_elapsed_us(bool presented, uint64_t t0, uint64_t t1) {
      if (!presented) return 0uLL;
      uint64_t us = t1 > t0 ? (t1 - t0) / 1000uLL : 0uLL;
-@@ -903,7 +964,7 @@ uint64_t ui_gpu_render_scene(
+@@ -903,7 +962,7 @@ uint64_t ui_gpu_render_scene(
      const ClipRect *clips, uint32_t clip_count,
      float sidebar_w_pt
  ) {
@@ -327,7 +317,7 @@ index 7b1e500..33091be 100644
      // The frame's own clips take slots 0..fb_cn; the clips ui_text_shape appends for TextRuns
      // follow them, so neither overwrites the other.
      uint32_t fb_cn = clips ? (clip_count < MAX_CLIPS ? clip_count : MAX_CLIPS) : 0u;
-@@ -1063,15 +1124,8 @@ uint64_t ui_gpu_render_scene(
+@@ -1063,15 +1122,8 @@ uint64_t ui_gpu_render_scene(
      g->prev_clip_count = cn;
  
      // The opaque backing the Mac window keeps behind its content (sRGB 22, 22, 24).
@@ -345,7 +335,7 @@ index 7b1e500..33091be 100644
      if (!rp) {
          wgpuCommandEncoderRelease(enc);
          if (!g->headless) { wgpuTextureViewRelease(view); wgpuTextureRelease(frame_tex); }
-@@ -1087,6 +1141,7 @@ uint64_t ui_gpu_render_scene(
+@@ -1087,6 +1139,7 @@ uint64_t ui_gpu_render_scene(
          ov_max_band ? ov_g_first : NULL, ov_max_band ? ov_g_count : NULL);
      wgpuRenderPassEncoderEnd(rp);
      wgpuRenderPassEncoderRelease(rp);
@@ -353,7 +343,7 @@ index 7b1e500..33091be 100644
      if (g->post_next) {
          UiLinuxPostPass fn = g->post_next;
          void *ctx = g->post_ctx;
-@@ -1447,6 +1502,18 @@ bool ui_gpu_save_png(UiGpu *g, const char *path) {
+@@ -1447,6 +1500,18 @@ bool ui_gpu_save_png(UiGpu *g, const char *path) {
          free(px);
          return false;
      }
@@ -372,7 +362,7 @@ index 7b1e500..33091be 100644
      // ui_gpu_read_pixels returns tight BGRA linear-premultiplied texels (sRGB-encoded when view_fmt
      // is *_sRGB, or raw linear when unorm). Un-premultiply in linear space and encode to straight
      // gamma-sRGB RGBA8 so translucent pixels are neither darkened nor blown out.
-@@ -1489,6 +1556,8 @@ void ui_gpu_destroy(UiGpu *g) {
+@@ -1489,6 +1554,8 @@ void ui_gpu_destroy(UiGpu *g) {
      free(g->tris);
      if (g->tri_buf) wgpuBufferRelease(g->tri_buf);
      if (g->tri_pso) wgpuRenderPipelineRelease(g->tri_pso);
@@ -381,7 +371,7 @@ index 7b1e500..33091be 100644
      free(g->quads); free(g->glyphs); free(g->clips); free(g->strokes); free(g->imgs);
      if (g->readback_buf) wgpuBufferRelease(g->readback_buf);
      if (g->target_view) wgpuTextureViewRelease(g->target_view);
-@@ -1555,6 +1624,11 @@ uint64_t ui_gpu_render_scene(
+@@ -1555,6 +1622,11 @@ uint64_t ui_gpu_render_scene(
      return 0;
  }
  
@@ -394,14 +384,14 @@ index 7b1e500..33091be 100644
      (void)g; (void)face; (void)spec; (void)spec_len; (void)weight;
      errno = ENOSYS;
 diff --git a/pkg/ui/linux_shell_tests.blood b/pkg/ui/linux_shell_tests.blood
-index 08142a3..07ccb02 100644
+index 64a7c96..91898d7 100644
 --- a/pkg/ui/linux_shell_tests.blood
 +++ b/pkg/ui/linux_shell_tests.blood
-@@ -2356,6 +2356,123 @@ int main(void) {
+@@ -2356,6 +2356,173 @@ int main(void) {
      }
  }
  
-+test "a window that turns see-through has the compositor look behind it again after its next frame" {
++test "a window tells the compositor with its next frame, and not before, whether something shows through it" {
 +    if std.os.target_os() != 0u8 { return }
 +    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
 +        let cflags = match pkg_flags("--cflags")? { Option.Some { value } => value, Option.None => return }
@@ -414,47 +404,50 @@ index 08142a3..07ccb02 100644
 +        let probe: str = r##"#include "pkg/ui/linux/shell_linux.c"
 +#include <sys/socket.h>
 +
++static LinuxShell s = { .kind = UI_SURFACE_WAYLAND, .w_pt = 100u, .h_pt = 50u, .wake_fds = { -1, -1 } };
 +static bool has_alpha;
-+static uint64_t drawn_us = 5u;
 +
 +void ui_gpu_resize(UiGpu *, uint32_t, uint32_t, float) {}
 +void ui_gpu_resize_exact(UiGpu *, uint32_t, uint32_t, float, uint32_t, uint32_t) {}
 +bool ui_gpu_see_through(UiGpu *, bool on) { return has_alpha || !on; }
++// The swapchain commits the surface when it takes a frame.
 +uint64_t ui_gpu_render_scene(
 +    UiGpu *, const TriInst *, uint32_t, const QuadInst *, uint32_t, const TextRun *, uint32_t, const uint8_t *, uint64_t,
 +    const StrokeInst *, uint32_t, const ImageInst *, uint32_t, const ClipRect *, uint32_t, float
-+) { return drawn_us; }
++) {
++    wl_surface_commit(s.wl_surf);
++    return 5u;
++}
 +
-+static LinuxShell s = { .kind = UI_SURFACE_WAYLAND, .w_pt = 100u, .h_pt = 50u, .wake_fds = { -1, -1 } };
++enum {
++    FRAME = WL_SURFACE_FRAME << 4 | WL_SURFACE_COMMIT,
++    FRAME_AND_REGION = WL_SURFACE_FRAME << 8 | WL_SURFACE_SET_OPAQUE_REGION << 4 | WL_SURFACE_COMMIT,
++};
++
 +static uint64_t host;
 +static int peer;
-+static uint32_t words[4096], surface;
-+static size_t count;
++static uint32_t region;
 +
-+static void read_requests(void) {
++// What the surface was asked for since the last call: a hex digit for each request, in their order.
++static uint32_t asked(void) {
++    static uint32_t words[4096];
 +    (void)wl_display_flush(s.wl_dpy);
 +    ssize_t n = recv(peer, words, sizeof(words), MSG_DONTWAIT);
-+    count = n > 0 ? (size_t)n / 4u : 0u;
-+}
-+
-+// The arguments of the surface's request 'opcode', when it was among those read last.
-+static const uint32_t *sent(uint32_t opcode) {
++    size_t count = n > 0 ? (size_t)n / 4u : 0u;
++    uint32_t digits = 0u;
 +    for (size_t i = 0u; i + 1u < count && (words[i + 1u] >> 18) > 0u; i += words[i + 1u] >> 18) {
-+        if (words[i] == surface && (words[i + 1u] & 0xffffu) == opcode) return &words[i + 2u];
++        if (words[i] != wl_proxy_get_id((struct wl_proxy *)s.wl_surf)) continue;
++        uint32_t opcode = words[i + 1u] & 0xffffu;
++        digits = digits << 4 | opcode;
++        if (opcode == WL_SURFACE_SET_OPAQUE_REGION) region = words[i + 2u];
 +    }
-+    return NULL;
++    return digits;
 +}
 +
-+static uint64_t set(bool on) {
-+    uint64_t done = blood_linux_set_transparent(host, on ? 1u : 0u);
-+    read_requests();
-+    return done;
-+}
-+
-+static void present(void) {
++static uint32_t present(void) {
 +    wayland_drop_frame(&s);
 +    (void)blood_linux_present(host, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u, 0u, 0u);
-+    read_requests();
++    return asked();
 +}
 +
 +int main(void) {
@@ -468,37 +461,21 @@ index 08142a3..07ccb02 100644
 +    s.wl_reg = wl_display_get_registry(s.wl_dpy);
 +    s.wl_comp = wl_registry_bind(s.wl_reg, 1u, &wl_compositor_interface, 4u);
 +    s.wl_surf = wl_compositor_create_surface(s.wl_comp);
-+    surface = wl_proxy_get_id((struct wl_proxy *)s.wl_surf);
 +    host = ui_host_table_alloc(&g_shells, &s);
 +
-+    read_requests();
-+    if (set(true) != 0u || sent(WL_SURFACE_SET_OPAQUE_REGION) || s.repaint_pending) return 2;
-+    present();
-+    if (sent(WL_SURFACE_SET_OPAQUE_REGION) || sent(WL_SURFACE_COMMIT)) return 3;
++    if (present() != FRAME_AND_REGION || region == 0u) return 2;
++    if (present() != FRAME) return 3;
++    if (blood_linux_set_transparent(host, 1u) != 0u || s.repaint_pending) return 4;
++    if (present() != FRAME) return 5;
 +
++    // The frame on show stays right until the next one: nothing is said before that comes.
 +    has_alpha = true;
-+    if (set(true) != 1u || !s.repaint_pending) return 4;
-+    const uint32_t *region = sent(WL_SURFACE_SET_OPAQUE_REGION);
-+    if (!region || region[0] == 0u) return 5;
-+    if (set(true) != 1u || count != 0u) return 6;
++    if (blood_linux_set_transparent(host, 1u) != 1u || !s.repaint_pending || asked() != 0u) return 6;
++    if (present() != FRAME_AND_REGION || region != 0u) return 7;
++    if (blood_linux_set_transparent(host, 1u) != 1u || present() != FRAME) return 8;
 +
-+    // A frame that was not drawn leaves it to the next one.
-+    drawn_us = 0u;
-+    present();
-+    if (sent(WL_SURFACE_COMMIT)) return 7;
-+    drawn_us = 5u;
-+    present();
-+    region = sent(WL_SURFACE_SET_OPAQUE_REGION);
-+    if (!region || region[0] != 0u || !sent(WL_SURFACE_DAMAGE) || !sent(WL_SURFACE_COMMIT)) return 8;
-+    present();
-+    if (sent(WL_SURFACE_SET_OPAQUE_REGION) || sent(WL_SURFACE_COMMIT)) return 9;
-+
-+    // Opaque again before a frame came: nothing is left to take back.
-+    if (set(false) != 1u || set(true) != 1u || set(false) != 1u) return 10;
-+    region = sent(WL_SURFACE_SET_OPAQUE_REGION);
-+    if (!region || region[0] != 0u) return 11;
-+    present();
-+    if (sent(WL_SURFACE_COMMIT)) return 12;
++    if (blood_linux_set_transparent(host, 0u) != 1u || asked() != 0u) return 9;
++    if (present() != FRAME_AND_REGION || region == 0u) return 10;
 +    return 0;
 +}
 +"##
@@ -518,10 +495,73 @@ index 08142a3..07ccb02 100644
 +    }
 +}
 +
++test "a window that turns see-through keeps its buffers, which have alpha from the start where the surface can" {
++    if std.os.target_os() != 0u8 { return }
++    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
++        let cflags = match pkg_flags("--cflags")? { Option.Some { value } => value, Option.None => return }
++        let td = std.r#test.TempDir.with_prefix("ui_linux_alpha_mode")?
++        defer std.r#test.TempDir.close_quiet(move td)
++        let cpath: str = td.join("alpha_mode.c")?
++        let bpath: str = td.join("alpha_mode.bin")?
++        // A counter stands in for the GPU.
++        let probe: str = r##"#define _POSIX_C_SOURCE 200809L
++#include "pkg/ui/linux/ui_linux.h"
++#undef UI_LINUX_DEP_LIB
++#define UI_LINUX_DEP_LIB(name) _Static_assert(true, "")
++#include "pkg/ui/linux/wgpu_linux.c"
++#if UI_LINUX_HAS_WGPU
++static WGPUCompositeAlphaMode offered[] = { WGPUCompositeAlphaMode_Opaque, WGPUCompositeAlphaMode_Premultiplied, WGPUCompositeAlphaMode_Inherit };
++static WGPUCompositeAlphaMode mode;
++static int configured;
++
++WGPUStatus wgpuSurfaceGetCapabilities(WGPUSurface, WGPUAdapter, WGPUSurfaceCapabilities *caps) {
++    caps->alphaModes = offered;
++    caps->alphaModeCount = 3u;
++    return WGPUStatus_Success;
++}
++void wgpuSurfaceCapabilitiesFreeMembers(WGPUSurfaceCapabilities) {}
++void wgpuSurfaceConfigure(WGPUSurface, const WGPUSurfaceConfiguration *cfg) {
++    mode = cfg->alphaMode;
++    configured++;
++}
++WGPUTexture wgpuDeviceCreateTexture(WGPUDevice, const WGPUTextureDescriptor *) { return NULL; }
++WGPUTextureView wgpuTextureCreateView(WGPUTexture, const WGPUTextureViewDescriptor *) { return NULL; }
++void wgpuTextureRelease(WGPUTexture) {}
++void wgpuTextureViewRelease(WGPUTextureView) {}
++void wgpuBindGroupRelease(WGPUBindGroup) {}
++
++int main(void) {
++    static UiGpu g = { .width_pt = 100u, .height_pt = 50u, .scale = 1.0f };
++    choose_surface_format(&g);
++    if (!configure_targets(&g) || !ui_gpu_see_through(&g, true) || !configure_targets(&g)) return 1;
++    if (!ui_gpu_see_through(&g, false) || !configure_targets(&g)) return 2;
++    if (configured != 1 || mode != WGPUCompositeAlphaMode_Premultiplied) return 3;
++
++    static UiGpu opaque = { .width_pt = 100u, .height_pt = 50u, .scale = 1.0f };
++    offered[1] = WGPUCompositeAlphaMode_Inherit;
++    choose_surface_format(&opaque);
++    if (ui_gpu_see_through(&opaque, true) || !configure_targets(&opaque) || mode != WGPUCompositeAlphaMode_Opaque) return 4;
++    return 0;
++}
++#else
++int main(void) { return 0; }
++#endif
++"##
++        std.sys.write_text(cpath, probe)?
++        let argv: Vec<str> = ["clang-23", "-std=c23", "-Wall", "-Wextra", "-Wshadow", "-Werror", "-I.", "-ffunction-sections", "-Wl,--gc-sections"]
++        for f in cflags { argv.push(f.clone()) }
++        for a in [cpath, "-lm", "-o", bpath.clone()] { argv.push(a.clone()) }
++        let built = run(argv)?
++        assert built.status is std.sys.Exit.Code { code: 0 }
++        let ran = run([bpath])?
++        assert ran.status is std.sys.Exit.Code { code: 0 }
++    }
++}
++
  test "a window comes forward with a token, gets one for a program it starts and asks for attention with its own" {
      if std.os.target_os() != 0u8 { return }
      provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
-@@ -2465,6 +2582,63 @@ int main(void) {
+@@ -2465,6 +2632,63 @@ int main(void) {
      }
  }
  

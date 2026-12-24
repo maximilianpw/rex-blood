@@ -4,8 +4,8 @@ namespace rex.app
 pub struct Window {
     host: ui.Window
     scene: ui.Scene<rex.chrome.Intent>
-    events: buf<ui.engine.HostEvent>
-    composed: buf<u8>
+    events: buf<ui.engine.HostEvent> = std.buf.filled(MAX_EVENTS, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
+    composed: buf<u8> = std.buf.filled(MAX_COMPOSED, 0u8)
     faces: rex.chrome.Faces
     scrolled: rex.chrome.Memory = rex.chrome.Memory.new()
     width: f32
@@ -48,8 +48,6 @@ pub fn Window.open(width: f32, height: f32, dark: bool, app_id: str) -> Option<W
     .Some(Window {
         host: move host
         scene: move scene
-        events: std.buf.filled(MAX_EVENTS, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
-        composed: std.buf.filled(MAX_COMPOSED, 0u8)
         faces
         width
         height
@@ -95,18 +93,8 @@ fn Window.listen(mut w: Window, mut app: App, mut files: Files, until: u64)
         let text = w.composed_text(event.kind)
         let scale = window_scale(w.host)
         if event.kind == ui.engine.EV_RESIZE && scale != app.look.cells.scale_factor { app.errands.push(.Refont) }
-        if event.kind == ui.engine.EV_KEY || event.kind == ui.engine.EV_TEXT { w.scrolled.hush(mut app.picture, mut w.scene) }
-        let heard = app.hear(event, text, now)
+        w.hear(mut app, event, text, now)
         if event.kind == ui.engine.EV_RESIZE && !w.host.is_fullscreen() { w.plain = (app.width, app.height) }
-        if heard == .Chrome || event.kind == ui.engine.EV_RESIZE {
-            let (x, y) = app.pointer ?? (0.0, 0.0)
-            // It counts clicks by its own clock, which else stands still since the last frame.
-            if event.kind == ui.engine.EV_DOWN { w.scene.input_with(mut app, .Tick { now_ns: now }, draw, take_intent) }
-            if event.input(x, y) is .Some(input) { w.scene.input_with(mut app, input, draw, take_intent) }
-            app.on_intents(now)
-            rex.chrome.settle(mut w.scrolled, mut app.picture, mut w.scene, now, mods_of(event).shift)
-            if w.scrolled.take_picked() is .Some(picked) { app.pick_text(picked) }
-        }
         // A paste goes to the pane and comes before the keys that it had when it was asked for.
         w.run_errands(mut app, mut files, now)
     }
@@ -115,13 +103,37 @@ fn Window.listen(mut w: Window, mut app: App, mut files: Files, until: u64)
         app.stale = true
     }
     if w.host.can_present() { w.seen_at = now }
+    if w.tick(mut app, now) || count > 0 { w.follow(app) }
+}
+
+/// Gives an event to the app, and to the picture when it has a part in it.
+fn Window.hear(mut w: Window, mut app: App, event: ui.engine.HostEvent, text: str, now: u64) needs { rex.link.Rex, rex.desktop.Desktop } {
+    if event.kind == ui.engine.EV_KEY || event.kind == ui.engine.EV_TEXT { w.scrolled.hush(mut app.picture, mut w.scene) }
+    if app.hear(event, text, now) == .Done && event.kind != ui.engine.EV_RESIZE { return }
+    let (x, y) = app.pointer ?? (0.0, 0.0)
+    // It counts clicks by its own clock, which else stands still since the last frame.
+    if event.kind == ui.engine.EV_DOWN { w.scene.input_with(mut app, .Tick { now_ns: now }, draw, take_intent) }
+    if event.input(x, y) is .Some(input) { w.scene.input_with(mut app, input, draw, take_intent) }
+    app.on_intents(now)
+    rex.chrome.settle(mut w.scrolled, mut app.picture, mut w.scene, now, mods_of(event).shift)
+    if w.scrolled.take_picked() is .Some(picked) { app.pick_text(picked) }
+}
+
+/// What the picture does by itself. True when a header came out or went away.
+fn Window.tick(mut w: Window, mut app: App, now: u64) -> bool needs { rex.link.Rex, rex.desktop.Desktop } {
+    // The scene lets go of a row that has moved away from under the pointer only when it hears the time, and asks for
+    // frames until then.
+    if w.scene.wants_frame() {
+        w.scene.input_with(mut app, .Tick { now_ns: now }, draw, take_intent)
+        app.on_intents(now)
+    }
     if w.scrolled.deadline() is .Some(at) && at <= now {
         // The picture stays as it is, so there is nothing to put together anew.
         if now >= w.seen_at + IN_FLIGHT { w.scrolled.put_off(now + UNSEEN) } else { rex.chrome.settle(mut w.scrolled, mut app.picture, mut w.scene, now) }
     }
     let peeked = rex.chrome.peek(mut w.scrolled, mut app.picture, app.pointer, !(app.grip is .None), now)
     if peeked { w.scene.invalidate() }
-    if count > 0 || peeked { w.follow(app) }
+    peeked
 }
 
 /// What an input method holds must be read before the next `poll`.
@@ -172,8 +184,14 @@ pub fn Window.present(mut w: Window, mut app: App, now: u64) needs { ui.WindowHo
     }
     if changed { w.scene.invalidate() }
     let kind = w.scene.step_host_with(app, mut w.host, draw)
+    if stale {
+        // Tabs on top have a place only once they are drawn.
+        rex.chrome.settle(mut w.scrolled, mut app.picture, mut w.scene, now)
+        if app.lands_elsewhere() { app.stale = true }
+    }
     if kind is .Idle && !waiting { return }
-    let _ = w.host.present(mut w.scene, kind, w.scene.wants_frame())
+    // `next_frame` says when the next one is due, so the host need not wake up for it by itself.
+    let _ = w.host.present(mut w.scene, kind, false)
     w.presented_at = .Some(now)
     if w.host.has_pending_submit() { return }
     for i in 0..app.terminals.len() { if app.is_visible(app.terminals[i].id) { app.terminals[i].screen.presented() } }

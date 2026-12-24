@@ -233,7 +233,9 @@ or after 8 seconds. New, closed and moved panes appear when the server has them.
 
 A tiled pane can be carried by its header. `rex/chrome/carry.blood` decides where it lands and draws that,
 `rex/app/carry.blood` holds it while the button is down, and `Client.put_down` asks the server once. The layout
-changes when the server says so.
+changes when the server says so. The place follows from the picture and the pointer and is remembered nowhere else. So
+when the window changes under a pointer that rests, a second frame shows the new place, and a release before that frame
+counts for the new place too.
 
 The order of the sessions is each server's, and a session dragged elsewhere (`Client.move_session`) is such a wish
 too. When moves cross, the client asks for the server's list again, and that one counts. The order of the hosts
