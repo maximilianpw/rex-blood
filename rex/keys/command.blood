@@ -148,8 +148,8 @@ pub enum Command {
     /// The list of every pane, tab and session.
     GoToAnything
     OpenSettings
-    /// `path` is that of `config.toml` and `value` is JSON. `.None` goes on to the next value.
-    ChangeSetting { path: str, value: Option<str> }
+    /// Never empty.
+    ChangeSetting(Vec<SettingChange>)
     EditShortcuts
     OpenDiagnostics
     /// Closes the open dialog, or else the focused pane, or else the tab.
@@ -200,6 +200,7 @@ priv enum Does {
     SwitchAppearance
     EnterMode
     OpenUrl
+    Setting(SettingRow)
 }
 
 priv struct Row {
@@ -356,7 +357,8 @@ priv fn row_named(name: str) -> Option<Row> {
     for row in ROWS {
         if row.name == name { return .Some(row.clone()) }
     }
-    .None
+    let row = setting_named(name)?
+    .Some(Row { name: row.name.clone(), title: row.title.clone(), category: "Settings", does: .Setting(row.clone()) })
 }
 
 priv fn Does.schema(does: Does) -> str {
@@ -384,6 +386,7 @@ priv fn Does.schema(does: Does) -> str {
         .SwitchAppearance => "{\"type\":\"object\",\"properties\":{\"mode\":{\"enum\":[\"light\",\"dark\",\"toggle\"],\"description\":\"The default is toggle.\"}},\"additionalProperties\":false}",
         .EnterMode => "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"once\":{\"type\":\"boolean\",\"description\":\"Leave the mode after one of its own keys.\"}},\"required\":[\"name\"],\"additionalProperties\":false}",
         .OpenUrl => "{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\"}},\"required\":[\"url\"],\"additionalProperties\":false}",
+        .Setting(_) => "",
     }
 }
 
@@ -404,13 +407,13 @@ pub enum Misfit {
 }
 
 /// The arguments given to an action. Reading one that doesn't fit notes it and gives a stand-in.
-priv struct Reader { args: std.json.Value, bad: Vec<BadArgument> = [] }
+struct Reader { args: std.json.Value, bad: Vec<BadArgument> = [] }
 
 priv fn Reader.unfit(mut r: Reader, name: str, accepts: str) {
     r.bad.push(BadArgument { name: name.clone(), why: .Unfit(accepts.clone()) })
 }
 
-priv fn Reader.allow(mut r: Reader, known: Vec<str>) {
+fn Reader.allow(mut r: Reader, known: Vec<str>) {
     let .Object { keys, .. } = r.args.clone() else { return }
     for i in 0..keys.len() {
         if !known.contains(keys[i]) { r.bad.push(BadArgument { name: keys[i].clone(), why: .Unknown(known.clone()) }) }
@@ -418,12 +421,12 @@ priv fn Reader.allow(mut r: Reader, known: Vec<str>) {
 }
 
 /// Lua has no way to write a null, but a server may send one for an argument left out.
-priv fn Reader.given(r: Reader, name: str) -> Option<std.json.Value> {
+fn Reader.given(r: Reader, name: str) -> Option<std.json.Value> {
     let .Some(value) = r.args.get_view(name) else { return .None }
     if value.is_null() { .None } else { .Some(value.to_owned()) }
 }
 
-priv fn Reader.needed(mut r: Reader, name: str) -> Option<std.json.Value> {
+fn Reader.needed(mut r: Reader, name: str) -> Option<std.json.Value> {
     let value = r.given(name)
     if value is .None { r.bad.push(BadArgument { name: name.clone(), why: .Missing }) }
     value
@@ -435,7 +438,7 @@ priv fn Reader.read_text(mut r: Reader, name: str, value: std.json.Value) -> str
     text
 }
 
-priv fn Reader.text(mut r: Reader, name: str) -> str {
+fn Reader.text(mut r: Reader, name: str) -> str {
     let .Some(value) = r.needed(name) else { return "" }
     r.read_text(name, value)
 }
@@ -447,7 +450,7 @@ priv fn Reader.optional_text(mut r: Reader, name: str) -> Option<str> {
 
 priv fn Reader.flag(mut r: Reader, name: str, fallback: bool) -> bool { r.optional_flag(name) ?? fallback }
 
-priv fn Reader.optional_flag(mut r: Reader, name: str) -> Option<bool> {
+fn Reader.optional_flag(mut r: Reader, name: str) -> Option<bool> {
     let .Some(value) = r.given(name) else { return .None }
     let on = value.as_bool()
     if on is .None { r.unfit(name, "true or false") }
@@ -455,11 +458,17 @@ priv fn Reader.optional_flag(mut r: Reader, name: str) -> Option<bool> {
 }
 
 /// `0.0` when `value` isn't a number that `allows` lets through.
-priv fn Reader.read_number(mut r: Reader, name: str, value: std.json.Value, accepts: str, allows: f64 -> bool) -> f64 {
+fn Reader.read_number(mut r: Reader, name: str, value: std.json.Value, accepts: str, allows: f64 -> bool) -> f64 {
     let number = value.as_f64() ?? std.f64.NAN
     if number >= -1.0e15 && number <= 1.0e15 && allows(number) { return number }
     r.unfit(name, accepts)
     0.0
+}
+
+/// A number of steps, or 0 when there is none.
+fn Reader.steps(mut r: Reader, name: str) -> f64 {
+    let .Some(value) = r.given(name) else { return 0.0 }
+    r.read_number(name, value, "a whole number", { n => std.f64.round(n) == n })
 }
 
 /// A whole number, which Lua may write as `3.0`.
@@ -470,7 +479,7 @@ priv fn Reader.whole(mut r: Reader, name: str, accepts: str, allows: i64 -> bool
     number
 }
 
-priv fn Reader.word<T: std.Copy>(mut r: Reader, name: str, words: [(str, T)]) -> T {
+fn Reader.word<T: std.Copy>(mut r: Reader, name: str, words: [(str, T)]) -> T {
     let fallback = words[0].1
     let .Some(value) = r.needed(name) else { return fallback }
     let given = value.as_str() ?? ""
@@ -591,6 +600,7 @@ priv fn Does.read(does: Does, mut r: Reader) -> Command {
             r.allow(["url"])
             .OpenUrl { url: r.text("url") }
         },
+        .Setting(row) => .ChangeSetting(row.read(mut r)),
     }
 }
 
@@ -628,7 +638,9 @@ priv fn args_text(args_json: str) -> str {
 
 /// Every action `Command.parse` accepts, as the server wants them declared.
 pub fn catalogue() -> Vec<rex.wire.ActionInfo> {
-    [row.declare() for row in ROWS]
+    let infos = [row.declare() for row in ROWS]
+    infos.append_move(setting_infos())
+    infos
 }
 
 priv fn Row.declare(row: Row) -> rex.wire.ActionInfo {
