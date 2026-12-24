@@ -28,11 +28,115 @@ test "a tab's menu" {
     assert q.told_intent(.Row { id: row_named(rows, "Close Tab").id }, facts) == [.CloseTab { host: host_id(1), session: "s1", window: "w2" }]
 }
 
+priv fn choose(about: About, label: str, facts: Facts) -> Vec<Does> {
+    let p = menu_for(about, facts)
+    p.told_intent(.Row { id: row_named(menu_rows(p, facts), label).id }, facts)
+}
+
+priv fn tab(window: str) -> About { .Tab { host: host_id(1), session: "s1", window: window.clone() } }
+
+priv fn moved(window: str, before: Option<str>) -> Vec<Does> {
+    [.MoveTab { host: host_id(1), session: "s1", window: window.clone(), before: before.clone() }]
+}
+
 test "a tab moves by one place, and not past the ends" {
     let facts = sample_facts()
     facts.config.tabs.position = .Top
-    let moved = { (window: str, label: str) -> Vec<Does> =>
-        let p = menu_for(.Tab { host: host_id(1), session: "s1", window: window.clone() }, facts)
-        p.told_intent(.Row { id: row_named(menu_rows(p, facts), label).id }, facts)
-    }
+    assert choose(tab("w1"), "Move Right", facts) == moved("w1", .Some("w3"))
+    assert choose(tab("w2"), "Move Right", facts) == moved("w2", .None)
+    assert choose(tab("w3"), "Move Left", facts) == moved("w3", .Some("w2"))
+    assert choose(tab("w3"), "Move Right", facts).is_empty()
+    assert choose(tab("w1"), "Move Left", facts).is_empty()
+}
+
+test "a tab that isn't on show can go to another session" {
+    let facts = sample_facts()
+    let p = menu_for(tab("w3"), facts)
+    let id = row_named(menu_rows(p, facts), "Move to Session…").id
+    assert p.told_intent(.Row { id }, facts).is_empty()
+    assert labels(list_of(p, facts).rows) == ["parser"]
+    assert p.tap("enter", facts)? == [.SendTab { host: host_id(1), session: "s1", window: "w3", to_session: "s2" }]
+}
+
+test "a session's menu, on a host that is online and one that isn't" {
+    let facts = sample_facts()
+    let shown: About = .Session { host: host_id(1), session: "s1" }
+    assert choices_of(menu_rows(menu_for(shown, facts), facts)) == ["Rename Session…", "New Session", "New Tab", "Close Session"]
+    let away: About = .Session { host: host_id(2), session: "s3" }
+    assert choices_of(menu_rows(menu_for(away, facts), facts)) == ["Go to Session"]
+    assert choose(shown, "Close Session", facts) == [.CloseSession { host: host_id(1), session: "s1" }]
+}
+
+test "a host's menu offers what helps it, and asks before it removes it" {
+    let facts = sample_facts()
+    assert choices_of(menu_rows(menu_for(.Host(host_id(1)), facts), facts)) == ["New Session"]
+    let about: About = .Host(host_id(2))
+    assert choices_of(menu_rows(menu_for(about, facts), facts)) == ["Reconnect", "Copy Address", "Remove Host…"]
+    assert choose(about, "Copy Address", facts) == [.Copy("http://build.example:7297")]
+    let p = menu_for(about, facts)
+    assert p.told_intent(.Row { id: row_named(menu_rows(p, facts), "Remove Host…").id }, facts).is_empty()
+    let .Confirm(confirm) = p.overlay(facts) else { assert false }
+    assert confirm.accept == "Remove Host"
+    assert p.told_intent(.Accept, facts) == [.Confirmed(.RemoveHost { host: host_id(2) })]
+    assert !p.is_open()
+}
+
+test "a pane's menu has its link first, and copies only a selection" {
+    let facts = sample_facts()
+    let plain = menu_rows(menu_for(.Pane { selection: false, link: .None }, facts), facts)
+    assert row_named(plain, "Copy").kind == .Disabled
+    assert row_named(plain, "Paste").keys == ["Ctrl+Shift+V"]
+    let about: About = .Pane { selection: true, link: .Some("https://example.com/a") }
+    let rows = menu_rows(menu_for(about, facts), facts)
+    assert labels(rows)[0..4] == ["Open Link", "Copy Link", "", "Copy"]
+    assert row_named(rows, "Copy").kind == .Choice
+    assert choose(about, "Open Link", facts) == [.OpenUrl("https://example.com/a")]
+    assert choose(about, "Copy Link", facts) == [.Copy("https://example.com/a")]
+    assert choose(about, "Split Right", facts) == [.Run(.SplitPane { side: .Right })]
+}
+
+test "the sidebar's menu names what the switch does next" {
+    let facts = sample_facts()
+    facts.config.tabs.position = .Top
+    assert choices_of(menu_rows(menu_for(.Sidebar, facts), facts)).contains("Show Tabs in Sidebar")
+    facts.config.tabs.position = .Sidebar
+    assert choices_of(menu_rows(menu_for(.Sidebar, facts), facts)).contains("Show Tabs on Top")
+}
+
+priv fn selected_in(p: Panels, facts: Facts) -> str {
+    let .Menu(menu) = p.overlay(facts) else { return "no menu" }
+    if menu.selected is .Some(i) { menu.rows[i].label.clone() } else { "" }
+}
+
+test "keys walk a menu past its lines and disabled rows" {
+    let facts = sample_facts()
+    let p = menu_for(tab("w1"), facts)
+    assert selected_in(p, facts) == ""
+    assert p.tap("enter", facts)?.is_empty()
+    assert p.is_open()
+    let _ = p.tap("down", facts)?
+    assert selected_in(p, facts) == "Rename Tab…"
+    for step in 0..2 { let _ = p.tap("down", facts)? }
+    assert selected_in(p, facts) == "Move Down"
+    for letter in ["m", "m"] { let _ = p.type_text(letter, facts) }
+    assert selected_in(p, facts) == "Move Down"
+    let _ = p.type_text("c", facts)
+    assert p.tap("enter", facts)? == [.CloseTab { host: host_id(1), session: "s1", window: "w1" }]
+    let q = menu_for(tab("w1"), facts)
+    let _ = q.tap("up", facts)?
+    assert selected_in(q, facts) == "Close Tab"
+    assert q.tap("escape", facts)?.is_empty()
+    assert !q.is_open()
+}
+
+test "a menu for something that has gone says so" {
+    let facts = sample_facts()
+    let p = menu_for(tab("w3"), facts)
+    let _ = p.tap("up", facts)?
+    facts.hosts[0].sessions[0].tabs.truncate(2)
+    let rows = menu_rows(p, facts)
+    assert labels(rows) == ["This is closed now."]
+    assert rows[0].kind == .Disabled
+    assert p.tap("enter", facts)?.is_empty()
+    assert p.told_intent(.Row { id: rows[0].id }, facts).is_empty()
 }
