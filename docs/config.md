@@ -231,7 +231,8 @@ remote_control = true
 - rex-blood can't connect over HTTPS or SSH itself. You can forward the server's socket or port with `ssh -L` and use
   the forwarded one.
 - To reach a port of a host from this computer, run Forward Port… while one of its terminals has the focus, or
-  Ctrl+click a link to `localhost` in it. Nothing needs to be set up for that.
+  Ctrl+click a link to `localhost` in it. Nothing needs to be set up for that. Programs on this computer then reach the
+  port at 127.0.0.1, until you stop it on the Hosts page of the settings or the window closes.
 - Two hosts can't have the same address.
 - `remote_control = true` lets that server and its other clients run actions in this one, such as closing a tab. It is
   off unless you turn it on, because it trusts everyone who can use that server. While it is off and a program there

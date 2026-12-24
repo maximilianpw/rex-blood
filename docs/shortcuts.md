@@ -78,6 +78,8 @@ When keys are bound in several places, the first of these wins:
 - For a session on this computer, 3 and 4 are the same file. `client.local_rex_config = false` leaves out 3 for sessions
   on other hosts, and so does having no Rex server on this computer.
 - Until a server has answered, only 1, 2 and 5 count.
+- A Lua function that this computer's Rex config binds to a key runs only in sessions on this computer. In others the
+  key goes to the program in the pane.
 - Within `config.toml` the later of two bindings with the same keys wins. While Find is open, those with
   `when = "searching"` come before all others.
 - A removal in `config.toml` takes the keys from all the others.
