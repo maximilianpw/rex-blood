@@ -21,9 +21,10 @@ and kept out of Git.
 | `rex.screen` | One terminal as a person sees it: contents, scrolling, selection, links, Find, copy mode, pictures | nothing |
 | `rex.chrome` | Everything around the terminals: a `Scene` in, a picture and `Intent`s out | nothing |
 | `rex.panels` | Everything that opens over the window: palette, choosers, menus, settings, questions | nothing |
-| `rex.desktop` | Notifications, the colour scheme and opening links behind the `Desktop` service, over D-Bus | the session bus |
+| `rex.desktop` | Notifications, the colour scheme, opening links and choosing files behind the `Desktop` service, over D-Bus | the session bus |
 | `rex.link` | Connections to hosts behind the `Rex` service | sockets |
 | `rex.client` | Everything the app knows and decides without a window: hosts, sessions, tabs, what is attached, owned and sized, commands, shortcuts, status, notifications | servers, through `rex.link` only |
+| `rex.transfer` | Files on their way to and from hosts behind the `Carrier` service, and the names and lists of files | sockets, files |
 | `rex.app` | `main`, the window's loop, files, and what connects all of the above | window, files |
 
 `rex.chrome-demo` draws invented scenes with `rex.chrome` and saves pictures of them. It isn't part of the
@@ -37,6 +38,8 @@ program.
 - Looking up a host name blocks and decoding a big snapshot takes long, so `rex.link.help` does both, on as
   many threads as the program forks. They share one queue, and names never take the last one. A look-up
   can't be interrupted: when `Bridge.is_busy()` after `has_left()`, the program exits without joining.
+- Files travel on a worker of their own (`rex.transfer.work`), in pieces of 64 KiB, so a long one never holds up
+  a terminal or the window. None is ever whole in memory, apart from an image from the clipboard.
 - `Rex.send` puts an order on a shared desk and wakes the worker. The worker puts events there and rings
   the `Doorbell` once, until the UI drains them.
 - A pane with 2 MiB of contents and output that wasn't drained, or that waits for its snapshot to be
@@ -197,6 +200,31 @@ all of them have said what they have.
   name and since when. The start is known only for a state that an event told. A `HostRow` sums up its sessions,
   and keeps why the host was away while it is connecting again.
 - Only the focused pane of the focused window may set the clipboard.
+
+## Files
+
+A pasted image, and files that are pasted, dropped or chosen, go to the host of the pane, which types their paths
+there. `rex.app` (`transfers.blood`) asks for a ticket when the worker is ready for the next file, since one lasts
+60 seconds, and `rex.transfer` carries the bytes.
+
+The stream is a WebSocket to `/api/data` with the subprotocol `rex.data.bytes.v1`. Its HELLO, WELCOME and REJECT
+are those of a terminal's stream. After that:
+
+- An upload is binary messages of at most 65536 bytes, exactly as many bytes as `upload_begin` was told, and then
+  one empty message. The server closes with 1000 once it has the file, with 4006 when the count is wrong and with
+  1009 when a message is too long. It takes 100 MiB a file and 16 uploads at once per terminal.
+- A download is binary messages of at most 32768 bytes, one empty message, and a close with 1000.
+- `upload_begin` can name a batch with a count and an index. The server types the paths, quoted for a shell and in
+  one go, when the last file of the batch has arrived. A batch that stays incomplete types nothing, so cancelling
+  or failing half way leaves the prompt alone.
+
+`download_begin` takes a path as it is, resolves `~` and folders on its own host, and knows no line numbers or
+`file://`: `without_line` and `rex.transfer.path_of` take those off first. The name in its answer is only a wish.
+`safe_name` makes a plain name out of it, and the worker creates the file under one that isn't taken.
+
+A file whose size changes while it is read fails, because the server was told another one. What another program
+puts on the clipboard as an image comes through a pipe. The worker reads it to its end, at most 64 MiB in at most
+10 seconds, before anything asks for a ticket, so a program that never finishes holds up nothing.
 
 ## The desktop
 
