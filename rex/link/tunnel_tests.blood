@@ -278,9 +278,9 @@ priv fn FarHost.on_text(mut h: FarHost, i: u64, text: str) {
         }
         "data.connect" => {
             if h.gives_no_tickets { return }
-            assert h.blocks.contains(block) && text_at(payload, "subprotocol") == "rex.data.bytes.v1" && text_at(payload, "data_ref_id").starts_with("conn:")
+            assert text_at(payload, "subprotocol") == "rex.data.bytes.v1" && text_at(payload, "data_ref_id").starts_with("conn:")
             let secret = (std.num.parse_u64(block[..block.find("/") ?? 0]) ?? 0).to_u8()
-            "\"payload\":{\"ticket\":\"${std.enc.base64_str(Vec.filled<u8>(16, secret), .UrlNoPad)}\",\"expires_in_ms\":60000}"
+            if !h.blocks.contains(block) { "\"error\":{\"code\":\"block_not_found\",\"message\":\"It is gone.\"}" } else { "\"payload\":{\"ticket\":\"${std.enc.base64_str(Vec.filled<u8>(16, secret), .UrlNoPad)}\",\"expires_in_ms\":60000}" }
         }
         _ => "\"payload\":{\"view\":$EMPTY_VIEW}"
     }
@@ -382,7 +382,8 @@ priv fn Caller.step(mut c: Caller, mut buffer: std.bytes.Bytes) needs { std.sys.
         c.unsent.consume(took)
     } else if c.hangs_up {
         c.hangs_up = false
-        assert (try std.sys.Net.shutdown_write(c.fd)).is_ok()
+        // It fails for a connection that was reset meanwhile.
+        let _ = (try std.sys.Net.shutdown_write(c.fd)).is_ok()
     }
     if c.end is .Some(_) { return }
     match read_some(c.fd, mut buffer) {
@@ -731,5 +732,80 @@ test "what a killed rex-blood left on the host is closed" {
         let _ = b.forward(1, 1)
         b.run(20)
         assert b.far.blocks == ["1/1"]
+    }
+}
+
+priv fn FarHost.cut_line(mut h: FarHost, i: u64) needs { std.sys.Net } {
+    if h.lines[i].is_dead { return }
+    h.lines[i].is_dead = true
+    let _ = (try std.sys.Net.shutdown_write(h.lines[i].fd)).is_ok()
+}
+
+test "whatever happens to forwards, their programs and the host, nothing of them stays" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.os.Libc } {
+        for seed in 0u64..30 {
+            let b = Bench.open()?
+            defer b.release()
+            let rng = std.rand.seeded(seed)
+            let callers: Vec<Caller> = Vec.new()
+            defer { for caller in move callers { caller.release() } }
+            let buffer = std.bytes.Bytes.new()
+            let made = 0u64
+            b.run(20)
+            for _ in 0u64..200 {
+                match below(mut rng, 14) {
+                    0 => {
+                        made += 1
+                        // Not 2: a program that never answers can't be told from one that will.
+                        let ports: [u16; 4] = [1u16, 3, 4, 5]
+                        let port = ports[below(mut rng, 4)]
+                        b.worker.take_order(.Command { host: FIRST, command: .Forward { forward: ForwardId { raw: made }, session: "session:one", port } }, b.now)
+                    }
+                    1 => {
+                        let forward = ForwardId { raw: 1 + below(mut rng, made + 1) }
+                        b.worker.take_order(.Command { host: FIRST, command: .StopForwarding { forward } }, b.now)
+                    }
+                    2 | 3 | 4 => {
+                        let count = b.worker.hosts[0].tunnels.forwards.len()
+                        if count > 0 {
+                            let port = b.worker.hosts[0].tunnels.forwards[below(mut rng, count)].listens_at
+                            let says = some_bytes(below(mut rng, 100_000), mut rng)
+                            let caller: Option<Caller> = try { .Some(call_port(port, says, below(mut rng, 2) == 0)?) } catch { std.sys.IoError { .. } => .None }
+                            if move caller is .Some(caller) { callers.push(move caller) }
+                        }
+                    }
+                    5 => if !callers.is_empty() { if callers.try_remove(below(mut rng, callers.len())) is .Some(gone) { gone.release() } }
+                    6 => if !b.far.lines.is_empty() {
+                        let i = below(mut rng, b.far.lines.len())
+                        if b.far.lines[i].control is .Some(_) { b.far.lost = b.far.blocks.clone() }
+                        b.far.cut_line(i)
+                    }
+                    7 => b.now += below(mut rng, 3 * SECOND)
+                    8 => b.far.gives_no_tickets = !b.far.gives_no_tickets
+                    9 => b.far.loses_answers = !b.far.loses_answers
+                    10 => if !b.far.blocks.is_empty() { let _ = b.far.blocks.try_remove(below(mut rng, b.far.blocks.len())) }
+                    _ => for caller in mut callers { caller.step(mut buffer) }
+                }
+                b.run(1 + below(mut rng, 4))
+            }
+            b.far.gives_no_tickets = false
+            b.far.loses_answers = false
+            for i in 0u64..b.far.lines.len() { b.far.cut_line(i) }
+            b.far.lost = b.far.blocks.clone()
+            for _ in 0u64..60 {
+                b.now += SECOND
+                b.run(3)
+            }
+            let kept = [f.block.clone() ?? "" for f in b.worker.hosts[0].tunnels.forwards]
+            assert kept.is_empty() || kept.len() == b.far.blocks.len() && kept.all({ block => b.far.blocks.contains(block) })
+            for caller in move std.mem.replace(mut callers, Vec.new()) { caller.release() }
+            b.run(20)
+            assert b.worker.hosts[0].tunnels.count() == 0
+            b.worker.take_order(.Close { host: FIRST }, b.now)
+            b.run(10)
+            b.now += 2 * SECOND
+            b.run(10)
+            assert b.worker.hosts.is_empty() && (kept.is_empty() || b.far.blocks.is_empty())
+        }
     }
 }
