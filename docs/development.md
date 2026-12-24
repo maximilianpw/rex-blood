@@ -108,17 +108,49 @@ The functions that a config in Lua can call are in `rex/native/lua_prelude.blood
 
 ## Change Blood's packages
 
-Each file in `patches/` begins with a sentence or two on what it does, and they apply in the order of their
-names. To change one of Blood's files, copy it first, edit the copy in `pkg/`, and put the output of `diff -u` in a
-patch of its own with paths like `a/pkg/ui/window.blood`. Then `git add` the patch and run `vendor` again, which
-fails when a patch no longer applies. [Decision 7](decisions/0007-patched-window-library.md) says why there are any.
+Each file in `patches/` begins with a sentence or two on what it does, and they apply in the order of their names:
+the window, fonts and the GPU, the terminal view, `pkg/vt`. [Decision 7](decisions/0007-patched-window-library.md)
+says why there are any.
+
+Several patches touch the same lines, so let Git carry a change through the later ones. In a folder outside the
+checkout, make one commit of each patch:
+
+```sh
+top=$PWD blood=$(mktemp -d)
+cp -R --no-preserve=mode $(nix build .#blood.src --no-link --print-out-paths)/{std,pkg} $blood
+cd $blood && git init && git add -Af && git commit -m Blood
+for patch in $top/patches/*.patch; do
+  git apply "$patch" && git add -Af
+  { basename "$patch"; echo; sed '/^diff --git/,$d' "$patch"; } | git commit -F -
+done
+```
+
+Change a commit with `git rebase -i`, or add one. Its title is the file name of the patch, and the text below becomes
+the first lines of the patch. Then write the patches again:
+
+```sh
+rm $top/patches/*.patch
+for one in $(git rev-list --reverse HEAD | tail -n +2); do
+  file=$top/patches/$(git log -1 --format=%s $one)
+  { git log -1 --format=%b $one; git show --no-ext-diff --format= $one; } > "$file"
+done
+```
+
+`git add` them in the checkout and run `vendor`. The C code of the Wayland protocols isn't in the patches:
+`nix/blood-packages.nix` makes it from the pinned wayland-protocols, and a new protocol needs a line there.
 
 ## Change Blood's version
 
-`blood-recipe` in `flake.nix` is nixpkgs' own recipe, at a commit that had 0.0.19. nixpkgs took Blood out again on
-23 December 2026, because Blood calls itself pre-alpha, so a newer version needs a recipe in this repository: copy that file to
-`nix/blood.nix` and change its version and hashes. Then change `toolchain` in `workspace.blood`, run `nix flake lock` and
-`nix run .#vendor`, and repair the patches that no longer apply.
+Make the commits of [the patches](#change-bloods-packages) first, with the old version. Then:
+
+1. `blood-recipe` in `flake.nix` is nixpkgs' own recipe, at a commit that had 0.0.19. nixpkgs took Blood out again on
+   23 December 2026, because Blood calls itself pre-alpha, so a newer version needs a recipe in this repository. Copy
+   that file to `nix/blood.nix`, change its version and hashes, and let `flake.nix` use it.
+2. Change `toolchain` in `workspace.blood`.
+3. In the folder with the commits, start `git rebase -i --root` and mark the first commit with `edit`. Replace its
+   `std` and `pkg` by the new ones, from `nix build .#blood.src` in the checkout. Then `git add -Af`,
+   `git commit --amend` and `git rebase --continue`. Git stops at each patch that no longer applies.
+4. Write the patches again and run `vendor`.
 
 ## Change libghostty-vt's version
 
