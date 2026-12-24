@@ -207,6 +207,48 @@ test "a file that comes in never replaces one, and what is given up leaves nothi
     }
 }
 
+priv const CAN_READ: std.sys.PollEvent = std.sys.PollEvent { token: std.sys.Token { raw: 1 }, readable: true, writable: false, hangup: false, error: false }
+
+/// The kernel takes nothing that is written to /dev/full.
+priv fn Haul.fill_disk(mut h: Haul, path: str) needs { std.sys.Fs } {
+    let opened: Option<std.os.Fd> = try { .Some(std.sys.Fs.open("/dev/full", .WriteOnly)?) } catch { std.sys.IoError { .. } => .None }
+    let .Some(full) = move opened else { return }
+    if move std.mem.replace(mut h.lines[0].way, .Down { file: move full, path: path.clone() }) is .Down { file, .. } { std.sys.Fs.close_quiet(move file) }
+}
+
+test "a file that can't be written or is too big is never there, even when the last of it and the goodbye come at once" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.os.Libc } {
+        let folder = std.r#test.TempDir.with_prefix("rex-transfer")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let place = Place.open(folder.path(), [Depot.offers(b"abc") for _ in 0u64..3])?
+        defer place.close()
+        let buffer = std.bytes.Bytes.new()
+        let faults: Vec<Option<str>> = [.None, .Some("b can't be saved. The disk may be full."), .Some("b is bigger than 2 GiB.")]
+        for i in 0u64..3 {
+            let path = folder.join("b")?
+            let haul = Haul.new(1, 1)
+            haul.receive(folder.path(), "b", .Ok([]), place.endpoint(), TICKET_TEXT, 7, place.now, mut place.events)
+            place.accept()
+            while haul.lines[0].stream.phase() != .Open {
+                place.hear(i)
+                place.depots[i].to_client.consume(place.tell(i))
+                haul.on_ready(CAN_READ, place.now, mut buffer, mut place.events)
+            }
+            assert is_there(path)
+            if i == 1 { haul.fill_disk(path) }
+            if i == 2 { haul.lines[0].stream.count = MOST_RECEIVED - 2 }
+            place.depots[i].give(3)
+            place.depots[i].give(3)
+            assert place.depots[i].closed && place.tell(i) == place.depots[i].to_client.len()
+            haul.on_ready(CAN_READ, place.now, mut buffer, mut place.events)
+            assert place.said() == [match faults[i] { .Some(why) => .Failed { id: 1, why: why.clone() }, .None => .Received { id: 1, path: path.clone() } }]
+            haul.release()
+            assert is_there(path) == (faults[i] is .None)
+            if i == 0 { std.sys.Fs.remove(path)? }
+        }
+    }
+}
+
 test "a folder that takes no files, a host that isn't there and a bad ticket are sentences" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.os.Libc } {
         let folder = std.r#test.TempDir.with_prefix("rex-transfer")?
