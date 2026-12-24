@@ -348,7 +348,7 @@ fn Tunnels.turn(mut t: Tunnels, mut poller: std.sys.Poller, opening: u64, endpoi
             t.links[i].ends_at = now + END_TIME
             if now >= at + SLOW_END_TIME || t.links[i].host_has_all() { t.links[i].relay.part(mut t.rng) }
         }
-        t.pump(i)
+        t.pump(i, now)
         if t.links[i].relay.has_ended() { t.links[i].on_ended(now) }
     }
     let i = 0u64
@@ -390,7 +390,7 @@ priv fn Link.on_ended(mut l: Link, now: u64) {
 
 /// Whether all that the program said has reached the host's computer.
 priv fn Link.host_has_all(l: Link) -> bool needs { std.os.Libc } {
-    l.relay.has_ended() && l.relay.for_host().is_empty() && (match l.host { .Some(fd) => held_by_kernel(fd) == 0, .None => true })
+    l.relay.has_said_all() && l.relay.for_host().is_empty() && (match l.host { .Some(fd) => held_by_kernel(fd) == 0, .None => true })
 }
 
 priv fn token_of(opening: u64, number: u64, end: End) -> std.sys.Token {
@@ -450,7 +450,7 @@ priv fn Link.give_host(mut l: Link, move fd: std.os.Fd, is_connected: bool) need
     l.is_connected = is_connected
 }
 
-priv fn Tunnels.pump(mut t: Tunnels, i: u64) needs { std.sys.Net } {
+priv fn Tunnels.pump(mut t: Tunnels, i: u64, now: u64) needs { std.sys.Net, std.os.Libc } {
     while t.links[i].is_connected && !t.links[i].is_host_deaf && t.links[i].relay.for_host().len() > 0 {
         match t.links[i].tell_host() {
             .Bytes { count } => t.links[i].relay.host_took(count),
@@ -462,7 +462,7 @@ priv fn Tunnels.pump(mut t: Tunnels, i: u64) needs { std.sys.Net } {
         match write_some(t.links[i].program, t.links[i].relay.for_program()) {
             .Bytes { count } => t.links[i].relay.program_took(count),
             .Later => break,
-            .Broken => t.lose_program(i),
+            .Broken => t.lose_program(i, now),
         }
     }
     if t.links[i].is_program_told || !t.links[i].relay.told_all() { return }
@@ -471,9 +471,15 @@ priv fn Tunnels.pump(mut t: Tunnels, i: u64) needs { std.sys.Net } {
     let _ = (try std.sys.Net.shutdown_write(t.links[i].program)).is_ok()
 }
 
-priv fn Tunnels.lose_program(mut t: Tunnels, i: u64) {
+/// The program is gone. If it had ended its direction before, the host still gets what it hasn't got of that.
+priv fn Tunnels.lose_program(mut t: Tunnels, i: u64, now: u64) needs { std.os.Libc } {
     t.links[i].is_program_gone = true
-    t.links[i].relay.cut(mut t.rng)
+    // The kernel says EPIPE and not ECONNRESET when the program's end came first, even if there is more to read before that.
+    let has_ended = t.links[i].relay.has_said_all() || (try std.os.get_option(t.links[i].program, std.os.SOL_SOCKET, std.os.SO_ERROR)) == .Ok(std.os.EPIPE)
+    if has_ended && !t.links[i].host_has_all() {
+        t.links[i].relay.forget_program()
+        t.links[i].on_ended(now)
+    } else { t.links[i].relay.cut(mut t.rng) }
 }
 
 priv fn Link.tell_host(l: Link) -> Passed needs { std.sys.Net } {
@@ -501,7 +507,7 @@ fn Tunnels.on_ready(mut t: Tunnels, event: std.sys.PollEvent, mut buffer: std.by
     let number = (token & (TUNNEL_SOCKETS - 1)) >> 2
     if token & 3 == 1 && t.links.find_index({ l => l.number == number && l.program_watched == ONLY_ITS_END }) is .Some(i) {
         // A hangup without an error is both sides' end, and the host may still be taking what the program said.
-        if event.error { t.lose_program(i) } else if event.hangup { t.links[i].on_ended(now) }
+        if event.error { t.lose_program(i, now) } else if event.hangup { t.links[i].on_ended(now) }
         return
     }
     // The poller says it again after the terminals' turn.
@@ -511,8 +517,8 @@ fn Tunnels.on_ready(mut t: Tunnels, event: std.sys.PollEvent, mut buffer: std.by
         return
     }
     let .Some(i) = t.links.find_index { l => l.number == number } else { return }
-    if token & 3 == 1 { t.hear_program(i, mut buffer) } else { t.hear_host(i, mut buffer) }
-    t.pump(i)
+    if token & 3 == 1 { t.hear_program(i, mut buffer, now) } else { t.hear_host(i, mut buffer) }
+    t.pump(i, now)
 }
 
 /// Has the kernel ask every few `seconds` whether the program's socket is still there. One that has
@@ -549,7 +555,7 @@ priv fn Tunnels.accept(mut t: Tunnels, i: u64, now: u64) needs { std.sys.Net, st
     }
 }
 
-priv fn Tunnels.hear_program(mut t: Tunnels, i: u64, mut buffer: std.bytes.Bytes) needs { std.sys.Net } {
+priv fn Tunnels.hear_program(mut t: Tunnels, i: u64, mut buffer: std.bytes.Bytes, now: u64) needs { std.sys.Net, std.os.Libc } {
     if !t.links[i].relay.hears_program() { return }
     match read_some(t.links[i].program, mut buffer) {
         .Bytes { count } => {
@@ -557,7 +563,7 @@ priv fn Tunnels.hear_program(mut t: Tunnels, i: u64, mut buffer: std.bytes.Bytes
             t.links[i].relay.on_program(buffer.view_of(), mut t.rng)
         }
         .Later => {}
-        .Broken => t.lose_program(i),
+        .Broken => t.lose_program(i, now),
     }
 }
 
