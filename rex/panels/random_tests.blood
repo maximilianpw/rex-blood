@@ -1,0 +1,167 @@
+namespace rex.panels
+
+priv const KEYS: [str; 22] = [
+    "up", "down", "pageup", "pagedown", "enter", "enter", "escape", "tab", "shift+tab", "backspace", "delete", "left", "right"
+    "home", "end", "ctrl+home", "ctrl+end", "ctrl+a", "ctrl+u", "ctrl+w", "ctrl+shift+w", "f7"
+]
+
+/// Something that happens to the panels, by number.
+priv fn random_facts(facts: Facts, dice: u64) -> Facts {
+    let next = facts.clone_facts()
+    let one: u64 = dice / 12
+    match dice % 12 {
+        0 => next.hosts = two_hosts(),
+        1 => next.hosts.truncate(one % 3),
+        2 => for host in mut next.hosts { host.sessions.truncate(one % 3) },
+        3 => for host in mut next.hosts { for session in mut host.sessions { session.tabs.truncate(one % 4) } },
+        4 => for host in mut next.hosts { host.phase = if one % 2 == 0 { .Online } else { .Unsupported { why: "It is too old." } } },
+        5 => next.commands = all_commands(),
+        6 => next.commands.truncate(one % 60),
+        7 => next.shown = if one % 2 == 0 { .NoHosts } else { .Session { host: host_id(1), session: "s2", window: .Some("w4") } },
+        8 => next.dark = !next.dark,
+        9 => next.set = if one % 2 == 0 { [] } else { ["appearance", "hosts", "font.size"] },
+        10 => next.pane = if one % 2 == 0 { .None } else { .Some((rex.link.PaneId { raw: 3 }, "logs")) },
+        _ => next.shown = .Session { host: host_id(1), session: "s1", window: .Some("w1") },
+    }
+    next
+}
+
+priv fn random_about(dice: u64) -> About {
+    match dice % 5 {
+        0 => .Host(host_id(1u32 + (dice % 3).to_u32())),
+        1 => .Session { host: host_id(1), session: "s1" },
+        2 => .Tab { host: host_id(1), session: "s1", window: "w${dice % 4}" },
+        3 => .Pane { selection: dice % 2 == 0, link: .Some("https://example.com") },
+        _ => .Sidebar,
+    }
+}
+
+priv fn random_prompt(call_id: str, dice: u64) -> rex.wire.Prompt {
+    let items: Vec<rex.wire.PromptItem> = [rex.wire.PromptItem { id: "$i", title: "Item $i", selected: i == dice % 7 } for i in 0..dice % 5]
+    rex.wire.Prompt {
+        call_id: call_id.clone(),
+        title: "Which?",
+        placeholder: "",
+        confirm: "",
+        kind: if dice % 3 == 0 { .Input { value: "a b" } } else { .Pick { items, multiple: dice % 2 == 0, allow_other: dice % 5 < 3 } },
+    }
+}
+
+/// The IDs that a click on what is open can carry.
+priv fn ids_in(overlay: rex.chrome.Overlay) -> Vec<u64> {
+    match overlay {
+        .List(list) => [row.id for row in list.rows],
+        .Menu(menu) => [row.id for row in menu.rows],
+        .Settings(settings) => {
+            let ids: Vec<u64> = []
+            for section in settings.sections { for row in section.rows { ids.push(row.id) } }
+            ids
+        },
+        .None | .Confirm(_) | .Entry(_) => [],
+    }
+}
+
+/// What the window can rely on for everything that is drawn.
+priv fn holds(overlay: rex.chrome.Overlay) -> bool {
+    match overlay {
+        .List(list) => {
+            let choices = list.rows.any { row => row.kind == .Choice }
+            let selected = list.selected < list.rows.len() && list.rows[list.selected].kind == .Choice
+            selected == choices && all_different(ids_in(overlay)) && (!list.rows.is_empty() || !list.empty.is_empty())
+        },
+        .Menu(menu) => {
+            let fits = if menu.selected is .Some(i) { i < menu.rows.len() && menu.rows[i].kind == .Choice } else { true }
+            fits && !menu.rows.is_empty()
+        },
+        .Settings(settings) => settings.page < settings.pages.len() && !settings.sections.is_empty() && all_different(ids_in(overlay)),
+        .Entry(entry) => entry.field.caret <= entry.field.text.len() && entry.field.anchor <= entry.field.text.len(),
+        .None | .Confirm(_) => true,
+    }
+}
+
+priv fn all_different(ids: Vec<u64>) -> bool {
+    let seen: Map<u64, bool> = Map.new()
+    for id in ids {
+        if id != 0 && seen.contains(id) { return false }
+        seen.insert(id, true)
+    }
+    true
+}
+
+priv fn random_intent(overlay: rex.chrome.Overlay, dice: u64) -> rex.chrome.Intent {
+    let ids = ids_in(overlay)
+    let id = if ids.is_empty() || dice % 11 == 0 { dice } else { ids[dice / 7 % ids.len()] }
+    let to: rex.chrome.Change = match dice / 5 % 5 {
+        0 => .Toggle,
+        1 => .Less,
+        2 => .More,
+        3 => .Press,
+        _ => .Choose { index: dice % 9 },
+    }
+    match dice % 7 {
+        0 | 1 => .Row { id },
+        2 => .Hover { id },
+        3 | 4 => .Change { id, to },
+        5 => .Page { index: dice / 7 % 12 },
+        _ => if dice % 3 == 0 { .Accept } else { .Dismiss },
+    }
+}
+
+test "nothing that happens breaks a panel, and every question gets one answer" {
+    verify.property(seed: 41, trials: 1200) { mut t =>
+        let facts = sample_facts()
+        let commands = facts.commands.clone()
+        let p = Panels.new()
+        let asked: Vec<str> = []
+        let ended: Vec<str> = []
+        let answered: Vec<str> = []
+        let sound = true
+        for turn in 0..40 {
+            let does: Vec<Does> = []
+            let dice = t.pick(1_000_000)
+            match t.pick(12) {
+                0 => facts = random_facts(facts, dice),
+                1 => if commands[dice % commands.len()].command is .Some(command) { let _ = p.open(command, facts) },
+                2 => p.open_menu(random_about(dice), 10.0, 10.0, facts),
+                3 => {
+                    let call_id = "call-$turn"
+                    p.ask(random_prompt(call_id, dice))
+                    asked.push(call_id)
+                },
+                4 => if !asked.is_empty() && dice % 4 == 0 {
+                    let call_id = asked[dice % asked.len()].clone()
+                    p.ended(call_id)
+                    if !answered.contains(call_id) && !ended.contains(call_id) { ended.push(call_id) }
+                },
+                5 => p.paste(t.ascii(6), facts, mut does),
+                6 => {
+                    let confirm = rex.client.Confirm { title: "Close it?", body: "", accept: "Close", destructive: true }
+                    p.confirm(confirm, .Run(.ClosePane))
+                },
+                7 => {
+                    let letters = t.ascii(2)
+                    does.append_move(p.type_text(letters, facts))
+                },
+                8 | 9 => p.on(random_intent(p.overlay(facts), dice), facts, mut does),
+                _ => {
+                    let tapped = try p.tap(KEYS[dice % KEYS.len()], facts)
+                    if tapped is .Ok(did) { does.append_move(did.clone()) } else { sound = false }
+                },
+            }
+            for did in does {
+                if did is .Answer { call_id, .. } { answered.push(call_id.clone()) }
+                if did is .Save(state) { facts = facts.with_state(state) }
+            }
+            sound = sound && holds(p.overlay(facts))
+        }
+        let rest: Vec<Does> = []
+        p.close_all(mut rest)
+        for did in rest { if did is .Answer { call_id, .. } { answered.push(call_id.clone()) } }
+        let once = asked.all { call_id =>
+            let times: u64 = 0
+            for other in answered { if other == call_id { times += 1 } }
+            times == if ended.contains(call_id) { 0u64 } else { 1u64 }
+        }
+        sound && once && !p.is_open()
+    }
+}
