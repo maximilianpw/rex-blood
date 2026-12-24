@@ -26,7 +26,18 @@
       system = "x86_64-linux";
       pkgs = nixpkgs.legacyPackages.${system};
       blood = pkgs.callPackage blood-recipe.outPath { };
-      blood-cc = pkgs.callPackage ./nix/blood-cc.nix { inherit blood; };
+      # The pinned nixpkgs has 1.0.2, which goes past the end of its memory for a link with a very long address.
+      # Delete this override when it has 1.1.0 or newer.
+      libghostty-vt = pkgs.libghostty-vt.overrideAttrs {
+        version = "1.1.0";
+        src = pkgs.fetchFromGitHub {
+          owner = "ghostty-org";
+          repo = "ghostty";
+          tag = "vt-1.1.0";
+          hash = "sha256-hRDIEARWdJJ46XNc8NIYT7jVFsB8dL/Vsye8zNywfoc=";
+        };
+      };
+      blood-cc = pkgs.callPackage ./nix/blood-cc.nix { inherit blood libghostty-vt; };
       blood-packages = pkgs.callPackage ./nix/blood-packages.nix { inherit blood; };
       rex-blood = pkgs.callPackage ./nix/package.nix { inherit blood blood-cc blood-packages; };
     in

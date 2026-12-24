@@ -1,11 +1,11 @@
 namespace rex.native
 
-/// The most pictures that a snapshot brings back, for both screens together. The newest are kept.
+/// The most pictures that a snapshot brings back, for both screens together. Their pixels, with the frames of
+/// animations, take at most `rex.wire.PICTURE_BYTES`.
 pub const MAX_PICTURES: u64 = 256
 
-/// The most pixel bytes of those pictures, with the frames of animations: one 4096 by 3072 picture. A
-/// picture that no longer fits is left out, and older ones that do are kept.
-pub const MAX_PICTURE_BYTES: u64 = 50_331_648
+/// The most pixel bytes of one picture or frame, which is what one command can bring: 4096 by 3072 pixels.
+priv const MAX_FRAME_BYTES: u64 = 50_331_648
 
 /// How often those pictures are shown on one screen at a cell of their own, where the lowest ones are kept, and how
 /// often besides that next to others or in place of characters.
@@ -26,6 +26,10 @@ priv const MAX_SIDE: u32 = 10_000
 
 /// The most frames of an animation, as in the receiving terminal.
 priv const MAX_FRAMES: u64 = 1024
+
+/// The most that a snapshot may list, so that a crafted one can't fill the memory: its records, and the pictures, frames
+/// and placements in them. Two screens full of icons of 32 by 32 pixels stay below it.
+priv const MAX_LISTED: u64 = 262_144
 
 // The records of snapshot version 1, from src/terminal/snapshot in Ghostty.
 priv const RECORD_SCREEN: u16 = 2
@@ -125,30 +129,59 @@ priv fn Shown.new() -> Shown { Shown { images: [], anchored: [], floating: [] } 
 /// because a terminal without its pictures is better than no terminal. The alternate screen has pictures
 /// only while it shows: programs start on an empty one.
 fn read_pictures(snapshot: [u8], on_alternate: bool) -> Pictures {
-    let screens = [Shown.new(), Shown.new()]
-    if read_records(snapshot, mut screens) is .None { screens = [Shown.new(), Shown.new()] }
+    let screens = read_records(snapshot) ?? [Shown.new(), Shown.new()]
     let found = Pictures { primary: std.mem.replace(mut screens[PRIMARY], Shown.new()), alternate: Shown.new() }
-    let (room, slots) = (MAX_PICTURE_BYTES, MAX_PICTURES)
     if on_alternate {
         found.alternate = std.mem.replace(mut screens[ALTERNATE], Shown.new())
         tell_apart(mut found.primary, mut found.alternate)
-        found.alternate.keep_newest(mut room, mut slots)
     }
-    found.primary.keep_newest(mut room, mut slots)
+    found.keep_best(rex.wire.PICTURE_BYTES, MAX_PICTURES)
     found
 }
 
-priv fn read_records(snapshot: [u8], mut screens: [Shown; 2]) -> Option<()> {
+/// `snapshot` without its pictures, if they make no sense or are too many to be read. libghostty-vt has no limit, and a
+/// list of frames alone can make it take a gigabyte. `.None` when it can stay as it is.
+fn without_bad_pictures(snapshot: [u8]) -> Option<Vec<u8>> {
+    if read_records(snapshot) is .Some(_) { return .None }
+    let rest = snapshot[..RECORD_HEADER].to_vec()
+    let at = RECORD_HEADER
+    while at + RECORD_HEADER <= snapshot.len() {
+        let end = std.num.min(at + RECORD_HEADER + std.bytes.load_u32_le(snapshot, at + 2).to_u64(), snapshot.len())
+        if !(std.bytes.load_u16_le(snapshot, at) is RECORD_PICTURES | RECORD_PIXELS | RECORD_PAGE_PLACEMENTS) { rest.push_bytes(snapshot[at..end]) }
+        at = end
+    }
+    .Some(rest)
+}
+
+/// Leaves out what is over the limits or cannot be drawn. Pictures that are shown somewhere come before all others,
+/// then those of the alternate screen, then the newest. One that no longer fits makes way for the next that does.
+fn Pictures.keep_best(mut p: Pictures, room: u64, slots: u64) {
+    let kept: Set<u32> = Set.new()
+    let room_left = room
+    for placed in [true, false] {
+        p.alternate.choose(placed, slots, mut kept, mut room_left)
+        p.primary.choose(placed, slots, mut kept, mut room_left)
+    }
+    p.alternate.keep(kept)
+    p.primary.keep(kept)
+}
+
+priv fn read_records(snapshot: [u8]) -> Option<[Shown; 2]> {
+    let screens = [Shown.new(), Shown.new()]
     let r = std.bytes.Reader.new(snapshot)
     r.skip(RECORD_HEADER)?
-    // The rows of each page of a screen, from the top. The scrollback follows page by page from the bottom,
-    // so its pages are above all rows counted so far.
+    // How many rows a screen has down to the end of each of its pages, from the top. The scrollback follows page by page
+    // from the bottom, so its pages are above all rows counted so far.
     let pages: [Vec<u64>; 2] = [[], []]
     let counted = [0u64, 0]
     let screen = PRIMARY
     let in_history = false
     let (page_rows, page_below) = (0u64, 0u64)
+    let pixels: [Map<(u32, u32), Span>; 2] = [Map.new(), Map.new()]
+    let left = MAX_LISTED
     while !r.is_empty() {
+        if left == 0 { return .None }
+        left -= 1
         let record = r.u16_le()?
         let size = r.u32_le()?.to_u64()
         r.skip(4)?
@@ -164,26 +197,30 @@ priv fn read_records(snapshot: [u8], mut screens: [Shown; 2]) -> Option<()> {
                 page_rows = body.u16_le()?.to_u64()
                 page_below = counted[screen]
                 counted[screen] += page_rows
-                if !in_history { pages[screen].push(page_rows) }
+                if !in_history { pages[screen].push(counted[screen]) }
             }
             RECORD_PAGE_PLACEMENTS => {
                 let of = take_screen(mut body)?
-                for _ in 0..body.u32_le()? { screens[of].add(take_placement(mut body, [page_rows], page_below, true)?) }
+                for _ in 0..take_count(mut body, mut left)? { screens[of].add(take_placement(mut body, [page_rows], page_below, true)?) }
             }
             RECORD_PICTURES => {
                 let of = take_screen(mut body)?
-                screens[of].read(mut body, pages[of])?
+                screens[of].read(mut body, pages[of], mut left)?
             }
             RECORD_PIXELS => {
                 let of = take_screen(mut body)?
                 let (image, frame, len) = (body.u32_le()?, body.u32_le()?, body.u64_le()?)
                 if body.remaining() < len { return .None }
-                screens[of].add_pixels(image, frame, Span { at: start + body.pos(), len })
+                pixels[of].insert((image, frame), Span { at: start + body.pos(), len })
             }
             _ => {}
         }
     }
-    .Some(())
+    for of in [PRIMARY, ALTERNATE] {
+        if screens[of].ids().len() != screens[of].images.len() { return .None }
+        screens[of].find_pixels(pixels[of])
+    }
+    .Some(screens)
 }
 
 priv fn take_screen(mut r: std.bytes.Reader) -> Option<u64> {
@@ -191,30 +228,37 @@ priv fn take_screen(mut r: std.bytes.Reader) -> Option<u64> {
     if key > ALTERNATE { .None } else { .Some(key) }
 }
 
-priv fn Shown.read(mut s: Shown, mut r: std.bytes.Reader, pages: Vec<u64>) -> Option<()> {
+/// How many things a record lists. `.None` when fewer are `left`.
+priv fn take_count(mut r: std.bytes.Reader, mut left: u64) -> Option<u32> {
+    let count = r.u32_le()?
+    if count.to_u64() > left { return .None }
+    left -= count.to_u64()
+    .Some(count)
+}
+
+priv fn Shown.read(mut s: Shown, mut r: std.bytes.Reader, pages: Vec<u64>, mut left: u64) -> Option<()> {
     // The next IDs, which only the terminal itself counts.
     r.skip(8)?
-    let (images, placements) = (r.u32_le()?, r.u32_le()?)
+    let (images, placements) = (take_count(mut r, mut left)?, take_count(mut r, mut left)?)
     r.skip(1)?
-    for _ in 0..images { s.images.push(take_image(mut r)?) }
-    if s.images.len() > MAX_PICTURES { s.images.drop_front(s.images.len() - MAX_PICTURES) }
+    for _ in 0..images { s.images.push(take_image(mut r, mut left)?) }
     for _ in 0..placements { s.add(take_placement(mut r, pages, 0, false)?) }
     .Some(())
 }
 
-priv fn take_image(mut r: std.bytes.Reader) -> Option<Image> {
+priv fn take_image(mut r: std.bytes.Reader, mut left: u64) -> Option<Image> {
     let (id, number, width, height) = (r.u32_le()?, r.u32_le()?, r.u32_le()?, r.u32_le()?)
     let (format, flags) = (r.u8()?, r.u8()?)
     r.skip(8)?
-    let animation = if r.u8()? == 0 { Animation {} } else { take_animation(mut r)? }
+    let animation = if r.u8()? == 0 { Animation {} } else { take_animation(mut r, mut left)? }
     .Some(Image { id, number, automatic: flags & FLAG_AUTOMATIC_ID != 0, width, height, format, pixels: Span {}, animation: move animation })
 }
 
-priv fn take_animation(mut r: std.bytes.Reader) -> Option<Animation> {
+priv fn take_animation(mut r: std.bytes.Reader, mut left: u64) -> Option<Animation> {
     let (state, max_loops) = (r.u8()?, r.u32_le()?)
     if state > 2 { return .None }
     r.skip(4)?
-    let (current, root_gap, count) = (r.u32_le()?, r.u32_le()?, r.u32_le()?)
+    let (current, root_gap, count) = (r.u32_le()?, r.u32_le()?, take_count(mut r, mut left)?)
     let frames: Vec<Frame> = []
     for _ in 0..count {
         frames.push(Frame { gap: r.u32_le()?, pixels: Span {} })
@@ -223,19 +267,18 @@ priv fn take_animation(mut r: std.bytes.Reader) -> Option<Animation> {
     .Some(Animation { state, max_loops, current, root_gap, frames: move frames })
 }
 
-/// `pages` holds the rows of the pages that it can be on, and `below` counts the rows under them all. In
-/// the scrollback that is one page, which the record does not name.
+/// `pages` holds where each page ends that it can be on, in rows from the top of the first, and `below` counts the rows
+/// under them all. In the scrollback that is one page, which the record does not name.
 priv fn take_placement(mut r: std.bytes.Reader, pages: Vec<u64>, below: u64, scrollback: bool) -> Option<Placement> {
     let (image, id) = (r.u32_le()?, take_id(mut r)?)
     let place: Place = match r.u8()? {
         0 => {
             let page = if scrollback { 0 } else { r.u16_le()?.to_u64() }
             let (row, col) = (r.u16_le()?.to_u64(), r.u16_le()?)
-            let rows = pages.get_cloned(page)?
-            if row >= rows { return .None }
-            let under = below + rows - 1 - row
-            for later in pages[page + 1..] { under += later }
-            .Cell { below: under, col }
+            let end = pages.get_cloned(page)?
+            let at = if page == 0 { row } else { pages[page - 1] + row }
+            if at >= end { return .None }
+            .Cell { below: below + pages[pages.len() - 1] - 1 - at, col }
         }
         1 => .Placeholder
         2 => .Beside { image: r.u32_le()?, id: take_id(mut r)?, right: r.i32_le()?, down: r.i32_le()? }
@@ -258,63 +301,81 @@ priv fn Shown.add(mut s: Shown, move placement: Placement) {
     if placement.place is .Cell { .. } { s.anchored.push(move placement) } else { s.floating.push(move placement) }
 }
 
-/// Frame 1 is the picture itself.
-priv fn Shown.add_pixels(mut s: Shown, image: u32, frame: u32, pixels: Span) {
-    let .Some(i) = s.images.find_index({ known => known.id == image }) else { return }
-    if frame == 1 { s.images[i].pixels = pixels }
-    let at = frame.to_u64().saturating_sub(2)
-    if frame > 1 && at < s.images[i].animation.frames.len() { s.images[i].animation.frames[at].pixels = pixels }
+/// `pixels` has them by picture and frame. Frame 1 is the picture itself.
+priv fn Shown.find_pixels(mut s: Shown, pixels: Map<(u32, u32), Span>) {
+    for image in mut s.images {
+        image.pixels = pixels.lookup((image.id, 1)) ?? Span {}
+        let number = 2u32
+        for frame in mut image.animation.frames {
+            frame.pixels = pixels.lookup((image.id, number)) ?? Span {}
+            number += 1
+        }
+    }
 }
 
 /// The receiving terminal has one set of IDs for both screens, where Ghostty has two. A picture whose ID
 /// no program knows gets another one, and of two others the one on the alternate screen stays.
 priv fn tell_apart(mut primary: Shown, mut alternate: Shown) {
+    let (others, own) = (primary.ids(), alternate.ids())
+    let renamed: Map<u32, u32> = Map.new()
     let next = FIRST_AUTOMATIC_ID
-    for i in 0..alternate.images.len() {
-        if alternate.images[i].automatic && primary.has(alternate.images[i].id) {
-            while primary.has(next) || alternate.has(next) { next += 1 }
-            alternate.rename(i, next)
-        }
+    for image in mut alternate.images {
+        if !image.automatic || !others.contains(image.id) { continue }
+        while others.contains(next) || own.contains(next) { next += 1 }
+        own.remove(image.id)
+        own.insert(next)
+        renamed.insert(image.id, next)
+        image.id = next
     }
-    primary.images.retain { image => !alternate.has(image.id) }
+    alternate.rename(renamed)
+    primary.retain { id => !own.contains(id) }
 }
 
-priv fn Shown.has(s: Shown, id: u32) -> bool { s.images.any({ image => image.id == id }) }
+priv fn Shown.ids(s: Shown) -> Set<u32> {
+    let ids: Set<u32> = Set.new()
+    for image in s.images { ids.insert(image.id) }
+    ids
+}
 
-priv fn Shown.rename(mut s: Shown, at: u64, id: u32) {
-    let old = s.images[at].id
-    s.images[at].id = id
-    for i in 0..s.anchored.len() { if s.anchored[i].image == old { s.anchored[i].image = id } }
-    for i in 0..s.floating.len() {
-        if s.floating[i].image == old { s.floating[i].image = id }
-        if s.floating[i].place is .Beside { image, id: parent, right, down } && image == old {
-            s.floating[i].place = .Beside { image: id, id: parent, right, down }
+/// Gives the places of pictures their new IDs.
+priv fn Shown.rename(mut s: Shown, renamed: Map<u32, u32>) {
+    for placement in mut s.anchored { placement.image = renamed.lookup(placement.image) ?? placement.image }
+    for placement in mut s.floating {
+        placement.image = renamed.lookup(placement.image) ?? placement.image
+        if placement.place is .Beside { image, id, right, down } {
+            placement.place = .Beside { image: renamed.lookup(image) ?? image, id, right, down }
         }
     }
 }
 
-/// Leaves out what is over the limits or cannot be drawn. `room` is in bytes.
-fn Shown.keep_newest(mut s: Shown, mut room: u64, mut slots: u64) {
-    let kept: Vec<Image> = []
-    let newest_first = std.mem.replace(mut s.images, [])
-    newest_first.reverse()
-    for image in move newest_first {
+/// Adds the newest pictures that fit to `kept`, out of those that are `placed` somewhere or out of the others.
+priv fn Shown.choose(s: Shown, placed: bool, slots: u64, mut kept: Set<u32>, mut room: u64) {
+    let shown: Set<u32> = Set.new()
+    for placement in s.anchored { shown.insert(placement.image) }
+    for placement in s.floating { shown.insert(placement.image) }
+    let i = s.images.len()
+    while i > 0 {
+        i -= 1
+        let image = s.images[i]
         let .Some(size) = image.size() else { continue }
-        if slots == 0 || size > room { continue }
-        slots -= 1
+        if shown.contains(image.id) != placed || kept.len() == slots || size > room { continue }
         room -= size
-        kept.push(move image)
+        kept.insert(image.id)
     }
-    kept.reverse()
-    s.images = move kept
+}
 
-    let known: Set<u32> = Set.new()
-    for image in s.images { known.insert(image.id) }
-    s.anchored.retain { placement => known.contains(placement.image) }
-    s.floating.retain { placement => known.contains(placement.image) }
+priv fn Shown.keep(mut s: Shown, kept: Set<u32>) {
+    s.retain { id => kept.contains(id) }
     s.anchored.sort_by { a, b => b.below().cmp(a.below()) }
     if s.anchored.len() > MAX_PLACEMENTS { s.anchored.drop_front(s.anchored.len() - MAX_PLACEMENTS) }
     if s.floating.len() > MAX_PLACEMENTS { s.floating.drop_front(s.floating.len() - MAX_PLACEMENTS) }
+}
+
+/// Leaves out the other pictures, and the places where they are shown.
+priv fn Shown.retain(mut s: Shown, wanted: u32 -> bool) {
+    s.images.retain { image => wanted(image.id) }
+    s.anchored.retain { placement => wanted(placement.image) }
+    s.floating.retain { placement => wanted(placement.image) }
 }
 
 fn Placement.below(p: Placement) -> u64 { if p.place is .Cell { below, .. } { below } else { 0 } }
@@ -324,8 +385,9 @@ priv fn Image.size(image: Image) -> Option<u64> {
     if image.id == 0 || image.width > MAX_SIDE || image.height > MAX_SIDE { return .None }
     let pixels = image.width.to_u64() * image.height.to_u64()
     let first = pixels * match image.format { FORMAT_RGB => 3, FORMAT_RGBA => 4, _ => return .None }
-    if first == 0 || image.pixels.len != first { return .None }
+    if first == 0 || first > MAX_FRAME_BYTES || image.pixels.len != first { return .None }
     let frames = image.animation.frames
+    if !frames.is_empty() && pixels * 4 > MAX_FRAME_BYTES { return .None }
     if frames.len() >= MAX_FRAMES || !frames.all({ frame => frame.pixels.len == pixels * 4 }) { return .None }
     .Some(first + frames.len() * pixels * 4)
 }

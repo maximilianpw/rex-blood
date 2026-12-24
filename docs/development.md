@@ -61,5 +61,12 @@ for pushes to `main` and for pull requests.
 
 ## Change Blood's version
 
-Point `blood-recipe` in `flake.nix` to a nixpkgs commit that has it, change `toolchain` in
-`workspace.blood`, and run `nix flake lock` and `nix run .#vendor`.
+`blood-recipe` in `flake.nix` is nixpkgs' own recipe, at a commit that had 0.0.19. nixpkgs took Blood out again on
+23 December 2026, because Blood calls itself pre-alpha, so a newer version needs a recipe in this repository: copy that file to
+`nix/blood.nix` and change its version and hashes. Then change `toolchain` in `workspace.blood`, run `nix flake lock` and
+`nix run .#vendor`, and repair the patches that no longer apply.
+
+## Change libghostty-vt's version
+
+Change `version`, `tag` and `hash` of `libghostty-vt` in `flake.nix`. With an empty `hash`, `nix build` says the right
+one. `nix flake check` compares the numbers in `rex/native` with the new headers.

@@ -138,6 +138,18 @@ of the snapshot (`pictures.blood`) and writes them between the lines of the text
 snapshot version 1. `agreement_tests.blood` and `pictures_tests.blood` compare Ghostty and `vt` over random
 programs.
 
+At most 256 pictures come back, with 64 MiB of pixels, for which a terminal has room here
+(`rex.wire.PICTURE_BYTES`). Those that are shown somewhere come before the others, and then the newest. A picture
+or frame of more than 48 MiB stays away, because no command can bring it.
+
+A snapshot may list 262,144 things: its records, and the pictures, frames and placements in them. One that lists more,
+or whose records of pictures make no sense, loses all pictures and keeps its text. Those records are taken out before
+libghostty-vt reads it, which has no such limit.
+
+A snapshot may have 384 MiB. Rex keeps up to 128 MiB of pictures for each of the two screens and about 64 MiB of
+scrollback, so none gets there today. A longer one ends the pane with a message at the first try, because a new
+stream would begin with it too.
+
 The server's terminal has already answered every query a program made, so whatever Blood's `vt` wants to
 reply is dropped.
 

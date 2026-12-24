@@ -3,6 +3,10 @@ namespace rex.wire
 /// Subprotocol of the socket that carries one terminal.
 pub const TERMINAL_PROTOCOL: str = "rex.data.terminal.v1"
 
+/// The most pixel bytes of pictures that one terminal has in this client. `rex.native` brings back as many from a
+/// snapshot as `rex.screen` has room for, so both go by this.
+pub const PICTURE_BYTES: u64 = 67_108_864
+
 /// How long the server waits for the first message on that socket.
 pub const GREETING_TIMEOUT_MS: u64 = 5000
 
@@ -74,21 +78,15 @@ pub fn Greeting.read(message: [u8]) -> Greeting fails { Malformed } {
         })
     }
     if message.len() != 32 || message[0] != 0x81 { fail Malformed { why: "the terminal socket opened with an unknown message" } }
-    let nonce = number_le(message, 24, 8)
+    let nonce = std.bytes.load_u64_le(message, 24)
     if nonce == 0 { fail Malformed { why: "the terminal socket opened without a nonce" } }
-    .Welcome(StreamMark { token: sixteen(message, 1), keep_ms: number_le(message, 20, 4).to_u32(), nonce })
+    .Welcome(StreamMark { token: sixteen(message, 1), keep_ms: std.bytes.load_u32_le(message, 20), nonce })
 }
 
 priv fn sixteen(from: [u8], at: u64) -> [u8; 16] {
     let out: [u8; 16] = [0u8; 16]
     for i in 0u64..16 { out[i] = from[at + i] }
     out
-}
-
-priv fn number_le(bytes: [u8], at: u64, len: u64) -> u64 {
-    let n = 0u64
-    for i in 0u64..len { n = n | (bytes[at + i].to_u64() << (i * 8)) }
-    n
 }
 
 @derive(Eq, Show)
@@ -122,6 +120,10 @@ priv enum Reading {
     Message,
 }
 
+/// The snapshot is longer than any that a Rex server makes.
+@derive(Copy, Eq, Show)
+pub struct SnapshotTooLarge {}
+
 /// Splits the bytes of a terminal's socket. It doesn't matter how the socket cut them up.
 pub struct TerminalStream {
     priv reading: Reading,
@@ -134,8 +136,9 @@ pub struct TerminalStream {
 priv const MAGIC: str = "GHOSTSNP"
 priv const SNAPSHOT_HEADER: u64 = 10
 priv const RECORD_HEADER: u64 = 10
-priv const FINISH: u64 = 6
-priv const MAX_SNAPSHOT: u64 = 268_435_456
+priv const FINISH: u16 = 6
+/// Rex keeps up to 128 MiB of pictures for each of the two screens, and about 64 MiB of text.
+priv const MAX_SNAPSHOT: u64 = 402_653_184
 priv const MAX_MESSAGE: u64 = 1_048_576
 priv const ESC: u8 = 0x1b
 
@@ -148,7 +151,7 @@ pub fn TerminalStream.new(nonce: u64) -> TerminalStream {
 }
 
 /// Adds what `bytes` completes to `parts`, in order.
-pub fn TerminalStream.push(mut stream: TerminalStream, bytes: [u8], mut parts: Vec<StreamPart>) fails { Malformed } {
+pub fn TerminalStream.push(mut stream: TerminalStream, bytes: [u8], mut parts: Vec<StreamPart>) fails { Malformed, SnapshotTooLarge } {
     let at = 0u64
     if stream.reading is .Snapshot { next } {
         let before = stream.held.len()
@@ -221,12 +224,12 @@ priv enum Finish {
     Beyond { next: u64 },
 }
 
-priv fn find_finish(held: Vec<u8>, from: u64) -> Finish fails { Malformed } {
+priv fn find_finish(held: Vec<u8>, from: u64) -> Finish fails { SnapshotTooLarge } {
     let next = from
     while next + RECORD_HEADER <= held.len() {
-        let end = next + RECORD_HEADER + number_le(held, next + 2, 4)
-        if end > MAX_SNAPSHOT { fail Malformed { why: "the terminal's snapshot is too large" } }
-        if number_le(held, next, 2) == FINISH { return if end <= held.len() { .At { end } } else { .Beyond { next } } }
+        let end = next + RECORD_HEADER + std.bytes.load_u32_le(held, next + 2).to_u64()
+        if end > MAX_SNAPSHOT { fail SnapshotTooLarge {} }
+        if std.bytes.load_u16_le(held, next) == FINISH { return if end <= held.len() { .At { end } } else { .Beyond { next } } }
         next = end
     }
     .Beyond { next }

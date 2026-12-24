@@ -100,6 +100,14 @@ test "pictures come back wherever the text around them went" {
     }
 }
 
+test "pictures come back at their rows when the screen begins on one page and ends on the next" {
+    provide { GhosttySys, EncoderSys, Snapshots.Ghostty } {
+        // Pages of this width have 1130 rows.
+        let above = "x\r\n".repeat(1132)
+        assert comes_back("$above\x1b[1;1H${picture("a=T,i=1,C=1", 5, 5)}\x1b[6;1H${picture("a=T,i=2,C=1", 5, 5)}")?
+    }
+}
+
 test "programs can go on naming the pictures they sent" {
     provide { GhosttySys, EncoderSys, Snapshots.Ghostty } {
         // The lowest free ID was 1, then 2, 3 and again 1.
@@ -209,6 +217,161 @@ test "the cursor, modes, pen and margins are the same as without pictures" {
     }
 }
 
+priv const PICTURE_ROOM: i32 = 16
+
+/// A snapshot of a terminal with as much room for the pictures of each screen as Rex gives it.
+priv fn crowded(input: str) -> Vec<u8> needs { GhosttySys, EncoderSys } {
+    let terminal = 0u64
+    assert EncoderSys.terminal_new(0, mut terminal, 40, 6) == 0
+    defer GhosttySys.terminal_free(terminal)
+    // Only the screens that are there already get the room.
+    GhosttySys.terminal_vt_write(terminal, std.bytes.of_str("\x1b[?1049h\x1b[?1049l"))
+    let room = 134_217_728u64
+    assert EncoderSys.terminal_set_u64(terminal, PICTURE_ROOM, mut room) == 0
+    GhosttySys.terminal_vt_write(terminal, std.bytes.of_str(input))
+    let out: Vec<u8> = Vec.new()
+    let size = 0u64
+    assert EncoderSys.encode(terminal, mut out[..], mut size) == OUT_OF_SPACE
+    out.resize_u8(size, 0)
+    assert EncoderSys.encode(terminal, mut out[..], mut size) == 0
+    out
+}
+
+/// The rest of a command with a picture of 4 bytes for each pixel.
+priv fn plain(width: u64, height: u64) -> str {
+    let packed = std.compress.deflate.deflate_zlib(Vec.filled<u8>(width * height * 4, 7))
+    ",q=2,f=32,o=z,s=$width,v=$height;${std.enc.base64_str(packed, .Standard)}\x1b\\"
+}
+
+priv fn ids_after(vt: Vec<u8>) -> Vec<u32> {
+    let term = client_terminal(40, 6)
+    term.feed(vt)
+    term.sink.kitty.images.map({ image => image.id })
+}
+
+priv fn ids(s: Shown) -> Vec<u32> { s.images.map({ image => image.id }) }
+
+test "as many pictures come back as a terminal holds, and those are the newest" {
+    provide { GhosttySys, EncoderSys, Snapshots.Ghostty } {
+        let (large, input) = (plain(1024, 1024), "")
+        for id in 1..=17 { input.push("\x1b_Ga=T,c=2,r=1,i=$id$large") }
+        assert ids_after(Snapshots.decode(crowded(input))?.vt) == Vec.from_fn<u32>(16, { i => i.to_u32() + 2 })
+    }
+}
+
+test "a picture may be as large as one command can bring, and a larger one leaves its room to the others" {
+    provide { GhosttySys, EncoderSys, Snapshots.Ghostty } {
+        let input = "\x1b_Ga=T,c=2,r=1,i=1${plain(2048, 2048)}\x1b_Ga=T,c=2,r=1,i=2${plain(4096, 3072)}\x1b_Ga=T,c=2,r=1,i=3${plain(3840, 3840)}"
+        assert ids_after(Snapshots.decode(crowded(input))?.vt) == [1u32, 2]
+    }
+}
+
+test "a picture that nothing shows pushes out none that is shown" {
+    provide { GhosttySys, EncoderSys } {
+        let (large, input) = (plain(1024, 1024), "")
+        for id in 1..=2 { input.push("\x1b_Ga=T,c=2,r=1,i=$id$large") }
+        for id in 3..=20 { input.push("\x1b_Ga=t,i=$id$large") }
+        input.push("\x1b_Ga=p,U=1,q=2,i=4,c=2,r=1\x1b\\\x1b_Ga=p,q=2,i=5,p=1,P=2,H=3\x1b\\")
+        let found = read_pictures(crowded(input), false).primary
+        assert ids(found) == [1u32, 2, 4, 5, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
+    }
+}
+
+test "what a program on the alternate screen only loaded pushes out no picture that is shown below it" {
+    provide { GhosttySys, EncoderSys } {
+        let (large, input) = (plain(1024, 1024), "")
+        for id in 1..=2 { input.push("\x1b_Ga=T,c=2,r=1,i=$id$large") }
+        input.push("\x1b[?1049h\x1b[H")
+        for id in 3..=20 { input.push("\x1b_Ga=t,i=$id$large") }
+        input.push("\x1b_Ga=p,q=2,i=4\x1b\\")
+        let found = read_pictures(crowded(input), true)
+        assert ids(found.primary) == [1u32, 2]
+        assert ids(found.alternate) == [4u32, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
+    }
+}
+
+test "of many small pictures the one that is shown is kept, and then the newest" {
+    provide { GhosttySys, EncoderSys } {
+        let input = picture("a=T,i=1", 1, 1)
+        for id in 2..=20_000 { input.push(picture("a=t,i=$id", 1, 1)) }
+        let found = read_pictures(snapshot_of([std.bytes.of_str(input)]), false).primary
+        assert found.images.len() == MAX_PICTURES
+        assert found.images[0].id == 1 && found.images[1].id == 19_746
+    }
+}
+
+priv const RECORD_FINISH: u16 = 6
+priv const RECORD_CONTINUATION: u16 = 7
+
+priv fn record(kind: u16, parts: [Vec<u8>]) -> Vec<u8> {
+    let body: Vec<u8> = []
+    for part in parts { body.push_bytes(part) }
+    let out = [kind.to_u8(), 0].to_vec()
+    out.push_u32_le(body.len().to_u32())
+    out.push_u32_le(std.hash.crc32c_from(std.hash.crc32c(out), body))
+    out.push_bytes(body)
+    out
+}
+
+/// `snapshot` with more records before the first of `kind`.
+priv fn with_records(snapshot: Vec<u8>, kind: u16, more: Vec<u8>) -> Vec<u8> {
+    let at = RECORD_HEADER
+    while std.bytes.load_u16_le(snapshot, at) != kind { at += RECORD_HEADER + std.bytes.load_u32_le(snapshot, at + 2).to_u64() }
+    let out = snapshot[..at].to_vec()
+    out.push_bytes(more)
+    out.push_bytes(snapshot[at..])
+    out
+}
+
+priv fn zeros(len: u64) -> Vec<u8> { Vec.filled<u8>(len, 0) }
+
+priv fn number(n: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u32_le(n.to_u32())
+    out
+}
+
+/// A record for each picture up to `last`, without pixels.
+priv fn pixels_of(last: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for id in 1..=last { out.push_bytes(record(RECORD_PIXELS, [zeros(2), number(id), zeros(12)])) }
+    out
+}
+
+test "a snapshot that lists more than any terminal has brings no pictures, and takes no memory for them" {
+    provide { GhosttySys, EncoderSys, Snapshots.Ghostty } {
+        let many = 1_000_000u64
+        let good = snapshot_of([std.bytes.of_str("${"\r\n".repeat(2000)}${picture("a=T,i=1", 5, 5)}")])
+        let bare = snapshot_of([std.bytes.of_str("\r\n".repeat(2000))])
+        for i in 0u64..5 {
+            let (start, more) = match i {
+                0 => (RECORD_CONTINUATION, record(RECORD_PICTURES, [zeros(10), number(many), zeros(27 * many + 5)]))
+                1 => (RECORD_CONTINUATION, record(RECORD_PICTURES, [zeros(14), number(many), zeros(52 * many + 1)]))
+                2 => (RECORD_CONTINUATION, record(RECORD_PICTURES, [zeros(10), [1], zeros(3 + 5 + 26), [1], zeros(17), number(many), zeros(12 * many)]))
+                3 => (RECORD_FINISH, record(RECORD_PAGE_PLACEMENTS, [zeros(2), number(many), zeros(50 * many)]))
+                _ => (RECORD_FINISH, pixels_of(many))
+            }
+            let snapshot = with_records(if start == RECORD_FINISH { good } else { bare }, start, more)
+            let _ = Snapshots.decode(snapshot)?
+            let before = std.perf.heap_bytes()
+            let found = read_pictures(snapshot, false)
+            let used = std.perf.heap_bytes() - before
+            assert found.primary.images.is_empty() && used < 40_000_000
+        }
+    }
+}
+
+test "a snapshot whose pictures can't be read brings the text" {
+    provide { GhosttySys, EncoderSys, Snapshots.Ghostty } {
+        let shown = "one${picture("a=T,i=1", 5, 5)}${"\r\n".repeat(2000)}two${picture("a=T,i=2", 5, 5)}"
+        let snapshot = snapshot_of([std.bytes.of_str(shown)])
+        let cut_short = record(RECORD_PICTURES, [zeros(10), number(1000)])
+        let r = Snapshots.decode(with_records(snapshot, RECORD_FINISH, cut_short))?
+        let vt = str.from_utf8_lossy(r.vt)
+        assert vt.contains("one") && vt.contains("two") && !vt.contains("\x1b_G")
+    }
+}
+
 priv fn image(id: u32, bytes: u64) -> Image {
     let (width, height) = ((bytes / 4).to_u32(), 1u32)
     Image { id, number: 0, automatic: false, width, height, format: FORMAT_RGBA, pixels: Span { at: 0, len: bytes }, animation: Animation {} }
@@ -225,17 +388,24 @@ test "of too many pictures the newest are kept, and of too many places the lowes
     let shown = Shown { images: [image(1, 400), image(2, 40), image(3, 800), image(4, 100), image(5, 100)], anchored: [], floating: [] }
     for i in 0u64..3000 { shown.anchored.push(at_row(5, i)) }
     shown.anchored.push(at_row(3, 0))
-    let (room, slots) = (300u64, 10u64)
-    shown.keep_newest(mut room, mut slots)
-    assert shown.images.map({ image => image.id }) == [2u32, 4, 5]
-    assert (room, slots) == (60, 7)
+    let found = Pictures { primary: move shown, alternate: Shown { images: [], anchored: [], floating: [] } }
+    found.keep_best(300, 10)
+    let shown = found.primary
+    assert ids(shown) == [2u32, 4, 5]
     assert shown.anchored.len() == MAX_PLACEMENTS
     assert shown.anchored[0].below() == MAX_PLACEMENTS - 1 && shown.anchored[MAX_PLACEMENTS - 1].below() == 0
+}
 
-    let many = Shown { images: Vec.from_fn<Image>(300, { i => image(i.to_u32() + 1, 4) }), anchored: [], floating: [] }
-    let (room, slots) = (MAX_PICTURE_BYTES, MAX_PICTURES)
-    many.keep_newest(mut room, mut slots)
-    assert many.images.len() == MAX_PICTURES && many.images[0].id == 45
+test "a snapshot that lists one picture twice brings none, or its pixels would be sent as often as it likes" {
+    provide { GhosttySys, EncoderSys } {
+        let (one, other) = (0x0A0A0A0Au32, 0x0B0B0B0Bu32)
+        let snapshot = snapshot_of([std.bytes.of_str("${picture("a=T,i=$one", 5, 5)}${picture("a=T,i=$other", 5, 5)}")])
+        assert read_pictures(snapshot, false).primary.images.len() == 2
+        for at in 0..snapshot.len() - 4 {
+            if std.bytes.load_u32_le(snapshot, at) == other { for i in at..at + 4 { snapshot[i] = 0x0A } }
+        }
+        assert read_pictures(snapshot, false).primary.images.is_empty()
+    }
 }
 
 test "damaged picture records do no harm" {
