@@ -33,6 +33,9 @@ struct World {
     /// Everything asked, one line each: the method and the rest of the payload.
     log: Vec<str> = []
     opened: Vec<str> = []
+    /// Whether what the client must never do is noted in `wrong` instead of failing the test.
+    notes_wrong: bool = false
+    wrong: str = ""
 }
 
 fn endpoint(name: str) -> rex.wire.Endpoint { .Tcp { host: name.clone(), port: 7297u16 } }
@@ -121,15 +124,23 @@ priv fn release_owner(mut view: rex.wire.View, client: str) {
 /// Answers and announces until nobody has anything more to say.
 fn World.run(mut w: World) needs { rex.link.Rex, rex.link.RexControl } {
     for _ in 0..200 {
-        let asked = rex.link.RexControl.asked()
-        for one in asked { w.take_order(one) }
+        let asked = w.take_orders()
         let events: Vec<rex.link.Event> = []
         rex.link.Rex.drain(mut events)
-        if asked.is_empty() && events.is_empty() { return }
-        for event in move events { w.client.on_link(move event, w.now, mut w.effects) }
+        if !asked && events.is_empty() { return }
+        for event in move events {
+            w.client.on_link(move event, w.now, mut w.effects)
+            let _ = w.take_orders()
+        }
         w.client.tick(w.now, mut w.effects)
     }
-    assert false
+    w.blame("it never comes to rest")
+}
+
+/// The client did what it must never do.
+fn World.blame(mut w: World, what: str) {
+    assert w.notes_wrong
+    if w.wrong.is_empty() { w.wrong = what.clone() }
 }
 
 /// Lets time pass in small steps.
@@ -142,7 +153,14 @@ fn World.pass(mut w: World, ns: u64) needs { rex.link.Rex, rex.link.RexControl }
     }
 }
 
-priv fn World.server_of(w: World, host: rex.link.HostId) -> Option<u64> { w.servers.find_index { server => server.host == host } }
+/// Whether there were any.
+priv fn World.take_orders(mut w: World) -> bool needs { rex.link.RexControl } {
+    let asked = rex.link.RexControl.asked()
+    for one in asked { w.take_order(one) }
+    !asked.is_empty()
+}
+
+fn World.server_of(w: World, host: rex.link.HostId) -> Option<u64> { w.servers.find_index { server => server.host == host } }
 
 priv fn World.take_order(mut w: World, asked: rex.link.Asked) needs { rex.link.RexControl } {
     match asked {
@@ -163,7 +181,7 @@ priv fn World.take_command(mut w: World, at: u64, command: rex.link.Command) nee
             if live { w.take_call(at, id, request) } else { w.servers[at].reply(id, .Err(.NotSent)) }
         }
         .Attach { pane, block, .. } => {
-            assert !w.servers[at].streams.any({ stream => stream.1 == block })
+            if w.servers[at].streams.any({ stream => stream.1 == block }) { w.blame("$block is attached twice") }
             w.servers[at].streams.push((pane, block.clone()))
             w.log.push("attach $block")
             rex.link.RexControl.happen(.Pane { pane, event: .Attaching })
@@ -184,11 +202,26 @@ priv fn World.take_call(mut w: World, at: u64, id: u64, request: rex.wire.Reques
         return
     }
     w.log.push("${request.method} ${request.payload}")
+    if request.method.ends_with(".resize") || request.method.ends_with(".set_theme") {
+        let p = parsed(request.payload)
+        let block = text(p, "block_id")
+        if !w.believes_own(at, text(p, "session_id"), block) { w.blame("${request.method} for $block, which isn't its own") }
+    }
+    if request.method == "session.own_block" && !w.servers[at].attached.contains(text(parsed(request.payload), "session_id")) {
+        w.blame("it takes terminals of a session it isn't attached to")
+    }
     if w.servers[at].slow.contains(request.method) {
         w.servers[at].held.push((id, request.clone()))
         return
     }
     w.servers[at].answer(id, request)
+}
+
+/// Whether the client has reason to think that the block is its own. The server may know better by now.
+fn World.believes_own(w: World, at: u64, session: str, block: str) -> bool {
+    let .Some(i) = w.client.host_at(w.servers[at].host) else { return false }
+    let .Some(j) = w.client.session_at(i, session) else { return false }
+    w.client.owner_of(i, j, block) == .Some(w.servers[at].client.clone())
 }
 
 /// Answers what was held, oldest first.
@@ -205,6 +238,14 @@ fn World.happen(mut w: World, at: u64, event: rex.wire.Event) needs { rex.link.R
 
 fn World.block_event(mut w: World, session: str, block: str, event: rex.wire.BlockEvent) needs { rex.link.Rex, rex.link.RexControl } {
     w.happen(0, .Session { session_id: session.clone(), event: .Block { block_id: block.clone(), event: event.clone() } })
+}
+
+/// The terminal's stream ends, for a reason or for none.
+fn World.end_stream(mut w: World, at: u64, block: str, why: str) needs { rex.link.Rex, rex.link.RexControl } {
+    let .Some(s) = w.servers[at].streams.find_index({ stream => stream.1 == block }) else { return }
+    let .Some((pane, _)) = w.servers[at].streams.try_remove(s) else { return }
+    rex.link.RexControl.happen(.Pane { pane, event: .Ended { why: why.clone() } })
+    w.run()
 }
 
 /// Another client does something: the same request, but from someone else.
