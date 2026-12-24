@@ -1,0 +1,211 @@
+namespace rex.app
+
+/// The config file was read again.
+fn App.set_config(mut a: App, move file: rex.config.Parsed, now: u64) needs { rex.link.Rex, rex.desktop.Desktop } {
+    a.config_file = file
+    a.temporary_settings = rex.config.State {}
+    a.apply_config(now)
+    a.report_problems(now)
+}
+
+/// A theme file changed, came or went.
+fn App.set_themes(mut a: App, files: ThemeFiles, now: u64) needs { rex.link.Rex } {
+    a.themes = files.themes.clone()
+    a.theme_problems = files.problems.clone()
+    a.apply_theme(now)
+}
+
+/// The desktop turned light or dark.
+fn App.set_desktop_dark(mut a: App, dark: bool, now: u64) needs { rex.link.Rex } {
+    if a.desktop_dark == dark { return }
+    a.desktop_dark = dark
+    a.apply_theme(now)
+}
+
+/// Puts the config and the state in force after one of them changed.
+fn App.apply_config(mut a: App, now: u64) needs { rex.link.Rex, rex.desktop.Desktop } {
+    let before = a.config.clone()
+    a.config = rex.config.apply(rex.config.apply(a.config_file.config, a.config_file.set, a.state), [], a.temporary_settings)
+    a.forget_recent_paths()
+    a.metrics = metrics_for(a.config)
+    let effects: Vec<rex.client.Effect> = []
+    a.client.configure(client_setup(a.config, a.state, a.server, a.info), now, mut effects)
+    a.apply_theme(now)
+    if before.font != a.config.font || before.panes.padding != a.config.panes.padding
+        || before.panes.padding_vertical != a.config.panes.padding_vertical || before.terminal != a.config.terminal
+        || before.clipboard != a.config.clipboard || before.panes.fill_padding != a.config.panes.fill_padding
+        || before.appearance.improve_contrast != a.config.appearance.improve_contrast
+        || before.appearance.background_opacity != a.config.appearance.background_opacity
+    { a.window_requests.push(.BindFont) }
+    a.update_stage(now)
+    a.carry_out(move effects, now)
+}
+
+fn App.apply_theme(mut a: App, now: u64) needs { rex.link.Rex } {
+    let theme = theme_for(a.config, a.desktop_dark, a.previewed_theme, a.themes)
+    a.client.set_colors(wire_colors(a.config, theme, a.themes), now)
+    if theme == a.theme && terminal_theme_for(a.config, theme, a.themes) == a.terminal_look.theme { return }
+    a.theme = theme
+    a.palette = rex.look.Palette.new(a.theme)
+    a.terminal_look.theme = terminal_theme_for(a.config, a.theme, a.themes)
+    for terminal in mut a.terminals { terminal.screen.dress(a.terminal_look, now) }
+    a.stale = true
+}
+
+fn App.report_problems(mut a: App, now: u64) {
+    a.notices.take_back(std.mem.take(mut a.config_notice))
+    let problems = a.config_file.problems
+    if problems.is_empty() { return }
+    let mistake = problems.find { problem => problem.severity == .Error }
+    let first = problem_line(std.path.file_name(a.info.config_path) ?? a.info.config_path, mistake ?? problems[0].clone())
+    let more = if problems.len() > 1 { " There are ${problems.len()} problems; Settings lists them all." } else { "" }
+    a.config_notice = "$first$more"
+    a.notices.add(a.config_notice, if mistake is .Some(_) { .Warning } else { .Info }, now, .Some(.OpenDiagnostics))
+}
+
+/// Changes the setting at `path`: for good, or only here when the config file sets it.
+fn App.change_setting(mut a: App, path: str, now: u64, put: |mut rex.config.State| -> ()) needs { rex.link.Rex, rex.desktop.Desktop } {
+    if rex.config.is_managed(a.config_file.set, path) {
+        put(mut a.temporary_settings)
+        a.apply_config(now)
+        return
+    }
+    let state = a.state.clone()
+    put(mut state)
+    a.set_state(state, now)
+}
+
+/// Keeps settings that were changed in the app. The config file wins over them.
+fn App.set_state(mut a: App, move state: rex.config.State, now: u64) needs { rex.link.Rex, rex.desktop.Desktop } {
+    if state == a.state { return }
+    a.state = state
+    a.window_requests.push(.SaveState)
+    a.apply_config(now)
+}
+
+/// `name` can be a part of the theme's name. When several themes fit equally well, the person chooses.
+fn App.use_theme(mut a: App, name: str, now: u64) needs { rex.link.Rex, rex.desktop.Desktop } {
+    let found = a.themes.matching(name)
+    if found.len() > 1 {
+        let facts = a.facts_now()
+        let does: Vec<rex.panels.Does> = []
+        a.panels.choose_theme(name, [theme.id.clone() for theme in found], facts, mut does)
+        a.close_filter(now)
+        a.perform(move does, now)
+        return
+    }
+    let .Some(theme) = found.get_cloned(0) else {
+        a.say("There is no theme called $name.", .Warning, now)
+        a.client.window_failed(.ChooseTheme { name: .Some(name.clone()) }, "There is no theme called $name.")
+        return
+    }
+    if wants_dark(a.config, a.desktop_dark) {
+        a.change_setting("appearance.dark_theme", now) { mut s => s.dark_theme = .Some(theme.id.clone()) }
+    } else {
+        a.change_setting("appearance.light_theme", now) { mut s => s.light_theme = .Some(theme.id.clone()) }
+    }
+}
+
+/// Changes settings for good, as the actions called `client.setting` ask, and says what they are now.
+fn App.change_settings(mut a: App, changes: Vec<rex.keys.SettingChange>, now: u64) needs { rex.link.Rex, rex.desktop.Desktop } {
+    for change in changes {
+        let title = rex.keys.setting_title(change.path)
+        if a.setting_refusal(change) is .Some((why, tone)) {
+            a.say(why, tone, now)
+            a.client.window_failed(.ChangeSetting(changes.clone()), why)
+            continue
+        }
+        let in_force = a.config.clone()
+        // It depends on the theme until it is set, and "one step less" has to start somewhere.
+        in_force.panes.inactive_opacity = .Some(std.f64.round(a.inactive_opacity().to_f64() * 100.0) / 100.0)
+        let state = a.state.with_setting(in_force, change) catch {
+            rex.config.Unfit { why } => {
+                let sentence = "“$title” can't be changed to that. $why"
+                a.say(sentence, .Warning, now)
+                a.client.window_failed(.ChangeSetting(changes.clone()), sentence)
+                continue
+            }
+        }
+        a.set_state(state, now)
+        let value = rex.config.value_json(a.config, change.path)
+        a.say("$title: ${if value.is_empty() { "Automatic" } else { rex.keys.value_words(value) }}", .Success, now)
+    }
+}
+
+/// Why a setting stays as it is, whatever the value.
+priv fn App.setting_refusal(a: App, change: rex.keys.SettingChange) -> Option<(str, rex.chrome.Tone)> {
+    if rex.config.is_managed(a.config_file.set, change.path) {
+        return .Some(("“${rex.keys.setting_title(change.path)}” is managed: ${change.path} is set in ${a.info.config_path}. Change it there.", .Info))
+    }
+    if change.path == "appearance.dark_theme" || change.path == "appearance.light_theme" {
+        let name = if change.to is .Put(value) { rex.keys.value_words(value) } else { "" }
+        if a.themes.find(name) is .None { return .Some(("There is no theme called $name.", .Warning)) }
+    }
+    .None
+}
+
+fn App.set_font_zoom(mut a: App, zoom: f64) {
+    a.font_zoom = std.num.clamp(zoom, 6.0 - a.config.font.size, 72.0 - a.config.font.size)
+    a.window_requests.push(.BindFont)
+}
+
+/// The config that the font is bound from, with the window's own zoom.
+fn App.terminal_font(a: App) -> rex.config.Font {
+    let font = a.config.font.clone()
+    font.size = std.num.clamp(font.size + a.font_zoom, 6.0, 72.0)
+    font
+}
+
+/// The window has new fonts or another scale.
+fn App.set_terminal_look(mut a: App, look: rex.screen.Look, now: u64) needs { rex.link.Rex } {
+    a.terminal_look = look.clone()
+    for terminal in mut a.terminals { terminal.screen.dress(look, now) }
+    a.update_stage(now)
+}
+
+/// With `terminal.recent_paths` off none are kept, not even those from before.
+fn App.forget_recent_paths(mut a: App) {
+    if a.config.terminal.recent_paths || a.state.used_paths.is_empty() { return }
+    a.state.used_paths = []
+    a.window_requests.push(.SaveState)
+}
+
+/// The theme for the window: the one being tried, or the config's for a light or dark desktop. A theme that is gone gives
+/// way to the default of its kind.
+fn theme_for(config: rex.config.Config, desktop_dark: bool, trial: Option<str>, themes: rex.look.Themes) -> rex.look.Theme {
+    if trial is .Some(name) && themes.find(name) is .Some(theme) { return theme }
+    let dark = wants_dark(config, desktop_dark)
+    let name = if dark { config.appearance.dark_theme.clone() } else { config.appearance.light_theme.clone() }
+    themes.find(name) ?? rex.look.default_theme(dark)
+}
+
+fn wants_dark(config: rex.config.Config, desktop_dark: bool) -> bool {
+    match config.appearance.mode { .Dark => true, .Light => false, .System => desktop_dark }
+}
+
+/// The theme of the terminals, which may differ from the window's.
+fn terminal_theme_for(config: rex.config.Config, window: rex.look.Theme, themes: rex.look.Themes) -> rex.look.Theme {
+    match config.appearance.terminal_theme {
+        .FollowWindow | .FollowServer => window.clone(),
+        .Named(name) => themes.find(name) ?? window.clone(),
+    }
+}
+
+/// What programs are told about the colours. `.None` leaves the server's.
+fn wire_colors(config: rex.config.Config, window: rex.look.Theme, themes: rex.look.Themes) -> Option<rex.wire.ask.Theme> {
+    if config.appearance.terminal_theme is .FollowServer { return .None }
+    let theme = terminal_theme_for(config, window, themes)
+    .Some(rex.wire.ask.Theme {
+        foreground: rex.look.hex(theme.terminal.fg)
+        background: rex.look.hex(theme.terminal.bg)
+        cursor: rex.look.hex(theme.terminal.cursor)
+        palette: rex.look.wire_palette(theme)
+        dark: theme.dark
+    })
+}
+
+fn metrics_for(config: rex.config.Config) -> rex.look.Metrics {
+    let metrics = rex.look.Metrics.new(match config.panes.density { .Compact => .Compact, .Comfortable => .Comfortable })
+    metrics.panes.padding = config.panes.padding.to_f32()
+    metrics
+}

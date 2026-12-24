@@ -1,7 +1,7 @@
 namespace rex.app
 
 /// Puts together what the window shows now.
-pub fn App.update_picture(mut a: App, now: u64) {
+fn App.update_picture(mut a: App, now: u64) {
     let target = a.drag_landing()
     a.sync_cursors(now)
     for command in a.notices.offered() { if !a.client.can(command) { a.notices.withdraw(command) } }
@@ -61,6 +61,13 @@ pub fn App.update_picture(mut a: App, now: u64) {
     a.stale = false
 }
 
+fn App.shown_pane(a: App, pane: rex.link.PaneId) -> Option<rex.chrome.Pane> {
+    a.picture.panes.find({ shown => a.ids.item(shown.id) == .Some(.Pane(pane)) })
+}
+
+/// Whether the terminal with this number is on show.
+fn App.is_pane_shown(a: App, id: u64) -> bool { a.picture.panes.any({ p => p.id == id }) }
+
 priv fn App.shortcut_keys(a: App, action: str) -> Vec<str> { rex.panels.split_shortcut(a.client.shortcut_for(action)) }
 
 priv fn App.shortcuts(a: App) -> rex.chrome.Shortcuts {
@@ -85,14 +92,6 @@ priv fn App.shortcuts(a: App) -> rex.chrome.Shortcuts {
     }
 }
 
-/// The pane under the pointer, which shows its buttons. A drag that began in a terminal stays with it.
-fn App.pointed_pane(a: App) -> Option<u64> {
-    let (x, y) = a.pointer?
-    if a.pointer_over_chrome || a.panels.is_open() { return .None }
-    let pane = if a.drag is .Terminal(held) { held } else { a.pane_at(x, y)? }
-    .Some(a.shown_pane(pane)?.id)
-}
-
 /// The host and the session on show.
 priv fn shown_rows(hosts: Vec<rex.client.HostRow>, shown: rex.client.Shown) -> (Option<rex.client.HostRow>, Option<rex.client.SessionRow>) {
     let (host, session): (rex.link.HostId, str) = match shown {
@@ -105,12 +104,12 @@ priv fn shown_rows(hosts: Vec<rex.client.HostRow>, shown: rex.client.Shown) -> (
     (row, found)
 }
 
-priv fn link_state(phase: rex.client.Phase) -> rex.chrome.Link {
+fn link_state(phase: rex.client.Phase) -> rex.chrome.Link {
     match phase { .Connecting => .Connecting, .Online => .Online, .Waiting { .. } | .Parted => .Offline, .Unsupported { .. } => .Refused }
 }
 
 /// What to say about a host that isn't online.
-priv fn phase_note(phase: rex.client.Phase, now: u64) -> str {
+fn phase_note(phase: rex.client.Phase, now: u64) -> str {
     match phase {
         .Online | .Connecting => "",
         .Unsupported { why } => why.clone(),
@@ -155,115 +154,6 @@ priv fn needy_names(needy: Vec<rex.client.Needy>, shown: rex.client.Shown) -> Ve
         names.push(if one.says.is_empty() { one.name.clone() } else { "${one.name}: ${one.says}" })
     }
     names
-}
-
-/// The sidebar with its sessions, what the filter leaves of them, or what programs do.
-priv fn sidebar_view(mut a: App, width: f32, hosts: Vec<rex.client.HostRow>, shown: rex.client.Shown, now: u64) -> rex.chrome.Sidebar {
-    let activity_button = a.ids.number(.Activity)
-    if a.filter.clone() is .Some(filter) {
-        let (left, chosen) = a.filtered_sidebar(filter, hosts, now)
-        return rex.chrome.Sidebar { width, hosts: left.hosts, filter: .Some(filter.field), reveal: chosen, chosen, nothing: "Nothing matches.", activity_button }
-    }
-    let listed = sidebar_hosts(mut a, hosts, now)
-    let reveal = current_row(mut a, shown, listed)
-    rex.chrome.Sidebar {
-        width
-        hosts: listed
-        filter: .None
-        reveal
-        activity_button
-        activity: if a.lists_activity() { .Some(a.activity_list(hosts, now)) } else { .None }
-    }
-}
-
-/// Every host with its sessions and their tabs, but for the tabs that are folded away. The filter looks into those too.
-fn sidebar_hosts(mut a: App, hosts: Vec<rex.client.HostRow>, now: u64) -> Vec<rex.chrome.Host> {
-    let out: Vec<rex.chrome.Host> = []
-    let filtering = a.filter is .Some(_)
-    let nests = a.config.tabs.position == .Sidebar || filtering
-    let status = a.config.notifications.show_in_tabs
-    // In an order of their own, so that a dragged host keeps its colour.
-    let addresses = [host.address.clone() for host in hosts]
-    addresses.sort()
-    let hues = rex.look.host_hues(addresses)
-    for i in 0..hosts.len() {
-        let host = hosts[i].clone()
-        let titled = hosts.len() > 1 || !(host.phase is .Online)
-        let sessions: Vec<rex.chrome.Session> = []
-        for s in host.sessions {
-            let folded = !filtering && a.is_session_folded(s.session)
-            let tabs: Vec<rex.chrome.Tab> = if nests && !folded { tab_rows(mut a, host.host, s) } else { [] }
-            let telling = tab_behind_word(s)
-            sessions.push(rex.chrome.Session {
-                id: a.ids.number(.Session { host: host.host, session: s.session.clone() })
-                name: s.name.clone()
-                current: s.current
-                word: s.word
-                tab_count: s.tabs.len()
-                tabs
-                folded: if nests && !filtering && !s.tabs.is_empty() { .Some(folded) } else { .None }
-                working: status && s.tabs.any({ t => t.doing == .Some(.Working) })
-                message: match telling { .Some(tab) if status => tab.says, _ => "" }
-                takes_tabs: host.phase is .Online
-            })
-        }
-        out.push(rex.chrome.Host {
-            id: a.ids.number(.Host(host.host))
-            name: host.name.clone()
-            link: link_state(host.phase)
-            note: if host.phase is .Connecting { host.trouble.clone() } else { phase_note(host.phase, now) }
-            // Without a row for the host there would be no way to unfold it.
-            folded: titled && !filtering && a.is_host_folded(host.address)
-            hue: hues[addresses.find_index({ address => address == host.address }) ?? 0]
-            word: host.word
-            working: sessions.any({ s => s.working })
-            sessions
-            titled
-        })
-    }
-    out
-}
-
-/// The tab that a session's word comes from, or else one that works.
-priv fn tab_behind_word(session: rex.client.SessionRow) -> Option<rex.client.TabRow> {
-    session.tabs.find({ t => if session.word is .None { t.doing == .Some(.Working) } else { t.doing == session.word } })
-}
-
-priv fn tab_rows(mut a: App, host: rex.link.HostId, session: rex.client.SessionRow) -> Vec<rex.chrome.Tab> {
-    let status = a.config.notifications.show_in_tabs
-    let out: Vec<rex.chrome.Tab> = []
-    for tab in session.tabs {
-        out.push(rex.chrome.Tab {
-            id: a.ids.number(.Tab { host, session: session.session.clone(), window: tab.window.clone() })
-            name: tab.name.clone()
-            current: tab.current && session.current
-            word: tab.word
-            progress: tab.progress
-            icons: icons_of(tab, a.config.tabs.icon_count.to_u64())
-            focused_icon: icon_of_pane(tab.focused_app, tab.focused_program)
-            working: status && tab.doing == .Some(.Working)
-            message: if status { tab.says.clone() } else { "" }
-            unread: tab.unread
-            muted: tab.muted
-        })
-    }
-    out
-}
-
-/// The row of what is on show, or of what it is folded into.
-fn current_row(mut a: App, shown: rex.client.Shown, listed: Vec<rex.chrome.Host>) -> Option<u64> {
-    if shown is .Session { host, .. } {
-        let id = a.ids.number(.Host(host))
-        if listed.any({ row => row.id == id && row.folded }) { return .Some(id) }
-    }
-    match shown {
-        .Session { host, session, window: .Some(window) } if a.config.tabs.position == .Sidebar && (a.filter is .Some(_) || !a.is_session_folded(session)) => {
-            .Some(a.ids.number(.Tab { host, session: session.clone(), window: window.clone() }))
-        }
-        .Session { host, session, .. } => .Some(a.ids.number(.Session { host, session: session.clone() })),
-        .NoSession { host } => .Some(a.ids.number(.Host(host))),
-        .NoHosts => .None,
-    }
 }
 
 priv fn pane_rows(mut a: App) -> Vec<rex.chrome.Pane> {
@@ -320,7 +210,7 @@ priv fn App.outline_color(a: App) -> Option<rex.look.Rgb> {
     }
 }
 
-fn App.pane_number(mut a: App, row: rex.client.PaneRow) -> u64 {
+priv fn App.pane_number(mut a: App, row: rex.client.PaneRow) -> u64 {
     match row.pane {
         .Some(pane) => a.ids.number(.Pane(pane)),
         .None => a.ids.number(.Block { host: row.spot.host, session: row.spot.session.clone(), block: row.spot.block.clone() }),
@@ -341,14 +231,6 @@ priv fn dividers(mut a: App) -> Vec<rex.chrome.Divider> {
         out.push(rex.chrome.Divider { line: divider.line, hot, layer })
     }
     out
-}
-
-/// The border that a press would take hold of, as the picture counts them.
-fn App.pointed_divider(a: App) -> Option<u64> {
-    let (x, y) = a.pointer?
-    if !(a.drag is .None) || a.pointer_over_chrome { return .None }
-    let .Divider { index } = rex.chrome.spot_at(a.picture, x, y) else { return .None }
-    if a.is_on_scrollbar(x, y) { .None } else { .Some(index) }
 }
 
 priv fn minimized_rows(mut a: App) -> Vec<rex.chrome.Minimized> {
@@ -410,45 +292,3 @@ priv fn App.sync_title(mut a: App, hosts: Vec<rex.client.HostRow>, shown: rex.cl
     a.title = title.clone()
     a.window_requests.push(.SetTitle(title))
 }
-
-/// What the panels need to know. Not cheap: ask only while one is open or about to be.
-fn App.facts(a: App, hosts: Vec<rex.client.HostRow>, shown: rex.client.Shown) -> rex.panels.Facts {
-    let problems = [rex.panels.Problem { what: problem.message.clone(), place: a.problem_place(problem) } for problem in a.config_file.problems]
-    for problem in a.theme_problems { problems.push(rex.panels.Problem { what: problem.message.clone(), place: a.problem_place(problem) }) }
-    let focused = a.client.panes().find { row => row.focused }
-    for d in a.client.diagnostics() { problems.push(rex.panels.Problem { what: d.message.clone(), place: d.source.clone(), key: d.key.clone() }) }
-    rex.panels.Facts {
-        config: a.config.clone()
-        set: a.config_file.set.clone()
-        state: a.state.clone()
-        config_path: a.info.config_path.clone()
-        config_writable: a.info.config_writable
-        state_path: a.info.state_path.clone()
-        commands: a.client.commands()
-        bindings: a.client.bindings()
-        layout: a.client.layout()
-        client_name: a.config.client.label.clone() ?? a.info.computer_name.clone()
-        places: a.client.places()
-        forwards: a.client.forwards()
-        hosts: hosts.clone()
-        shown: shown.clone()
-        dark: wants_dark(a.config, a.desktop_dark)
-        theme: a.theme.id.clone()
-        themes: a.themes.clone()
-        fonts: if a.panels.wants_fonts() { a.fonts.clone() ?? [] } else { [] }
-        version: a.info.version.clone()
-        problems
-        pane: if focused is .Some(row) && row.pane is .Some(pane) { .Some((pane, row.name.clone())) } else { .None }
-        floating: focused is .Some(row) && row.place is .Floating { .. }
-    }
-}
-
-priv fn App.problem_place(a: App, problem: rex.config.Problem) -> str {
-    let file = if problem.file.is_empty() { std.path.file_name(a.info.config_path) ?? "" } else { problem.file.clone() }
-    "${if problem.line > 0 { "$file:${problem.line}" } else { file }} ${problem.path}".trim()
-}
-
-fn App.facts_now(a: App) -> rex.panels.Facts { a.facts(a.client.hosts(), a.client.shown()) }
-
-/// Whether the terminal with this number is on show.
-fn App.is_pane_shown(a: App, id: u64) -> bool { a.picture.panes.any({ p => p.id == id }) }

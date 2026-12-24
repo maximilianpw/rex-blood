@@ -1,0 +1,110 @@
+namespace rex.app
+
+/// Carries out what a panel decided.
+fn App.perform(mut a: App, move does: Vec<rex.panels.Does>, now: u64) needs { rex.link.Rex, rex.desktop.Desktop } {
+    a.stale = true
+    let effects: Vec<rex.client.Effect> = []
+    for one in move does {
+        if one is .Show { .. } | .GoTo(_) | .NewSession { .. } | .SendTab { .. } | .SendPane { .. } { a.close_filter(now) }
+        match move one {
+            .Run(command) => a.run_command(move command, now),
+            .Confirmed(then) => a.on_confirmed(move then, now),
+            .Invoke { host, action, args } => a.client.invoke(action, args, now, mut effects, host),
+            .Show { host, session, window } => a.client.show(host, session, window, .None, now, mut effects),
+            .GoTo(spot) => a.client.show(spot.host, spot.session, .None, .Some(spot.block), now, mut effects),
+            .NewSession { host } => a.client.new_session(host, .None, now),
+            .Close(what) => a.ask_to_close(what, now),
+            .AskName(what) => a.ask_name(what),
+            .Rename { what, label } => a.client.rename(what, label, now),
+            .AddHost { name, address } => {
+                let hosts = a.state.hosts.clone()
+                hosts.push(rex.config.Host { name, address })
+                a.set_state(rex.config.State { hosts, ..a.state.clone() }, now)
+            }
+            .RemoveHost { host } => a.remove_host(host, now),
+            .Reconnect { host } => a.reconnect(host, now),
+            .MoveHost { host, before } => a.move_host(host, before),
+            .TryTheme(trial) => {
+                a.previewed_theme = trial
+                a.apply_theme(now)
+            }
+            .Answer { host, call_id, answer } => if host == NOBODY { a.on_path_entered(answer, now) } else { a.client.answer(host, call_id, answer, now) }
+            .Save(state) => a.set_state(move state, now),
+            .Copy(text) => a.window_requests.push(.SetClipboard(text)),
+            .GiveClipboard(pane) => a.allow_reading(pane),
+            .OpenUrl(url) => if !(a.client.focus() is .Some(spot) && a.follow_port_link(spot, url, now)) { a.open_address(url, now) }
+            .FollowLink { spot, url } => if !a.follow_port_link(spot, url, now) { a.open_link(a.pane_of_spot(spot), url, now) }
+            .ReadFolder(ask) => a.client.read_folder(ask, now, mut effects),
+            .ChangeFolder { pane, path } => a.client.change_folder(pane, path, now, mut effects),
+            .FetchFile { pane, path } => a.window_requests.push(.DownloadFile { pane, path }),
+            .InsertPath { pane, path } => {
+                a.remember_path(pane, path)
+                a.client.insert_paths(pane, [path], now, mut effects)
+            }
+            .ReadPorts { pane } => a.client.read_ports(pane, now, mut effects),
+            .ForwardPort { pane, port, program } => a.client.forward_port(pane, port, program, now, mut effects),
+            .StopForward(forward) => a.client.stop_forward(forward, now, mut effects),
+            .MoveTab { host, session, window, before } => {
+                a.client.move_tab_in(host, session, window, before)
+            }
+            .SendTab { host, session, window, to_session } => {
+                a.client.show(host, session, .Some(window), .None, now, mut effects)
+                a.client.move_tab_to(to_session, now, mut effects)
+            }
+            .SendPane { to_window } => a.client.move_pane_to_tab(to_window, now, mut effects),
+        }
+    }
+    a.carry_out(move effects, now)
+}
+
+/// The person said yes, so nothing is asked again.
+priv fn App.on_confirmed(mut a: App, move then: rex.panels.Does, now: u64) needs { rex.link.Rex, rex.desktop.Desktop } {
+    if a.asks_again(then, now) { return }
+    match move then {
+        .Close(what) => a.close_now(what, now),
+        .OpenUrl(url) => a.window_requests.push(.OpenAddress(url)),
+        .Copy(text) => a.allow_writing(text),
+        other => a.perform([move other], now),
+    }
+}
+
+priv fn App.remember_path(mut a: App, pane: rex.link.PaneId, path: str) {
+    if !a.config.terminal.recent_paths { return }
+    let .Some(spot) = a.client.spot_of(pane) else { return }
+    let .Some(row) = a.host_row(spot.host) else { return }
+    if row.address.is_empty() { return }
+    a.state.use_path(rex.config.UsedPath { host: row.address.clone(), path: path.clone() })
+    a.window_requests.push(.SaveState)
+}
+
+fn App.reconnect(mut a: App, host: rex.link.HostId, now: u64) needs { rex.link.Rex, rex.desktop.Desktop } {
+    if a.host_row(host) is .Some(row) { a.run_client_command(.ReconnectHost { host: .Some(if row.address.is_empty() { row.name } else { row.address }) }, now) }
+}
+
+priv fn App.remove_host(mut a: App, host: rex.link.HostId, now: u64) needs { rex.link.Rex, rex.desktop.Desktop } {
+    let .Some(row) = a.host_row(host) else { return }
+    let hosts = a.state.hosts.clone()
+    let before = hosts.len()
+    hosts.retain { known => known.address != row.address }
+    if hosts.len() == before {
+        a.say("${row.name} comes from the config file or from your Rex server, so it can't be removed here.", .Info, now)
+        return
+    }
+    a.set_state(rex.config.State { hosts, ..a.state.clone() }, now)
+}
+
+/// Asks for a new name for a session, a tab or a pane.
+fn App.ask_name(mut a: App, what: rex.client.Named) {
+    let current = ""
+    for host in a.client.hosts() {
+        for session in host.sessions {
+            match what {
+                .Session { session: id, .. } => if session.session == id { current = session.name.clone() },
+                .Tab { window, .. } => if session.tabs.find({ t => t.window == window }) is .Some(tab) { current = tab.name.clone() },
+                .Pane(_) => {}
+            }
+        }
+    }
+    if what is .Pane(pane) && a.client.panes().find({ p => p.pane == .Some(pane) }) is .Some(row) { current = row.name }
+    a.panels.ask_name(what, current)
+}

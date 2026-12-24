@@ -1,0 +1,96 @@
+namespace rex.app
+
+/// What is at the path of the state file.
+priv enum StoredState {
+    /// Also when there is none.
+    Good(rex.config.State)
+    /// From a later rex-blood. The state is what this one understands of it.
+    Newer(rex.config.State)
+    /// `state` is the part that can be read, if any. `why` is a sentence to show.
+    Damaged { state: Option<rex.config.State>, why: str, bytes: Vec<u8> }
+    Unreadable
+}
+
+fn stored_state(path: str) -> StoredState needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded(path, MAX_FILE) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .Good(rex.config.State {}),
+        std.sys.IoError { .. } => return .Unreadable,
+    }
+    let text = bytes.to_str() catch { std.Malformed { .. } => return .Damaged { state: .None, why: "$path isn't UTF-8 text.", bytes: bytes.into_vec() } }
+    let read = rex.config.read_state(text)
+    if read.newer { return .Newer(read.state.clone()) }
+    if read.problems.is_empty() { return .Good(read.state.clone()) }
+    let is_toml = !read.problems[0].path.is_empty()
+    .Damaged { state: if is_toml { .Some(read.state.clone()) } else { .None }, why: problem_line(path, read.problems[0]), bytes: bytes.into_vec() }
+}
+
+/// How often to try for the state file, and how long to wait in between. The window stands still meanwhile.
+priv const TRIES: u64 = 20
+priv const PAUSE: u64 = 9_000_000
+
+/// Puts what changed here since the last time into the state file, which other windows write too. Answers with
+/// what there is to say, such as why it couldn't. What isn't saved goes in with the next change.
+fn Files.save(mut f: Files, state: rex.config.State) -> Option<str> needs { std.sys.Clock, std.sys.Fs } {
+    if state == f.state { return .None }
+    let path = f.paths.state.clone()
+    for attempt in 0..TRIES {
+        if attempt > 0 { std.sys.Clock.sleep(std.time.nanos(PAUSE)) }
+        try {
+            std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+            return std.sys.Fs.with_lock("$path.lock", .ExclusiveNonBlocking) { f.save_locked(state)? }?
+        } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => continue,
+            std.sys.IoError { .. } => return .Some("$path can't be written, so what you changed is lost when the window closes."),
+        }
+    }
+    .Some("What you changed couldn't be saved yet, because another rex-blood window is using $path.")
+}
+
+/// For whoever has the lock.
+priv fn Files.save_locked(mut f: Files, state: rex.config.State) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = f.paths.state.clone()
+    let note: Option<str> = .None
+    let stored = match stored_state(path) {
+        .Good(stored) => stored,
+        .Newer(_) => {
+            if std.mem.replace(mut f.newer, true) { return .None }
+            return .Some(newer_note(path))
+        }
+        .Damaged { state: readable, why, bytes } => {
+            note = f.keep_damaged(why, bytes) catch { std.sys.IoError { .. } => return .Some(cant_keep_note(path, why)) }
+            readable ?? f.state.clone()
+        }
+        .Unreadable => return .Some("$path can't be read, so what you changed isn't saved."),
+    }
+    f.newer = false
+    let changed = stored.with_changes(f.state, state)
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(rex.config.write_state(changed)))?
+    f.state = state.clone()
+    note
+}
+
+/// Remembers how large the window is and what it showed. Answers as `save` does.
+fn Files.save_window_state(mut f: Files, app: App, size: (f32, f32)) -> Option<str> needs { std.sys.Clock, std.sys.Fs } {
+    let state = app.state.clone()
+    state.window = .Some(rex.config.WindowSize { width: size.0.to_u32(), height: size.1.to_u32() })
+    state.recent = [rex.config.Visit { host: visit.0.clone(), session_id: visit.1.clone() } for visit in app.client.history()]
+    f.save(state)
+}
+
+/// Copies a damaged state file beside itself, over the one from before. What there is to say about it, the
+/// first time.
+fn Files.keep_damaged(mut f: Files, why: str, bytes: Vec<u8>) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if f.put_aside is .Some(before) && before == bytes { return .None }
+    let aside = "${f.paths.state}.broken"
+    std.sys.Fs.write_atomic(aside, bytes[..])?
+    f.put_aside = .Some(bytes.clone())
+    .Some("$why rex-blood goes on without what it can't read there. The file as it was is kept as $aside.")
+}
+
+fn cant_keep_note(path: str, why: str) -> str {
+    "$why The file can't be copied to $path.broken either, so it stays as it is and what you change isn't saved."
+}
+
+fn newer_note(path: str) -> str {
+    "$path is from a later version of rex-blood. This one uses what it understands and leaves the file alone, so what you change is lost when the window closes."
+}
