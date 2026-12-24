@@ -1,33 +1,29 @@
 namespace rex.native
 
-/// The most pictures that a snapshot brings back, for both screens together. Their pixels, with the frames of
-/// animations, take at most `rex.wire.PICTURE_BYTES`.
 priv const MAX_PICTURES: u64 = 256
 
-/// The most pixel bytes of one picture or frame, which is what one command can bring: 4096 by 3072 pixels.
+/// What one command can bring: 4096 by 3072 pixels.
 priv const MAX_FRAME_BYTES: u64 = 50_331_648
 
-/// How often those pictures are shown on one screen at a cell of their own, where the lowest ones are kept, and how
-/// often besides that next to others or in place of characters.
+/// On one screen, once for the pictures at a cell of their own and once for the others.
 priv const MAX_PLACEMENTS: u64 = 2048
 
 /// A terminal gives a numbered picture the lowest free ID, so the free ones below it are taken for a
 /// moment. A higher picture than this keeps its ID and loses its number.
 priv const MAX_NUMBERED_ID: u32 = 256
 
-/// How far a placement can be from the one that all those above it follow. The Kitty protocol asks for 8.
+/// As the Kitty protocol asks for.
 priv const MAX_CHAIN: u64 = 8
 
-/// Where terminals start counting for a picture without an ID or a number.
+/// As terminals do for a picture without an ID or a number.
 priv const FIRST_AUTOMATIC_ID: u32 = 2_147_483_647
 
-/// The most pixels of one side, as in Ghostty.
-priv const MAX_SIDE: u32 = 10_000
+/// As in Ghostty.
+priv const MAX_SIDE_PIXELS: u32 = 10_000
 
-/// The most frames of an animation, as in the receiving terminal.
+/// As in the receiving terminal.
 priv const MAX_FRAMES: u64 = 1024
 
-/// The pictures to restore. Their pixels stay in the snapshot.
 struct Pictures {
     primary: ScreenPictures
     alternate: ScreenPictures
@@ -37,19 +33,17 @@ struct Pictures {
 fn Pictures.choose(listed: [ScreenPictures; 2], on_alternate: bool) -> Pictures {
     let alternate = if on_alternate { listed[ALTERNATE].clone() } else { ScreenPictures.new() }
     let p = Pictures { primary: listed[PRIMARY].clone(), alternate }
-    tell_apart(mut p.primary, mut p.alternate)
+    make_ids_unique(mut p.primary, mut p.alternate)
     p.keep_best(rex.wire.PICTURE_BYTES, MAX_PICTURES)
     p
 }
 
-/// Leaves out what is over the limits or cannot be drawn. Pictures that are shown somewhere come before all others,
-/// then those of the alternate screen, then the newest. One that no longer fits makes way for the next that does.
 fn Pictures.keep_best(mut p: Pictures, room: u64, slots: u64) {
     let kept: Set<u32> = Set.new()
     let room_left = room
-    for placed in [true, false] {
-        p.alternate.choose_newest(placed, slots, mut kept, mut room_left)
-        p.primary.choose_newest(placed, slots, mut kept, mut room_left)
+    for is_shown in [true, false] {
+        p.alternate.choose_newest(is_shown, slots, mut kept, mut room_left)
+        p.primary.choose_newest(is_shown, slots, mut kept, mut room_left)
     }
     p.alternate.keep_only(kept)
     p.primary.keep_only(kept)
@@ -57,7 +51,7 @@ fn Pictures.keep_best(mut p: Pictures, room: u64, slots: u64) {
 
 /// The receiving terminal has one set of IDs for both screens, where Ghostty has two. A picture whose ID
 /// no program knows gets another one, and of two others the one on the alternate screen stays.
-priv fn tell_apart(mut primary: ScreenPictures, mut alternate: ScreenPictures) {
+priv fn make_ids_unique(mut primary: ScreenPictures, mut alternate: ScreenPictures) {
     let (others, own) = (primary.ids(), alternate.ids())
     let renamed: Map<u32, u32> = Map.new()
     let next = FIRST_AUTOMATIC_ID
@@ -79,7 +73,6 @@ fn ScreenPictures.ids(s: ScreenPictures) -> Set<u32> {
     ids
 }
 
-/// Gives the places of pictures their new IDs.
 priv fn ScreenPictures.rename(mut s: ScreenPictures, renamed: Map<u32, u32>) {
     for placement in mut s.anchored { placement.image = renamed.lookup(placement.image) ?? placement.image }
     for placement in mut s.floating {
@@ -90,8 +83,7 @@ priv fn ScreenPictures.rename(mut s: ScreenPictures, renamed: Map<u32, u32>) {
     }
 }
 
-/// Adds the newest pictures that fit to `kept`, out of those that are `placed` somewhere or out of the others.
-priv fn ScreenPictures.choose_newest(s: ScreenPictures, placed: bool, slots: u64, mut kept: Set<u32>, mut room: u64) {
+priv fn ScreenPictures.choose_newest(s: ScreenPictures, is_shown: bool, slots: u64, mut kept: Set<u32>, mut room: u64) {
     let shown: Set<u32> = Set.new()
     for placement in s.anchored { shown.insert(placement.image) }
     for placement in s.floating { shown.insert(placement.image) }
@@ -99,8 +91,8 @@ priv fn ScreenPictures.choose_newest(s: ScreenPictures, placed: bool, slots: u64
     while i > 0 {
         i -= 1
         let image = s.images[i]
-        let .Some(size) = image.size() else { continue }
-        if shown.contains(image.id) != placed || kept.len() == slots || size > room { continue }
+        let .Some(size) = image.drawable_bytes() else { continue }
+        if shown.contains(image.id) != is_shown || kept.len() == slots || size > room { continue }
         room -= size
         kept.insert(image.id)
     }
@@ -113,7 +105,6 @@ priv fn ScreenPictures.keep_only(mut s: ScreenPictures, kept: Set<u32>) {
     if s.floating.len() > MAX_PLACEMENTS { s.floating.drop_front(s.floating.len() - MAX_PLACEMENTS) }
 }
 
-/// Leaves out the other pictures, and the places where they are shown.
 priv fn ScreenPictures.retain(mut s: ScreenPictures, wanted: u32 -> bool) {
     s.images.retain { image => wanted(image.id) }
     s.anchored.retain { placement => wanted(placement.image) }
@@ -122,9 +113,8 @@ priv fn ScreenPictures.retain(mut s: ScreenPictures, wanted: u32 -> bool) {
 
 fn Placement.below(p: Placement) -> u64 { if p.place is .Cell { below, .. } { below } else { 0 } }
 
-/// The bytes of its pixels, if it can be drawn and they are all there.
-priv fn Image.size(image: Image) -> Option<u64> {
-    if image.id == 0 || image.width > MAX_SIDE || image.height > MAX_SIDE { return .None }
+priv fn Image.drawable_bytes(image: Image) -> Option<u64> {
+    if image.id == 0 || image.width > MAX_SIDE_PIXELS || image.height > MAX_SIDE_PIXELS { return .None }
     let pixels = image.width.to_u64() * image.height.to_u64()
     let first = pixels * match image.format { FORMAT_RGB => 3, FORMAT_RGBA => 4, _ => return .None }
     if first == 0 || first > MAX_FRAME_BYTES || image.pixels.len != first { return .None }
@@ -134,7 +124,6 @@ priv fn Image.size(image: Image) -> Option<u64> {
     .Some(first + frames.len() * pixels * 4)
 }
 
-/// Sends all pictures without showing them. What it writes moves no cursor.
 fn Pictures.send(p: Pictures, snapshot: [u8], mut out: Vec<u8>) {
     let ids = Ids { taken: Set.new(), held: Set.new() }
     p.primary.send(snapshot, mut ids, mut out)
@@ -183,11 +172,10 @@ priv fn Image.send(image: Image, numbered: bool, snapshot: [u8], mut out: Vec<u8
         push_pixels(snapshot, frame.pixels, mut out)
     }
     if animation.root_gap != 0 { out.push_str("\x1b_Ga=a,q=2,i=$id,r=1,z=${animation.root_gap}\x1b\\") }
-    let (state, loops, current) = (animation.state + 1, animation.max_loops.saturating_add(1), animation.current.saturating_add(1))
-    out.push_str("\x1b_Ga=a,q=2,i=$id,s=$state,v=$loops,c=$current\x1b\\")
+    let (loops, current) = (animation.max_loops.saturating_add(1), animation.current.saturating_add(1))
+    out.push_str("\x1b_Ga=a,q=2,i=$id,s=${animation.state + 1},v=$loops,c=$current\x1b\\")
 }
 
-/// The data of a command, up to its end.
 priv fn push_pixels(snapshot: [u8], pixels: Span, mut out: Vec<u8>) {
     let start = out.len()
     out.resize_u8(start + std.enc.base64_encoded_len(pixels.len, .Standard), 0)
@@ -195,7 +183,6 @@ priv fn push_pixels(snapshot: [u8], pixels: Span, mut out: Vec<u8>) {
     out.push_str("\x1b\\")
 }
 
-/// Shows a picture where the cursor is, or where the placement says. It moves no cursor.
 fn Placement.show(p: Placement, mut out: Vec<u8>) {
     out.push_str("\x1b_Ga=p,q=2,C=1,i=${p.image}")
     if p.id is .Chosen { id } { push_key(mut out, "p", id) }
@@ -216,7 +203,7 @@ fn Placement.show(p: Placement, mut out: Vec<u8>) {
 
 priv fn push_key(mut out: Vec<u8>, key: str, value: u32) { if value != 0 { out.push_str(",$key=$value") } }
 
-/// Shows the pictures that are fixed to no cell. The ones that they follow have to be shown already.
+/// One that follows another can only be shown after it.
 fn ScreenPictures.show_floating(s: ScreenPictures, mut out: Vec<u8>) {
     let shown: Set<(u32, bool, u32)> = Set.new()
     for placement in s.anchored { shown.insert(placement.name()) }

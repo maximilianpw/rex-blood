@@ -1,37 +1,30 @@
 namespace rex.screen
 
-/// The scrollbar's thumb. It shows while the terminal scrolls and while the pointer is near the right edge.
 @derive(Copy)
 struct Thumb {
     near: bool = false
-    /// The view moved, and the next tick begins to count the time from there.
-    moved: bool = false
+    view_moved: bool = false
     shown_until: Option<u64> = .None
-    /// How far below the thumb's top the pointer holds it.
-    held: Option<f32> = .None
+    held_at: Option<f32> = .None
 }
 
-/// Where the thumb goes: from `top` over `room`, for all of `lines`.
 @derive(Copy)
-priv struct Track { top: f32, height: f32, room: f32, lines: u64 }
+priv struct Track { top: f32, height: f32, travel: f32, lines: u64 }
 
 priv const LINGER: u64 = 1_200_000_000
 priv const MARGIN: f32 = 2.0
-priv const LEAST_HEIGHT: f32 = 24.0
-/// How wide the thumb is while the terminal only scrolls.
-priv const SLIM: f32 = 5.0
-/// How wide the strip is that takes hold of the thumb, and how much of it lies over the last column.
-priv const NARROWEST: f32 = 6.0
-priv const WIDEST: f32 = 14.0
-priv const OVER_TEXT: f32 = 2.0
-/// How near to that strip the pointer brings the thumb out.
-priv const NEAR: f32 = 12.0
+priv const LEAST_THUMB: f32 = 24.0
+priv const SLIM_THUMB: f32 = 5.0
+priv const NARROWEST_STRIP: f32 = 6.0
+priv const WIDEST_STRIP: f32 = 14.0
+priv const STRIP_OVER_TEXT: f32 = 2.0
+priv const NEAR_STRIP: f32 = 12.0
 
-/// The strip along the right edge. It lies in the padding, so the last column can be selected.
+/// It lies in the padding, so the last column can be selected.
 priv fn Screen.strip_width(s: Screen) -> f32 {
     let (width, _) = s.body_size()
     let m = s.pane.metrics
-    std.f32.clamp(width - m.pad_x - s.size.cols.to_f32() * m.cell_w + OVER_TEXT, NARROWEST, WIDEST)
+    std.f32.clamp(width - m.pad_x - s.size.cols.to_f32() * m.cell_w + STRIP_OVER_TEXT, NARROWEST_STRIP, WIDEST_STRIP)
 }
 
 priv fn Screen.track(s: Screen) -> Option<Track> {
@@ -40,13 +33,12 @@ priv fn Screen.track(s: Screen) -> Option<Track> {
     let (_, height) = s.body_size()
     let all = std.f32.max(height - 2.0 * MARGIN, 0.0)
     let rows = s.pane.term.rows()
-    let size = std.f32.min(std.f32.max(all * rows.to_f32() / (rows + lines).to_f32(), LEAST_HEIGHT), all)
+    let size = std.f32.min(std.f32.max(all * rows.to_f32() / (rows + lines).to_f32(), LEAST_THUMB), all)
     let back = std.num.min(s.pane.term.viewport_offset(), lines)
-    let room = all - size
-    .Some(Track { top: MARGIN + room * (lines - back).to_f32() / lines.to_f32(), height: size, room, lines })
+    let travel = all - size
+    .Some(Track { top: MARGIN + travel * (lines - back).to_f32() / lines.to_f32(), height: size, travel, lines })
 }
 
-/// Whether the pointer is within `reach` of the strip, and nothing else has a use for it there.
 priv fn Screen.is_at_strip(s: Screen, reach: f32) -> bool {
     let .Some((x, y)) = s.mouse.at else { return false }
     let (width, height) = s.body_size()
@@ -54,46 +46,47 @@ priv fn Screen.is_at_strip(s: Screen, reach: f32) -> bool {
         && !s.wants_mouse(s.mouse.mods) && (s.mouse.drag is .None) && (s.find_part_at(x, y) is .None)
 }
 
-/// Whether a press goes to the scrollbar.
-fn Screen.is_at_thumb(s: Screen) -> bool { (s.thumb.held is .Some(_)) || s.is_at_strip(0.0) }
+fn Screen.is_at_scrollbar(s: Screen) -> bool { (s.thumb.held_at is .Some(_)) || s.is_at_strip(0.0) }
 
-/// Whether the pointer is on the thumb itself, which then comes before a border that can be dragged there.
 pub fn Screen.is_on_thumb(s: Screen) -> bool {
     let .Some((_, y)) = s.mouse.at else { return false }
     let .Some(track) = s.track() else { return false }
-    s.is_at_thumb() && y >= track.top && y <= track.top + track.height
+    s.is_at_scrollbar() && y >= track.top && y <= track.top + track.height
 }
 
-/// Brings the thumb out as the pointer comes near, and lets it go a moment after it has left.
 fn Screen.point_at_thumb(mut s: Screen, now: u64) {
-    let near = (s.thumb.held is .Some(_)) || s.is_at_strip(NEAR)
+    let near = (s.thumb.held_at is .Some(_)) || s.is_at_strip(NEAR_STRIP)
     if near == s.thumb.near { return }
     s.thumb.near = near
     if !near { s.thumb.shown_until = .Some(now + LINGER) }
     s.dirty = true
 }
 
-/// Takes hold of the thumb, or goes a page towards the pointer.
 fn Screen.press_thumb(mut s: Screen, y: f32) {
     let .Some(track) = s.track() else { return }
-    if y < track.top { s.scroll_pages(-1.0) } else if y > track.top + track.height { s.scroll_pages(1.0) } else { s.thumb.held = .Some(y - track.top) }
+    if y < track.top {
+        s.scroll_pages(-1.0)
+    } else if y > track.top + track.height {
+        s.scroll_pages(1.0)
+    } else {
+        s.thumb.held_at = .Some(y - track.top)
+    }
     s.dirty = true
 }
 
-/// Says whether the thumb was held and so went with the pointer.
 fn Screen.drag_thumb(mut s: Screen, y: f32) -> bool {
-    let .Some(below) = s.thumb.held else { return false }
+    let .Some(below) = s.thumb.held_at else { return false }
     let .Some(track) = s.track() else { return true }
-    if track.room <= 0.0 { return true }
-    let part = std.f32.clamp((y - below - MARGIN) / track.room, 0.0, 1.0)
+    if track.travel <= 0.0 { return true }
+    let part = std.f32.clamp((y - below - MARGIN) / track.travel, 0.0, 1.0)
     let row = std.f32.round(part * track.lines.to_f32()).to_i64()
     s.scroll_lines(row - s.top_row().to_i64())
     true
 }
 
 fn Thumb.tick(mut t: Thumb, now: u64) -> bool {
-    if t.moved {
-        t.moved = false
+    if t.view_moved {
+        t.view_moved = false
         t.shown_until = .Some(now + LINGER)
         return true
     }
@@ -102,15 +95,14 @@ fn Thumb.tick(mut t: Thumb, now: u64) -> bool {
     !t.near
 }
 
-fn Thumb.deadline(t: Thumb, now: u64) -> Option<u64> { if t.moved { .Some(now) } else { t.shown_until } }
+fn Thumb.deadline(t: Thumb, now: u64) -> Option<u64> { if t.view_moved { .Some(now) } else { t.shown_until } }
 
-/// Where the thumb is drawn, while it shows.
 fn Screen.thumb_area(s: Screen) -> Option<ui.Rect> {
-    if !s.thumb.near && !s.thumb.moved && (s.thumb.shown_until is .None) { return .None }
+    if !s.thumb.near && !s.thumb.view_moved && (s.thumb.shown_until is .None) { return .None }
     let track = s.track()?
     let (width, _) = s.body_size()
     let strip = s.strip_width()
-    let w = if s.thumb.near { strip - MARGIN } else { std.f32.min(SLIM, strip - MARGIN) }
+    let w = if s.thumb.near { strip - MARGIN } else { std.f32.min(SLIM_THUMB, strip - MARGIN) }
     .Some(ui.Rect.new(width - MARGIN - w, track.top, w, track.height))
 }
 
@@ -129,10 +121,11 @@ fn Screen.draw_thumb<Msg>(s: Screen, mut v: ui.View<Msg>) {
 /// The theme's colour could vanish on a ground that a program chose.
 fn Screen.thumb_fill(s: Screen) -> ui.Color {
     let look = s.palette.scrollbar
-    let wash = if s.thumb.held is .Some(_) { look.thumb_active } else { look.thumb }
+    let wash = if s.thumb.held_at is .Some(_) { look.thumb_active } else { look.thumb }
     let bg = s.look.theme.terminal.bg
     let ground = s.ground()
     if ground == bg { return linear_wash(wash, bg) }
-    let color = if rex.look.contrast(rex.look.WHITE, ground) > rex.look.contrast(rex.look.BLACK, ground) { rex.look.WHITE } else { rex.look.BLACK }
+    let (white, black) = (rex.look.WHITE, rex.look.BLACK)
+    let color = if rex.look.contrast(white, ground) > rex.look.contrast(black, ground) { white } else { black }
     linear_wash(rex.look.Wash { color, ..wash }, ground)
 }

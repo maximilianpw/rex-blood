@@ -8,40 +8,32 @@ pub enum Pointer {
     Pressed { button: Button, x: f32, y: f32 }
     Moved { x: f32, y: f32 }
     Released { button: Button, x: f32, y: f32 }
-    /// In points; positive scrolls towards the newest output and to the right. `steps` is true for a
-    /// wheel with notches.
+    /// In points. Positive is down and to the right. `steps` is true for a wheel with notches.
     Wheel { x: f32, y: f32, delta_x: f32, delta_y: f32, steps: bool }
     Left
 }
 
-/// What the pointer is doing.
 struct Mouse {
     at: Option<(f32, f32)> = .None
     mods: rex.keys.Mods = rex.keys.Mods {}
-    /// The button that the program was told is down. It hears about the release whatever happens.
     reported_button: Option<Button> = .None
-    /// The last cell that the program was told of.
     reported_cell: Option<(u16, u16)> = .None
     clicks: ui.terminal.ClickTracker = ui.terminal.ClickTracker.new()
     drag: Option<Drag> = .None
-    /// The link that a click with Ctrl would open.
     link: Option<ui.terminal.HoverLink> = .None
 }
 
-/// What a wheel or touchpad has turned without making up a line yet.
 @derive(Copy)
 struct WheelRest { x: f32 = 0.0, y: f32 = 0.0, for_program: bool = false }
 
-/// Points that one notch of a wheel is reported as, and the lines it scrolls.
-priv const NOTCH: f32 = 24.0
+priv const NOTCH_POINTS: f32 = 24.0
 priv const NOTCH_LINES: f32 = 3.0
 priv const MAX_WHEEL_LINES: f32 = 1000.0
-/// How far one event of the wheel scrolls a program, as in Rex Rune.
+/// For one event of the wheel, as in Rex Rune.
 priv const MAX_TURNS: u64 = 8
 
 priv fn Screen.is_tracked(s: Screen) -> bool { s.pane.term.modes().mouse_tracking != .None }
 
-/// Whether a press here goes to the program and not to the window's own menu or selection.
 pub fn Screen.wants_mouse(s: Screen, mods: rex.keys.Mods) -> bool {
     if s.mouse.at is .Some((x, y)) && s.find_part_at(x, y) is .Some(_) { return false }
     s.is_tracked() && !mods.shift && (s.copying is .None)
@@ -51,7 +43,7 @@ pub fn Screen.cursor_shape(s: Screen) -> ui.PointerCursor {
     if s.mouse.at is .Some((x, y)) && s.find_part_at(x, y) is .Some(part) {
         return match part { .Field => .Text, .Newer | .Older | .Close => .Pointer, .Bar => .Default }
     }
-    if s.is_at_thumb() { return .Default }
+    if s.is_at_scrollbar() { return .Default }
     if s.mouse.link is .Some(_) { return .Pointer }
     if s.wants_mouse(s.mouse.mods) { .Default } else { .Text }
 }
@@ -76,10 +68,8 @@ pub fn Screen.pointer(mut s: Screen, event: Pointer, mods: rex.keys.Mods, now: u
     s.point_at_thumb(now)
 }
 
-/// Whether the pointer is over it, as far as it has heard.
 pub fn Screen.is_pointed(s: Screen) -> bool { s.mouse.at is .Some(_) }
 
-/// Which cell is under a point. Outside the grid it is the nearest one.
 fn Screen.cell_at(s: Screen, x: f32, y: f32) -> (u64, u64) { s.pane.metrics.hit_cell(x, y, s.pane.term.size()) }
 
 fn Screen.place_at(s: Screen, x: f32, y: f32) -> Place {
@@ -93,7 +83,7 @@ priv fn Screen.press_button(mut s: Screen, button: Button, x: f32, y: f32, now: 
         if button == .Left { s.press_find(part) }
         return
     }
-    if button == .Left && s.is_at_thumb() {
+    if button == .Left && s.is_at_scrollbar() {
         s.press_thumb(y)
         return
     }
@@ -125,7 +115,8 @@ priv fn Screen.move_to(mut s: Screen, x: f32, y: f32, now: u64, mut acts: Vec<Ac
     if s.mouse.drag is .Some(_) {
         s.extend_to(s.place_at(x, y))
         if s.mouse.drag is .Some(drag) {
-            s.mouse.drag = .Some(Drag { scrolls_at: if s.past_edge() == 0 { .None } else { .Some(drag.scrolls_at ?? now) }, ..drag })
+            let scrolls_at: Option<u64> = if s.lines_past_edge() == 0 { .None } else { .Some(drag.scrolls_at ?? now) }
+            s.mouse.drag = .Some(Drag { scrolls_at, ..drag })
         }
         return
     }
@@ -135,11 +126,13 @@ priv fn Screen.move_to(mut s: Screen, x: f32, y: f32, now: u64, mut acts: Vec<Ac
 priv fn Screen.release_button(mut s: Screen, button: Button, x: f32, y: f32, mut acts: Vec<Act>) {
     if s.mouse.reported_button == .Some(button) {
         s.mouse.reported_button = .None
-        if s.pane.term.modes().mouse_tracking is .Normal | .Button | .Any { s.report(.Release(wire_button(button)), x, y, mut acts) }
+        if s.pane.term.modes().mouse_tracking is .Normal | .Button | .Any {
+            s.report(.Release(wire_button(button)), x, y, mut acts)
+        }
         return
     }
     if button != .Left { return }
-    s.thumb.held = .None
+    s.thumb.held_at = .None
     let .Some(drag) = s.mouse.drag else { return }
     s.mouse.drag = .None
     if drag.moved { s.announce_selection(mut acts) }
@@ -172,14 +165,15 @@ priv fn mods_text(mods: rex.keys.Mods) -> str {
 
 priv fn Screen.turn_wheel(mut s: Screen, x: f32, y: f32, delta_x: f32, delta_y: f32, steps: bool, mut acts: Vec<Act>) {
     let modes = s.pane.term.modes()
-    let for_program = !s.mouse.mods.shift && (s.copying is .None) && (s.is_tracked() || (s.pane.term.is_alt_screen() && modes.alt_scroll))
+    let hears_wheel = s.is_tracked() || (s.pane.term.is_alt_screen() && modes.alt_scroll)
+    let for_program = hears_wheel && !s.mouse.mods.shift && (s.copying is .None)
     if s.wheel.for_program != for_program { s.wheel = WheelRest { for_program } }
     let m = s.pane.metrics
     let speed = s.look.settings.scroll_multiplier.to_f32()
-    let by_line = speed * (if steps { NOTCH_LINES / NOTCH } else { 1.0 / m.cell_h })
-    let by_col = speed * (if steps { NOTCH_LINES / NOTCH } else { 1.0 / m.cell_w })
-    let lines = whole(mut s.wheel.y, delta_y * by_line)
-    let cols = whole(mut s.wheel.x, delta_x * by_col)
+    let by_line = speed * (if steps { NOTCH_LINES / NOTCH_POINTS } else { 1.0 / m.cell_h })
+    let by_col = speed * (if steps { NOTCH_LINES / NOTCH_POINTS } else { 1.0 / m.cell_w })
+    let lines = take_whole_lines(mut s.wheel.y, delta_y * by_line)
+    let cols = take_whole_lines(mut s.wheel.x, delta_x * by_col)
     if !for_program {
         if lines != 0 { s.scroll_lines(lines) }
         if s.mouse.drag is .Some(_) { s.extend_to(s.place_at(x, y)) }
@@ -199,8 +193,7 @@ priv fn Screen.turn_wheel(mut s: Screen, x: f32, y: f32, delta_x: f32, delta_y: 
 priv fn turns(lines: i64) -> u64 { std.num.min(std.i64.unsigned_abs(lines), MAX_TURNS) }
 priv fn sign(lines: i64) -> i32 { if lines < 0 { -1 } else { 1 } }
 
-/// Adds to a rest and takes the whole lines out of it.
-priv fn whole(mut rest: f32, more: f32) -> i64 {
+priv fn take_whole_lines(mut rest: f32, more: f32) -> i64 {
     let sum = rest + more
     if !std.f32.is_finite(sum) {
         rest = 0.0

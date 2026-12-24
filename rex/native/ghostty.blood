@@ -1,6 +1,5 @@
 namespace rex.native
 
-/// A terminal as VT that recreates it in an empty terminal of the same size, with its pictures.
 @derive(Eq, Show)
 pub struct Restored {
     cols: u16
@@ -8,26 +7,20 @@ pub struct Restored {
     vt: Vec<u8>
     /// The start of a sequence whose end is still to come. It goes between `vt` and the live output.
     unfinished: Vec<u8>
-    /// Whether all scrollback is there. It is left out when `vt` would be longer than `MAX_VT`.
     whole: bool
 }
 
-/// About the longest VT that is handed on, not counting pictures, which have their own limits. 100,000
-/// full lines of 80 columns take an eighth of it.
+/// Not counting pictures, which have their own limits.
 pub const MAX_VT: u64 = 67_108_864
 
 @derive(Copy, Eq, Show)
 pub enum Rejected {
-    /// Or no snapshot of version 1.
     Damaged,
-    /// Even without scrollback it is longer than `MAX_VT`.
     TooLarge,
     OutOfMemory,
 }
 
-/// Reads the snapshot that opens every Rex terminal stream.
 pub shareable service Snapshots {
-    /// `snapshot` runs from `GHOSTSNP` to the end of its last record.
     fn decode(snapshot: [u8]) -> Restored fails { Rejected };
 }
 
@@ -46,7 +39,8 @@ priv const RECORD_HEADER: u64 = 10
 priv const ALTERNATE_MODES: [u16; 3] = [1049, 1047, 47]
 
 priv fn check_header(snapshot: [u8]) fails { Rejected } {
-    if snapshot.len() < RECORD_HEADER || snapshot[..8] != std.bytes.of_str(MAGIC) || std.bytes.load_u16_le(snapshot, 8) != 1 { fail .Damaged }
+    if snapshot.len() < RECORD_HEADER || snapshot[..8] != std.bytes.of_str(MAGIC) { fail .Damaged }
+    if std.bytes.load_u16_le(snapshot, 8) != 1 { fail .Damaged }
 }
 
 priv fn restore(snapshot: [u8], pictures: [ScreenPictures; 2], limit: u64) -> Restored needs { GhosttySys } fails { Rejected } {
@@ -97,7 +91,6 @@ priv fn rewrite(
     Restored { cols, rows, vt: move out, unfinished: move rest, whole }
 }
 
-/// Which of the three modes that show the alternate screen is on.
 priv fn alternate_mode(terminal: u64) -> u16 needs { GhosttySys } fails { Rejected } {
     for mode in ALTERNATE_MODES { if has_mode(terminal, mode)? { return mode } }
     1049
@@ -138,7 +131,6 @@ priv fn configure(decoder: u64) needs { GhosttySys } fails { Rejected } {
     check(GhosttySys.decoder_set_u64(decoder, DECODER_IMAGE_BYTES, mut image_bytes))?
 }
 
-/// Writes a screen in one piece, unless its text has to be cut to show a picture or to keep its rows.
 priv fn format_screen(
     terminal: u64, extras: i32, pictures: ScreenPictures, limit: u64, mut out: Vec<u8>,
 ) needs { GhosttySys } fails { Rejected } {
@@ -152,7 +144,7 @@ priv fn format_screen(
         return
     }
 
-    let text = Text { terminal, before: extras & EXTRAS_BEFORE_TEXT, ends: move ends, next: 0 }
+    let text = Text { terminal, extras_before: extras & EXTRAS_BEFORE_TEXT, forced_ends: move ends, next_row: 0 }
     // A picture goes right after the line it is on, because that line can be out of reach later.
     for placement in pictures.anchored {
         if placement.below() >= total { continue }
@@ -166,31 +158,25 @@ priv fn format_screen(
     format_extras(terminal, extras, total - 1, limit, mut out)?
 }
 
-/// Text that is written piece by piece.
 priv struct Text {
     terminal: u64
-    /// The extras of the first piece.
-    before: i32
-    /// Rows after which the formatter has to be made to start a new line.
-    ends: Vec<u64>
-    /// The first row that is not written.
-    next: u64
+    extras_before: i32
+    forced_ends: Vec<u64>
+    next_row: u64
 }
 
-/// Writes the rows up to `last`, unless they are written already.
 priv fn Text.write_to(mut t: Text, last: u64, limit: u64, mut out: Vec<u8>) needs { GhosttySys } fails { Rejected } {
-    while t.next <= last {
+    while t.next_row <= last {
         let end = last
-        if t.ends.find_index({ row => row >= t.next && row < last }) is .Some(i) { end = t.ends[i] }
-        if t.next > 0 { out.push_str("\r\n") }
-        format(t.terminal, if t.next == 0 { t.before } else { 0 }, .Some((t.next, end)), limit, mut out)?
-        t.next = end + 1
+        if t.forced_ends.find_index({ row => row >= t.next_row && row < last }) is .Some(i) { end = t.forced_ends[i] }
+        if t.next_row > 0 { out.push_str("\r\n") }
+        format(t.terminal, if t.next_row == 0 { t.extras_before } else { 0 }, .Some((t.next_row, end)), limit, mut out)?
+        t.next_row = end + 1
     }
 }
 
-/// The rows that wrapped onto one that was erased later, or that end before one that a line wrapped onto.
-/// The formatter joins such rows or indents the second one, which would move the text on the screen. Rows
-/// that scrolled off it cannot do that any more, so they are not looked at.
+/// The formatter joins a row that wrapped to the next one even if that was erased, and indents the rest of a line whose
+/// first row was erased. That would move the text on the screen, but not once the rows have scrolled off it.
 priv fn misleading_rows(terminal: u64, rows: u64, total: u64) -> Vec<u64> needs { GhosttySys } fails { Rejected } {
     let ends: Vec<u64> = []
     for row in total.saturating_sub(rows + 1)..total - 1 {
@@ -213,8 +199,7 @@ priv fn grid_ref(terminal: u64, col: u16, row: u64) -> GridRef needs { GhosttySy
     at
 }
 
-/// The last row of the line of text that `row` is part of. None if `row` has left the screen by the time
-/// that all of the line is written.
+/// `.None` if `row` has left the screen by the time that all of its line is written.
 priv fn line_end(terminal: u64, row: u64, rows: u64, total: u64) -> Option<u64> needs { GhosttySys } fails { Rejected } {
     for end in row..std.num.min(row + rows, total) {
         if end == total - 1 || !row_flag(terminal, end, ROW_WRAPS)? || !row_flag(terminal, end + 1, ROW_CONTINUES)? {
@@ -224,7 +209,6 @@ priv fn line_end(terminal: u64, row: u64, rows: u64, total: u64) -> Option<u64> 
     .None
 }
 
-/// Shows a picture `up` rows above the cursor, and puts the cursor at the start of its row.
 priv fn show_above(placement: Placement, up: u64, mut out: Vec<u8>) {
     let .Cell { col, .. } = placement.place else { return }
     out.push_str("\r")
@@ -236,7 +220,9 @@ priv fn show_above(placement: Placement, up: u64, mut out: Vec<u8>) {
 
 /// Writes what comes after the text. The formatter writes no extras alone, so this takes them from the end
 /// of a last row that is written twice.
-priv fn format_extras(terminal: u64, extras: i32, last: u64, limit: u64, mut out: Vec<u8>) needs { GhosttySys } fails { Rejected } {
+priv fn format_extras(
+    terminal: u64, extras: i32, last: u64, limit: u64, mut out: Vec<u8>,
+) needs { GhosttySys } fails { Rejected } {
     let start = out.len()
     format(terminal, extras & EXTRAS_BEFORE_TEXT, .Some((last, last)), limit, mut out)?
     let text = out.len() - start
@@ -246,7 +232,6 @@ priv fn format_extras(terminal: u64, extras: i32, last: u64, limit: u64, mut out
     out.truncate(out.len() - text)
 }
 
-/// Writes all rows, or those from the first to the last of `rows`.
 priv fn format(
     terminal: u64, extras: i32, rows: Option<(u64, u64)>, limit: u64, mut out: Vec<u8>,
 ) needs { GhosttySys } fails { Rejected } {
@@ -292,7 +277,7 @@ priv fn unfinished(terminal: u64, limit: u64) -> Vec<u8> needs { GhosttySys } fa
     out
 }
 
-/// Colours a program set itself. The rest stay with the receiving terminal's theme.
+/// Only what a program set itself. The rest stays with the receiving terminal's theme.
 priv fn write_colors(terminal: u64, mut out: Vec<u8>) needs { GhosttySys } fails { Rejected } {
     let palette: [u8; 768] = [0u8; 768]
     let palette_default: [u8; 768] = [0u8; 768]
@@ -322,7 +307,6 @@ priv fn read_color(terminal: u64, data: i32) -> Option<[u8; 3]> needs { GhosttyS
     .Some(color)
 }
 
-/// `code` is the start of the OSC, up to the colour.
 priv fn push_color(mut out: Vec<u8>, code: str, color: [u8]) {
     out.push_str("\x1b]$code;rgb:")
     for i in 0u64..3 {

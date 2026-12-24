@@ -1,30 +1,21 @@
 namespace rex.screen
 
-/// What the window has to do for a terminal.
 @derive(Eq, Show)
 pub enum Act {
-    /// The program follows the mouse. Cells count from zero.
     Mouse { action: rex.wire.ask.MouseAction, col: u16, row: u16, mods: str }
-    /// For the program, which follows the mouse: one line, or one column. Negative is up and to the left.
+    /// One line or one column. Negative is up and to the left.
     Wheel { col: u16, row: u16, delta_x: i32, delta_y: i32 }
-    /// The wheel turned by a line over a full-screen program that doesn't follow the mouse. Press and
-    /// release the up or down arrow key for it. This isn't typing, so it doesn't claim the terminal.
+    /// The key to press and release for the program. This isn't typing, so it doesn't claim the terminal.
     Arrow { up: bool }
-    /// For the clipboard, because the person asked.
     Copy(str)
-    /// For the clipboard that the middle button pastes, whenever something gets selected.
+    /// For the clipboard that the middle button pastes.
     Selected(str)
-    /// The middle button was pressed and the program doesn't follow the mouse.
     PasteSelected
     Open(ui.terminal.LinkTarget)
-    /// A plain sentence for a notice.
     Say(str)
 }
 
-/// One terminal: what the server sent for it, and the person's own scrolling, selection and search.
-///
-/// Points are relative to the top left corner of the terminal's body. `now` is a monotonic time in
-/// nanoseconds.
+/// Points count from the top left corner of the terminal's body. `now` is monotonic, in nanoseconds.
 pub struct Screen {
     priv pane: ui.terminal.PaneState
     priv size: rex.wire.GridSize
@@ -34,7 +25,7 @@ pub struct Screen {
     priv focused: bool = true
     priv dirty: bool = true
     priv blink: Blink = Blink {}
-    /// What the terminal's own snapshot says while `prepare` has put this screen's cursor in it.
+    /// The snapshot's own cursor and scrollbar while `prepare_snapshot` has replaced them.
     priv saved_snapshot: Option<SavedSnapshot> = .None
     priv mouse: Mouse = Mouse {}
     priv wheel: WheelRest = WheelRest {}
@@ -42,13 +33,10 @@ pub struct Screen {
     priv output: OutputReader = OutputReader {}
     priv find: Find
     priv copying: Option<CopySession> = .None
-    /// The key that ended copy mode, while it may still be down.
     priv left_copy_mode_with: Option<rex.keys.Key> = .None
-    /// The images of the terminal before a `restore`. The next frame gives them back.
     priv images_to_free: Vec<ui.terminal.MediaGpuOp>
 }
 
-/// The parts of a snapshot that a screen draws in its own way.
 @derive(Copy)
 struct SavedSnapshot { cursor: vt.CursorSnapshot, scroll: vt.ScrollInfo }
 
@@ -75,11 +63,9 @@ priv fn new_pane(size: rex.wire.GridSize, look: Look) -> ui.terminal.PaneState {
     pane
 }
 
-/// Starts from nothing with the contents of a snapshot. Fonts, colours and focus stay, and so does the
-/// text in the find bar.
 pub fn Screen.restore(mut s: Screen, size: rex.wire.GridSize, contents: [u8], now: u64) {
     let old = std.mem.replace(mut s.pane, new_pane(size, s.look))
-    s.images_to_free.append_move(images_of(move old))
+    s.images_to_free.append_move(plan_to_free(move old))
     s.size = size
     s.saved_snapshot = .None
     s.mouse = Mouse {}
@@ -121,9 +107,6 @@ pub fn Screen.resize(mut s: Screen, size: rex.wire.GridSize, now: u64) {
     s.dirty = true
 }
 
-/// Shows output. The server's own terminal has answered every question in it already but the one that
-/// `take_question` tells of, so answers are dropped, and so are titles, bells and the rest, which the server
-/// reports as events.
 pub fn Screen.feed(mut s: Screen, bytes: [u8], now: u64) {
     if bytes.is_empty() { return }
     let (rows, lost, renumbered) = (s.pane.term.primary.pages.total_rows, s.lost_rows(), s.pane.term.renumbered)
@@ -139,8 +122,9 @@ pub fn Screen.feed(mut s: Screen, bytes: [u8], now: u64) {
 fn Screen.take_in(mut s: Screen, bytes: [u8], now: u64) {
     s.undo_snapshot_changes()
     s.output.watch(bytes)
-    let actions: Vec<ui.terminal.PaneAction> = []
-    s.pane.feed_deferred(bytes, now, mut actions)
+    // The server's own terminal has answered this output already, and titles and bells come from it as events.
+    let ignored: Vec<ui.terminal.PaneAction> = []
+    s.pane.feed_deferred(bytes, now, mut ignored)
 }
 
 pub fn Screen.set_focused(mut s: Screen, focused: bool, now: u64) {
@@ -154,11 +138,8 @@ pub fn Screen.set_focused(mut s: Screen, focused: bool, now: u64) {
     s.dirty = true
 }
 
-/// Whether the program hears what is typed. Only then is its cursor solid.
 fn Screen.has_keyboard(s: Screen) -> bool { s.focused && !s.find.is_open() }
 
-/// The size of the space the terminal is drawn in, when it isn't exactly its grid with the padding.
-/// The find bar and dragging past the edge go by it.
 pub fn Screen.set_body(mut s: Screen, width: f32, height: f32) {
     let next: Option<(f32, f32)> = .Some((width, height))
     if s.body == next { return }
@@ -171,7 +152,6 @@ fn Screen.body_size(s: Screen) -> (f32, f32) {
     s.body ?? (s.size.cols.to_f32() * m.cell_w + 2.0 * m.pad_x, s.size.rows.to_f32() * m.cell_h + 2.0 * m.pad_y)
 }
 
-/// Blinking, held output, animations, a drag past the edge.
 pub fn Screen.tick(mut s: Screen, now: u64, mut _acts: Vec<Act>) {
     s.undo_snapshot_changes()
     // `PaneState.tick` builds a snapshot when one is due, which `prepare` does only for a screen that
@@ -181,7 +161,7 @@ pub fn Screen.tick(mut s: Screen, now: u64, mut _acts: Vec<Act>) {
     let actions: Vec<ui.terminal.PaneAction> = []
     s.pane.tick(now, mut actions)
     if due { s.pane.snap_dirty = true }
-    if s.blink.tick(now, s.wants_blink()) { s.dirty = true }
+    if s.blink.tick(now, s.half_blink()) { s.dirty = true }
     s.drag_past_edge(now)
     if s.thumb.tick(now) { s.dirty = true }
     if s.find.tick(now) { s.dirty = true }
@@ -189,7 +169,7 @@ pub fn Screen.tick(mut s: Screen, now: u64, mut _acts: Vec<Act>) {
 
 pub fn Screen.deadline(s: Screen, now: u64) -> Option<u64> {
     let due = if s.pane.has_pending_snapshot() { s.pane.next_animation_deadline_ns() } else { s.pane.next_tick_deadline_ns(now) }
-    let shown = earliest(s.blink.deadline(now, s.wants_blink()), s.thumb.deadline(now))
+    let shown = earliest(s.blink.deadline(now, s.half_blink()), s.thumb.deadline(now))
     earliest(earliest(due, shown), earliest(s.edge_deadline(), s.find.deadline()))
 }
 
@@ -199,7 +179,6 @@ priv fn earliest(a: Option<u64>, b: Option<u64>) -> Option<u64> {
     .Some(std.num.min(x, y))
 }
 
-/// Whether drawing it again would show something new.
 pub fn Screen.is_dirty(s: Screen) -> bool {
     s.dirty || s.pane.dirty || s.pane.has_pending_snapshot() || s.has_images_to_send()
 }
@@ -210,7 +189,6 @@ pub fn Screen.prepare(mut s: Screen, mut window: ui.Window) needs { ui.WindowHos
     s.send_images(mut window)
 }
 
-/// Everything `prepare` does that needs no window.
 fn Screen.prepare_snapshot(mut s: Screen) {
     s.undo_snapshot_changes()
     if s.find.freshness == .SearchDue { s.search_again() }
@@ -229,27 +207,25 @@ fn Screen.prepare_snapshot(mut s: Screen) {
     s.pane.hover = s.mouse.link.clone()
 }
 
-/// Shows what a program has held back so far, and the rest of its frame as it comes.
 priv fn Screen.end_frame(mut s: Screen) {
     let screen = s.pane.term.modes.screen
     s.show_screen(screen, .None)
 }
 
-/// Before rows are chosen: in the middle of a frame the picture on show can be of the program's other screen, or begin with
-/// rows that are gone. No number leads to the rows of such a picture, so this ends the frame.
+/// Call it before rows are chosen. In the middle of a frame the picture on show can be of the program's other screen,
+/// or begin with rows that are gone, and no number leads to the rows of such a picture.
 fn Screen.end_stale_frame(mut s: Screen) {
     let scroll = s.pane.snap.scroll
     let top = s.pane.snap_evicted_rows + scroll.scrollback_len.saturating_sub(scroll.viewport_offset)
     if s.pane.snap.screen != s.pane.term.modes.screen || top < s.lost_rows() { s.end_frame() }
 }
 
-/// The colour behind the text, which a program may have chosen.
 fn Screen.ground(s: Screen) -> rex.look.Rgb {
     let c = s.pane.snap_palette.get(if s.pane.snap_reverse_video { .Foreground } else { .Background })
     rex.look.Rgb { r: c.r, g: c.g, b: c.b }
 }
 
-/// Gives the terminal its own snapshot back. It has to happen before anything that could rebuild it.
+/// Call it before anything that could rebuild the snapshot.
 fn Screen.undo_snapshot_changes(mut s: Screen) {
     let .Some(plain) = s.saved_snapshot else { return }
     s.pane.snap.cursor = plain.cursor
@@ -257,26 +233,23 @@ fn Screen.undo_snapshot_changes(mut s: Screen) {
     s.saved_snapshot = .None
 }
 
-/// After the frame is on the screen.
 pub fn Screen.presented(mut s: Screen) {
     s.dirty = false
     s.pane.dirty = false
 }
 
-/// Before the screen is dropped: gives its images back.
+/// Call it before the screen is dropped.
 pub fn Screen.release(mut s: Screen, mut window: ui.Window) needs { ui.WindowHost } {
     s.free_images(mut window)
     s.pane.release_gpu_media(mut window)
 }
 
-/// Scrolls back to the newest output, as typing does. Call it for every key that goes to the terminal.
 pub fn Screen.typed(mut s: Screen, now: u64) {
     s.blink.wake(now)
     s.clear_selection()
     if s.pane.term.viewport_offset() > 0 { s.scroll_to(.Bottom) }
 }
 
-/// Text an input method is still composing, shown at the cursor or in the find bar. Empty ends it.
 pub fn Screen.compose(mut s: Screen, text: str, cursor: u64) {
     if s.find.is_open() {
         s.find.field.compose(text, cursor)
@@ -289,14 +262,12 @@ pub fn Screen.compose(mut s: Screen, text: str, cursor: u64) {
     s.dirty = true
 }
 
-/// What an input method is still composing here.
 pub fn Screen.composing(s: Screen) -> str {
     if s.find.is_open() { return s.find.field.composing.clone() }
     match s.pane.ime { .Preedit { text, .. } => text.clone(), .Inactive => "" }
 }
 
-/// Where text goes, for an input method. Also under a hidden cursor, because a program that hides it to draw
-/// one of its own takes text all the same.
+/// Also under a hidden cursor: a program that hides it to draw one of its own takes text all the same.
 pub fn Screen.caret(s: Screen) -> Option<rex.model.Area> {
     let at = if s.find.is_open() { s.find_caret() } else { s.cursor_area()? }
     .Some(rex.model.Area { x: at.x, y: at.y, w: at.w, h: at.h })
@@ -316,8 +287,6 @@ priv fn Screen.cursor_area(s: Screen) -> Option<ui.Rect> {
     if row < s.size.rows.to_u64() { .Some(s.cells_area(row, col, col + 1)) } else { .None }
 }
 
-/// Runs scrolling, prompts (OSC 133), search, selection and copy mode. False for a command that isn't
-/// about a terminal's contents.
 pub fn Screen.run(mut s: Screen, command: rex.keys.Command, now: u64, mut acts: Vec<Act>) -> bool {
     match command {
         .Copy => {
@@ -336,24 +305,24 @@ pub fn Screen.run(mut s: Screen, command: rex.keys.Command, now: u64, mut acts: 
         .NextPrompt => s.jump_to_prompt(false, mut acts),
         .ScrollLines { count } => s.scroll_lines(count),
         .ScrollPages { count } => s.scroll_pages(count),
-        .ScrollToTop => s.scroll_lines(0 - MANY_LINES),
-        .ScrollToBottom => s.scroll_lines(MANY_LINES),
+        .ScrollToTop => s.scroll_lines(0 - ALL_LINES),
+        .ScrollToBottom => s.scroll_lines(ALL_LINES),
         _ => return false,
     }
     true
 }
 
-/// More than any history has.
-priv const MANY_LINES: i64 = 1_000_000_000
+priv const ALL_LINES: i64 = 1_000_000_000
 
-/// Whether `run` would do something with it now.
 pub fn Screen.can(s: Screen, command: rex.keys.Command) -> bool {
     match command {
         .Copy => s.has_selection(),
         .ExitCopyMode => s.is_copying(),
         .CloseSearch => s.find.is_open(),
         .SelectAll | .EnterCopyMode | .OpenSearch | .NextMatch | .PreviousMatch | .PreviousPrompt | .NextPrompt => true,
-        .ScrollLines { .. } | .ScrollPages { .. } | .ScrollToTop | .ScrollToBottom => !s.pane.term.is_alt_screen() && s.pane.term.scrollback_len() > 0,
+        .ScrollLines { .. } | .ScrollPages { .. } | .ScrollToTop | .ScrollToBottom => {
+            !s.pane.term.is_alt_screen() && s.pane.term.scrollback_len() > 0
+        }
         _ => false,
     }
 }
