@@ -1,0 +1,123 @@
+namespace rex.app
+
+priv const NIGHT: str = "background = #101018\nforeground = #e0e0f0\npalette = 4=#5588ff\n"
+priv const DAY: str = "background = #f8f8f0\nforeground = #202020\n"
+
+priv fn theme_paths() -> Paths { Paths { config: "/c/config.toml", state: "/s/state.toml", themes: "/d/themes", home: "/home/sam" } }
+
+/// An app over the files at `theme_paths`.
+priv fn themed_desk(files: Files) -> Desk needs { rex.link.Rex, rex.link.RexControl, rex.desktop.Desktop } {
+    let d = desk("")
+    d.app.set_themes(files.theme_files, d.now)
+    d.app.set_config(files.parsed.clone(), d.now)
+    d
+}
+
+test "a theme file beside the config is a theme like any other, and is read again when it changes" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, rex.link.Rex.Memory, rex.desktop.Desktop.Memory } {
+        write_file("/c/themes/My Night", NIGHT)?
+        write_file("/c/config.toml", "appearance.mode = \"dark\"\nappearance.dark_theme = \"my-night\"\nappearance.terminal_theme = \"My Day\"\n")?
+        let files = Files.open(theme_paths())
+        assert [problem.message.clone() for problem in files.parsed.problems] == ["There is no theme called My Day."]
+        let d = themed_desk(files)
+        assert d.app.theme.id == "My Night" && rex.look.hex(d.app.theme.ground) == "#101018"
+        assert !files.theme_files.refresh()
+
+        write_file("/c/themes/My Day", DAY)?
+        files.check(mut d.app, false, d.now)
+        assert files.parsed.problems.is_empty()
+        assert d.app.look.theme.id == "My Day" && d.app.theme.id == "My Night"
+
+        write_file("/c/themes/My Night", NIGHT.replace("#101018", "#000033"))?
+        files.check(mut d.app, false, d.now)
+        assert rex.look.hex(d.app.theme.ground) == "#000033"
+
+        std.sys.Fs.remove("/c/themes/My Night")?
+        files.check(mut d.app, false, d.now)
+        assert files.parsed.problems.len() == 1
+        assert d.app.theme == rex.look.default_theme(true)
+    }
+}
+
+test "what is wrong in a theme file is listed with its line" {
+    provide { std.sys.MemFs(), rex.link.Rex.Memory, rex.desktop.Desktop.Memory } {
+        write_file("/c/themes/Night", "$NIGHT\ncursor-color = blue\n")?
+        write_file("/c/themes/big", std.text.repeat("#", 70_000))?
+        write_file("/c/themes/.hidden", "no")?
+        write_file("/c/themes/folder/Day", DAY)?
+        write_file("/d/themes/Night", DAY)?
+        let files = Files.open(theme_paths())
+        assert [problem.text() for problem in files.theme_files.problems] == [
+            "/c/themes/Night:5: Use a colour such as #1e1e2e.",
+            "/c/themes/big: This can't be read as a theme file, which has at most 64 KiB.",
+            "/d/themes/Night: Another theme file has this name, and counts instead.",
+        ]
+        let d = themed_desk(files)
+        let problems = d.app.facts_now().problems
+        assert problems.len() == 3 && problems[0].place == "/c/themes/Night:5"
+        assert files.theme_files.themes.added.len() == 1 && files.theme_files.themes.added[0].dark
+    }
+}
+
+test "only so many theme files are read" {
+    provide { std.sys.MemFs() } {
+        for i in 0..230 { write_file("/c/themes/t$i", NIGHT)? }
+        assert Files.open(theme_paths()).theme_files.themes.added.len() == MOST_THEMES
+    }
+}
+
+test "an imported theme is copied and used for the mode on show" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, rex.link.Rex.Memory, rex.desktop.Desktop.Memory } {
+        let files = Files.open(theme_paths())
+        let d = themed_desk(files)
+        d.app.command(.SwitchAppearance { to: .Light }, d.now)
+        write_file("/home/sam/Garden", "font-size = 3\n$DAY")?
+        files.import_theme("~/Garden", mut d.app, d.now)
+        assert d.app.state.light_theme == .Some("Garden") && d.app.state.dark_theme is .None
+        assert rex.look.hex(d.app.theme.ground) == "#f8f8f0"
+        assert contents("/d/themes/Garden") is .Text(text) && text.contains("background = #f8f8f0") && !text.contains("font-size")
+        assert Files.open(theme_paths()).theme_files.themes.find("garden") is .Some(_)
+
+        // Again, after a change.
+        write_file("/home/sam/Garden", NIGHT)?
+        files.import_theme("/home/sam/Garden", mut d.app, d.now)
+        assert rex.look.hex(d.app.theme.ground) == "#101018"
+    }
+}
+
+test "a theme that can't be imported changes nothing, and a message says why" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, rex.link.Rex.Memory, rex.desktop.Desktop.Memory } {
+        write_file("/c/themes/Night", NIGHT)?
+        write_file("/home/sam/notes.txt", "Buy milk.\n")?
+        write_file("/home/sam/night.itermcolors", DAY)?
+        let files = Files.open(theme_paths())
+        let d = themed_desk(files)
+        let cases = [
+            ("Garden", "Give the whole path of the theme file, such as ~/Downloads/Garden.itermcolors."),
+            ("/nowhere", "/nowhere can't be imported. This can't be read as a theme file, which has at most 64 KiB."),
+            ("~/notes.txt", "/home/sam/notes.txt can't be imported. This isn't a Ghostty theme or an iTerm colour file, because there are no colours in it."),
+            ("~/night.itermcolors", "There is a theme file called Night already, in /c/themes. Change that one, or give yours another name."),
+        ]
+        for (path, why) in cases {
+            files.import_theme(path, mut d.app, d.now)
+            let shown = d.app.notices.rows()
+            assert shown[shown.len() - 1].text == why
+        }
+        assert d.app.state == rex.config.State {}
+        assert !std.sys.Fs.exists("/d/themes")?
+    }
+}
+
+test "importing without a path asks for one" {
+    provide { rex.link.Rex.Memory, rex.desktop.Desktop.Memory } {
+        let d = desk("")
+        d.app.command(.ImportTheme { path: .None }, d.now)
+        d.run()
+        assert d.app.picture.overlay is .Entry(entry) && entry.title == "Import Theme File"
+        d.app.panels.paste("~/Garden", d.app.facts_now(), mut [])
+        d.app.intents.push(.Accept)
+        d.app.on_intents(d.now)
+        assert std.mem.take(mut d.app.errands).any({ errand => errand is .ImportTheme(path) && path == "~/Garden" })
+        assert !d.app.panels.is_open()
+    }
+}

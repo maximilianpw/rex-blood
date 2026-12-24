@@ -1,17 +1,19 @@
 # Configuration
 
-rex-blood has two files.
+rex-blood has two files and two directories of themes.
 
 | File | Who writes it | What is in it |
 |---|---|---|
 | `$XDG_CONFIG_HOME/rex-blood/config.toml` (usually `~/.config/rex-blood/config.toml`) | You, or Nix | Your settings, hosts and shortcuts. rex-blood only reads it, so it can be read-only. |
 | `$XDG_STATE_HOME/rex-blood/state.toml` (usually `~/.local/state/rex-blood/state.toml`) | rex-blood | The window size, recent sessions, folded hosts, whether the bar and the activity filter are on, hosts you added in the app and settings you changed in the app. |
+| `$XDG_CONFIG_HOME/rex-blood/themes/` | You, or Nix | [Themes of your own](#themes-of-your-own), one in each file. |
+| `$XDG_DATA_HOME/rex-blood/themes/` (usually `~/.local/share/rex-blood/themes/`) | rex-blood | Themes that you imported in the app. |
 
 A setting in `config.toml` always wins, and the app can't change it. So leave out what you want to change
 in the app and have remembered, such as `sidebar.open`. Hosts from both files are listed. Shortcuts are only
 in `config.toml`.
 
-Both files are optional. [`examples/config.toml`](examples/config.toml) has every setting in it.
+All of them are optional. [`examples/config.toml`](examples/config.toml) has every setting in it.
 
 ## When something is wrong
 
@@ -34,7 +36,7 @@ config.toml:9:24: shortcuts.bindings[0].args.index: Use a whole number from 1, o
 - If the file isn't valid TOML, nothing in it applies. You get one message with its place, and everything
   stays as it was.
 
-`rex-blood check-config` lists the mistakes and does nothing else.
+`rex-blood check-config` lists the mistakes in the file and in your themes and does nothing else.
 
 ## state.toml
 
@@ -202,6 +204,34 @@ remote_control = true
   given with `--server` or `REX_SERVER` that isn't a socket file counts as another host: to let its programs
   in, list its address here with `remote_control = true`.
 
+## Themes of your own
+
+A file in `themes/` beside `config.toml` is a theme, and its name is the one for `appearance.dark_theme`,
+`light_theme` and `terminal_theme`. The file can be a link. It is a theme for Ghostty, or one of iTerm2's
+`.itermcolors` files, whose name counts without that ending:
+
+```
+# ~/.config/rex-blood/themes/garden
+background = #101418
+foreground = #d0d8e0
+cursor-color = #e0b070
+selection-background = #304050
+palette = 0=#1b2128
+palette = 1=#d06070
+```
+
+- A theme needs a background and a foreground. What it leaves out is as in Ghostty: its own 16 colours, a
+  cursor with the colour of the text, and a selection that swaps the two.
+- The window's own parts get colours made from the terminal's.
+- **Import Theme File…** in the command palette and in the list of themes copies a file to
+  `$XDG_DATA_HOME/rex-blood/themes/` and uses it. A theme in `themes/` beside `config.toml` counts instead of
+  an imported one with its name, and both count instead of one that comes with rex-blood.
+- rex-blood reads a file again when it changes. It reads at most 200 of them, each up to 64 KiB.
+- A line that can't be used is left out, and Diagnostics names it. Settings that aren't about colours are
+  ignored, so a whole Ghostty config works, too.
+
+To take back an imported theme, delete its file.
+
 ## Shortcuts in detail
 
 ```toml
@@ -343,19 +373,22 @@ The flake's Home Manager module, `homeModules.default`, adds `programs.rex-blood
 `config.toml` as it is, so its names are the ones above. TOML has no `null`, so leave a setting out instead of
 setting it to `null`, and write a shortcut without an action as a removal.
 
-Building your configuration runs `rex-blood check-config` on the file, so a mistake stops
+`themes` is a set of [themes of your own](#themes-of-your-own). Each is a file, such as
+`themes.garden = ./garden.itermcolors`, or the text of one, and its name is the one that `settings` uses.
+
+Building your configuration runs `rex-blood check-config` on the files, so a mistake stops
 `home-manager switch`:
 
 ```
-rex-blood can't use all of programs.rex-blood.settings. Lines and columns are those of the file made from it:
-/nix/store/...-rex-blood-config.toml:2:1: font.siz: There is no such setting. Did you mean font.size?
+rex-blood can't use all of programs.rex-blood's settings and themes. Lines and columns are those of the files made from them:
+/nix/store/...-rex-blood-config/config.toml:2:1: font.siz: There is no such setting. Did you mean font.size?
 ```
 
-Write every path as a string, in double quotes. Nix copies a path of its own kind, such as `./notes`, into its
+Write every path in `settings` as a string, in double quotes. Nix copies a path of its own kind, such as `./notes`, into its
 store, and rex-blood would then use the copy. The module refuses one and says which setting it is.
 
 The module installs the flake's own package. Set `package` to use another one. With `package = null` it
-installs nothing and doesn't check the file.
+installs nothing and doesn't check the files.
 
 ```nix
 let

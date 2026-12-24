@@ -1,0 +1,132 @@
+namespace rex.app
+
+priv const MAX_THEME: u64 = 65_536
+priv const MOST_THEMES: u64 = 200
+
+/// What tells whether a file is still the one that was read.
+@derive(Eq, Show)
+priv struct Stamp { path: str, dev: u64, inode: u64, len: u64, modified: i64, changed: i64 }
+
+/// The themes from files, as last read.
+struct ThemeFiles {
+    /// Where they are. A theme in the first counts instead of one with its name in the second.
+    directories: Vec<str>
+    themes: rex.look.Themes = rex.look.Themes {}
+    problems: Vec<ThemeProblem> = []
+    priv stamps: Vec<Stamp> = []
+}
+
+/// Something in a theme file that can't be used. `line` is 0 when it is about the whole file.
+@derive(Eq, Show)
+struct ThemeProblem { path: str, line: u64, message: str }
+
+fn ThemeProblem.text(problem: ThemeProblem) -> str {
+    if problem.line == 0 { "${problem.path}: ${problem.message}" } else { "${problem.path}:${problem.line}: ${problem.message}" }
+}
+
+fn ThemeFiles.open(paths: Paths) -> ThemeFiles needs { std.sys.Fs } {
+    let files = ThemeFiles { directories: [themes_beside(paths.config)] }
+    if !paths.themes.is_empty() { files.directories.push(paths.themes.clone()) }
+    let _ = files.refresh()
+    files
+}
+
+/// For Diagnostics.
+fn ThemeFiles.shown_problems(files: ThemeFiles) -> Vec<rex.panels.Problem> {
+    [
+        rex.panels.Problem { what: problem.message.clone(), place: if problem.line == 0 { problem.path.clone() } else { "${problem.path}:${problem.line}" } }
+        for problem in files.problems
+    ]
+}
+
+priv fn themes_beside(config: str) -> str { std.path.join(std.path.parent(config) ?? "/", "themes") }
+
+/// Reads the files again when one of them changed, came or went, and says whether that was so.
+fn ThemeFiles.refresh(mut files: ThemeFiles) -> bool needs { std.sys.Fs } {
+    let stamps: Vec<Stamp> = []
+    for directory in files.directories {
+        let entries = std.sys.Fs.list(directory) catch { std.sys.IoError { .. } => continue }
+        for entry in entries {
+            if entry.kind is .Dir || entry.name.starts_with(".") || stamps.len() == MOST_THEMES { continue }
+            stamps.push(stamp_of(std.path.join(directory, entry.name)))
+        }
+    }
+    if stamps == files.stamps { return false }
+    files.stamps = move stamps
+    files.themes = rex.look.Themes {}
+    files.problems = []
+    for i in 0..files.stamps.len() { files.read(files.stamps[i].path.clone()) }
+    true
+}
+
+/// Of the file that a link leads to. One that can't be opened has a stamp too.
+priv fn stamp_of(path: str) -> Stamp needs { std.sys.Fs } {
+    let none = Stamp { path: path.clone(), dev: 0, inode: 0, len: 0, modified: 0, changed: 0 }
+    let fd = std.sys.Fs.open(path, .ReadNonBlock) catch { std.sys.IoError { .. } => return none }
+    defer std.sys.Fs.close_quiet(move fd)
+    let stat = std.sys.Fs.stat_fd(fd) catch { std.sys.IoError { .. } => return none }
+    Stamp { path: path.clone(), dev: stat.dev, inode: stat.inode, len: stat.len, modified: stat.modified.ns, changed: stat.changed.ns }
+}
+
+priv fn ThemeFiles.read(mut files: ThemeFiles, path: str) needs { std.sys.Fs } {
+    let read = try { read_theme(path)? } catch {
+        ThemeProblem { path: at, line, message } => {
+            files.problems.push(ThemeProblem { path: at, line, message })
+            return
+        }
+    }
+    for problem in read.problems { files.problems.push(ThemeProblem { path: path.clone(), line: problem.line, message: problem.message.clone() }) }
+    if read.theme is .Some(theme) && !files.themes.add(theme) {
+        files.problems.push(ThemeProblem { path: path.clone(), line: 0, message: "Another theme file has this name, and counts instead." })
+    }
+}
+
+priv fn read_theme(path: str) -> rex.look.ThemeFile needs { std.sys.Fs } fails { ThemeProblem } {
+    let text = try { std.sys.Fs.read_regular_bounded(path, MAX_THEME)?.to_str()? } catch {
+        std.sys.IoError { .. } => fail ThemeProblem { path: path.clone(), line: 0, message: "This can't be read as a theme file, which has at most 64 KiB." },
+        std.Malformed { .. } => fail ThemeProblem { path: path.clone(), line: 0, message: "This isn't UTF-8 text." },
+    }
+    rex.look.read_theme_file(theme_name(path), text)
+}
+
+/// The file's own name. iTerm's files end in what they are.
+priv fn theme_name(path: str) -> str {
+    let name = std.path.file_name(path) ?? ""
+    let clean = rex.model.clean_text(std.text.strip_suffix(name, ".itermcolors") ?? name, 100)
+    let start = std.text.skip_bytes(clean, 0, { byte => byte == '.' })
+    if start == clean.len() { "Theme" } else { clean[start..].clone() }
+}
+
+/// Copies a theme file to where the app keeps those that were imported, and gives its name. Fails with a sentence.
+fn Files.keep_theme(mut f: Files, given: str) -> str needs { std.sys.Fs } fails { ThemeProblem } {
+    let path = if given.starts_with("~/") { std.path.join(f.paths.home, given[2..].clone()) } else { given.clone() }
+    if !path.starts_with("/") { fail ThemeProblem { path: "", line: 0, message: "Give the whole path of the theme file, such as ~/Downloads/Garden.itermcolors." } }
+    let read = read_theme(path)?
+    let name = theme_name(path)
+    let .Some(theme) = read.theme else {
+        fail ThemeProblem { path: path.clone(), line: 0, message: if read.problems.is_empty() { "This isn't a theme file." } else { read.problems[0].message.clone() } }
+    }
+    let to = std.path.join(f.paths.themes, name)
+    if f.theme_files.themes.find(name) is .Some(known) && f.theme_files.themes.is_from_file(known.id) && !is_file(to) {
+        fail ThemeProblem { path: "", line: 0, message: "There is a theme file called ${known.id} already, in ${f.theme_files.directories[0]}. Change that one, or give yours another name." }
+    }
+    try { write_file(to, rex.look.ghostty_theme(theme))? } catch {
+        std.sys.IoError { .. } => fail ThemeProblem { path: "", line: 0, message: "$to can't be written." }
+    }
+    name
+}
+
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false } }
+
+/// Imports a theme file and uses it for the mode on show.
+fn Files.import_theme(mut f: Files, path: str, mut app: App, now: u64) needs { std.sys.Fs, rex.link.Rex, rex.desktop.Desktop } {
+    let name = try { f.keep_theme(path)? } catch {
+        ThemeProblem { path: at, message, .. } => {
+            app.say(if at.is_empty() { message } else { "$at can't be imported. $message" }, .Warning, now)
+            return
+        }
+    }
+    f.check(mut app, false, now)
+    app.use_theme(name, now)
+    app.say("The theme $name is imported and in use.", .Success, now)
+}

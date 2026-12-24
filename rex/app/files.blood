@@ -5,10 +5,19 @@ namespace rex.app
 pub struct Paths {
     pub config: str
     pub state: str
+    /// The directory of the themes that were imported. Empty when there is none.
+    pub themes: str = ""
+    /// The person's own.
+    pub home: str = ""
 }
 
 pub fn Paths.find() -> Paths needs { std.sys.Env } {
-    Paths { config: std.path.join(config_home(), "rex-blood/config.toml"), state: std.path.join(absolute("XDG_STATE_HOME") ?? std.path.join(home(), ".local/state"), "rex-blood/state.toml") }
+    Paths {
+        config: std.path.join(config_home(), "rex-blood/config.toml")
+        state: std.path.join(absolute("XDG_STATE_HOME") ?? std.path.join(home(), ".local/state"), "rex-blood/state.toml")
+        themes: std.path.join(absolute("XDG_DATA_HOME") ?? std.path.join(home(), ".local/share"), "rex-blood/themes")
+        home: home()
+    }
 }
 
 fn Paths.in_directory(path: str) -> Paths { Paths { config: std.path.join(path, "config.toml"), state: std.path.join(path, "state.toml") } }
@@ -57,35 +66,34 @@ fn contents(path: str) -> Contents needs { std.sys.Fs } {
 
 /// The config in a file, which gave `last` before. `in_force` is what the app goes by now, unless that is
 /// `last` alone. A setting that can't be used keeps its value from there.
-fn read_config(last: rex.config.Parsed, found: Contents, in_force: Option<rex.config.Config> = .None) -> rex.config.Parsed {
+fn read_config(last: rex.config.Parsed, found: Contents, in_force: Option<rex.config.Config> = .None, themes: rex.look.Themes = rex.look.Themes {}) -> rex.config.Parsed {
     let current = in_force ?? last.config.clone()
     match found {
         .Missing => rex.config.Parsed {},
         .Text(text) => {
             let parsed = rex.config.reload(last, current, text)
-            check_themes(mut parsed, current.appearance)
+            check_themes(mut parsed, current.appearance, themes)
             parsed
         }
         .Unreadable { why } => rex.config.hold(last, current, rex.config.Problem { line: 0, column: 0, path: "", message: why.clone() }),
     }
 }
 
-/// Only rex.look knows which themes there are.
-priv fn check_themes(mut parsed: rex.config.Parsed, current: rex.config.Appearance) {
+priv fn check_themes(mut parsed: rex.config.Parsed, current: rex.config.Appearance, themes: rex.look.Themes) {
     let places = parsed.theme_places.clone()
     let named = parsed.config.appearance.clone()
-    parsed.config.appearance.dark_theme = known_theme(mut parsed, "appearance.dark_theme", places.dark, named.dark_theme, current.dark_theme)
-    parsed.config.appearance.light_theme = known_theme(mut parsed, "appearance.light_theme", places.light, named.light_theme, current.light_theme)
-    if named.terminal_theme is .Named(name) && rex.look.find(name) is .None {
-        let _ = known_theme(mut parsed, "appearance.terminal_theme", places.terminal, name, "")
+    parsed.config.appearance.dark_theme = known_theme(mut parsed, "appearance.dark_theme", places.dark, named.dark_theme, current.dark_theme, themes)
+    parsed.config.appearance.light_theme = known_theme(mut parsed, "appearance.light_theme", places.light, named.light_theme, current.light_theme, themes)
+    if named.terminal_theme is .Named(name) && themes.find(name) is .None {
+        let _ = known_theme(mut parsed, "appearance.terminal_theme", places.terminal, name, "", themes)
         parsed.config.appearance.terminal_theme = current.terminal_theme.clone()
     }
 }
 
-priv fn known_theme(mut parsed: rex.config.Parsed, path: str, place: Option<rex.config.Place>, name: str, current: str) -> str {
+priv fn known_theme(mut parsed: rex.config.Parsed, path: str, place: Option<rex.config.Place>, name: str, current: str, themes: rex.look.Themes) -> str {
     let .Some(at) = place else { return name.clone() }
-    if rex.look.find(name) is .Some(_) { return name.clone() }
-    let near = rex.config.suggestion(name, [theme.id.clone() for theme in rex.look.themes()])
+    if themes.find(name) is .Some(_) { return name.clone() }
+    let near = rex.config.suggestion(name, [theme.id.clone() for theme in themes.all()])
     parsed.problems.push(rex.config.Problem { line: at.line, column: at.column, path: path.clone(), message: "There is no theme called $name.$near" })
     current.clone()
 }
@@ -105,6 +113,7 @@ priv fn problem_line(path: str, problem: rex.config.Problem) -> str {
 struct Files {
     paths: Paths
     seen: Contents
+    theme_files: ThemeFiles
     parsed: rex.config.Parsed = rex.config.Parsed {}
     state: rex.config.State = rex.config.State {}
     /// What there is to say about the state file as it was found.
@@ -117,7 +126,7 @@ struct Files {
 
 /// Reads both files. What can't be used gives way to the defaults.
 fn Files.open(paths: Paths) -> Files needs { std.sys.Fs } {
-    let f = Files { paths: paths.clone(), seen: contents(paths.config) }
+    let f = Files { paths: paths.clone(), seen: contents(paths.config), theme_files: ThemeFiles.open(paths) }
     match stored_state(paths.state) {
         .Good(state) => f.state = state,
         .Newer(state) => {
@@ -131,7 +140,7 @@ fn Files.open(paths: Paths) -> Files needs { std.sys.Fs } {
         }
         .Unreadable => f.state_problem = .Some("${paths.state} can't be read, so what you set in the app before isn't used, and what you change now isn't saved."),
     }
-    f.parsed = read_config(rex.config.Parsed {}, f.seen, .Some(rex.config.apply(rex.config.Config {}, [], f.state)))
+    f.parsed = read_config(rex.config.Parsed {}, f.seen, .Some(rex.config.apply(rex.config.Config {}, [], f.state)), f.theme_files.themes)
     f
 }
 
@@ -177,16 +186,21 @@ priv fn newer_note(path: str) -> str {
     "$path is from a later version of rex-blood. This one uses what it understands and leaves the file alone, so what you change is lost when the window closes."
 }
 
-/// Reads the config file again and hands a new one to the app. `asked` answers even when nothing changed.
+/// Reads the config file and the themes again and hands what is new to the app. `asked` answers even when nothing
+/// changed.
 fn Files.check(mut f: Files, mut app: App, asked: bool, now: u64) needs { std.sys.Fs, rex.link.Rex, rex.desktop.Desktop } {
     let found = contents(f.paths.config)
-    if found == f.seen {
+    let new_themes = f.theme_files.refresh()
+    if new_themes { app.set_themes(f.theme_files, now) }
+    if found == f.seen && !new_themes {
         if asked { app.say("The config file hasn't changed.", .Info, now) }
         return
     }
-    f.parsed = read_config(f.parsed, found, .Some(app.config.clone()))
+    // A theme that the file names may be there only now.
+    let parsed = read_config(f.parsed, found, .Some(app.config.clone()), f.theme_files.themes)
+    if found != f.seen || parsed != f.parsed { app.set_config(parsed.clone(), now) }
+    f.parsed = parsed
     f.seen = found
-    app.set_config(f.parsed.clone(), now)
     if asked && f.parsed.problems.is_empty() { app.say("The config file was read again.", .Success, now) }
 }
 
