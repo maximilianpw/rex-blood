@@ -35,30 +35,61 @@ priv layer NoAnswer(dialed: std.sync.Shared<std.sync.Mutex<Vec<str>>>): std.sys.
     ..
 }
 
-/// Is a Rex server for real sockets until the gate opens.
+priv struct Site { peer: Peer, connections: Vec<std.os.Fd>, is_reading: bool }
+
+priv fn Site.new(move peer: Peer) -> Site { Site { peer: move peer, connections: Vec.new(), is_reading: true } }
+
+priv fn Site.release(move s: Site) needs { std.sys.Net } {
+    let Site { connections, .. } = move s
+    for fd in move connections { std.sys.Net.close_quiet(move fd) }
+}
+
+priv fn Site.step(mut s: Site, listener: std.os.Fd, mut read: std.bytes.Bytes) needs { std.sys.Net } {
+    let accepted: Option<std.os.Fd> = try { .Some(std.sys.Net.accept_nonblocking(listener)?) } catch { std.sys.IoError { .. } => .None }
+    if move accepted is .Some(fd) {
+        s.peer.sockets.push(PeerSocket.new(s.connections.len()))
+        s.connections.push(move fd)
+    }
+    s.peer.stream_on(100_000)
+    for i in 0u64..s.connections.len() {
+        if s.is_reading { s.hear(i, mut read) }
+        let sent = s.tell(i)
+        s.peer.sockets[i].to_client.consume(sent)
+    }
+}
+
+priv fn Site.tell(s: Site, i: u64) -> u64 needs { std.sys.Net } {
+    try { std.sys.Net.send_vectored2(s.connections[i], s.peer.sockets[i].to_client, [])? } catch { std.sys.IoError { .. } => 0 }
+}
+
+priv fn Site.hear(mut s: Site, i: u64, mut read: std.bytes.Bytes) needs { std.sys.Net } {
+    read.clear()
+    let count = try { std.sys.Net.recv_upto(s.connections[i], mut read, 65536)? } catch { std.sys.IoError { .. } => 0 }
+    if count > 0 { s.peer.receive(i, read.view_of()) }
+}
+
 priv fn serve(listener: std.os.Fd, move peer: Peer, gate: std.sync.Shared<std.sync.Atomic<bool>>) needs { std.sys.Net, std.sys.Clock } {
-    let connections: Vec<std.os.Fd> = Vec.new()
+    let site = Site.new(move peer)
     let read = std.bytes.Bytes.new()
     while !is_open(gate) {
-        let accepted: Option<std.os.Fd> = try { .Some(std.sys.Net.accept_nonblocking(listener)?) } catch { std.sys.IoError { .. } => .None }
-        if move accepted is .Some(fd) {
-            peer.sockets.push(PeerSocket {
-                id: connections.len(), from_client: Vec.new(), to_client: Vec.new(), upgraded: false, is_control: false
-                stream: .None, streamed: 0, deaf: false
-            })
-            connections.push(move fd)
-        }
-        peer.stream_on(100_000)
-        for i in 0u64..connections.len() {
-            read.clear()
-            let count = try { std.sys.Net.recv_upto(connections[i], mut read, 65536)? } catch { std.sys.IoError { .. } => 0 }
-            if count > 0 { peer.receive(i, read.view_of()) }
-            let sent = try { std.sys.Net.send_vectored2(connections[i], peer.sockets[i].to_client, [])? } catch { std.sys.IoError { .. } => 0 }
-            peer.sockets[i].to_client.consume(sent)
-        }
+        site.step(listener, mut read)
         std.sys.Clock.sleep(std.time.millis(1))
     }
-    for fd in move connections { std.sys.Net.close_quiet(move fd) }
+    site.release()
+}
+
+/// Lets the worker and `site` talk for a moment. For the worker it is `now` all the while.
+priv fn talk(mut w: Worker, mut poller: std.sys.Poller, mut site: Site, listener: std.os.Fd, now: u64)
+    needs { std.sys.Net, std.sys.Poll, std.os.Libc } fails { std.sys.IoError }
+{
+    let ready: Vec<std.sys.PollEvent> = Vec.new()
+    let buffer = std.bytes.Bytes.new()
+    for _ in 0u64..8 {
+        let _ = w.turn(mut poller, [], now)
+        site.step(listener, mut buffer)
+        let _ = std.sys.Poll.wait(mut poller, mut ready, .Some(SECOND / 1000))?
+        for event in ready { w.on_ready(event, mut buffer, now) }
+    }
 }
 
 /// Waits at most ten seconds for `done` to be true of what `Rex` tells.
@@ -257,4 +288,73 @@ test "a route stays with what works and leaves what doesn't" {
     r.renew([addresses[0]], 3 * ADDRESS_LIFE)
     r.failed(addresses[0])
     assert r.choice(3 * ADDRESS_LIFE) == .Some(addresses[0])
+}
+
+test "an address that takes connections and never says a word makes way for one with a Rex server" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.os.Libc } {
+        let silent = std.sys.Net.listen(std.sys.SocketAddr.parse_ip("127.0.0.1", 0)?, std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move silent)
+        let port = std.sys.Net.local_port(silent)?
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.parse_ip("127.0.0.2", port)?, std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let poller = std.sys.Poll.open()?
+        defer { let _ = (try std.sys.Poll.close(mut poller)).is_ok() }
+        let w = Worker.new(me())
+        defer w.release()
+        let site = Site.new(peer(["block:a"]))
+        defer site.release()
+        w.take_order(.Open { host: FIRST, endpoint: .Tcp { host: "two.example.com", port }, preferred: .None }, 0)
+        w.take_order(.Command { host: FIRST, command: .Attach { pane: PaneId { raw: 1 }, session: "session:one", block: "block:a" } }, 0)
+        let _ = w.turn(mut poller, [], 0)
+        w.take_order(.Found { name: "two.example.com", found: .Ok(["127.0.0.1", "127.0.0.2"]) }, 0)
+        for i in 0u64..12 { talk(mut w, mut poller, mut site, listener, i * SECOND)? }
+        assert w.events.any({ e => e is .Host { state: .Online(_), .. } })
+        assert site.peer.streams.len() == 1
+        // It stays there after a drop, although the name still has the silent address first.
+        w.take_order(.Found { name: "two.example.com", found: .Ok(["127.0.0.1", "127.0.0.2"]) }, 12 * SECOND)
+        site.peer.replace()
+        for i in 0u64..site.connections.len() { std.sys.Net.shutdown_write(site.connections[i])? }
+        w.events.clear()
+        for i in 12u64..15 { talk(mut w, mut poller, mut site, listener, i * SECOND)? }
+        assert w.events.any({ e => e is .Host { state: .Online(_), .. } })
+    }
+}
+
+test "a connection that is given up is reset, so that the kernel sends no more of it" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.os.Libc } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let port = std.sys.Net.local_port(listener)?
+        let poller = std.sys.Poll.open()?
+        defer { let _ = (try std.sys.Poll.close(mut poller)).is_ok() }
+        let w = Worker.new(me())
+        defer w.release()
+        let site = Site.new(peer([]))
+        defer site.release()
+        w.take_order(.Open { host: FIRST, endpoint: .Tcp { host: "127.0.0.1", port }, preferred: .None }, 0)
+        talk(mut w, mut poller, mut site, listener, 0)?
+        assert w.hosts[0].machine.control.phase is .Online { .. }
+        site.is_reading = false
+        let request = rex.wire.Request { method: "session.list", payload: "{\"filler\":\"${"x".repeat(1_000_000)}\"}" }
+        for id in 1u64..=12 { w.take_order(.Command { host: FIRST, command: .Call { id, request: request.clone() } }, SECOND) }
+        talk(mut w, mut poller, mut site, listener, SECOND)?
+        assert w.hosts[0].machine.unsent(w.hosts[0].machine.control.socket).len() > 0
+        for i in 2u64..30 { talk(mut w, mut poller, mut site, listener, i * SECOND)? }
+        assert w.events.any({ e => e is .Answered { id: 1, result: .Err(.Lost), .. } })
+        let read = std.bytes.Bytes.new()
+        let end: Option<std.sys.IoKind> = .None
+        while end is .None {
+            read.clear()
+            let count = try { std.sys.Net.recv_upto(site.connections[0], mut read, 65536)? } catch {
+                std.sys.IoError { kind, .. } => {
+                    end = .Some(kind)
+                    0
+                }
+            }
+            assert count > 0 || end is .Some(_)
+        }
+        assert end == .Some(.Other { code: std.os.ECONNRESET })
+    }
 }

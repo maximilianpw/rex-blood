@@ -20,6 +20,13 @@ pub struct Peer {
     /// Answers wait in `answers` until `let_go`, by socket.
     holding: bool,
     answers: Vec<(u64, str)>,
+    instance: u64,
+    /// What terminals held on earlier runs.
+    past: Vec<PeerBlock>,
+    /// Streams are welcomed and then bring nothing.
+    is_mute: bool,
+    /// Something else than Rex answers here.
+    is_strange: bool,
 }
 
 pub struct PeerSocket {
@@ -33,15 +40,29 @@ pub struct PeerSocket {
     streamed: u64,
     /// The network loses everything both ways, and nobody is told.
     deaf: bool,
+    /// The server doesn't read what came, but goes on sending.
+    stuck: bool,
+    /// The network takes nothing more from the client.
+    jammed: bool,
+    /// How many bytes come through to the client at once.
+    rate: Option<u64>,
+}
+
+pub fn PeerSocket.new(id: u64) -> PeerSocket {
+    PeerSocket {
+        id, from_client: Vec.new(), to_client: Vec.new(), upgraded: false, is_control: false, stream: .None, streamed: 0
+        deaf: false, stuck: false, jammed: false, rate: .None
+    }
 }
 
 pub struct PeerBlock { session: str, id: str, text: str }
-pub struct PeerStream { token: u8, nonce: u64, block: str, bytes: Vec<u8>, kept: bool }
+pub struct PeerStream { token: u8, nonce: u64, block: str, bytes: Vec<u8>, kept: bool, instance: u64 }
 
 pub fn peer(blocks: [str]) -> Peer {
     let p = Peer {
         sockets: Vec.new(), blocks: Vec.new(), streams: Vec.new(), tickets: Vec.new(), next_secret: 1, seq: 0,
         remembers: false, unreadable: false, attached: Vec.new(), requests: Vec.new(), typed: Vec.new(), holding: false, answers: Vec.new(),
+        instance: 1, past: Vec.new(), is_mute: false, is_strange: false
     }
     for id in blocks { p.blocks.push(PeerBlock { session: "session:one", id: id.clone(), text: "" }) }
     p
@@ -53,10 +74,27 @@ pub fn Peer.secret(mut p: Peer) -> u8 {
     n
 }
 
+/// Another server takes the place of this one and has the same sessions and blocks. The sockets of the old
+/// one stay as they are.
+pub fn Peer.replace(mut p: Peer) {
+    p.instance += 1
+    p.attached.clear()
+    p.tickets.clear()
+    p.answers.clear()
+    for i in 0u64..p.blocks.len() {
+        p.past.push(PeerBlock { session: p.blocks[i].session.clone(), id: p.blocks[i].id.clone(), text: p.blocks[i].text.clone() })
+        p.blocks[i].text = "run${p.instance} "
+    }
+    for i in 0u64..p.streams.len() {
+        p.streams[i].kept = false
+        p.streams[i].instance = p.instance - 1
+    }
+}
+
 /// A program on the server prints.
 pub fn Peer.print(mut p: Peer, block: str, text: str) {
     for i in 0u64..p.blocks.len() { if p.blocks[i].id == block { p.blocks[i].text.push(text) } }
-    for i in 0u64..p.streams.len() { if p.streams[i].block == block { p.streams[i].bytes.push_str(text) } }
+    for i in 0u64..p.streams.len() { if p.streams[i].block == block && p.streams[i].instance == p.instance { p.streams[i].bytes.push_str(text) } }
 }
 
 pub fn Peer.text_of(p: Peer, block: str) -> str {
@@ -79,6 +117,17 @@ pub fn Peer.close_with(mut p: Peer, i: u64, code: u16, reason: str) {
     p.frame(i, 8, payload)
 }
 
+/// The server, or whoever sits in between, sends what makes no sense.
+pub fn Peer.babble(mut p: Peer, i: u64, kind: u64) {
+    match kind {
+        0 => p.sockets[i].to_client.push_bytes([0xF1u8, 3, 7, 7, 7]),
+        1 => p.sockets[i].to_client.push_bytes([0x82u8, 0x85, 1, 2, 3, 4, 5, 6, 7, 8, 9]),
+        2 => p.frame(i, 0, b"the rest of nothing"),
+        3 => if p.sockets[i].is_control { p.frame(i, 1, b"{\"type\":") } else { p.close_with(i, 1011, "broken") },
+        _ => p.close_with(i, 1001, "keepalive timeout"),
+    }
+}
+
 pub fn Peer.event(mut p: Peer, event: str) {
     p.seq += 1
     for i in 0u64..p.sockets.len() {
@@ -91,10 +140,15 @@ pub fn Peer.event(mut p: Peer, event: str) {
 pub fn Peer.receive(mut p: Peer, socket: u64, bytes: [u8]) {
     let .Some(i) = p.at(socket) else { return }
     p.sockets[i].from_client.push_bytes(bytes)
+    if p.sockets[i].stuck { return }
     if !p.sockets[i].upgraded {
         let head = str.from_utf8_lossy(p.sockets[i].from_client)
         let end = head.find("\r\n\r\n") ?? std.u64.MAX
         if end == std.u64.MAX { return }
+        if p.is_strange {
+            p.sockets[i].to_client.push_str("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nHello")
+            return
+        }
         let key = field(head, "Sec-WebSocket-Key: ")
         let protocol = field(head, "Sec-WebSocket-Protocol: ")
         p.sockets[i].is_control = head.starts_with("GET /api/control ")
@@ -146,7 +200,7 @@ pub fn Peer.on_text(mut p: Peer, i: u64, text: str) {
     let answer = match method {
         "session.bootstrap" => {
             p.attached.push("session:one")
-            "\"payload\":{\"client_id\":\"client:1\",\"attach_all\":{\"sessions\":[{\"session_id\":\"session:one\",\"label\":\"one\"},{\"session_id\":\"session:two\",\"label\":\"two\"}]},\"selected_session\":{\"view\":$EMPTY_VIEW}}"
+            "\"payload\":{\"client_id\":\"client:1\",\"server_status\":{\"instance_id\":\"run-${p.instance}\"},\"attach_all\":{\"sessions\":[{\"session_id\":\"session:one\",\"label\":\"one\"},{\"session_id\":\"session:two\",\"label\":\"two\"}]},\"selected_session\":{\"view\":$EMPTY_VIEW}}"
         }
         "session.attach" => {
             p.attached.push(session.clone())
@@ -245,7 +299,7 @@ pub fn Peer.open_stream(mut p: Peer, i: u64, block: str) {
     let bytes = rex.native.plain_snapshot(80, 24, std.bytes.of_str(p.text_of(block)))
     if p.unreadable { bytes[8] = 9 }
     bytes.push_str("\x1b_rex1;$nonce;{\"type\":\"resize\",\"cols\":80,\"rows\":24}\x1b\\")
-    p.streams.push(PeerStream { token: p.secret(), nonce, block: block.clone(), bytes: move bytes, kept: true })
+    p.streams.push(PeerStream { token: p.secret(), nonce, block: block.clone(), bytes: move bytes, kept: true, instance: p.instance })
     p.sockets[i].stream = .Some(p.streams.len() - 1)
     p.sockets[i].streamed = 0
     p.welcome(i, p.streams.len() - 1)
@@ -266,6 +320,7 @@ pub fn Peer.reject(mut p: Peer, i: u64, reason: u8) {
 
 /// Puts up to `most` bytes of every stream on its way.
 pub fn Peer.stream_on(mut p: Peer, most: u64) {
+    if p.is_mute { return }
     for i in 0u64..p.sockets.len() {
         let .Some(s) = p.sockets[i].stream else { continue }
         if p.sockets[i].deaf { continue }
@@ -294,13 +349,15 @@ pub struct World {
     /// The window reads nothing, and each byte counts as this many.
     byte_weight: Option<u64>,
     next_call: u64,
+    /// Nobody listens where the server was.
+    is_down: bool,
 }
 
 pub fn world(move peer: Peer) -> World {
     let identity = Identity { name: "rex-blood", version: "test", label: "" }
     World {
         machine: Machine.new(HostId { raw: 1 }, "localhost", identity, .None, 7), peer: move peer, now: SECOND, online: false
-        shown: Vec.new(), log: Vec.new(), busy: false, undecoded: Vec.new(), byte_weight: .None, next_call: 1
+        shown: Vec.new(), log: Vec.new(), busy: false, undecoded: Vec.new(), byte_weight: .None, next_call: 1, is_down: false
     }
 }
 
@@ -364,6 +421,13 @@ pub fn World.drop_socket(mut w: World, i: u64) {
     w.listen()
 }
 
+pub fn World.chat(mut w: World, seconds: u64) needs { rex.native.Snapshots } {
+    for _ in 0u64..seconds {
+        w.peer.event("{\"type\":\"hosts_changed\",\"payload\":{\"hash\":\"h\"}}")
+        w.advance(SECOND, 100_000)
+    }
+}
+
 pub fn World.decode(mut w: World, k: u64) needs { rex.native.Snapshots } {
     let .Some(Undecoded { pane, attempt, snapshot }) = w.undecoded.try_remove(k) else { return }
     w.machine.on_decoded(pane, attempt, try rex.native.Snapshots.decode(snapshot), w.now)
@@ -378,9 +442,19 @@ pub fn World.advance(mut w: World, elapsed: u64, most: u64) needs { rex.native.S
     for s in w.shown { unread.push((s.id, s.unread * (w.byte_weight ?? 1))) }
     w.machine.on_unread(unread, w.now)
     w.machine.on_tick(w.now)
-    w.machine.overdue.clear()
+    // A dropped stream is taken up again at once, which makes a second round.
+    if w.machine.deadline() == .Some(w.now) { w.machine.on_tick(w.now) }
+    let due = w.machine.deadline() ?? std.u64.MAX
+    assert due > w.now
+    w.machine.good.clear()
+    w.machine.bad.clear()
+    w.machine.resets.clear()
     for id in std.mem.replace(mut w.machine.dials, Vec.new()) {
-        w.peer.sockets.push(PeerSocket { id, from_client: Vec.new(), to_client: Vec.new(), upgraded: false, is_control: false, stream: .None, streamed: 0, deaf: false })
+        if w.is_down {
+            w.machine.on_closed(id, "The host can't be reached.", w.now)
+            continue
+        }
+        w.peer.sockets.push(PeerSocket.new(id))
         w.machine.on_open(id, w.now)
     }
     w.peer.stream_on(most)
@@ -391,13 +465,15 @@ pub fn World.advance(mut w: World, elapsed: u64, most: u64) needs { rex.native.S
             w.machine.sent(id, w.machine.unsent(id).len())
             continue
         }
-        let unsent = w.machine.unsent(id)
-        let up = unsent[..std.num.min(unsent.len(), most)].to_vec()
-        w.machine.sent(id, up.len())
-        w.peer.receive(id, up)
         let .Some(i) = w.peer.at(id) else { continue }
+        if !w.peer.sockets[i].jammed {
+            let unsent = w.machine.unsent(id)
+            let up = unsent[..std.num.min(unsent.len(), most)].to_vec()
+            w.machine.sent(id, up.len())
+            w.peer.receive(id, up)
+        }
         if !w.machine.reads(id) { continue }
-        let count = std.num.min(w.peer.sockets[i].to_client.len(), most)
+        let count = std.num.min(w.peer.sockets[i].to_client.len(), std.num.min(most, w.peer.sockets[i].rate ?? most))
         let down = w.peer.sockets[i].to_client[..count].to_vec()
         w.peer.sockets[i].to_client.consume(count)
         if count > 0 { w.machine.on_bytes(id, down, w.now) }
@@ -482,6 +558,16 @@ pub fn World.is_complete(w: World) -> bool {
 pub fn World.is_right(w: World) -> bool {
     for s in w.shown { if s.state != "live" || str.from_utf8_lossy(s.text) != w.peer.text_of(s.block) { return false } }
     true
+}
+
+/// Whether every pane shows a beginning of what its terminal held on one run of the server: nothing twice,
+/// nothing left out and nothing in another order. One that takes input shows the run it goes to.
+pub fn World.is_in_order(w: World) -> bool {
+    w.shown.all({ s =>
+        let text = str.from_utf8_lossy(s.text)
+        let is_past = w.peer.past.any({ b => b.id == s.block && b.text.starts_with(text) })
+        w.peer.text_of(s.block).starts_with(text) || is_past && !(w.online && s.state == "live")
+    })
 }
 
 /// Whether each open socket still belongs to something.

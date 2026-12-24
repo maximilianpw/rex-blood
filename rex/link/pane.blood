@@ -13,10 +13,12 @@ fn Machine.attach(mut m: Machine, id: PaneId, session: str, block: str, now: u64
         phase: .Idle
         socket: 0
         ws: http.WsClient.closed()
+        incoming: Incoming {}
         ticket: .None
         mark: .None
         received: 0
         resume_until: 0
+        stuck_at: .None
         stream: rex.wire.TerminalStream.new(0)
         restarts: 0
         refusals: 0
@@ -135,14 +137,40 @@ fn Machine.interrupt(mut m: Machine, i: u64, now: u64) {
     m.panes[i].phase = .RetryResume { at }
 }
 
-/// Gives up on this stream and asks for a new one, from the contents on. `why` says what the server
-/// did wrong; when the network is to blame it is empty, and there is no limit to the tries.
-fn Machine.restart(mut m: Machine, i: u64, why: str, now: u64) {
+/// The contents or a message didn't come in time, though the server is alive.
+fn Machine.on_stuck(mut m: Machine, i: u64, now: u64) {
+    // When going on with the stream has brought nothing, only a new one can help.
+    if m.panes[i].contents is .Missing || m.panes[i].stuck_at == .Some(m.panes[i].received) {
+        m.restart(i, "", now)
+        return
+    }
+    m.panes[i].stuck_at = .Some(m.panes[i].received)
+    m.interrupt(i, now)
+}
+
+/// Another server took the place of the one this stream is from.
+fn Machine.start_over(mut m: Machine, i: u64) {
+    if m.panes[i].phase is .Idle | .Ended { return }
+    m.forget_stream(i)
+    m.panes[i].restarts = 0
+    m.panes[i].refusals = 0
+    m.panes[i].phase = .Idle
+    m.report(m.panes[i].id, .Attaching)
+}
+
+fn Machine.forget_stream(mut m: Machine, i: u64) {
     m.hang_up(i)
     m.panes[i].attempt = m.new_attempt()
     m.panes[i].mark = .None
     m.panes[i].ticket = .None
+    m.panes[i].stuck_at = .None
     m.forget_contents(i)
+}
+
+/// Gives up on this stream and asks for a new one, from the contents on. `why` says what the server
+/// did wrong; when the network is to blame it is empty, and there is no limit to the tries.
+fn Machine.restart(mut m: Machine, i: u64, why: str, now: u64) {
+    m.forget_stream(i)
     if !why.is_empty() {
         if m.panes[i].refusals == MAX_REFUSALS {
             m.end(i, why)

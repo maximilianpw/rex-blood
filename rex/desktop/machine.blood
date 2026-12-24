@@ -17,6 +17,9 @@ pub struct Machine {
     priv next_serial: u32,
     priv calls: Vec<InFlight>,
     priv notices: Vec<Notice>,
+    /// The serials of what was asked in vain. A notification that comes of it after all is taken back.
+    priv late: Vec<u32>,
+    priv clicks: Vec<Click>,
     /// The bus's own name for the program that shows notifications, once that program has answered.
     priv server: Option<str>,
     priv abilities: Option<Abilities>,
@@ -44,8 +47,8 @@ priv enum Phase {
 priv struct InFlight {
     serial: u32,
     purpose: Purpose,
-    /// When to tell the person that no answer came. The answer still counts after that.
-    patience: Option<u64>,
+    /// When it is given up, for a call that something waits for.
+    until: Option<u64>,
 }
 
 @derive(Eq, Show)
@@ -64,6 +67,7 @@ priv const BUS: Target = Target { name: "org.freedesktop.DBus", path: "/org/free
 
 priv const SECOND: u64 = 1_000_000_000
 priv const GREETING_TIMEOUT: u64 = 10 * SECOND
+priv const ANSWER_TIMEOUT: u64 = 5 * SECOND
 priv const LEAVE_TIMEOUT: u64 = SECOND
 priv const MAX_GREETING: u64 = 4096
 /// A bus that doesn't read gets nothing more to read.
@@ -82,6 +86,8 @@ pub fn Machine.new(uid: u32, has_bus: bool) -> Machine {
         next_serial: 1
         calls: Vec.new()
         notices: Vec.new()
+        late: Vec.new()
+        clicks: Vec.new()
         server: .None
         abilities: .None
         portal: .None
@@ -116,10 +122,9 @@ pub fn Machine.on_closed(mut m: Machine, now: u64) {
     let wait = match m.failures {
         0 => SECOND,
         1 => 2 * SECOND,
-        2 => 5 * SECOND,
-        _ => 10 * SECOND,
+        _ => 5 * SECOND,
     }
-    m.failures = std.num.min(m.failures + 1, 3)
+    m.failures = std.num.min(m.failures + 1, 2)
     m.phase = if m.leave_by is .Some(_) { .Stopped } else { .Waiting { retry_at: now + wait } }
     m.greeting.clear()
     m.frames = Frames.new()
@@ -161,7 +166,8 @@ pub fn Machine.deadline(m: Machine) -> Option<u64> {
         .Dialing | .Online => std.u64.MAX,
         .Stopped => return .None,
     }
-    for call in m.calls { next = std.num.min(next, call.patience ?? next) }
+    for call in m.calls { next = std.num.min(next, call.until ?? next) }
+    for click in m.clicks { next = std.num.min(next, click.until) }
     for notice in m.notices { if notice.waits_until() is .Some(until) { next = std.num.min(next, until) } }
     next = std.num.min(next, m.leave_by ?? next)
     if next == std.u64.MAX { .None } else { .Some(next) }
@@ -176,13 +182,10 @@ pub fn Machine.on_tick(mut m: Machine, now: u64) {
         .Greeting { until } | .Naming { until } => if now >= until { m.on_closed(now) },
         .Dialing | .Online | .Stopped => {}
     }
-    for i in 0..m.calls.len() {
-        if m.calls[i].patience is .Some(until) && now >= until {
-            m.calls[i].patience = .None
-            m.complain("Notifications don't work at the moment: the program that shows them doesn't answer.")
-        }
-    }
+    m.give_up_clicks(now)
+    m.give_up_calls(now)
     m.give_up_notes(now)
+    m.serve_notices(now)
     if m.leave_by is .Some(until) && now >= until { m.phase = .Stopped }
 }
 
@@ -208,7 +211,7 @@ fn Machine.receive(mut m: Machine, bytes: [u8], now: u64) {
         if !(m.phase is .Naming { .. } | .Online) { return }
         match message.kind {
             .Answer | .Error => m.on_answer(message, now),
-            .Signal => m.on_signal(message),
+            .Signal => m.on_signal(message, now),
             .Call => m.refuse(message),
         }
     }
@@ -218,7 +221,10 @@ fn Machine.receive(mut m: Machine, bytes: [u8], now: u64) {
 
 fn Machine.on_answer(mut m: Machine, message: Message, now: u64) {
     let index = m.calls.find_index({ call => message.answers == .Some(call.serial) })
-    let .Some(call) = m.calls.try_remove(index ?? m.calls.len()) else { return }
+    let .Some(call) = m.calls.try_remove(index ?? m.calls.len()) else {
+        m.on_late(message)
+        return
+    }
     match call.purpose {
         .Hello => if message.kind is .Answer { m.on_named() } else { m.on_closed(now) },
         .Abilities => m.on_abilities(message),
@@ -245,11 +251,11 @@ priv fn Machine.watch(mut m: Machine, source: Target, more: str) {
 }
 
 /// Only the bus fills in a sender, so a signal can't pretend to come from another program.
-fn Machine.on_signal(mut m: Machine, message: Message) {
+fn Machine.on_signal(mut m: Machine, message: Message, now: u64) {
     if message.sender is .None { return }
     let member = message.member ?? ""
     if message.sender == .Some(BUS.name) && member == "NameOwnerChanged" { m.on_owner(message) }
-    if message.sender == m.server && message.interface == .Some(NOTIFICATIONS.interface) { m.on_notice(member, message) }
+    if message.sender == m.server && message.interface == .Some(NOTIFICATIONS.interface) { m.on_notice(member, message, now) }
     if message.sender == m.portal && member == "SettingChanged" { m.on_setting(message) }
 }
 
@@ -285,9 +291,9 @@ priv fn Machine.refuse(mut m: Machine, call: Message) {
     }.encode())
 }
 
-fn Machine.call(mut m: Machine, target: Target, member: str, move body: Vec<Value>, move purpose: Purpose, patience: Option<u64>) {
+fn Machine.call(mut m: Machine, target: Target, member: str, move body: Vec<Value>, move purpose: Purpose, until: Option<u64>) {
     let serial = m.send(target, member, move body, false)
-    m.calls.push(InFlight { serial, purpose: move purpose, patience })
+    m.calls.push(InFlight { serial, purpose: move purpose, until })
 }
 
 /// A call whose answer doesn't matter.

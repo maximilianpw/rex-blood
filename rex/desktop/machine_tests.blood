@@ -78,7 +78,7 @@ test "a slow server ends up with the last note for each key, once" {
     w.advance(SECOND, 100_000)
     w.notify("a", "four")
     w.machine.withdraw("b", w.now)
-    w.settle()
+    w.wait(2)
     assert w.shows() == ["two", "gone"]
     w.bus.catch_up()
     w.settle()
@@ -86,27 +86,95 @@ test "a slow server ends up with the last note for each key, once" {
     assert w.events.is_empty()
 }
 
-test "an answer that comes after the person was told still counts" {
+test "a server that doesn't answer blocks nothing, and the next note tries again" {
     let w = world(Bus { is_slow: true })
     w.notify("a", "one")
-    for _ in 0u64..5 { w.settle() }
+    w.settle()
     assert w.take_events() == [
         .Failed { why: "Notifications can't be shown at the moment, because the desktop doesn't answer." }
     ]
     w.bus.catch_up()
+    w.settle()
+    assert w.shows() == []
     w.notify("a", "two")
     w.settle()
+    assert w.shows() == ["two"]
     w.bus.is_slow = true
     w.notify("a", "three")
-    w.notify("b", "four")
-    for _ in 0u64..5 { w.settle() }
+    w.wait(5)
     assert w.take_events() == [
         .Failed { why: "Notifications don't work at the moment: the program that shows them doesn't answer." }
     ]
-    w.bus.catch_up()
-    w.notify("a", "five")
+    w.bus.held.clear()
+    w.bus.is_slow = false
+    w.notify("a", "four")
+    w.notify("b", "five")
     w.settle()
     assert w.shows() == ["four", "five"]
+    assert w.events.is_empty()
+}
+
+test "a server that is slow to start gets the note when it is there" {
+    let w = world(Bus { is_slow: true })
+    w.settle()
+    w.notify("a", "one")
+    w.wait(7)
+    w.bus.catch_up()
+    w.wait(1)
+    assert w.shows() == ["one"]
+    assert w.events.is_empty()
+}
+
+test "what is shown only after it was given up is taken back" {
+    let w = world(Bus {})
+    w.notify("a", "one")
+    w.settle()
+    w.bus.is_slow = true
+    w.notify("a", "two")
+    w.notify("b", "three")
+    w.wait(6)
+    w.notify("b", "four")
+    w.wait(1)
+    assert w.shows() == ["two", "three", "four"]
+    w.bus.catch_up()
+    w.wait(1)
+    assert w.shows() == ["two", "four"]
+    w.machine.withdraw("a", w.now)
+    w.machine.withdraw("b", w.now)
+    w.wait(1)
+    assert w.shows() == []
+}
+
+test "a note that waited ten seconds is never shown, and neither is one that was withdrawn meanwhile" {
+    let w = world(Bus {})
+    w.is_there = false
+    w.notify("old", "old")
+    w.wait(6)
+    w.notify("new", "new")
+    w.notify("withdrawn", "withdrawn")
+    w.machine.withdraw("withdrawn", w.now)
+    w.wait(4)
+    w.is_there = true
+    w.wait(5)
+    assert w.shows() == ["new"]
+}
+
+test "a token that comes right after its click still goes with it" {
+    let w = world(Bus {})
+    w.notify("a", "Build")
+    w.notify("b", "Tests")
+    w.settle()
+    let server = w.bus.server ?? ""
+    for id in [10u32, 11] {
+        w.bus.signal(server, NOTIFICATIONS.interface, "ActionInvoked", [.Uint32(id), .Text("default")])
+        w.bus.close(id, 2)
+    }
+    w.bus.signal(server, NOTIFICATIONS.interface, "ActivationToken", [.Uint32(11), .Text("token-1")])
+    w.advance(1, 100_000)
+    assert w.take_events() == [.Clicked { key: "b", token: .Some("token-1") }]
+    w.advance(TOKEN_WAIT, 100_000)
+    assert w.take_events() == [.Clicked { key: "a", token: .None }]
+    w.settle()
     assert w.events.is_empty()
 }
 
@@ -199,7 +267,7 @@ test "a bus that comes back is found, and a note waits for it" {
     w.is_there = false
     for _ in 0u64..4 { w.settle() }
     w.notify("a", "two")
-    w.settle()
+    w.wait(3)
     w.is_there = true
     w.settle()
     assert w.shows() == ["one", "two"]
@@ -310,12 +378,13 @@ test "leaving doesn't wait long for a server that hangs" {
     assert w.machine.socket() is .None
 }
 
-test "whatever happens on the bus, the last note for each key is what is shown" {
-    verify.property(seed: 3401, trials: 250) { mut t =>
+test "whatever happens on the bus, a key shows its last note, and nothing once that is withdrawn" {
+    verify.property(seed: 3401, trials: 400) { mut t =>
         let w = world(Bus {})
         w.settle()
         // What each key should show, for those that nothing happened to since they were last asked for.
         let wanted: Map<str, str> = Map.new()
+        let given_up = false
         for n in 0u64..t.uint_span(0, 40) {
             let key = ["a", "b", "c"][t.pick(3)]
             match t.pick(9) {
@@ -340,7 +409,8 @@ test "whatever happens on the bus, the last note for each key is what is shown" 
                 7 => w.bus.catch_up(),
                 _ => {}
             }
-            w.advance(t.uint_span(0, SECOND / 2), t.uint_span(1, 300))
+            w.advance(t.uint_span(0, SECOND), t.uint_span(1, 300))
+            if !w.take_events().is_empty() { given_up = true }
         }
         w.bus.catch_up()
         w.settle()
@@ -348,8 +418,10 @@ test "whatever happens on the bus, the last note for each key is what is shown" 
         wanted.for_each { key, summary =>
             let shown = [text.clone() for text in w.shows() if text.starts_with(key)]
             let expected: Vec<str> = if summary.is_empty() { [] } else { [summary.clone()] }
-            if shown != expected { is_right = false }
+            if shown != expected && !(given_up && !summary.is_empty() && shown.len() <= 1) { is_right = false }
         }
-        is_right && w.events.is_empty()
+        for key in ["a", "b", "c"] { w.notify(key, "last") }
+        w.settle()
+        is_right && w.shows() == ["last", "last", "last"]
     }
 }
