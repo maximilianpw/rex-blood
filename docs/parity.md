@@ -626,7 +626,7 @@ The evidence for an entry is one or more tests that cover it, by their names. Ru
 
 | Feature | State | Evidence | Remarks |
 |---|---|---|---|
-| rex-blood attach and import from Rex Rune | done | [attach shows what the terminal prints and stops at the detach key](../rex/app/attach_tests.blood)<br>[Rex Rune's files become a config and a state, and nothing that is there is replaced](../rex/app/files_tests.blood) | rex-blood attach shows a terminal inside another one; rex-blood import-rune takes over settings and shortcuts of Rex Rune. |
+| rex-blood attach and import from Rex Rune | done | [attach shows what the terminal prints and stops at the key that leaves](../rex/app/attach_tests.blood)<br>[Rex Rune's files become a config and a state, and nothing that is there is replaced](../rex/app/files_tests.blood) | rex-blood attach shows a terminal inside another one; rex-blood import-rune takes over settings and shortcuts of Rex Rune. |
 
 ## Settings: rex-blood's own
 

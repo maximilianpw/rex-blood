@@ -166,6 +166,7 @@ One terminal of a session in the terminal that the person is in. `Attach` is a s
 - Looking at a terminal takes it only when nobody has it (`own_block` with `request`). A key, a paste or a press
   takes it from another client. Until then a larger one is cut to the rows around its cursor, and clicks aren't
   sent while these aren't the first ones.
+- It refuses to show the terminal that it runs in, by `REX_BLOCK`. Each picture would change what there is to draw.
 - Ctrl+] in a paste belongs to it. After a second of silence it leaves all the same. A paste that the connection cut
   isn't gone on with, or its lines could run as commands. The program gets the end of it instead. It gets a second
   end when the first may have been lost, because a shell takes every key for a part of the paste until then.
