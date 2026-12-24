@@ -42,7 +42,8 @@ action = "session.switch"
   Only the server knows the others, and it says so when they don't fit.
 - `when = "searching"` makes a shortcut work only while Find is open, whatever its action is. The same keys can do
   something else the rest of the time. `when = "always"` is the same as leaving it out.
-- `mode` puts a shortcut in one of Rex's key modes, such as `resize`. An entry under `[[shortcuts.modes]]` says whether
+- `mode` puts a shortcut in one of Rex's key modes, such as `resize`. It works only while that mode is on. The action
+  `client.mode.enter` with `args = { name = "resize" }` turns it on. An entry under `[[shortcuts.modes]]` says whether
   that mode is `exclusive`, whatever the Rex config of this computer or of the host says.
 - A removal frees the keys from rex-blood's own shortcuts and from those of the Rex config. With an `action` it frees
   them from that action only. It never touches your own `bindings`, so to replace a shortcut, remove the keys and bind
@@ -96,8 +97,8 @@ Whoever runs a server elsewhere writes its Rex config. Unless the host is [liste
 | Anything else in the window, such as going to another host's session, opening or closing a window or choosing a theme | only with Ctrl, Alt or Super, a function key, or in a key mode | no |
 
 - A key that you write with or that moves the cursor therefore never does something outside that host's sessions.
-- Diagnostics names each shortcut that was left out. A message says what was left out of an action. One answer can have
-  at most 32 things done.
+- Diagnostics names each shortcut that was left out. A message says what was left out of an action. An action can ask
+  for at most 32 things at once.
 - To have such a shortcut all the same, bind it in this computer's `config.toml` or Rex config, which may do anything.
 - A shortcut in the host's config that names an action of this computer's Rex config runs the host's own action of that
   name. Only one that you have too, on the same keys, runs this computer's.

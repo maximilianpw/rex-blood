@@ -27,6 +27,9 @@ Three other pages go on from here: [shortcuts.md](shortcuts.md), [config-lua.md]
 All of them are optional. [`examples/config.toml`](examples/config.toml) has every setting in it, and so has
 [`examples/init.lua`](examples/init.lua). What this page says about `config.toml` holds for `init.lua` in its place too.
 
+With `--config FILE` rex-blood reads that file instead. The option also goes with `attach` and `check-config`, before
+the command or after it.
+
 A setting in `config.toml` always wins, and the app can't change it. So leave out what you want to change in the app and
 have remembered, such as `sidebar.open`. Hosts and shortcuts from `state.toml` count beside yours.
 

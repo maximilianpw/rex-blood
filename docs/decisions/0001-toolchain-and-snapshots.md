@@ -1,7 +1,7 @@
 # 1. Toolchain and snapshot decoding
 
 **Choice.** Pin Blood 0.0.19 through nixpkgs' own recipe, on a pinned nixpkgs, and decode pane
-snapshots with libghostty-vt 1.1.0, which nixpkgs' recipe for 1.0.2 builds as well.
+snapshots with libghostty-vt 1.1.0, built with nixpkgs' recipe for 1.0.2.
 
 **Alternatives.** Blood 0.0.20 through blood.nix; Rex's `terminal.format` export instead of
 snapshots.

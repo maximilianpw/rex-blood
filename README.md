@@ -3,19 +3,21 @@
 A desktop client for [Rex](https://www.superlogical.com/rex), the terminal multiplexer, on Linux. It is written in
 [Blood](https://github.com/anomalyco/blood).
 
-**This is an unofficial project.** It is not made, checked or supported by Superlogical, who make Rex and its official apps.
+**This is an unofficial project.** It is not made, checked or supported by Superlogical, who make Rex and its official
+apps.
 
 rex-blood shows the hosts, sessions, tabs and panes of your Rex servers in a native window. The servers keep
 everything: closing rex-blood detaches, and all programs run on.
 
 ![Three panes with an editor, a test run and a server. In the sidebar an agent on another host needs input.](docs/pictures/dark.png)
 
-It is young, and so is the language it is written in. Expect rough edges, and see [what is missing](#compared-with-the-official-client).
+It is young, and so is the language it is written in. Expect rough edges, and see
+[what is missing](#compared-with-the-official-client).
 
 ## Install
 
-You need x86-64 Linux with Wayland or X11, a Vulkan driver, a CPU with AVX2, and a server of Rex 1.0.1 or
-later. It was mostly tried in Hyprland and Sway, and only briefly on X11. The package brings the fonts it uses by default.
+You need x86-64 Linux with Wayland or X11, a Vulkan driver, a CPU with AVX2, and a server of Rex 1.0.1 or later. It was
+mostly tried in Hyprland and Sway, and only briefly on X11. The package brings the fonts it uses by default.
 
 Try it with Nix:
 
@@ -43,7 +45,8 @@ With Home Manager, add the flake as an input and import its module:
 }
 ```
 
-[docs/nix.md](docs/nix.md) has more examples. The same repository is on [GitHub](https://github.com/maximilianpw/rex-blood) as a mirror.
+[docs/nix.md](docs/nix.md) has more examples. The same repository is on
+[GitHub](https://github.com/maximilianpw/rex-blood) as a mirror.
 
 ## Use
 
@@ -79,8 +82,9 @@ from Rex's `init.lua` work as they do in the official client. When two shortcuts
 
 ## Configure
 
-Everything has a default. [docs/config.md](docs/config.md) describes `~/.config/rex-blood/config.toml`, which can be a read-only file from
-Nix. rex-blood reads it again when it changes, and keeps the last good value of a setting with a mistake in it.
+Everything has a default. [docs/config.md](docs/config.md) describes `~/.config/rex-blood/config.toml`, which can be a
+read-only file from Nix. rex-blood reads it again when it changes, and keeps the last good value of a setting with a
+mistake in it.
 
 You can also write the config [in Lua](docs/config-lua.md), in `~/.config/rex-blood/init.lua`, with the functions
 that you know from Rex's own `init.lua`:
@@ -95,7 +99,8 @@ By default the window follows the light or dark look of your desktop, and the te
 
 ![The same window in the light look](docs/pictures/light.png)
 
-If you come from [Rex Rune](https://github.com/shuv1337/rex-rune), `rex-blood import-rune` makes a config from its settings and shortcuts.
+If you come from [Rex Rune](https://github.com/shuv1337/rex-rune), `rex-blood import-rune` makes a config from its
+settings and shortcuts.
 
 ## Compared with the official client
 

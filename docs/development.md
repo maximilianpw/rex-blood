@@ -103,8 +103,8 @@ up for the tests, and `rex/desktop/fake_session_bus_tests.blood` a D-Bus session
 ## Change the config
 
 A new setting needs a field in `Config`, a line in a `walk_` function in `rex/config/settings.blood`, a row in
-[config.md](config.md) and a line in both files of `docs/examples`. The tests say what is missing. It works in TOML
-and in Lua then, because one piece of code reads both.
+`rex/panels/settings_pages.blood`, a row in [config.md](config.md) and a line in both files of `docs/examples`. The
+tests say what is missing. It works in TOML and in Lua then, because one piece of code reads both.
 
 A new default shortcut, and a new setting that a shortcut can change, need a row in [shortcuts.md](shortcuts.md).
 
@@ -115,8 +115,8 @@ The functions that a config in Lua can call are in `rex/native/lua_prelude.blood
 ## Change Blood's packages
 
 Each file in `patches/` begins with a sentence or two on what it does, and they apply in the order of their names:
-the window, fonts and the GPU, the terminal view, `pkg/vt`. [Decision 7](decisions/0007-patched-window-library.md)
-says why there are any.
+the window, fonts and the GPU, the terminal view, `pkg/vt`, and last a fix from a later Blood.
+[Decision 7](decisions/0007-patched-window-library.md) says why there are any.
 
 Several patches touch the same lines, so let Git carry a change through the later ones. In a folder outside the
 checkout, make one commit of each patch:
