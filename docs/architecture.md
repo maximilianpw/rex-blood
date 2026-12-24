@@ -27,9 +27,6 @@ and kept out of Git.
 | `rex.transfer` | Files on their way to and from hosts behind the `Carrier` service, and the names and lists of files | sockets, files |
 | `rex.app` | `main`, the window's loop, files, and what connects all of the above | window, files |
 
-`rex.chrome-demo` draws invented scenes with `rex.chrome` and saves pictures of them. It isn't part of the
-program.
-
 ## Threads
 
 - The UI thread owns all application state and never waits for a socket.
