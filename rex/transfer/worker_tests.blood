@@ -1,0 +1,99 @@
+namespace rex.transfer
+
+test "only the newest word on how far a transfer is waits to be drained" {
+    let events: Vec<Event> = []
+    for n in 0u64..100 {
+        add_event(mut events, .Moved { id: 1, bytes: n })
+        add_event(mut events, .Moved { id: 2, bytes: n })
+        if n == 50 { add_event(mut events, .Sent { id: 1, at: 0 }) }
+    }
+    assert events == [.Sent { id: 1, at: 0 }, .Moved { id: 1, bytes: 99 }, .Moved { id: 2, bytes: 99 }]
+}
+
+test "addresses that are numbers aren't looked up, and a name that isn't found is a sentence" {
+    provide { NoNames } {
+        assert addresses_of(.Tcp { host: "192.0.2.7", port: 7639 }) == .Ok([std.sys.SocketAddr.parse_ip("192.0.2.7", 7639)?])
+        assert addresses_of(.Tcp { host: "box.example", port: 7639 }) == .Err("The name box.example couldn't be looked up.")
+        assert addresses_of(.Unix { path: "/x" }) == .Ok([])
+    }
+}
+
+priv layer NoNames: std.sys.Dns { fn resolve(host: str) -> Vec<str> fails { std.sys.DnsError } { [] } }
+
+priv layer Bell.Waking(waker: std.sys.Waker): Bell { fn ring() { waker.wake() } }
+
+/// Waits at most ten seconds for something other than how far a transfer is.
+priv fn next_event(mut poller: std.sys.Poller) -> Event needs { Carrier, std.sys.Poll } fails { std.sys.IoError } {
+    let events: Vec<Event> = []
+    let ready: Vec<std.sys.PollEvent> = []
+    loop {
+        Carrier.drain(mut events)
+        for event in events { if !(event is .Moved { .. }) { return event.clone() } }
+        assert std.sys.Poll.wait(mut poller, mut ready, .Some(10 * SECOND))? > 0
+    }
+}
+
+/// Takes one file of `whole`'s size, gives `whole`, and then doesn't answer.
+priv fn play(folder: str, whole: Vec<u8>, over: std.sync.Shared<std.sync.Atomic<bool>>) -> Vec<Depot>
+    needs { std.sys.Net, std.sys.Clock, std.os.Libc }
+{
+    let silent = Depot.offers(whole)
+    silent.mood = .IsSilent
+    let place = try { Place.open(folder, [Depot.wants(whole.len()), Depot.offers(whole), move silent])? } catch { _ => { assert false; return [] } }
+    while !over.with({ o => o.load(.Acquire) }) {
+        place.serve()
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    let depots = place.depots.clone()
+    place.close()
+    depots
+}
+
+test "the worker carries files over real sockets, tells how far it is and leaves nothing half-finished" {
+    provide {
+        std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live
+        NoNames, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks
+    } {
+        let folder = std.r#test.TempDir.with_prefix("rex-transfer")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let whole = some_bytes(5_000_000)
+        let over = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move over)
+        std.sys.Fs.write(folder.join("a")?, whole)?
+        let into = folder.join("in")?
+        let poller = std.sys.Poll.open()?
+        defer { let _ = (try std.sys.Poll.close(mut poller)).is_ok() }
+        let waker = poller.waker(WAKE)?
+        defer waker.release()
+        let bridge = Bridge.open()?
+        defer bridge.release()
+        let endpoint: rex.wire.Endpoint = .Unix { path: folder.join("rex.sock")? }
+        let place = folder.path()
+        let caller = std.perf.thread_id()
+        provide { Bell.Waking(waker) } {
+            scope {
+                let server = fork { play(place, whole, over) }
+                let worker = fork { work(bridge.share(), caller) }
+                provide { Carrier.Live(bridge) } {
+                    while !is_there("$place/rex.sock") { std.sys.Clock.sleep(std.time.millis(1)) }
+                    Carrier.ask(.Open { id: 1, files: [.Path("$place/a")] })
+                    assert (try next_event(mut poller)) == .Ok(.Ready { id: 1, files: [Named { name: "a", size: whole.len() }] })
+                    Carrier.ask(.Send { id: 1, at: 0, endpoint: endpoint.clone(), ticket: "AQIDBAUGBwgJCgsMDQ4PEA" })
+                    assert (try next_event(mut poller)) == .Ok(.Sent { id: 1, at: 0 })
+                    Carrier.ask(.Cancel { id: 1 })
+                    Carrier.ask(.Receive { id: 2, endpoint: endpoint.clone(), ticket: "AQIDBAUGBwgJCgsMDQ4PEA", folder: into.clone(), name: "b" })
+                    assert (try next_event(mut poller)) == .Ok(.Received { id: 2, path: "$into/b" })
+                    Carrier.ask(.Receive { id: 3, endpoint, ticket: "AQIDBAUGBwgJCgsMDQ4PEA", folder: into.clone(), name: "c" })
+                    while !is_there("$into/c") { std.sys.Clock.sleep(std.time.millis(1)) }
+                }
+                bridge.close()
+                assert worker.join() is .Ok(true)
+                assert bridge.has_left()
+                over.with { o => o.store(true, .Release) }
+                assert server.join() is .Ok(played) && played[0].complete && played[0].received == whole
+            }
+        }
+        assert std.sys.Fs.read("$into/b")? == whole
+        assert std.sys.Fs.list(into)?.len() == 1
+    }
+}

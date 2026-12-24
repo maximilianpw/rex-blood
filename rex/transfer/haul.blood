@@ -1,0 +1,435 @@
+namespace rex.transfer
+
+/// One transfer. What it has open is closed by `release`.
+struct Haul {
+    id: u64
+    /// What the poller calls it. No two of a run have the same.
+    number: u64
+    files: Vec<Held>
+    /// At most one, and so are the lines.
+    pipes: Vec<Pipe>
+    lines: Vec<Line>
+    over: bool
+}
+
+/// A file to send.
+struct Held { name: str, size: u64, content: Content }
+
+enum Content { File(std.os.Fd), Bytes(Vec<u8>) }
+
+struct Pipe { fd: Option<std.os.Fd>, name: str, bytes: Vec<u8>, watched: bool, until: u64 }
+
+/// The connection that carries a file.
+struct Line {
+    host: str
+    ticket: rex.wire.Ticket
+    stream: ByteStream
+    addresses: Vec<std.sys.SocketAddr>
+    /// Which address to try next.
+    next: u64
+    fd: Option<std.os.Fd>
+    connected: bool
+    /// When to try the next address.
+    dial_until: u64
+    /// What the poller watches: 0 nothing, 1 reading, 2 writing, 3 both.
+    watched: u8
+    way: Way
+    told: u64
+    told_at: u64
+}
+
+enum Way {
+    Up { at: u64 }
+    Down { file: std.os.Fd, path: str }
+}
+
+const SECOND: u64 = 1_000_000_000
+priv const TELL_EVERY: u64 = SECOND / 5
+const PIPE_TIME: u64 = 10 * SECOND
+priv const DIAL_TIME: u64 = 8 * SECOND
+/// How much one transfer moves before the others get a turn.
+priv const TURN: u64 = 1_048_576
+
+fn Haul.new(id: u64, number: u64) -> Haul { Haul { id, number, files: Vec.new(), pipes: Vec.new(), lines: Vec.new(), over: false } }
+
+fn Haul.release(move h: Haul) needs { std.sys.Fs, std.sys.Net, std.os.Libc } {
+    let Haul { files, pipes, lines, .. } = move h
+    for file in move files {
+        let Held { content, .. } = move file
+        if move content is .File(fd) { std.sys.Fs.close_quiet(move fd) }
+    }
+    for pipe in move pipes { pipe.release() }
+    for line in move lines { line.release() }
+}
+
+fn Pipe.release(move p: Pipe) needs { std.sys.Fs } {
+    let Pipe { fd, .. } = move p
+    if move fd is .Some(open) { std.sys.Fs.close_quiet(move open) }
+}
+
+/// Without the server's word that it is complete, a file that came in is removed.
+fn Line.release(move l: Line) needs { std.sys.Fs, std.sys.Net, std.os.Libc } {
+    let Line { fd, way, stream, .. } = move l
+    let done = stream.phase() == .Done
+    if move fd is .Some(open) {
+        // What the kernel still holds could complete a file that nobody wants any more.
+        if !done { rex.link.discard_unsent(open) }
+        std.sys.Net.close_quiet(move open)
+    }
+    if move way is .Down { file, path } {
+        std.sys.Fs.close_quiet(move file)
+        if !done { let _ = (try std.sys.Fs.remove(path)).is_ok() }
+    }
+}
+
+fn Haul.fail_with(mut h: Haul, why: str, mut events: Vec<Event>) {
+    if h.over { return }
+    h.over = true
+    events.push(.Failed { id: h.id, why: why.clone() })
+}
+
+/// Opens what is to be sent. Says `Ready` at once unless a pipe is among it.
+fn Haul.open(mut h: Haul, sources: Vec<Source>, now: u64, mut events: Vec<Event>) needs { std.sys.Fs } {
+    for source in sources {
+        if h.over { continue }
+        match source {
+            .Path(path) => match open_file(path) {
+                .Ok(held) => h.files.push(move held)
+                .Err(why) => h.fail_with(why, mut events)
+            }
+            .Pipe { fd, name } => h.take_pipe(std.os.from_raw(fd), name, now)
+        }
+    }
+    h.say_ready(mut events)
+}
+
+priv fn Haul.take_pipe(mut h: Haul, move fd: std.os.Fd, name: str, now: u64) needs { std.sys.Fs } {
+    if h.pipes.try_pop() is .Some(old) { old.release() }
+    h.pipes.push(Pipe { fd: .Some(move fd), name: name.clone(), bytes: Vec.new(), watched: false, until: now + PIPE_TIME })
+}
+
+priv fn Haul.say_ready(h: Haul, mut events: Vec<Event>) {
+    if h.over || !h.pipes.is_empty() { return }
+    events.push(.Ready { id: h.id, files: [Named { name: file.name.clone(), size: file.size } for file in h.files] })
+}
+
+priv fn open_file(path: str) -> Result<Held, str> needs { std.sys.Fs } {
+    let name = leaf(path)
+    let shown = rex.model.clean_text(name, 80)
+    // A pipe or a device could keep the thread waiting.
+    let opened: Result<std.os.Fd, str> = try { .Ok(std.sys.Fs.open(path, .ReadNonBlock)?) } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .Err("$shown doesn't exist.")
+        std.sys.IoError { kind: .Denied, .. } => .Err("$shown can't be read by this user.")
+        std.sys.IoError { .. } => .Err("$shown can't be read.")
+    }
+    match move opened {
+        .Err(why) => .Err(why)
+        .Ok(fd) => {
+            let found: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat_fd(fd)?) } catch { std.sys.IoError { .. } => .None }
+            let why = match found {
+                .Some(stat) if stat.kind == .File => return .Ok(Held { name, size: stat.len, content: .File(move fd) })
+                .Some(stat) if stat.kind == .Dir => "$shown is a folder. Only files can be sent."
+                .Some(_) => "$shown isn't an ordinary file."
+                .None => "$shown can't be read."
+            }
+            std.sys.Fs.close_quiet(move fd)
+            .Err(why)
+        }
+    }
+}
+
+/// Starts to send file `at`.
+fn Haul.send(mut h: Haul, at: u64, addresses: Result<Vec<std.sys.SocketAddr>, str>, endpoint: rex.wire.Endpoint, ticket: str, seed: u64, now: u64, mut events: Vec<Event>)
+    needs { std.sys.Fs, std.sys.Net, std.os.Libc }
+{
+    if h.over || at >= h.files.len() { return }
+    h.connect(addresses, endpoint, ticket, .Up { at }, seed, now, mut events)
+}
+
+fn Haul.receive(
+    mut h: Haul, folder: str, name: str, addresses: Result<Vec<std.sys.SocketAddr>, str>, endpoint: rex.wire.Endpoint, ticket: str, seed: u64, now: u64
+    mut events: Vec<Event>
+) needs { std.sys.Fs, std.sys.Net, std.os.Libc } {
+    match create_file(folder, safe_name(name)) {
+        .Ok((file, path)) => h.connect(addresses, endpoint, ticket, .Down { file: move file, path }, seed, now, mut events)
+        .Err(why) => h.fail_with(why, mut events)
+    }
+}
+
+/// How many files of one name a folder may have.
+priv const MOST_ALIKE: u64 = 1000
+
+/// Makes a new file. It never touches one that is there.
+priv fn create_file(folder: str, name: str) -> Result<(std.os.Fd, str), str> needs { std.sys.Fs } {
+    let made = try { std.sys.Fs.make_dir_all(folder)?; true } catch { std.sys.IoError { .. } => false }
+    if !made { return .Err("The folder $folder can't be made.") }
+    for n in 0..MOST_ALIKE {
+        let path = std.path.join(folder, numbered(name, n))
+        let created: Result<std.os.Fd, std.sys.IoKind> = try { .Ok(std.sys.Fs.open(path, .CreateNew)?) } catch { std.sys.IoError { kind, .. } => .Err(kind) }
+        match move created {
+            .Ok(fd) => return .Ok((move fd, path))
+            .Err(.Exists) => {}
+            .Err(_) => return .Err("Nothing can be saved in $folder.")
+        }
+    }
+    .Err("$folder has too many files called $name.")
+}
+
+priv fn Haul.connect(
+    mut h: Haul, addresses: Result<Vec<std.sys.SocketAddr>, str>, endpoint: rex.wire.Endpoint, ticket: str, move way: Way, seed: u64, now: u64
+    mut events: Vec<Event>
+) needs { std.sys.Fs, std.sys.Net, std.os.Libc } {
+    let host = match endpoint {
+        .Unix { .. } => "localhost"
+        .Tcp { host: name, port } => if name.contains(":") { "[$name]:$port" } else { "$name:$port" }
+    }
+    let parsed: Option<rex.wire.Ticket> = try { .Some(rex.wire.Ticket.parse(ticket)?) } catch { rex.wire.Malformed { .. } => .None }
+    let blank = parsed ?? rex.wire.Ticket { bytes: [0u8; 16] }
+    let line = Line {
+        host, ticket: blank, stream: ByteStream.new(host, blank, way is .Up { .. }, seed), addresses: Vec.new(), next: 0, fd: .None, connected: false
+        dial_until: now + DIAL_TIME, watched: 0, way: move way, told: 0, told_at: now
+    }
+    match (parsed, addresses) {
+        (.None, _) => line.stream.on_closed("The Rex server sent something rex-blood can't read.")
+        (_, .Err(why)) => line.stream.on_closed(why)
+        (_, .Ok(found)) => {
+            line.addresses = found.clone()
+            match endpoint {
+                .Unix { path } => line.open_unix(path, now)
+                .Tcp { .. } => line.next_address(now)
+            }
+        }
+    }
+    if h.lines.try_pop() is .Some(old) { old.release() }
+    h.lines.push(move line)
+    h.look_after(now, mut events)
+}
+
+priv fn Line.open_unix(mut l: Line, path: str, now: u64) needs { std.os.Libc, std.sys.Net } {
+    let opened: Option<std.os.Fd> = try { .Some(std.os.unix_connect_nonblocking(path)?) } catch { std.os.Errno { .. } => .None }
+    match move opened {
+        .Some(fd) => {
+            l.put_socket(move fd)
+            l.connected = true
+            l.stream.on_open(now)
+        }
+        .None => l.stream.on_closed("Rex isn't running there.")
+    }
+}
+
+priv fn Line.put_socket(mut l: Line, move fd: std.os.Fd) needs { std.sys.Net } {
+    // Closing the old one takes it out of the poller as well.
+    if std.mem.replace(mut l.fd, .Some(move fd)) is .Some(old) { std.sys.Net.close_quiet(move old) }
+    l.watched = 0
+    l.connected = false
+}
+
+/// The ticket is good for one hello, so another address can only be tried before that.
+priv fn Line.next_address(mut l: Line, now: u64) needs { std.sys.Net } {
+    while l.next < l.addresses.len() {
+        let address = l.addresses[l.next]
+        l.next += 1
+        let started: Option<std.os.TcpConnectStart> = try { .Some(std.sys.Net.connect_start(address)?) } catch { std.sys.IoError { .. } => .None }
+        l.dial_until = now + DIAL_TIME
+        match move started {
+            .Some(.Connected { fd }) => {
+                l.put_socket(move fd)
+                l.connected = true
+                l.stream.on_open(now)
+                return
+            }
+            .Some(.InProgress { fd }) => {
+                l.put_socket(move fd)
+                return
+            }
+            .None => {}
+        }
+    }
+    l.stream.on_closed("The host can't be reached.")
+}
+
+/// Something that the poller watches for this transfer is ready.
+fn Haul.on_ready(mut h: Haul, event: std.sys.PollEvent, now: u64, mut buffer: std.bytes.Bytes, mut events: Vec<Event>)
+    needs { std.sys.Fs, std.sys.Net, std.os.Libc }
+{
+    if h.over { return }
+    h.read_pipe(mut buffer, mut events)
+    if h.lines.is_empty() { return }
+    if !h.lines[0].connected { h.lines[0].connect_done(now) }
+    else if event.readable || event.hangup || event.error { h.lines[0].read(mut buffer, now) }
+    h.look_after(now, mut events)
+}
+
+fn Haul.read_pipe(mut h: Haul, mut buffer: std.bytes.Bytes, mut events: Vec<Event>) needs { std.sys.Fs } {
+    if h.pipes.is_empty() { return }
+    let ended = false
+    let why = ""
+    for _ in 0u64..64 {
+        buffer.clear()
+        let got: Result<u64, std.sys.IoKind> = match h.pipes[0].fd {
+            .Some(fd) => try { .Ok(std.sys.Fs.read_some_max(fd, mut buffer, 65536)?) } catch { std.sys.IoError { kind, .. } => .Err(kind) }
+            .None => .Ok(0)
+        }
+        match got {
+            .Ok(0) => ended = true
+            .Ok(_) => h.pipes[0].bytes.push_bytes(buffer.view_of())
+            .Err(.WouldBlock) => break
+            .Err(_) => why = "The clipboard couldn't be read."
+        }
+        if h.pipes[0].bytes.len() > MOST_PIPED { why = "What is on the clipboard is bigger than 64 MiB." }
+        if ended || !why.is_empty() { break }
+    }
+    if ended && h.pipes[0].bytes.is_empty() { why = "The clipboard is empty." }
+    if !ended && why.is_empty() { return }
+    let .Some(open) = h.pipes.try_pop() else { return }
+    let Pipe { fd, name, bytes, .. } = move open
+    if move fd is .Some(end) { std.sys.Fs.close_quiet(move end) }
+    h.files.push(Held { name, size: bytes.len(), content: .Bytes(move bytes) })
+    if why.is_empty() { h.say_ready(mut events) } else { h.fail_with(why, mut events) }
+}
+
+priv fn Line.connect_done(mut l: Line, now: u64) needs { std.sys.Net } {
+    let done = match l.fd {
+        .Some(fd) => try { std.sys.Net.connect_finish(fd)?; true } catch { std.sys.IoError { .. } => false }
+        .None => false
+    }
+    if done {
+        l.connected = true
+        l.stream.on_open(now)
+    } else { l.next_address(now) }
+}
+
+priv fn Line.read(mut l: Line, mut buffer: std.bytes.Bytes, now: u64) needs { std.sys.Fs, std.sys.Net } {
+    let read = 0u64
+    while read < TURN && !l.stream.is_over() {
+        buffer.clear()
+        let got: Result<u64, std.sys.IoKind> = match l.fd {
+            .Some(fd) => try { .Ok(std.sys.Net.recv_upto(fd, mut buffer, 65536)?) } catch { std.sys.IoError { kind, .. } => .Err(kind) }
+            .None => return
+        }
+        match got {
+            .Ok(count) if count > 0 => {
+                read += count
+                let came: Vec<u8> = Vec.new()
+                l.stream.on_bytes(buffer.view_of(), now, mut came)
+                l.save(came)
+            }
+            .Err(.WouldBlock) => return
+            .Ok(_) | .Err(_) => l.stream.on_closed("")
+        }
+    }
+}
+
+priv fn Line.save(mut l: Line, bytes: [u8]) needs { std.sys.Fs } {
+    if bytes.is_empty() { return }
+    let .Down { file, path } = l.way else { return }
+    if l.stream.count > MOST_RECEIVED {
+        l.stream.on_closed("${leaf(path)} is bigger than 2 GiB.")
+        return
+    }
+    let saved = try { std.sys.Fs.write_all(file, bytes)?; true } catch { std.sys.IoError { .. } => false }
+    if !saved { l.stream.on_closed("${leaf(path)} can't be saved. The disk may be full.") }
+}
+
+/// Moves what can be moved without waiting, and tells how it stands.
+fn Haul.look_after(mut h: Haul, now: u64, mut events: Vec<Event>) needs { std.sys.Fs, std.sys.Net, std.os.Libc } {
+    if h.over { return }
+    if !h.pipes.is_empty() && now >= h.pipes[0].until {
+        h.fail_with("The program that filled the clipboard doesn't answer.", mut events)
+        return
+    }
+    if h.lines.is_empty() { return }
+    h.lines[0].stream.on_tick(now)
+    if !h.lines[0].connected && !h.lines[0].stream.is_over() && now >= h.lines[0].dial_until { h.lines[0].next_address(now) }
+    if h.lines[0].connected { h.lines[0].pump(h.files, now) }
+    let id = h.id
+    match h.lines[0].stream.phase() {
+        .Done => {
+            match h.lines[0].way {
+                .Up { at } => events.push(.Sent { id, at })
+                .Down { path, .. } => {
+                    h.over = true
+                    events.push(.Received { id, path: path.clone() })
+                }
+            }
+            if h.lines.try_pop() is .Some(line) { line.release() }
+        }
+        .Failed { why } => h.fail_with(why, mut events)
+        _ => if h.lines[0].stream.count != h.lines[0].told && now >= h.lines[0].told_at + TELL_EVERY {
+            h.lines[0].told = h.lines[0].stream.count
+            h.lines[0].told_at = now
+            events.push(.Moved { id, bytes: h.lines[0].told })
+        }
+    }
+}
+
+priv fn Line.pump(mut l: Line, files: Vec<Held>, now: u64) needs { std.sys.Fs, std.sys.Net } {
+    let moved = 0u64
+    while moved < TURN && !l.stream.is_over() {
+        if l.way is .Up { at } && l.stream.wants() { l.stream.feed(files[at], now) }
+        if l.stream.is_over() || l.stream.unsent().is_empty() { return }
+        let took = match l.fd {
+            .Some(fd) => try { std.sys.Net.send_vectored2(fd, l.stream.unsent(), [])? } catch { std.sys.IoError { .. } => 0 }
+            .None => 0
+        }
+        if took == 0 { return }
+        l.stream.sent(took, now)
+        moved += took
+    }
+}
+
+/// Puts the next piece of `file` in, or the end of it.
+priv fn ByteStream.feed(mut s: ByteStream, file: Held, now: u64) needs { std.sys.Fs } {
+    let shown = rex.model.clean_text(file.name, 80)
+    let left = file.size - s.count
+    let piece = std.num.min(left, PIECE_MOST)
+    match file.content {
+        .Bytes(bytes) => if left > 0 { s.put(bytes[s.count..s.count + piece]) } else { s.finish(now) }
+        .File(fd) => {
+            let read = std.bytes.Bytes.new()
+            let got: Option<u64> = try { .Some(if piece > 0 { std.sys.Fs.read_at(fd, s.count, piece, mut read)? } else { 0 }) } catch {
+                std.sys.IoError { kind: .UnexpectedEof, .. } => .Some(0)
+                std.sys.IoError { .. } => .None
+            }
+            let size: u64 = if left > 0 { file.size } else { try { std.sys.Fs.size(fd)? } catch { std.sys.IoError { .. } => 0 } }
+            if got is .None { s.on_closed("$shown can't be read.") }
+            else if got != .Some(piece) || size != file.size { s.on_closed("$shown changed while it was read.") }
+            else if left > 0 { s.put(read.view_of()) } else { s.finish(now) }
+        }
+    }
+}
+
+fn Haul.deadline(h: Haul) -> Option<u64> {
+    let next: Option<u64> = .None
+    for pipe in h.pipes { next = .Some(pipe.until) }
+    for line in h.lines {
+        next = if line.connected { line.stream.deadline() } else { .Some(line.dial_until) }
+        if line.stream.count != line.told { next = .Some(std.num.min(next ?? std.u64.MAX, line.told_at + TELL_EVERY)) }
+    }
+    next
+}
+
+/// Has the poller watch what this transfer waits for.
+fn Haul.watch(mut h: Haul, mut poller: std.sys.Poller) needs { std.sys.Poll } {
+    let token = std.sys.Token { raw: h.number }
+    for i in 0u64..h.pipes.len() {
+        if !h.pipes[i].watched && h.pipes[i].fd is .Some(fd) { h.pipes[i].watched = register(mut poller, fd, token, 0, 1) }
+    }
+    for i in 0u64..h.lines.len() {
+        let wants = if !h.lines[i].connected { 2u8 } else if h.lines[i].stream.unsent().is_empty() && !h.lines[i].stream.wants() { 1u8 } else { 3u8 }
+        let before = h.lines[i].watched
+        if h.lines[i].fd is .Some(fd) && before != wants && register(mut poller, fd, token, before, wants) { h.lines[i].watched = wants }
+    }
+}
+
+priv fn register(mut poller: std.sys.Poller, fd: std.os.Fd, token: std.sys.Token, before: u8, wants: u8) -> bool needs { std.sys.Poll } {
+    let interest = match wants {
+        1 => std.sys.Interest.of(.Readable)
+        2 => std.sys.Interest.of(.Writable)
+        _ => std.sys.Interest.of(.Readable).with(.Writable)
+    }
+    try {
+        if before == 0 { std.sys.Poll.register_fd(mut poller, fd.borrow(), token, interest)? } else { std.sys.Poll.modify_fd(mut poller, fd.borrow(), token, interest)? }
+        true
+    } catch { std.sys.IoError { .. } => false }
+}

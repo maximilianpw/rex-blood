@@ -1,13 +1,16 @@
 namespace rex.app
 
-/// Both ring by ending a window's wait.
+/// They ring by ending a window's wait.
 layer LinkBell(host: u64): rex.link.Doorbell needs { rex.native.WindowWakeSys } { fn ring() { rex.native.wake_window(host) } }
+layer TransferBell(host: u64): rex.transfer.Bell needs { rex.native.WindowWakeSys } { fn ring() { rex.native.wake_window(host) } }
 layer DeskBell(host: u64): rex.desktop.Bell needs { rex.native.WindowWakeSys } { fn ring() { rex.native.wake_window(host) } }
 
 /// How often to look whether the config file changed.
 priv const FILE_CHECK: u64 = 1_000_000_000
 /// How long the first frame waits for the desktop to say whether it is light or dark.
 priv const SCHEME_WAIT: u64 = 100_000_000
+/// How long the end waits for files that were on their way to be put away.
+priv const CARRIER_WAIT: u64 = 1_000_000_000
 
 /// Shows the window until it closes. Every session on every server keeps running. `options` are what another window of
 /// this program is started with.
@@ -30,23 +33,30 @@ pub fn run_window(server: Option<rex.wire.Endpoint>, paths: Paths, app_id: str, 
     defer links.release()
     let desk = rex.desktop.Bridge.open()?
     defer desk.release()
+    let carrier = rex.transfer.Bridge.open()?
+    defer carrier.release()
     let caller = std.perf.thread_id()
     let name = client_name(rex.config.apply(files.parsed.config, files.parsed.set, files.state))
     let identity = rex.link.Identity { name: "rex-blood", version: VERSION, label: move name }
-    provide { LinkBell(window.host.host_handle()), DeskBell(window.host.host_handle()) } {
+    provide { LinkBell(window.host.host_handle()), DeskBell(window.host.host_handle()), TransferBell(window.host.host_handle()) } {
         scope {
             let worker = fork { rex.link.work(links.share(), identity, caller) }
             let first = fork { rex.link.help(links.share(), caller) }
             let second = fork { rex.link.help(links.share(), caller) }
             let third = fork { rex.link.help(links.share(), caller) }
             let desktop = fork { rex.desktop.work(desk.share(), caller) }
-            provide { rex.link.Rex.Live(links), rex.desktop.Desktop.Live(desk) } { live(mut window, mut files, server, client_name(rex.config.Config {}), options) }
+            let transfers = fork { rex.transfer.work(carrier.share(), caller) }
+            provide { rex.link.Rex.Live(links), rex.desktop.Desktop.Live(desk), rex.transfer.Carrier.Live(carrier) } { live(mut window, mut files, server, client_name(rex.config.Config {}), options) }
             links.close()
             desk.close()
+            carrier.close()
             let _ = worker.join()
             let _ = desktop.join()
+            let patience = std.sys.Clock.now() + CARRIER_WAIT
+            while !carrier.has_left() && std.sys.Clock.now() < patience { std.sys.Clock.sleep(std.time.millis(1)) }
             // Nothing can interrupt a look-up, so waiting for one could take minutes.
-            if links.is_busy() { std.os.exit(0) }
+            if links.is_busy() || !carrier.has_left() { std.os.exit(0) }
+            let _ = transfers.join()
             first.join()
             second.join()
             third.join()
@@ -56,7 +66,7 @@ pub fn run_window(server: Option<rex.wire.Endpoint>, paths: Paths, app_id: str, 
 }
 
 priv fn live(mut window: Window, mut files: Files, server: Option<rex.wire.Endpoint>, client_name: str, options: Vec<str>)
-    needs { ui.WindowHost, ui.LinuxHost, rex.link.Rex, rex.desktop.Desktop, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio }
+    needs { ui.WindowHost, ui.LinuxHost, rex.link.Rex, rex.desktop.Desktop, rex.transfer.Carrier, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio }
 {
     let config = rex.config.apply(files.parsed.config, files.parsed.set, files.state)
     let dark = config.appearance.mode != .System || is_desktop_dark()
@@ -65,11 +75,13 @@ priv fn live(mut window: Window, mut files: Files, server: Option<rex.wire.Endpo
     let app = App.new(Start { config_file: files.parsed.clone(), state: files.state.clone(), themes: files.theme_files.themes.clone(), theme_problems: files.theme_files.shown_problems(), dark, width: window.width, height: window.height, server: server.clone(), info: files.info(client_name) }, look, now)
     app.faces = window.faces
     window.options = options.clone()
+    app.transfers = Transfers.new(a_seed(), downloads_folder(), std.sys.Env.var_non_empty("HOME") ?? "")
     if missing is .Some(why) { app.say(why, .Warning, now) }
     if files.state_problem is .Some(why) { app.say(why, .Warning, now) }
     let next_check = now + FILE_CHECK
     let from_links: Vec<rex.link.Event> = []
     let from_desktop: Vec<rex.desktop.Event> = []
+    let from_carrier: Vec<rex.transfer.Event> = []
     while app.open {
         let until = earliest(.Some(next_check), earliest(window.next_frame(app), earliest(window.scrolled.deadline(), app.deadline(std.sys.Clock.now())))) ?? next_check
         let opens_at: Option<u64> = if window.opening is .Some((_, at)) { .Some(at) } else { .None }
@@ -80,6 +92,8 @@ priv fn live(mut window: Window, mut files: Files, server: Option<rex.wire.Endpo
         for event in move std.mem.replace(mut from_links, Vec.new()) { app.on_link(move event, now) }
         rex.desktop.Desktop.drain(mut from_desktop)
         for event in move std.mem.replace(mut from_desktop, Vec.new()) { app.on_desktop(move event, now) }
+        rex.transfer.Carrier.drain(mut from_carrier)
+        for event in move std.mem.replace(mut from_carrier, Vec.new()) { app.on_transfer(move event, now) }
         app.tick(now)
         if now >= next_check {
             next_check = now + FILE_CHECK
@@ -93,6 +107,12 @@ priv fn live(mut window: Window, mut files: Files, server: Option<rex.wire.Endpo
     if files.keep(app, window.plain) is .Some(why) { std.sys.Stdio.eprintln(why) }
 }
 
+priv fn a_seed() -> u64 needs { std.sys.Random } {
+    let seed = 0u64
+    for byte in std.sys.Random.bytes(8) ?? [7u8] { seed = (seed << 8) | byte.to_u64() }
+    seed
+}
+
 /// The desktop answers within a few milliseconds. A first frame before that could be in the wrong theme.
 priv fn is_desktop_dark() -> bool needs { rex.desktop.Desktop, std.sys.Clock } {
     let until = std.sys.Clock.now() + SCHEME_WAIT
@@ -102,7 +122,7 @@ priv fn is_desktop_dark() -> bool needs { rex.desktop.Desktop, std.sys.Clock } {
 
 /// Does what only the window can do, in order.
 fn Window.run_errands(mut w: Window, mut app: App, mut files: Files, now: u64)
-    needs { ui.WindowHost, ui.LinuxHost, rex.link.Rex, rex.desktop.Desktop, std.sys.Clock, std.sys.Fs }
+    needs { ui.WindowHost, ui.LinuxHost, rex.link.Rex, rex.desktop.Desktop, rex.transfer.Carrier, std.sys.Clock, std.sys.Fs }
 {
     while !app.errands.is_empty() {
         let errands = std.mem.replace(mut app.errands, Vec.new())
@@ -110,7 +130,7 @@ fn Window.run_errands(mut w: Window, mut app: App, mut files: Files, now: u64)
             match move errand {
                 .SetClipboard(text) => { let _ = w.host.clipboard_write(text) }
                 .SetSelected(text) => { let _ = w.host.primary_write(text) }
-                .ReadClipboard => app.pasted(w.host.clipboard_read() ?? "", now),
+                .ReadClipboard => w.paste(mut app, now),
                 .ReadSelected => app.pasted(w.host.primary_read() ?? "", now),
                 .ReadForProgram { pane, question } => {
                     let text = if question.is_about_selected() { w.host.primary_read() } else { w.host.clipboard_read() }
@@ -128,6 +148,9 @@ fn Window.run_errands(mut w: Window, mut app: App, mut files: Files, now: u64)
                 .SaveState => if files.save(app.state) is .Some(why) { app.say(why, .Warning, now) }
                 .ReadConfig => files.check(mut app, true, now),
                 .ImportTheme(path) => files.import_theme(path, mut app, now),
+                .Carry(order) => rex.transfer.Carrier.ask(order),
+                .Fetch { pane, path } => app.fetch_file(pane, path, now),
+                .TakeDrop { pane, files: listed } => app.dropped(pane, w.host.take_drop() ?? "", listed, now),
                 .Open(address) => w.open_address(address, now),
                 .OpenWindow => {
                     // The new window reads the state file to show what this one does, at the same size.
@@ -146,6 +169,19 @@ priv const OWN_PROGRAM: str = "/proc/self/exe"
 priv fn own_program() -> str needs { std.sys.Fs } {
     let path = std.sys.Fs.read_link(OWN_PROGRAM) catch { std.sys.IoError { .. } => return OWN_PROGRAM.clone() }
     if std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false } { path } else { OWN_PROGRAM.clone() }
+}
+
+/// Text goes to the terminal as it is. Files and an image go to the terminal's computer.
+priv fn Window.paste(mut w: Window, mut app: App, now: u64) needs { ui.WindowHost, ui.LinuxHost, rex.link.Rex, rex.desktop.Desktop } {
+    let text = w.host.clipboard_read() ?? ""
+    if app.takes_files() is .Some(pane) {
+        let files = rex.transfer.listed_files(w.host.clipboard_files() ?? "")
+        // File managers add the files' names as text. Those mean something only on this computer.
+        let as_text = !text.is_empty() && app.is_here(pane) && rex.transfer.listed_files(text) != files
+        if !files.is_empty() && !as_text { app.send_files(pane, [.Path(path.clone()) for path in files], now); return }
+        if text.is_empty() && w.host.clipboard_image() is .Some(fd) { app.send_files(pane, [.Pipe { fd, name: "pasted-image.png" }], now); return }
+    }
+    app.pasted(text, now)
 }
 
 /// How long an address waits for a token.

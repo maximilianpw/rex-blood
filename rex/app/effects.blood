@@ -16,6 +16,8 @@ pub fn App.on_desktop(mut a: App, move event: rex.desktop.Event, now: u64) needs
             a.stale = true
         }
         .Failed { why } => a.say(why, .Warning, now),
+        .Chosen { addresses } => a.chosen(addresses, now),
+        .NoChooser => a.ask_for_path(),
         .Clicked { key, token } => {
             if token is .Some(token) { a.errands.push(.ComeForward(token)) }
             let .Some((_, spot)) = a.announced.find { known => known.0 == key } else { return }
@@ -64,7 +66,7 @@ fn App.carry_out(mut a: App, move effects: Vec<rex.client.Effect>, now: u64) nee
                     .Copy(text),
                 ),
             }
-            .OpenUrl { url, spot } => if !a.follow_local(spot, url, now) { a.open_address(url, now) }
+            .OpenUrl { url, spot } => if !a.follow_local(spot, url, now) { a.open_link(a.pane_of(spot), url, now) }
             .OpenLocal { url } => a.open_address(url, now),
             .Ports { pane, result } => if !a.panels.ports_read(pane, result) { a.client.leave_ports() }
             .Ask { host, prompt } => a.panels.ask(host, prompt, a.facts_now()),
@@ -76,6 +78,7 @@ fn App.carry_out(mut a: App, move effects: Vec<rex.client.Effect>, now: u64) nee
                 a.panels.folder_read(ask, result, mut does)
                 a.perform(move does, now)
             }
+            .Passage { ask, result } => a.on_passage(ask, move result, now),
             .Changed => a.note_kept(),
         }
     }
@@ -134,7 +137,7 @@ fn App.act(mut a: App, pane: rex.link.PaneId, move acts: Vec<rex.screen.Act>, no
             .Copy(text) => a.errands.push(.SetClipboard(text)),
             .Selected(text) => a.errands.push(.SetSelected(text)),
             .PasteSelected => a.errands.push(.ReadSelected),
-            .Open(.Url(address)) => if !a.follow_link(pane, address, now) { a.open_address(address, now) }
+            .Open(.Url(address)) => if !a.follow_link(pane, address, now) { a.open_link(.Some(pane), address, now) }
             .Open(.File { path, .. }) => a.open_file(pane, path, now),
             .Say(text) => a.say(text, .Info, now),
         }
@@ -147,8 +150,12 @@ priv fn scheme_of(address: str) -> Option<str> {
     .Some(std.text.ascii_lower_str(scheme))
 }
 
-/// Opens an address from a terminal. Only web and mail addresses open without asking.
-fn App.open_address(mut a: App, address: str, now: u64) {
+/// Opens an address that a panel or a command names.
+fn App.open_address(mut a: App, address: str, now: u64) { a.open_link(a.client.focused_pane(), address, now) }
+
+/// Opens an address from a terminal, whose computer is the one that a `file:` address means. Only web and mail addresses
+/// open without asking.
+fn App.open_link(mut a: App, source: Option<rex.link.PaneId>, address: str, now: u64) {
     let scheme = scheme_of(address) ?? ""
     if scheme.is_empty() || address.contains("\n") || address.len() > 8192 {
         a.say("That link can't be opened.", .Warning, now)
@@ -157,6 +164,12 @@ fn App.open_address(mut a: App, address: str, now: u64) {
     }
     if scheme == "http" || scheme == "https" || scheme == "mailto" {
         a.errands.push(.Open(address.clone()))
+        return
+    }
+    if scheme == "file" {
+        if source is .Some(pane) && rex.transfer.path_of(address) is .Some(path) { a.open_file(pane, without_line(path), now) } else {
+            a.say("That link can't be opened.", .Warning, now)
+        }
         return
     }
     match a.config.terminal.links_open_apps {
@@ -174,13 +187,67 @@ fn App.open_address(mut a: App, address: str, now: u64) {
     }
 }
 
-/// A path only means something here when the terminal is on this computer.
-priv fn App.open_file(mut a: App, pane: rex.link.PaneId, path: str, now: u64) {
-    let .Some(spot) = a.client.spot_of(pane) else { return }
-    let hosts = a.client.hosts()
-    if hosts.any({ h => h.host == spot.host && h.local }) && path.starts_with("/") {
-        a.errands.push(.Open("file://$path"))
-    } else {
-        a.say("That file is on another computer.", .Info, now)
+/// Compilers write the line and the column behind the name.
+fn without_line(path: str) -> str {
+    let end = path.len()
+    for _ in 0u64..2 {
+        let start = end
+        while start > 0 && path.byte(start - 1) >= '0' && path.byte(start - 1) <= '9' { start -= 1 }
+        if start == end || start < 2 || path.byte(start - 1) != ':' { break }
+        end = start - 1
     }
+    path[..end].clone()
+}
+
+priv fn App.pane_of(a: App, spot: rex.client.Spot) -> Option<rex.link.PaneId> {
+    for terminal in a.terminals { if a.client.spot_of(terminal.pane) == .Some(spot.clone()) { return .Some(terminal.pane) } }
+    .None
+}
+
+/// A path means the pane's computer. A file on another one is fetched first.
+priv fn App.open_file(mut a: App, pane: rex.link.PaneId, path: str, now: u64) {
+    let shown = rex.model.clean_text(path, 300)
+    if a.config.terminal.links_open_files == .NeverOpen {
+        a.say("Links to files are turned off.", .Info, now)
+        return
+    }
+    let asks = a.config.terminal.links_open_files == .AskFirst
+    if a.is_here(pane) {
+        let .Some(whole) = a.whole_path(pane, path) else {
+            a.say("$shown can't be found, because this terminal's folder isn't known.", .Warning, now)
+            return
+        }
+        let address = rex.transfer.address_of(whole)
+        if !asks {
+            a.errands.push(.Open(address))
+            return
+        }
+        let confirm = rex.client.Confirm { title: "Open this file?", body: rex.model.clean_text(whole, 300), accept: "Open", destructive: false }
+        a.panels.confirm(confirm, .OpenUrl(address))
+        return
+    }
+    if !asks {
+        a.errands.push(.Fetch { pane, path: path.clone() })
+        return
+    }
+    let host = a.host_name(pane) ?? "another computer"
+    a.panels.confirm(
+        rex.client.Confirm {
+            title: "Download this file and open it?"
+            body: "$shown is on $host. It is saved in ${a.transfers.folder} first."
+            accept: "Download and open"
+            destructive: false
+        },
+        .FetchFile { pane, path: path.clone() },
+    )
+}
+
+/// A path on this computer from its root on.
+priv fn App.whole_path(a: App, pane: rex.link.PaneId, path: str) -> Option<str> {
+    if path.starts_with("/") { return .Some(path.clone()) }
+    let in_home = path == "~" || path.starts_with("~/")
+    let folder = if in_home { a.transfers.home.clone() } else { a.client.cwd_of(pane) }
+    if !folder.starts_with("/") { return .None }
+    let rest: str = if in_home { path[std.num.min(path.len(), 2)..].clone() } else { path.clone() }
+    .Some(std.path.join(folder, rest))
 }
