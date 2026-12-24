@@ -46,11 +46,11 @@ fn Client.line_up(mut c: Client, i: u64, j: u64, view: rex.wire.View) {
 }
 
 /// Status first, and the session on show before the others.
-priv fn Client.next_read(c: Client, i: u64, now: u64) -> Option<u64> {
+priv fn Client.next_read(c: Client, i: u64) -> Option<u64> {
     let on_show = c.hosts[i].selected.clone() ?? ""
     let best: Option<(u64, u64)> = .None
     for r in 0..c.hosts[i].reads.waiting.len() {
-        if now < c.hosts[i].reads.waiting[r].1 { continue }
+        if c.now < c.hosts[i].reads.waiting[r].1 { continue }
         let read = c.hosts[i].reads.waiting[r].0
         let rank = (if read.fact == .Status { 0 } else { 2 }) + (if read.session == on_show { 0 } else { 1 })
         if best is .None || best is .Some((least, _)) && rank < least { best = .Some((rank, r)) }
@@ -58,12 +58,12 @@ priv fn Client.next_read(c: Client, i: u64, now: u64) -> Option<u64> {
     match best { .Some((_, r)) => .Some(r), .None => .None }
 }
 
-fn Client.pump_reads(mut c: Client, now: u64) needs { rex.link.Rex } {
+fn Client.pump_reads(mut c: Client) needs { rex.link.Rex } {
     for i in 0..c.hosts.len() {
         if !c.hosts[i].is_online() { continue }
-        c.hosts[i].reads.expire(now)
-        while now >= c.hosts[i].reads.next_at && c.hosts[i].reads.open.len() < MAX_READS {
-            let .Some(r) = c.next_read(i, now) else { break }
+        c.hosts[i].reads.expire(c.now)
+        while c.now >= c.hosts[i].reads.next_at && c.hosts[i].reads.open.len() < MAX_READS {
+            let .Some(r) = c.next_read(i) else { break }
             let .Some((read, _)) = c.hosts[i].reads.waiting.try_remove(r) else { break }
             if c.is_known(i, read) { continue }
             let request = match read.fact {
@@ -72,8 +72,8 @@ fn Client.pump_reads(mut c: Client, now: u64) needs { rex.link.Rex } {
                 .Program => rex.wire.ask.program(read.session, read.block)
             }
             let call = c.ask(i, .Read(move read), move request)
-            c.hosts[i].reads.open.push((call, now))
-            c.hosts[i].reads.next_at = now + READ_GAP
+            c.hosts[i].reads.open.push((call, c.now))
+            c.hosts[i].reads.next_at = c.now + READ_GAP
         }
     }
 }
@@ -109,19 +109,18 @@ fn Client.on_read(
     read: Read,
     clock: u64,
     result: Result<std.json.Value, rex.link.CallError>,
-    now: u64,
 ) needs { rex.link.Rex } {
     c.hosts[i].reads.close(call)
     if c.session_at(i, read.session) is .Some(j) && c.hosts[i].sessions[j].facts.contains(read.block) {
         let is_gone = result is .Err(.Refused(refusal)) && refusal.status == 404
         let learned = result is .Ok(value) && c.hosts[i].learn(j, read, clock, value)
         if !learned && !is_gone && read.tries + 1u32 < READ_TRIES {
-            c.hosts[i].reads.waiting.push((Read { tries: read.tries + 1u32, ..read.clone() }, now + (RETRY << read.tries.to_u64())))
+            c.hosts[i].reads.waiting.push((Read { tries: read.tries + 1u32, ..read.clone() }, c.now + (RETRY << read.tries.to_u64())))
         } else if !learned && read.fact == .Status { c.hosts[i].sessions[j].take_status(read.block, clock, []) }
         c.end_answered(i, j, read.block)
         c.dirty = true
     }
-    c.pump_reads(now)
+    c.pump_reads()
 }
 
 priv fn Reads.close(mut r: Reads, call: u64) { r.open.retain { open => open.0 != call } }
@@ -172,20 +171,20 @@ priv fn Host.learn(mut host: Host, j: u64, read: Read, clock: u64, answer: std.j
     true
 }
 
-fn Client.on_block(mut c: Client, i: u64, j: u64, block: str, event: rex.wire.BlockEvent, now: u64) needs { rex.link.Rex } {
+fn Client.on_block(mut c: Client, i: u64, j: u64, block: str, event: rex.wire.BlockEvent) needs { rex.link.Rex } {
     let clock = c.hosts[i].clock
     let at = c.hosts[i].sessions[j].facts.ensure_str(block, Facts {})
     c.hosts[i].sessions[j].facts.with_value_mut(at) { mut facts => facts.take(event, clock) }
     let before = c.hosts[i].sessions[j].status.pane(block)
-    c.hosts[i].sessions[j].status.set_time(now)
+    c.hosts[i].sessions[j].status.set_time(c.now)
     c.hosts[i].sessions[j].status.apply(block, event, true)
     let after = c.hosts[i].sessions[j].status.pane(block)
     c.end_answered(i, j, block)
-    c.announce(i, j, block, before, after, event, now)
+    c.announce(i, j, block, before, after, event)
     c.see()
     match event {
         .ClipboardWritten(copied) => c.on_copied(i, j, block, copied)
-        .UrlClicked { url } => c.on_url_clicked(Spot { host: c.hosts[i].id, session: c.hosts[i].sessions[j].id.clone(), block: block.clone() }, url, now)
+        .UrlClicked { url } => c.on_url_clicked(Spot { host: c.hosts[i].id, session: c.hosts[i].sessions[j].id.clone(), block: block.clone() }, url)
         .TitleChanged { .. } | .PwdChanged { .. } | .ProgramChanged { .. } | .Bell | .Notification { .. } | .StatusChanged(_)
             | .StatusRemoved { .. } | .Progress { .. } | .SelectionCopied(_) | .ChildExited { .. } => c.dirty = true
         .Other { name } => if name == "ports_changed" { c.on_ports_changed(block) }
@@ -198,12 +197,12 @@ priv const OFFER_GAP: u64 = 10_000_000_000
 
 /// A server says that the person clicked a link. That counts once for each press in the pane. Without one the person is
 /// asked, but not over and over.
-priv fn Client.on_url_clicked(mut c: Client, move spot: Spot, url: str, now: u64) {
+priv fn Client.on_url_clicked(mut c: Client, move spot: Spot, url: str) {
     if !c.focused || c.focus() != .Some(spot.clone()) { return }
-    let is_meant = c.touched is .Some((touched, at)) && touched == spot && now <= at + CLICK_TIME
+    let is_meant = c.touched is .Some((touched, at)) && touched == spot && c.now <= at + CLICK_TIME
     if is_meant { c.touched = .None } else {
-        if now < c.next_offer_at { return }
-        c.next_offer_at = now + OFFER_GAP
+        if c.now < c.next_offer_at { return }
+        c.next_offer_at = c.now + OFFER_GAP
     }
     c.effects.push(.OpenUrl { url: url.clone(), spot, unasked: !is_meant })
 }

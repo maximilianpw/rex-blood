@@ -86,7 +86,7 @@ fn terminals_of(tab: rex.wire.Tab) -> Vec<str> {
 
 /// Attaches the terminals of the tab on show, and lets go of those that are gone or were on show
 /// too long ago.
-fn Client.keep_panes(mut c: Client, now: u64) needs { rex.link.Rex } {
+fn Client.keep_panes(mut c: Client) needs { rex.link.Rex } {
     let p: u64 = 0
     while p < c.panes.len() { if c.is_gone(p) { c.drop_pane(p) } else { p += 1 } }
     let .Some((i, j, k)) = c.tab_on_show() else { return }
@@ -106,7 +106,7 @@ fn Client.keep_panes(mut c: Client, now: u64) needs { rex.link.Rex } {
             if again { tries = c.panes[at].tries + 1u32 }
             c.drop_pane(at)
         }
-        c.open_pane(Spot { host, session: session.clone(), block: block.clone() }, tries, now)
+        c.open_pane(Spot { host, session: session.clone(), block: block.clone() }, tries)
     }
     while c.panes.len() > MAX_PANES {
         let .Some(oldest) = c.least_recent() else { return }
@@ -114,11 +114,11 @@ fn Client.keep_panes(mut c: Client, now: u64) needs { rex.link.Rex } {
     }
 }
 
-fn Client.open_pane(mut c: Client, spot: Spot, tries: u32, now: u64) needs { rex.link.Rex } {
+fn Client.open_pane(mut c: Client, spot: Spot, tries: u32) needs { rex.link.Rex } {
     let id = rex.link.PaneId { raw: c.next_pane }
     c.next_pane += 1
     rex.link.Rex.send(spot.host, .Attach { pane: id, session: spot.session.clone(), block: spot.block.clone() })
-    c.panes.push(Pane { id, spot: spot.clone(), opened_at: now, used: c.turn, tries })
+    c.panes.push(Pane { id, spot: spot.clone(), opened_at: c.now, used: c.turn, tries })
     c.dirty = true
 }
 
@@ -151,7 +151,7 @@ fn Client.drop_panes_of(mut c: Client, host: rex.link.HostId) needs { rex.link.R
     while c.panes.find_index({ pane => pane.spot.host == host }) is .Some(p) { c.drop_pane(p) }
 }
 
-fn Client.on_pane(mut c: Client, id: rex.link.PaneId, move event: rex.link.PaneEvent, now: u64) needs { rex.link.Rex } {
+fn Client.on_pane(mut c: Client, id: rex.link.PaneId, move event: rex.link.PaneEvent) needs { rex.link.Rex } {
     let .Some(p) = c.pane_at(id) else { return }
     if event is .Output(_) | .Resized(_) {
         c.effects.push(.Pane { pane: id, event: move event })
@@ -160,7 +160,7 @@ fn Client.on_pane(mut c: Client, id: rex.link.PaneId, move event: rex.link.PaneE
     match event {
         .Attaching => {
             c.panes[p].stream = .Opening
-            c.panes[p].opened_at = now
+            c.panes[p].opened_at = c.now
             c.panes[p].slow = false
         }
         .Restored { .. } | .Resumed => c.panes[p].stream = .Live,
@@ -253,7 +253,7 @@ fn Client.on_owned(mut c: Client, i: u64, session: str, blocks: Vec<str>, result
 }
 
 /// Sends every visible terminal of ours the size of its pane, and then the colours.
-fn Client.fit_panes(mut c: Client, now: u64) needs { rex.link.Rex } {
+fn Client.fit_panes(mut c: Client) needs { rex.link.Rex } {
     // One that is out of sight or someone else's by now waits for no size.
     for pane in mut c.panes { pane.resize_later = false }
     let .Some(stage) = c.stage else { return }
@@ -264,10 +264,10 @@ fn Client.fit_panes(mut c: Client, now: u64) needs { rex.link.Rex } {
         if !c.is_ours(i, j, spot.block) { continue }
         let grid = grid_for(area, stage)
         if c.panes[p].size != .Some(grid) && !c.panes[p].sizing {
-            if c.panes[p].size.is_some() && now < c.panes[p].sized_at + SIZE_GAP { c.panes[p].resize_later = true } else {
+            if c.panes[p].size.is_some() && c.now < c.panes[p].sized_at + SIZE_GAP { c.panes[p].resize_later = true } else {
                 c.panes[p].size = .Some(grid)
                 c.panes[p].sizing = true
-                c.panes[p].sized_at = now
+                c.panes[p].sized_at = c.now
                 let request = rex.wire.ask.resize(spot.session, spot.block, grid.cols, grid.rows, grid.width_px, grid.height_px)
                 let _ = c.ask(i, .Resize { pane: c.panes[p].id }, move request)
             }
@@ -313,14 +313,14 @@ priv fn cells_in(length: f32, cell: f32, least: f32) -> u16 {
     std.f32.min(std.f32.max(count, least), 1000.0).to_u16()
 }
 
-fn Client.on_resized(mut c: Client, id: rex.link.PaneId, now: u64) needs { rex.link.Rex } {
+fn Client.on_resized(mut c: Client, id: rex.link.PaneId) needs { rex.link.Rex } {
     let .Some(p) = c.pane_at(id) else { return }
     c.panes[p].sizing = false
-    c.fit_panes(now)
+    c.fit_panes()
 }
 
-fn Client.pace_sizes(mut c: Client, now: u64) needs { rex.link.Rex } {
-    if c.sizes_due() is .Some(at) && now >= at { c.fit_panes(now) }
+fn Client.pace_sizes(mut c: Client) needs { rex.link.Rex } {
+    if c.sizes_due() is .Some(at) && c.now >= at { c.fit_panes() }
 }
 
 fn Client.sizes_due(c: Client) -> Option<u64> {
@@ -330,10 +330,10 @@ fn Client.sizes_due(c: Client) -> Option<u64> {
 }
 
 /// Says so of terminals on show that take long to open.
-fn Client.notice_slow(mut c: Client, now: u64) {
+fn Client.notice_slow(mut c: Client) {
     if c.opening_due() is .None { return }
     for p in 0..c.panes.len() {
-        if c.panes[p].stream is .Opening && !c.panes[p].slow && now >= c.panes[p].opened_at + OPENING_GRACE {
+        if c.panes[p].stream is .Opening && !c.panes[p].slow && c.now >= c.panes[p].opened_at + OPENING_GRACE {
             c.panes[p].slow = true
             c.dirty = true
         }

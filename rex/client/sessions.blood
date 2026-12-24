@@ -256,17 +256,17 @@ fn Client.want_view(mut c: Client, i: u64, j: u64) needs { rex.link.Rex } {
 }
 
 /// Asks again for a view that couldn't be read, later each time.
-fn Client.retry_view(mut c: Client, i: u64, j: u64, now: u64) {
+fn Client.retry_view(mut c: Client, i: u64, j: u64) {
     let wait = std.num.min(SECOND << c.hosts[i].sessions[j].failed.to_u64(), LONGEST_WAIT)
     if c.hosts[i].sessions[j].failed < 10u32 { c.hosts[i].sessions[j].failed += 1u32 }
-    c.hosts[i].sessions[j].again_at = .Some(now + wait)
+    c.hosts[i].sessions[j].again_at = .Some(c.now + wait)
     c.dirty = true
 }
 
-fn Client.pace_views(mut c: Client, now: u64) needs { rex.link.Rex } {
+fn Client.pace_views(mut c: Client) needs { rex.link.Rex } {
     for i in 0..c.hosts.len() {
         for j in 0..c.hosts[i].sessions.len() {
-            if c.hosts[i].sessions[j].again_at is .Some(at) && now >= at {
+            if c.hosts[i].sessions[j].again_at is .Some(at) && c.now >= at {
                 c.hosts[i].sessions[j].again_at = .None
                 c.want_view(i, j)
             }
@@ -330,7 +330,7 @@ priv fn Client.keep_even(mut c: Client, i: u64, j: u64, before: rex.wire.View) n
     let .Some(after) = c.hosts[i].sessions[j].shown.clone() else { return }
     for tab in after.tabs {
         let .Some(k) = tab_index(before, tab.window_id) else { continue }
-        for resize in rex.model.keep_even(before.tabs[k], tab) { c.divide(i, j, tab, resize, c.now) }
+        for resize in rex.model.keep_even(before.tabs[k], tab) { c.divide(i, j, tab, resize) }
     }
 }
 
@@ -374,14 +374,14 @@ fn Session.set_owner(mut s: Session, block: str, owner: Option<str>) {
     s.show()
 }
 
-fn Client.on_session_event(mut c: Client, i: u64, j: u64, move event: rex.wire.SessionEvent, now: u64) needs { rex.link.Rex } {
+fn Client.on_session_event(mut c: Client, i: u64, j: u64, move event: rex.wire.SessionEvent) needs { rex.link.Rex } {
     match move event {
         .ViewChanged { revision } => {
             if revision > c.hosts[i].sessions[j].announced { c.hosts[i].sessions[j].announced = revision }
             c.want_view(i, j)
         }
         .OwnerChanged { block_id, owner } => c.on_owner(i, j, block_id, owner),
-        .Block { block_id, event: happened } => c.on_block(i, j, block_id, happened, now),
+        .Block { block_id, event: happened } => c.on_block(i, j, block_id, happened),
         .BlockClosed { block_id } => {
             c.hosts[i].sessions[j].status.forget(block_id)
             c.withdraw(i, block_id)
@@ -416,7 +416,7 @@ fn local_path(url: str) -> str {
 }
 
 /// Asks for something about a session and shows it at once.
-fn Client.wish(mut c: Client, i: u64, j: u64, move wish: Wish, now: u64) needs { rex.link.Rex } {
+fn Client.wish(mut c: Client, i: u64, j: u64, move wish: Wish) needs { rex.link.Rex } {
     if !c.hosts[i].is_online() { return }
     // The person has turned to another pane than the one that is on its way.
     if wish is .ShowTab { .. } | .Focus { .. } | .Restore { .. } {
@@ -428,13 +428,13 @@ fn Client.wish(mut c: Client, i: u64, j: u64, move wish: Wish, now: u64) needs {
         c.hosts[i].sessions[j].wishes[w].next = .Some(move wish)
         c.hosts[i].sessions[j].show()
         c.touch()
-        c.pace_wishes(now)
+        c.pace_wishes()
         return
     }
     let session = c.hosts[i].sessions[j].id.clone()
     let request = wish_request(session, wish)
     let call = c.ask(i, .Wish { session: move session }, move request)
-    c.hosts[i].sessions[j].wishes.push(Wished { wish: move wish, call: .Some(call), sent_at: now })
+    c.hosts[i].sessions[j].wishes.push(Wished { wish: move wish, call: .Some(call), sent_at: c.now })
     c.hosts[i].sessions[j].show()
     c.touch()
 }
@@ -450,7 +450,7 @@ priv fn wish_request(session: str, wish: Wish) -> rex.wire.Request {
     }
 }
 
-fn Client.on_wish(mut c: Client, i: u64, session: str, call: u64, result: Result<std.json.Value, rex.link.CallError>, now: u64) needs { rex.link.Rex } {
+fn Client.on_wish(mut c: Client, i: u64, session: str, call: u64, result: Result<std.json.Value, rex.link.CallError>) needs { rex.link.Rex } {
     let .Some(j) = c.session_at(i, session) else { return }
     let .Some(w) = c.hosts[i].sessions[j].wishes.find_index { wished => wished.call == .Some(call) } else { return }
     c.hosts[i].sessions[j].wishes[w].call = .None
@@ -466,7 +466,7 @@ fn Client.on_wish(mut c: Client, i: u64, session: str, call: u64, result: Result
         c.hosts[i].sessions[j].stale = true
         c.want_view(i, j)
     }
-    c.pace_wishes(now)
+    c.pace_wishes()
 }
 
 /// Most answers say which revision has the change, often before the event that announces it.
@@ -478,29 +478,29 @@ fn Client.heard_revision(mut c: Client, i: u64, j: u64, answer: std.json.Value) 
 }
 
 /// Sends on what a drag has got to, and lets go of wishes nobody answered.
-fn Client.pace_wishes(mut c: Client, now: u64) needs { rex.link.Rex } {
+fn Client.pace_wishes(mut c: Client) needs { rex.link.Rex } {
     for i in 0..c.hosts.len() {
         for j in 0..c.hosts[i].sessions.len() {
             let count = c.hosts[i].sessions[j].wishes.len()
             if count == 0 { continue }
-            c.hosts[i].sessions[j].give_up(now)
+            c.hosts[i].sessions[j].give_up(c.now)
             if c.hosts[i].sessions[j].wishes.len() < count {
                 c.hosts[i].sessions[j].show()
                 c.touch()
             }
-            for w in 0..c.hosts[i].sessions[j].wishes.len() { c.send_next(i, j, w, now) }
+            for w in 0..c.hosts[i].sessions[j].wishes.len() { c.send_next(i, j, w) }
         }
     }
 }
 
-priv fn Client.send_next(mut c: Client, i: u64, j: u64, w: u64, now: u64) needs { rex.link.Rex } {
+priv fn Client.send_next(mut c: Client, i: u64, j: u64, w: u64) needs { rex.link.Rex } {
     let wished = c.hosts[i].sessions[j].wishes[w]
-    if wished.call.is_some() || now < wished.sent_at + DRAG_GAP { return }
+    if wished.call.is_some() || c.now < wished.sent_at + DRAG_GAP { return }
     let .Some(wish) = wished.next.clone() else { return }
     let session = c.hosts[i].sessions[j].id.clone()
     let request = wish_request(session, wish)
     let call = c.ask(i, .Wish { session: move session }, move request)
-    c.hosts[i].sessions[j].wishes[w] = Wished { wish: move wish, call: .Some(call), sent_at: now }
+    c.hosts[i].sessions[j].wishes[w] = Wished { wish: move wish, call: .Some(call), sent_at: c.now }
 }
 
 fn Client.wishes_due(c: Client) -> Option<u64> {
