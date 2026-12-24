@@ -1,0 +1,282 @@
+namespace rex.client
+
+/// The blocks named in each request of a kind, in order.
+fn World.asked_blocks(mut w: World, method: str) -> Vec<str> {
+    let found: Vec<str> = []
+    for line in w.log {
+        if !line.starts_with("$method ") { continue }
+        let p = parsed(line[method.len() + 1..])
+        let many = texts(p, "block_ids")
+        found.push(if many.is_empty() { text(p, "block_id") } else { std.text.join(many, " ") })
+    }
+    w.log = []
+    found
+}
+
+fn World.owner(w: World, block: str) -> str {
+    for view in w.servers[0].sessions {
+        if find_block(view, block) is .Some((t, l, b)) { return view.tabs[t].layers[l].blocks[b].owner.clone() ?? "" }
+    }
+    ""
+}
+
+fn World.take_from_us(mut w: World, blocks: [str]) needs { rex.link.Rex, rex.link.RexControl } {
+    let request = rex.wire.ask.own_blocks("work", blocks, .Take)
+    if request is .Some(take) { w.other(0, take) }
+}
+
+const OWN: str = "session.own_block"
+const RESIZE: str = "com.superlogical.terminal.resize"
+const THEME: str = "com.superlogical.terminal.set_theme"
+
+fn dark() -> rex.wire.ask.Theme { rex.wire.ask.Theme { foreground: "#FFFFFF", background: "#101010", cursor: "", palette: [], dark: true } }
+
+test "the panes on screen are taken, then sized, then coloured" {
+    provide { rex.link.Rex.Memory } {
+        let w = world_with(setup(["desk"]))
+        w.client.set_colors(.Some(dark()), w.now)
+        w.start(0, two_sessions())
+        let asked = [line.clone() for line in w.log if line.starts_with(OWN) || line.starts_with(RESIZE) || line.starts_with(THEME)]
+        assert asked[0].starts_with(OWN)
+        assert asked[1].starts_with(RESIZE) && asked[1].contains("\"columns\":50,\"rows\":30,\"cell_width_px\":10,\"cell_height_px\":20")
+        assert asked[2].starts_with(THEME)
+        assert asked.len() == 5
+        assert w.owner("a") == "client:me" && w.owner("b") == "client:me" && w.owner("c") == ""
+    }
+}
+
+test "a window without the focus takes nothing, and takes what is on screen when it gets it" {
+    provide { rex.link.Rex.Memory } {
+        let w = world_with(setup(["desk"]))
+        w.client.set_focused(false, w.now)
+        w.start(0, two_sessions())
+        assert w.asked_blocks(OWN).is_empty()
+        w.take_from_us(["a"])
+        w.client.set_focused(true, w.now)
+        w.run()
+        assert w.asked_blocks(OWN) == ["a b"]
+    }
+}
+
+test "a pane that another client takes is left to it" {
+    provide { rex.link.Rex.Memory } {
+        let w = world(two_sessions())
+        w.log = []
+        w.take_from_us(["b"])
+        assert w.owner("b") == "client:other"
+        assert w.client.panes()[1].foreign && !w.client.panes()[0].foreign
+        w.client.set_stage(Stage { gap: 8.0, ..a_stage() }, w.now)
+        w.pass(SECOND_NS)
+        // The size belongs to its owner.
+        assert w.asked_blocks(RESIZE) == ["a"]
+        assert w.owner("b") == "client:other"
+    }
+}
+
+test "a key takes the focused pane back, sizes it again and still comes after the taking" {
+    provide { rex.link.Rex.Memory } {
+        let w = world(two_sessions())
+        w.take_from_us(["a"])
+        w.log = []
+        w.type_key("x")
+        let lines = [line.clone() for line in w.log if !line.starts_with("session.view")]
+        assert lines[0].starts_with(OWN) && lines[1].starts_with("client.key") && lines[2].starts_with(RESIZE)
+        w.log = []
+        w.type_key("y")
+        assert w.asked_blocks(OWN).is_empty()
+    }
+}
+
+test "a click takes the pane under it, a wheel and a passing pointer don't" {
+    provide { rex.link.Rex.Memory } {
+        let w = world(two_sessions())
+        w.take_from_us(["a", "b"])
+        w.log = []
+        assert w.client.wheel(w.pane("b"), 3u16, 4u16, 0, 1, w.now)
+        assert w.client.mouse(w.pane("b"), .Motion(.None), 3u16, 4u16, "", w.now)
+        w.run()
+        assert w.owner("b") == "client:other"
+        assert w.client.mouse(w.pane("b"), .Press(.Left), 3u16, 4u16, "", w.now)
+        w.run()
+        assert w.owner("b") == "client:me" && w.owner("a") == "client:other"
+    }
+}
+
+test "a paste takes the pane it goes to" {
+    provide { rex.link.Rex.Memory } {
+        let w = world(two_sessions())
+        w.take_from_us(["b"])
+        assert w.client.paste(w.pane("b"), "text", w.now)
+        w.run()
+        assert w.owner("b") == "client:me"
+    }
+}
+
+test "another tab is taken when this window shows it, not when another client does" {
+    provide { rex.link.Rex.Memory } {
+        let w = world(two_sessions())
+        w.take_from_us(["c"])
+        w.other(0, rex.wire.ask.focus_tab("work", "w2"))
+        assert w.window() == "w2" && w.owner("c") == "client:other"
+        w.go("work", .Some("w1"))
+        w.go("work", .Some("w2"))
+        assert w.owner("c") == "client:me"
+    }
+}
+
+test "a terminal that nobody owns is taken without asking twice" {
+    provide { rex.link.Rex.Memory } {
+        let w = world(two_sessions())
+        w.log = []
+        if rex.wire.ask.disown_blocks("work", ["a"]) is .Some(request) { w.other(0, request) }
+        assert w.asked_blocks(OWN) == ["a"]
+        w.servers[0].broken = [(OWN, "no")]
+        if rex.wire.ask.disown_blocks("work", ["a"]) is .Some(request) { w.other(0, request) }
+        w.pass(SECOND_NS)
+        assert w.asked_blocks(OWN) == ["a"]
+    }
+}
+
+test "leaving gives every terminal back" {
+    provide { rex.link.Rex.Memory } {
+        let w = world(two_sessions())
+        w.go("work", .Some("w2"))
+        w.log = []
+        w.client.leave()
+        for asked in rex.link.RexControl.asked() {
+            if asked is .Command { command: .Call { request, .. }, .. } { w.log.push("${request.method} ${request.payload}") }
+        }
+        assert w.asked_blocks("session.disown_block") == ["a b c"]
+    }
+}
+
+test "zoom, floating panes and minimized ones decide what is taken and sized, and all stay attached" {
+    provide { rex.link.Rex.Memory } {
+        let session = a_session("work", [with_float(a_tab("w1", beside("s", leaf("a"), leaf("b"))), "f")])
+        session.tabs[0].zoomed_block_id = .Some("a")
+        session.tabs[0].tiled_zoomed_block_id = .Some("a")
+        let w = world([session])
+        assert w.streamed(0) == "a b f"
+        assert [pane.spot.block.clone() for pane in w.client.panes()] == ["a", "f"] || [pane.spot.block.clone() for pane in w.client.panes()] == ["a"]
+        assert w.owner("b") == ""
+        assert w.asked(RESIZE)[0].contains("\"columns\":100,\"rows\":30")
+        w.run_command(.ZoomPane)
+        assert w.client.panes().len() == 3
+        assert w.owner("b") == "client:me" && w.owner("f") == "client:me"
+        w.client.focus_pane(w.pane("f"), w.now, mut w.effects)
+        w.run()
+        w.run_command(.MinimizeFloatingPane)
+        assert [pane.spot.block.clone() for pane in w.client.panes()] == ["a", "b"]
+        assert w.client.placement().minimized.len() == 1
+        assert w.streamed(0) == "a b f"
+        w.client.restore_layer("layer-f", w.now)
+        assert w.focused() == "f" && w.client.panes().len() == 3
+        w.run()
+        assert w.focused() == "f"
+    }
+}
+
+test "sizes are sent one at a time and only when they change" {
+    provide { rex.link.Rex.Memory } {
+        let w = world([a_session("work", [a_tab("w1", leaf("a"))])])
+        w.log = []
+        w.servers[0].slow = [RESIZE]
+        for width in 1..20 {
+            w.now += SECOND_NS / 200
+            w.client.set_stage(Stage { area: rex.model.Area { w: 1000.0 + width.to_f32() * 10.0, h: 600.0 }, ..a_stage() }, w.now)
+            w.run()
+        }
+        assert w.servers[0].held.len() == 1
+        w.release(0)
+        w.pass(SECOND_NS)
+        let sizes = w.asked(RESIZE)
+        assert sizes.len() == 2 && sizes[1].contains("\"columns\":119")
+        w.client.set_stage(Stage { area: rex.model.Area { w: 1193.0, h: 600.0 }, ..a_stage() }, w.now)
+        w.pass(SECOND_NS)
+        assert w.asked(RESIZE).is_empty()
+    }
+}
+
+test "the grid leaves room for the header and the padding" {
+    let stage = Stage { header: 24.0, cells: Cells { width: 8.7, height: 20.0, pad_x: 8.0, pad_y: 6.0, width_px: 9u16, height_px: 20u16 }, ..a_stage() }
+    assert grid_for(rex.model.Area { w: 8.7 * 80.0 + 16.0, h: 24.0 + 12.0 + 20.0 * 24.0 }, stage) == Grid { cols: 80u16, rows: 24u16, width_px: 9u16, height_px: 20u16 }
+    assert grid_for(rex.model.Area { w: 5.0, h: 5.0 }, stage) == Grid { cols: 2u16, rows: 1u16, width_px: 9u16, height_px: 20u16 }
+}
+
+test "tabs shown lately stay attached, 24 terminals at most" {
+    provide { rex.link.Rex.Memory } {
+        let w = world([a_session("work", [a_tab("w$n", leaf("b$n")) for n in 0..30])])
+        for n in 0..30 { w.go("work", .Some("w$n")) }
+        assert w.servers[0].streams.len() == 24
+        assert !w.servers[0].streams.any({ stream => stream.1 == "b5" })
+        assert w.servers[0].streams.any({ stream => stream.1 == "b6" })
+        w.log = []
+        w.go("work", .Some("w10"))
+        assert w.asked("attach").is_empty()
+        assert w.effects.any({ effect => effect is .Drop { .. } })
+    }
+}
+
+test "a terminal that closed for no reason but is still there is opened again, three times at most" {
+    provide { rex.link.Rex.Memory } {
+        let w = world([a_session("work", [a_tab("w1", leaf("a"))])])
+        let first = w.pane("a")
+        w.end_stream("a", "")
+        assert w.pane("a") != first && w.streamed(0) == "a"
+        for _ in 0..5 { w.end_stream("a", "") }
+        assert w.asked("attach a").len() == 4
+        assert w.client.panes()[0].note == .Some("The terminal has closed.")
+    }
+}
+
+test "a terminal that failed says why, and typing opens it again" {
+    provide { rex.link.Rex.Memory } {
+        let w = world([a_session("work", [a_tab("w1", leaf("a"))])])
+        w.end_stream("a", "The server sent something that can't be read.")
+        assert w.client.panes()[0].note == .Some("The server sent something that can't be read.")
+        w.type_key("x")
+        assert w.client.panes()[0].note == .None
+        assert w.streamed(0) == "a"
+    }
+}
+
+fn World.end_stream(mut w: World, block: str, why: str) needs { rex.link.Rex, rex.link.RexControl } {
+    let pane = w.pane(block)
+    if w.servers[0].streams.find_index({ stream => stream.0 == pane }) is .Some(at) { let _ = w.servers[0].streams.try_remove(at) }
+    rex.link.RexControl.happen(.Pane { pane, event: .Ended { why: why.clone() } })
+    w.run()
+}
+
+test "a terminal that takes long to open says so" {
+    provide { rex.link.Rex.Memory } {
+        let w = world([a_session("work", [a_tab("w1", leaf("a"))])])
+        rex.link.RexControl.happen(.Pane { pane: w.pane("a"), event: .Attaching })
+        w.run()
+        assert w.client.panes()[0].note == .None
+        w.pass(SECOND_NS)
+        assert w.client.panes()[0].note == .Some("Opening the terminal.")
+    }
+}
+
+test "a block that isn't a terminal has a pane but no stream" {
+    provide { rex.link.Rex.Memory } {
+        let session = a_session("work", [a_tab("w1", beside("s", leaf("a"), leaf("b")))])
+        session.tabs[0].layers[0].blocks[1].creator_name = "com.example.notes"
+        let w = world([session])
+        assert w.streamed(0) == "a"
+        let row = w.client.panes()[1].clone()
+        assert row.pane == .None && row.kind == "com.example.notes" && !row.foreign
+    }
+}
+
+fn World.type_key(mut w: World, key: str) needs { rex.link.Rex, rex.link.RexControl } {
+    let _ = w.client.press(a_press(key), rex.keys.Context {}, w.now, mut w.effects)
+    w.run()
+}
+
+fn a_press(chord: str) -> rex.keys.Press {
+    let parsed = rex.keys.Chord.parse(chord) catch { _ => rex.keys.Chord { key: .Escape } }
+    let press = rex.keys.Press.from_chord(parsed)
+    if chord.len() == 1 { press.text = chord.clone() }
+    press
+}
