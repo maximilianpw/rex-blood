@@ -196,7 +196,10 @@ all of them have said what they have.
 - `TabRow`, `PaneRow` and `MinimizedRow` carry what the program says about its state, and the first two also its
   name and since when. The start is known only for a state that an event told. A `HostRow` sums up its sessions,
   and keeps why the host was away while it is connecting again.
-- Only the focused pane of the focused window may set the clipboard.
+- Only the focused pane of the focused window may set the clipboard. A question for it (OSC 52 with `?`) comes in the
+  bytes of the terminal and no server answers it, so `Screen` hears it and `rex/app/clipboard.blood` answers, for the
+  same pane only. While one question waits for the person, others are dropped. An Enter within 0.6 seconds was typed
+  for something else and doesn't count.
 
 ## The desktop
 
