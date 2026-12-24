@@ -1,0 +1,26 @@
+# Third-party notices
+
+rex-blood is under the MIT licence in [LICENSE](LICENSE). It also contains work by others. An installed
+copy has all the licence texts named here in `share/licenses/rex-blood`.
+
+rex-blood is unofficial. Rex belongs to its owners, who have no part in this project.
+
+## Adapted in this repository
+
+- `rex/look`: themes, colours and sizes from Rex Rune (MIT, © 2026 shuv), Blood's bterm (MIT, © 2026
+  Anomaly) and Ghostty (MIT, © 2024 Mitchell Hashimoto, Ghostty contributors).
+  [rex/look/NOTICE.md](rex/look/NOTICE.md) says what came from where and has the licence text.
+- `rex/keys/fixture_tests.blood`: a keymap that Rex Rune (MIT, © 2026 shuv) recorded from a Rex server. The
+  licence text is the same.
+
+## Compiled into the program
+
+- Blood's standard library and packages (MIT, © 2026 Anomaly), with the works listed in Blood's own
+  `THIRD-PARTY-NOTICES.md` and `UNICODE-LICENSE.txt`. They aren't in this repository. `nix run .#vendor`
+  copies them from <https://github.com/anomalyco/blood>.
+
+## Loaded when it starts
+
+libghostty-vt, wgpu-native, wayland, libxcb, libxkbcommon, HarfBuzz, Fontconfig, FreeType, D-Bus and the
+Vulkan loader are separate libraries. No part of them is in this repository or in the program, and each
+comes with its own licence.
