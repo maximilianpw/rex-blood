@@ -127,7 +127,7 @@ args = { increase = 2 }
 | `notifications.activity.tab_activity` | `notifications.show_in_tabs` | true or false |
 | `notifications.activity.idle_in_activity` | `sidebar.idle_in_activity` | true or false |
 | `notifications.activity.system_notifications` | `notifications.desktop` | true or false |
-| `notifications.activity.status_working` | `notifications.working`, `notifications.show_working_in_tabs` | `value`, `notifications` or `tabs` |
+| `notifications.activity.status_working` | `notifications.working`, `notifications.show_working_in_tabs` | `value`, `notifications`, `tabs` |
 | `notifications.activity.status_blocked` | `notifications.blocked` | `value`, `notifications` |
 | `notifications.activity.status_error` | `notifications.error` | `value`, `notifications` |
 | `notifications.activity.status_done` | `notifications.done` | `value`, `notifications` |
