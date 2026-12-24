@@ -4,13 +4,13 @@ namespace rex.desktop
 struct Notification {
     key: str,
     /// The server's number for what it shows.
-    id: Option<u32>,
+    id: Option<u32> = .None,
     /// What the server was given and hasn't answered yet. Until it does, nothing more is asked about
     /// this one, because its number is what replaces or withdraws it.
-    unanswered: Option<PendingNote>,
+    unanswered: Option<PendingNote> = .None,
     next: NextStep,
     /// Lets a window come to the front. It comes just before the click it is for.
-    token: Option<str>,
+    token: Option<str> = .None,
 }
 
 /// A click whose token hasn't come yet. Some programs send it only after the click.
@@ -53,13 +53,15 @@ fn BusConnection.notify(mut bus: BusConnection, note: Note, now: u64) {
     let next = NextStep.Show(PendingNote {
         note: Note {
             key: note.key.clone()
-            summary: clean_text(note.summary, MAX_SUMMARY, false)
+            summary: clean_text(note.summary, MAX_SUMMARY)
             body: clean_text(note.body, MAX_BODY, true)
             urgent: note.urgent
         }
         until: now + NOTE_LIFE
     })
-    if bus.notification_of(note.key) is .Some(i) { bus.notifications[i].next = move next } else {
+    if bus.notification_of(note.key) is .Some(i) {
+        bus.notifications[i].next = move next
+    } else {
         if bus.notifications.len() >= MAX_NOTIFICATIONS {
             let .Some(oldest) = bus.notifications.find_index({ n => n.unanswered is .None }) else {
                 bus.complain("Too many notifications wait for an answer from the desktop.")
@@ -67,7 +69,7 @@ fn BusConnection.notify(mut bus: BusConnection, note: Note, now: u64) {
             }
             let _ = bus.notifications.try_remove(oldest)
         }
-        bus.notifications.push(Notification { key: note.key.clone(), id: .None, unanswered: .None, next: move next, token: .None })
+        bus.notifications.push(Notification { key: note.key.clone(), next: move next })
     }
     bus.send_notifications(now)
 }
@@ -91,14 +93,14 @@ fn BusConnection.send_notifications(mut bus: BusConnection, now: u64) {
 priv fn BusConnection.send_notification(mut bus: BusConnection, i: u64, now: u64) {
     match std.mem.replace(mut bus.notifications[i].next, .Nothing) {
         .Nothing => {}
-        .Withdraw => if std.mem.replace(mut bus.notifications[i].id, .None) is .Some(id) {
+        .Withdraw => if std.mem.take(mut bus.notifications[i].id) is .Some(id) {
             bus.call(NOTIFICATIONS, "CloseNotification", [.Uint32(id)], .Withdraw, .Some(now + ANSWER_TIMEOUT))
         },
         .Show(wanted) => {
             let .Some(abilities) = bus.abilities else {
                 bus.notifications[i].next = .Show(wanted)
                 if !bus.calls.any({ call => call.purpose is .Abilities }) {
-                    bus.call(NOTIFICATIONS, "GetCapabilities", Vec.new(), .Abilities, .Some(now + ANSWER_TIMEOUT))
+                    bus.call(NOTIFICATIONS, "GetCapabilities", [], .Abilities, .Some(now + ANSWER_TIMEOUT))
                 }
                 return
             }
@@ -114,7 +116,7 @@ fn notify_body(note: Note, replaces: u32, abilities: Abilities) -> Vec<Value> {
     [
         .Text("rex-blood"), .Uint32(replaces), .Text(""), .Text(note.summary.clone())
         .Text(if abilities.markup { escape_markup(note.body) } else { note.body.clone() })
-        .Array { of: "s", items: if abilities.actions { [.Text("default"), .Text("Show")] } else { Vec.new() } }
+        .Array { of: "s", items: if abilities.actions { [.Text("default"), .Text("Show")] } else { [] } }
         .Array {
             of: "{sv}"
             items: [
@@ -133,7 +135,7 @@ fn BusConnection.on_abilities(mut bus: BusConnection, message: Message) {
         return
     }
     if bus.notifier is .None { bus.notifier = message.sender.clone() }
-    let words: Vec<Value> = match message.body.get_view(0) { .Some(.Array { items, .. }) => items.clone(), _ => Vec.new() }
+    let words: Vec<Value> = match message.body.get_view(0) { .Some(.Array { items, .. }) => items.clone(), _ => [] }
     bus.abilities = .Some(Abilities { markup: words.contains(.Text("body-markup")), actions: words.contains(.Text("actions")) })
 }
 
@@ -155,8 +157,12 @@ fn BusConnection.on_late_answer(mut bus: BusConnection, message: Message) {
     let .Some(i) = bus.given_up.find_index({ serial => message.answers == .Some(serial) }) else { return }
     let _ = bus.given_up.try_remove(i)
     let .Some(.Uint32(id)) = message.body.get_view(0) else { return }
-    if message.kind is .Answer && !bus.notifications.any({ n => n.id == .Some(id) }) { bus.call_without_answer(NOTIFICATIONS, "CloseNotification", [.Uint32(id)]) }
+    if message.kind is .Answer && !bus.notifications.any({ n => n.id == .Some(id) }) {
+        bus.call_without_answer(NOTIFICATIONS, "CloseNotification", [.Uint32(id)])
+    }
 }
+
+priv const TIMED_OUT: u32 = 1
 
 /// The server says what happened to a notification, which can be another program's.
 fn BusConnection.on_notification_signal(mut bus: BusConnection, member: str, message: Message, now: u64) {
@@ -172,7 +178,7 @@ fn BusConnection.on_notification_signal(mut bus: BusConnection, member: str, mes
         ("ActivationToken", .Some(.Text(token))) => if is_token(token) { bus.notifications[i].token = .Some(token.clone()) },
         ("ActionInvoked", .Some(.Text("default"))) => {
             let key = bus.notifications[i].key.clone()
-            match std.mem.replace(mut bus.notifications[i].token, .None) {
+            match std.mem.take(mut bus.notifications[i].token) {
                 .Some(token) => bus.events.push(.Clicked { key, token: .Some(token) }),
                 .None => bus.clicks.push(Click { id, key, until: now + TOKEN_WAIT }),
             }
@@ -182,8 +188,6 @@ fn BusConnection.on_notification_signal(mut bus: BusConnection, member: str, mes
         _ => {}
     }
 }
-
-priv const TIMED_OUT: u32 = 1
 
 priv fn is_token(text: str) -> bool {
     if text.is_empty() || text.len() > MAX_TOKEN { return false }
@@ -200,7 +204,7 @@ fn BusConnection.forget_shown(mut bus: BusConnection) {
     for notification in mut bus.notifications {
         notification.id = .None
         notification.token = .None
-        if std.mem.replace(mut notification.unanswered, .None) is .Some(wanted) && notification.next is .Nothing { notification.next = .Show(wanted) }
+        if std.mem.take(mut notification.unanswered) is .Some(wanted) && notification.next is .Nothing { notification.next = .Show(wanted) }
     }
     bus.notifications.retain({ n => n.next is .Show(_) })
 }

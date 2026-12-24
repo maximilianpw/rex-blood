@@ -2,28 +2,35 @@ namespace rex.desktop
 
 /// What the worker thread and `Desktop.Live` pass to each other.
 priv struct SharedState {
-    orders: Vec<Order>,
-    events: Vec<Event>,
-    scheme: Preference,
+    orders: Vec<Order> = [],
+    events: Vec<Event> = [],
+    scheme: Preference = .Awaited,
     /// The bell rang and nobody drained since.
-    rung: bool,
-    closing: bool,
+    rung: bool = false,
+    closing: bool = false,
     addresses: Vec<BusAddress>,
     poller: Option<std.sys.Poller>,
     /// For the programs that it starts. Only the thread that starts everything can read it.
     environment: Vec<str>,
 }
 
-priv enum Order { Notify(Note), Withdraw { key: str }, Open { target: str, token: Option<str> }, NewWindow { program: str, args: Vec<str> }, ChooseFiles { title: str } }
+priv enum Order {
+    Notify(Note),
+    Withdraw { key: str },
+    Open { target: str, token: Option<str> },
+    NewWindow { program: str, args: Vec<str> },
+    ChooseFiles { title: str },
+}
 
 /// Joins `Desktop.Live` to the thread behind it, `work`.
 // Its parts are linear, so it is too. Saying so would stop it from crossing to another thread (Blood 0.0.19).
 pub struct Bridge {
-    priv shared: std.sync.Shared<std.sync.Mutex<Vec<SharedState>>>,
+    priv shared: std.sync.Shared<std.sync.Mutex<SharedState>>,
     priv waker: std.sys.Waker,
 }
 
 priv const WAKE: std.sys.Token = std.sys.Token { raw: 0 }
+
 /// Finds out where the session's bus is, but doesn't call it yet.
 pub fn Bridge.open() -> Bridge needs { std.sys.Env, std.sys.Poll } fails { std.sys.IoError } {
     Bridge.to(session_addresses(), environment())?
@@ -33,12 +40,8 @@ fn Bridge.to(move addresses: Vec<BusAddress>, move environment: Vec<str>) -> Bri
     let poller = std.sys.Poll.open()?
     errdefer { let _ = (try std.sys.Poll.close(mut poller)).is_ok() }
     let waker = poller.waker(WAKE)?
-    let desks: Vec<SharedState> = Vec.with_capacity(1)
-    desks.push(SharedState {
-        orders: Vec.new(), events: Vec.new(), scheme: .Awaited, rung: false, closing: false
-        addresses: move addresses, poller: .Some(move poller), environment: move environment
-    })
-    Bridge { shared: std.sync.Shared.new_mutex(move desks), waker: move waker }
+    let shared = SharedState { addresses: move addresses, poller: .Some(move poller), environment: move environment }
+    Bridge { shared: std.sync.Shared.new_mutex(move shared), waker: move waker }
 }
 
 pub fn Bridge.share(b: Bridge) -> Bridge { Bridge { shared: b.shared.share(), waker: b.waker.share() } }
@@ -51,12 +54,12 @@ pub fn Bridge.release(move b: Bridge) {
 
 /// Tells the worker to take back what it shows and leave.
 pub fn Bridge.close(b: Bridge) {
-    std.sync.Shared.with_mutex(b.shared) { mut d => d[0].closing = true }
+    std.sync.Shared.with_mutex(b.shared) { mut d => d.closing = true }
     b.waker.wake()
 }
 
 priv fn Bridge.order(b: Bridge, move order: Order) {
-    std.sync.Shared.with_mutex(b.shared) { mut d => d[0].orders.push(move order) }
+    std.sync.Shared.with_mutex(b.shared) { mut d => d.orders.push(move order) }
     b.waker.wake()
 }
 
@@ -67,12 +70,11 @@ pub layer Desktop.Live(bridge: Bridge): Desktop {
     fn open(target: str, token: Option<str>) { bridge.order(.Open { target: target.clone(), token: token.clone() }) }
     fn new_window(program: str, args: Vec<str>) { bridge.order(.NewWindow { program: program.clone(), args: args.clone() }) }
     fn choose_files(title: str) { bridge.order(.ChooseFiles { title: title.clone() }) }
-    fn scheme() -> Preference { std.sync.Shared.with_mutex(bridge.shared) { mut d => d[0].scheme } }
+    fn scheme() -> Preference { std.sync.Shared.with_mutex(bridge.shared) { mut d => d.scheme } }
     fn drain(mut events: Vec<Event>) {
         std.sync.Shared.with_mutex(bridge.shared) { mut d =>
-            let fresh = std.mem.replace(mut d[0].events, Vec.new())
-            for event in move fresh { events.push(move event) }
-            d[0].rung = false
+            events.append_move(std.mem.take(mut d.events))
+            d.rung = false
         }
     }
 }
@@ -86,7 +88,7 @@ pub fn work(move bridge: Bridge, caller: u64) -> bool
 {
     defer Bridge.release(move bridge)
     let (taken, addresses, environment) = std.sync.Shared.with_mutex(bridge.shared) { mut d =>
-        (std.mem.replace(mut d[0].poller, .None), std.mem.replace(mut d[0].addresses, Vec.new()), std.mem.replace(mut d[0].environment, Vec.new()))
+        (std.mem.take(mut d.poller), std.mem.take(mut d.addresses), std.mem.take(mut d.environment))
     }
     let .Some(poller) = move taken else { return false }
     if std.perf.thread_id() == caller {
@@ -95,31 +97,15 @@ pub fn work(move bridge: Bridge, caller: u64) -> bool
         return false
     }
     let bus = BusConnection.new(std.os.current_euid() ?? 0, !addresses.is_empty())
-    let socket = BusSocket { number: 0, fd: .None, watched: false, is_full: false }
-    let openers: Vec<Opener> = Vec.new()
-    let ready: Vec<std.sys.PollEvent> = Vec.new()
+    let socket = BusSocket {}
+    let openers: Vec<Opener> = []
+    let ready: Vec<std.sys.PollEvent> = []
     let buffer = std.bytes.Bytes.with_capacity(READ_SIZE)
     let is_leaving = false
     loop {
-        let (orders, closing) = std.sync.Shared.with_mutex(bridge.shared) { mut d =>
-            (std.mem.replace(mut d[0].orders, Vec.new()), d[0].closing)
-        }
+        let (orders, closing) = std.sync.Shared.with_mutex(bridge.shared) { mut d => (std.mem.take(mut d.orders), d.closing) }
         let now = std.sys.Clock.now()
-        for order in move orders {
-            match move order {
-                .Notify(note) => bus.notify(note, now),
-                .Withdraw { key } => bus.withdraw(key, now),
-                .ChooseFiles { title } => bus.choose_files(title, now),
-                .Open { target, token } => match Opener.open(OPENER, target, environment, token, now) {
-                    .Ok(opener) => openers.push(move opener),
-                    .Err(why) => bus.events.push(.Failed { why }),
-                },
-                .NewWindow { program, args } => match Opener.new_window(program, args, environment, now) {
-                    .Ok(opener) => openers.push(move opener),
-                    .Err(why) => bus.events.push(.Failed { why }),
-                },
-            }
-        }
+        for order in move orders { carry_out(move order, mut bus, mut openers, environment, now) }
         if closing && !is_leaving {
             bus.leave(now)
             is_leaving = true
@@ -127,12 +113,12 @@ pub fn work(move bridge: Bridge, caller: u64) -> bool
         bus.on_tick(now)
         socket.follow(mut bus, mut poller, addresses, now)
         for why in reap_openers(mut openers, now) { bus.events.push(.Failed { why: why.clone() }) }
-        if hand_over(bridge, bus.preference(), std.mem.replace(mut bus.events, Vec.new())) { Bell.ring() }
+        if hand_over(bridge, bus.preference(), std.mem.take(mut bus.events)) { Bell.ring() }
         if is_leaving && bus.has_left() { break }
 
         let next = bus.deadline()
         for opener in openers { next = .Some(std.num.min(next ?? opener.look_at, opener.look_at)) }
-        let timeout: Option<u64> = match next { .Some(at) => .Some(at - std.num.min(now, at)), .None => .None }
+        let timeout: Option<u64> = match next { .Some(at) => .Some(at.saturating_sub(now)), .None => .None }
         let count = try { std.sys.Poll.wait(mut poller, mut ready, timeout)? } catch { std.sys.IoError { .. } => 0 }
         if count > 0 && ready.any({ event => event.token.raw == socket.number && event.token != WAKE }) {
             socket.read(mut bus, mut buffer)
@@ -141,17 +127,27 @@ pub fn work(move bridge: Bridge, caller: u64) -> bool
     let BusSocket { fd, .. } = move socket
     if move fd is .Some(open) { std.sys.Net.close_quiet(move open) }
     for opener in move openers { opener.let_go() }
-    let closed = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false }
-    closed
+    (try std.sys.Poll.close(mut poller)).is_ok()
+}
+
+priv fn carry_out(move order: Order, mut bus: BusConnection, mut openers: Vec<Opener>, environment: Vec<str>, now: u64) needs { std.sys.Process } {
+    let started = match move order {
+        .Notify(note) => return bus.notify(note, now),
+        .Withdraw { key } => return bus.withdraw(key, now),
+        .ChooseFiles { title } => return bus.choose_files(title, now),
+        .Open { target, token } => Opener.open(OPENER, target, environment, token, now),
+        .NewWindow { program, args } => Opener.new_window(program, args, environment, now),
+    }
+    match move started { .Ok(opener) => openers.push(move opener), .Err(why) => bus.events.push(.Failed { why }) }
 }
 
 /// Whether the bell has to ring for `events`.
 priv fn hand_over(bridge: Bridge, scheme: Preference, move events: Vec<Event>) -> bool {
     std.sync.Shared.with_mutex(bridge.shared) { mut d =>
-        d[0].scheme = scheme
+        d.scheme = scheme
         if events.is_empty() { return false }
-        for event in move events { add_event(mut d[0].events, move event) }
-        !std.mem.replace(mut d[0].rung, true)
+        for event in move events { add_event(mut d.events, move event) }
+        !std.mem.replace(mut d.rung, true)
     }
 }
 
