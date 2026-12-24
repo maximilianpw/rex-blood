@@ -1,7 +1,7 @@
 # Development
 
 You need Nix with flakes on x86-64 Linux, and a CPU with AVX2. The flake pins everything else: Blood 0.0.19,
-libghostty-vt, Lua 5.1 and the window libraries.
+libghostty-vt, Lua 5.1 and the window libraries. [Reading the code](reading.md) says where to start.
 
 ## Build and run
 
@@ -16,19 +16,43 @@ nix run . -- attach       # one terminal of a session, in this terminal
 ## Work on the code
 
 ```sh
-nix run .#vendor          # once, and after Blood's version changes
+nix run .#vendor          # once, and after a change in patches/ or of Blood's version
 nix develop
 ```
 
 `vendor` copies Blood's own packages into `std/` and `pkg/`, with the patches in `patches/` applied. Git ignores
 both. Don't edit them: the next `vendor` replaces them, and `nix build` never looks at them.
 
-## Change Blood's packages
+`nix develop` opens a shell with Blood in it. Its `BLOOD_CC` is a C compiler that knows where the libraries are
+(`nix/blood-cc.nix`). Outside this shell, Blood builds its window toolkit without windows and says nothing.
 
-Each file in `patches/` begins with a sentence or two on what it does, and they apply in the order of their
-names. To change one of Blood's files, copy it first, edit the copy in `pkg/`, and put the output of `diff -u` in a
-patch of its own with paths like `a/pkg/ui/window.blood`. Then `git add` the patch and run `vendor` again, which
-fails when a patch no longer applies. [Decision 7](decisions/0007-patched-window-library.md) says why there are any.
+## Try a change
+
+Don't try a change on the Rex server that you work in. This starts another one:
+
+```sh
+tools/test-server.sh
+```
+
+It needs the `rex` command. The server has its own home directory, config and socket, all in one new folder in `/tmp`.
+Ctrl+C stops it, ends its sessions and deletes the folder.
+
+The script prints a command that opens a window on this server. Run it in a second terminal, in the shell of
+`nix develop`. It looks like this:
+
+```sh
+XDG_CONFIG_HOME=… XDG_STATE_HOME=… XDG_DATA_HOME=… blood run --dev rex.app.main -- --server ADDRESS
+```
+
+`blood run` builds rex-blood first. The variables keep the window away from your own config, state and themes.
+
+- For one terminal without a window, put `attach` in front of `--server`. Ctrl+] leaves it.
+- rex-blood's config is `config/rex-blood/config.toml` in the folder. The window follows it while it runs.
+- Rex's own config is `home/.config/rex/init.lua` in the folder. After a change, run `rex config reload` in one of the
+  server's terminals. There `rex` talks to this server. Elsewhere, use `rex -S ADDRESS`.
+- What you build with `blood` doesn't find the fonts that the package brings. It uses the ones installed on your
+  computer, so text can look different. For the right fonts, put `nix run . --` in place of
+  `blood run --dev rex.app.main --`.
 
 ## Check your work
 
@@ -38,15 +62,14 @@ In the shell of `nix develop`:
 blood check rex           # types and ownership
 blood lint rex            # has to end with 0 findings
 blood test rex            # or one package, such as rex/wire
-blood test rex -k snapshot
+blood test rex -k "reads every accepted form"   # every test with this text in its name
+blood show rex.wire.Endpoint.parse --callers    # who uses a function, before you change it
 blood run --dev rex.app.main -- check-config docs/examples/init.lua
 blood build rex.app.main -o .blood/rex-blood
 ```
 
-Name `rex` every time. Without it Blood checks and tests its own packages too.
-
-The shell sets `BLOOD_CC` to a C compiler that knows where the libraries are (`nix/blood-cc.nix`). Outside
-the shell, Blood builds its window toolkit without windows and says nothing.
+Name `rex` every time. Without it Blood checks and tests its own packages too. `nix fmt .` formats the Nix files with
+alejandra. Blood has no formatter.
 
 ## Before you push
 
@@ -55,10 +78,11 @@ nix flake check -L
 ```
 
 It builds the package, runs `blood check`, `blood lint` and `blood test` on `rex`, compares what `rex/native` says
-about C with the headers of libghostty-vt and Lua, and tries the Home Manager module with a config in TOML, with some in Lua
-and with some that it has to refuse. The tests have no display, no network and an empty home directory there, but
-they have fonts and a software GPU, so a window that is never shown can be drawn. Tangled runs the same command
-for pushes to `main` and for pull requests.
+about C with the headers of libghostty-vt and Lua, and tries the Home Manager module. The tests have no display, no
+network and an empty home directory there. They have fonts and a software GPU, so they can draw a window that is
+never shown. Tangled runs the same command for pushes to `main` and for pull requests.
+
+`nix/checks.nix` has the checks. This runs one of them: `nix build .#checks.x86_64-linux.test -L`.
 
 ## Change the config
 
@@ -68,6 +92,13 @@ then, because one piece of code reads both.
 
 The functions that a config in Lua can call are in `rex/native/lua_prelude.blood`, and what their calls mean is in
 `rex/config/lua_calls.blood`. Lua is a C library, so only the tests of `rex/native` and `rex/app` run it.
+
+## Change Blood's packages
+
+Each file in `patches/` begins with a sentence or two on what it does, and they apply in the order of their
+names. To change one of Blood's files, copy it first, edit the copy in `pkg/`, and put the output of `diff -u` in a
+patch of its own with paths like `a/pkg/ui/window.blood`. Then `git add` the patch and run `vendor` again, which
+fails when a patch no longer applies. [Decision 7](decisions/0007-patched-window-library.md) says why there are any.
 
 ## Change Blood's version
 
