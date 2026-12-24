@@ -50,27 +50,27 @@ priv struct Link {
     forward: ForwardId,
     program: std.os.Fd,
     program_watched: u8,
-    /// The program was told that the host won't say more.
-    is_program_told: bool,
-    is_program_gone: bool,
+    stage: Stage,
     host: Option<std.os.Fd>,
     host_watched: u8,
     is_connected: bool,
-    /// The host takes nothing more. Reading its socket says why.
-    is_host_deaf: bool,
     /// When to dial, once there is a ticket.
     dial_at: Option<u64>,
     /// By when the host has to have let the connection in.
     open_by: u64,
-    /// Since when neither side has more to say, or since the host last got more of what had been said by then.
-    ended_at: Option<u64>,
-    /// When to see whether the host has it all, once it `ended_at`.
-    ends_at: u64,
-    /// How much the kernel took for the host.
-    passed: u64,
-    /// How much of that the host had at the last look, once it `ended_at`.
-    arrived: u64,
+    /// When to look again whether the program is still there, or whether the host takes what it said.
+    look_at: u64,
     relay: Relay,
+}
+
+@derive(Copy, Eq)
+priv enum Stage {
+    Open,
+    /// The program was told that the host won't say more.
+    Told,
+    /// The program has closed after it had said all, or it has heard all too. The host still takes what it said, but others get
+    /// the place. At `since` that much of it was left here and in the kernel, and it hasn't become less since then.
+    Leaving { since: u64, left: (u64, u64) },
 }
 
 @derive(Eq, Show)
@@ -87,10 +87,12 @@ priv enum TunnelCall {
 priv enum End { Listener, Program, Host }
 
 @derive(Copy, Eq)
-priv enum Passed { Bytes { count: u64 }, Later, Broken }
+priv enum Passed { Bytes { count: u64 }, Later, Broken { kind: std.sys.IoKind } }
 
 /// How many connections all forwards carry at once. Further ones wait in the listeners' queues.
 priv const MAX_LINKS: u64 = 256
+/// How many more one host may have that are leaving.
+priv const MAX_LEAVING: u64 = 128
 /// Requests of the tunnels have this bit in their `id`, which those of the window never have.
 priv const TUNNEL_CALLS: u64 = 1 << 63
 /// Tells the tunnels' sockets from a machine's in the lower half of a poller's token.
@@ -104,6 +106,8 @@ priv const END_TIME: u64 = 5 * SECOND
 priv const SLOW_END_TIME: u64 = 120 * SECOND
 /// Has a program's socket watched for nothing but its end. The poller says it once.
 priv const ONLY_ITS_END: u8 = 4
+/// A program that has closed can look like one that only waits, so it is looked up this often.
+priv const LOOK_EVERY: u64 = SECOND
 /// In seconds.
 priv const PROBE_EVERY: i32 = 10
 // Linux's numbers.
@@ -136,6 +140,9 @@ priv fn Link.release(move l: Link) needs { std.sys.Net } {
 }
 
 fn Tunnels.count(t: Tunnels) -> u64 { t.links.len() }
+
+/// How many of the 256 places are taken here.
+fn Tunnels.places(t: Tunnels) -> u64 { t.links.count { l => !l.is_leaving() } }
 
 fn Tunnels.start(mut t: Tunnels, id: ForwardId, session: str, port: u16) needs { std.sys.Net } {
     if t.forward(id) is .Some(_) { return }
@@ -332,7 +339,7 @@ fn Tunnels.deadline(t: Tunnels) -> u64 {
     for l in t.links {
         if l.is_opening() { next = std.num.min(next, l.open_by) }
         if l.dial_at is .Some(at) { next = std.num.min(next, at) }
-        if l.ended_at is .Some(_) { next = std.num.min(next, l.ends_at) }
+        if l.is_leaving() || l.may_be_deserted() { next = std.num.min(next, l.look_at) }
     }
     next
 }
@@ -348,9 +355,13 @@ fn Tunnels.turn(mut t: Tunnels, mut poller: std.sys.Poller, opening: u64, endpoi
         let id = t.links[i].forward
         if t.forward(id) is .None { t.links[i].relay.cut(mut t.rng) }
         if t.links[i].dial_at is .Some(at) && now >= at { t.dial(i, endpoint, address, now) }
+        if t.links[i].may_be_deserted() && now >= t.links[i].look_at {
+            t.links[i].look_at = now + LOOK_EVERY
+            if is_deserted(t.links[i].program) { t.let_go(i, now) }
+        }
         t.links[i].see_to_its_end(mut t.rng, now)
         t.pump(i, now)
-        if t.links[i].relay.has_ended() { t.links[i].on_ended(now) }
+        if t.links[i].relay.has_ended() { t.let_go(i, now) }
     }
     let i = 0u64
     while i < t.links.len() {
@@ -359,10 +370,9 @@ fn Tunnels.turn(mut t: Tunnels, mut poller: std.sys.Poller, opening: u64, endpoi
             continue
         }
         t.links[i].watch(mut poller, opening, 0, 0)
-        let clean = t.links[i].relay.is_clean()
-        if !clean && !t.links[i].is_program_gone { discard_unsent(t.links[i].program) }
+        if !t.links[i].relay.is_clean() { discard_unsent(t.links[i].program) }
+        if !t.links[i].is_leaving() { t.room += 1 }
         if t.links.try_remove(i) is .Some(link) { link.release() }
-        t.room += 1
     }
     let k = 0u64
     while k < t.forwards.len() {
@@ -374,42 +384,39 @@ fn Tunnels.turn(mut t: Tunnels, mut poller: std.sys.Poller, opening: u64, endpoi
     for link in mut t.links {
         let program = (if link.relay.hears_program() { 1u8 } else { 0u8 }) | (if link.relay.for_program().len() > 0 { 2u8 } else { 0u8 })
         let host = if !link.is_connected { 2u8 } else {
-            (if link.relay.hears_host() { 1u8 } else { 0u8 }) | (if link.relay.for_host().len() > 0 && !link.is_host_deaf { 2u8 } else { 0u8 })
+            (if link.relay.hears_host() { 1u8 } else { 0u8 }) | (if link.relay.for_host().len() > 0 { 2u8 } else { 0u8 })
         }
         link.watch(mut poller, opening, if program == 0 { ONLY_ITS_END } else { program }, host)
     }
 }
 
+/// Whether the program could be gone without a word, because it has said all or isn't read.
+priv fn Link.may_be_deserted(l: Link) -> bool { l.relay.is_live() && !l.relay.hears_program() && !l.is_leaving() }
+
+priv fn Link.is_leaving(l: Link) -> bool { l.stage is .Leaving { .. } }
+
 /// Whether it is over, and the program has all that came before.
 priv fn Link.is_done(l: Link) -> bool { l.relay.is_over() && l.relay.for_program().is_empty() }
 
-priv fn Link.on_ended(mut l: Link, now: u64) needs { std.os.Libc } {
-    if l.ended_at is .Some(_) { return }
-    l.ended_at = .Some(now)
-    l.ends_at = now + END_TIME
-    l.arrived = l.on_the_host()
-}
-
-/// Leaves once the host has all that the program said, or takes no more of it.
+/// Goes without the host's close once the host has taken nothing more for long. That it has all doesn't count: a program there
+/// may not have read it yet, and Rex drops that with the connection.
 priv fn Link.see_to_its_end(mut l: Link, mut rng: std.rand.Rng, now: u64) needs { std.os.Libc } {
-    let .Some(since) = l.ended_at else { return }
-    if now < l.ends_at { return }
-    l.ends_at = now + END_TIME
-    let arrived = l.on_the_host()
-    if l.host_has_all() || arrived == l.arrived && now >= since + SLOW_END_TIME { l.relay.part(mut rng) }
-    if arrived != l.arrived { l.ended_at = .Some(now) }
-    l.arrived = arrived
+    if !l.is_leaving() || now < l.look_at { return }
+    l.look_at = now + END_TIME
+    l.look_for_progress(now)
+    if l.stage is .Leaving { since, .. } && now >= since + SLOW_END_TIME { l.relay.part(mut rng) }
 }
 
-/// How much has reached the host's computer.
-priv fn Link.on_the_host(l: Link) -> u64 needs { std.os.Libc } {
-    let held = match l.host { .Some(fd) => held_by_kernel(fd), .None => 0 }
-    l.passed - std.num.min(held, l.passed)
+/// How much of what the program said is still here, and how much memory the kernel holds for the host. For a socket file that is
+/// more than what is in it, so only that it shrinks says something. Replies to pings make it grow, but they don't bring it below
+/// where it was.
+priv fn Link.left(l: Link) -> (u64, u64) needs { std.os.Libc } {
+    (l.relay.unsaid(), match l.host { .Some(fd) => held_by_kernel(fd), .None => 0 })
 }
 
-/// Whether all that the program said has reached the host's computer.
-priv fn Link.host_has_all(l: Link) -> bool needs { std.os.Libc } {
-    l.relay.has_said_all() && l.relay.for_host().is_empty() && l.on_the_host() == l.passed
+priv fn Link.look_for_progress(mut l: Link, now: u64) needs { std.os.Libc } {
+    let still = l.left()
+    if l.stage is .Leaving { left, .. } && still < left { l.stage = .Leaving { since: now, left: still } }
 }
 
 priv fn token_of(opening: u64, number: u64, end: End) -> std.sys.Token {
@@ -470,56 +477,71 @@ priv fn Link.give_host(mut l: Link, move fd: std.os.Fd, is_connected: bool) need
 }
 
 priv fn Tunnels.pump(mut t: Tunnels, i: u64, now: u64) needs { std.sys.Net, std.os.Libc } {
-    while t.links[i].is_connected && !t.links[i].is_host_deaf && t.links[i].relay.for_host().len() > 0 {
-        match t.links[i].tell_host() {
-            .Bytes { count } => {
-                t.links[i].relay.host_took(count)
-                t.links[i].passed += count
-            }
-            .Later => break,
-            .Broken => t.links[i].is_host_deaf = true,
-        }
-    }
-    while t.links[i].relay.for_program().len() > 0 {
+    t.links[i].tell_host()
+    while !t.links[i].is_leaving() && t.links[i].relay.for_program().len() > 0 {
         match write_some(t.links[i].program, t.links[i].relay.for_program()) {
             .Bytes { count } => t.links[i].relay.program_took(count),
             .Later => break,
-            .Broken => t.lose_program(i, now),
+            .Broken { kind } => t.lose_program(i, kind == .BrokenPipe, now),
         }
     }
-    if t.links[i].is_program_told || !t.links[i].relay.told_all() { return }
-    t.links[i].is_program_told = true
+    if t.links[i].is_leaving() { t.links[i].relay.drop_answer() }
+    if t.links[i].stage != .Open || !t.links[i].relay.told_all() { return }
+    t.links[i].stage = .Told
     // It fails for a program that is gone, which reading or writing shows as well.
     let _ = (try std.sys.Net.shutdown_write(t.links[i].program)).is_ok()
 }
 
-/// The program is gone. If it had ended its direction before, the host still gets what it hasn't got of that.
-priv fn Tunnels.lose_program(mut t: Tunnels, i: u64, now: u64) needs { std.os.Libc } {
-    t.links[i].is_program_gone = true
-    // The kernel says EPIPE and not ECONNRESET when the program's end came first, even if there is more to read before that.
-    let has_ended = t.links[i].relay.has_said_all() || (try std.os.get_option(t.links[i].program, std.os.SOL_SOCKET, std.os.SO_ERROR)) == .Ok(std.os.EPIPE)
-    if has_ended && !t.links[i].host_has_all() {
-        t.links[i].relay.forget_program()
-        t.links[i].on_ended(now)
-    } else { t.links[i].relay.cut(mut t.rng) }
+/// The program is gone. If it `had_ended` its direction before, the host still gets all of that. The kernel tells it by EPIPE in
+/// place of ECONNRESET, even if there is more to read before that end, and only once.
+priv fn Tunnels.lose_program(mut t: Tunnels, i: u64, had_ended: bool, now: u64) needs { std.sys.Net, std.os.Libc } {
+    if had_ended || t.links[i].relay.has_said_all() { t.let_go(i, now) } else if !t.links[i].is_leaving() { t.links[i].relay.cut(mut t.rng) }
 }
 
-priv fn Link.tell_host(l: Link) -> Passed needs { std.sys.Net } {
-    match l.host { .Some(fd) => write_some(fd, l.relay.for_host()), .None => .Later }
+/// Goes on without the program. If too many do, the one whose host has taken nothing for longest ends.
+priv fn Tunnels.let_go(mut t: Tunnels, i: u64, now: u64) needs { std.sys.Net, std.os.Libc } {
+    if t.links[i].is_leaving() { return }
+    t.links[i].stage = .Leaving { since: now, left: t.links[i].left() }
+    t.links[i].look_at = now + END_TIME
+    t.room += 1
+    if t.links.count({ l => l.is_leaving() && !l.relay.is_over() }) <= MAX_LEAVING { return }
+    let (longest, oldest) = (std.u64.MAX, i)
+    for k in 0u64..t.links.len() {
+        if t.links[k].relay.is_over() { continue }
+        t.links[k].look_for_progress(now)
+        if t.links[k].stage is .Leaving { since, .. } && since < longest {
+            longest = since
+            oldest = k
+        }
+    }
+    t.links[oldest].relay.part(mut t.rng)
+    t.links[oldest].tell_host()
+}
+
+/// Writes what waits for the host, as much as the kernel takes.
+priv fn Link.tell_host(mut l: Link) needs { std.sys.Net } {
+    while l.is_connected && !l.relay.for_host().is_empty() {
+        let passed: Passed = match l.host { .Some(fd) => write_some(fd, l.relay.for_host()), .None => .Later }
+        match passed {
+            .Bytes { count } => l.relay.host_took(count),
+            .Later => return,
+            .Broken { .. } => l.relay.on_host_deaf(),
+        }
+    }
 }
 
 priv fn write_some(fd: std.os.Fd, bytes: [u8]) -> Passed needs { std.sys.Net } {
     try {
         let count = std.sys.Net.send_vectored2(fd, bytes, [])?
         if count == 0 { .Later } else { .Bytes { count } }
-    } catch { std.sys.IoError { kind, .. } => if kind == .WouldBlock { .Later } else { .Broken } }
+    } catch { std.sys.IoError { kind, .. } => if kind == .WouldBlock { .Later } else { .Broken { kind } } }
 }
 
 /// `.Bytes` of none is the end.
 priv fn read_some(fd: std.os.Fd, mut buffer: std.bytes.Bytes) -> Passed needs { std.sys.Net } {
     buffer.clear()
     try { .Bytes { count: std.sys.Net.recv_upto(fd, mut buffer, READ_SIZE)? } } catch {
-        std.sys.IoError { kind, .. } => if kind == .WouldBlock { .Later } else { .Broken }
+        std.sys.IoError { kind, .. } => if kind == .WouldBlock { .Later } else { .Broken { kind } }
     }
 }
 
@@ -529,7 +551,10 @@ fn Tunnels.on_ready(mut t: Tunnels, event: std.sys.PollEvent, mut buffer: std.by
     let number = (token & (TUNNEL_SOCKETS - 1)) >> 2
     if token & 3 == 1 && t.links.find_index({ l => l.number == number && l.program_watched == ONLY_ITS_END }) is .Some(i) {
         // A hangup without an error is both sides' end, and the host may still be taking what the program said.
-        if event.error { t.lose_program(i, now) } else if event.hangup { t.links[i].on_ended(now) }
+        if event.error {
+            let had_ended = (try std.os.get_option(t.links[i].program, std.os.SOL_SOCKET, std.os.SO_ERROR)) == .Ok(std.os.EPIPE)
+            t.lose_program(i, had_ended, now)
+        } else if event.hangup { t.let_go(i, now) }
         return
     }
     // The poller says it again after the terminals' turn.
@@ -545,7 +570,7 @@ fn Tunnels.on_ready(mut t: Tunnels, event: std.sys.PollEvent, mut buffer: std.by
 
 /// Has the kernel ask every few `seconds` whether the program's socket is still there. One that has
 /// closed looks like one that only has nothing more to say, until its end is forgotten after a minute (tcp_fin_timeout) and
-/// such a question brings a reset.
+/// such a question brings a reset. That is for where `is_deserted` gets no answer.
 priv fn probe(program: std.os.Fd, seconds: i32) needs { std.os.Libc } {
     for (level, name, value) in [(std.os.IPPROTO_TCP, TCP_KEEPIDLE, seconds), (std.os.IPPROTO_TCP, TCP_KEEPINTVL, seconds), (std.os.SOL_SOCKET, SO_KEEPALIVE, 1)] {
         let _ = (try std.os.set_option(program, level, name, value)).is_ok()
@@ -561,8 +586,8 @@ priv fn Tunnels.accept(mut t: Tunnels, i: u64, now: u64) needs { std.sys.Net, st
                 let number = t.new_number()
                 t.room -= 1
                 t.links.push(Link {
-                    number, forward: t.forwards[i].id, program: move program, program_watched: 0, is_program_told: false, is_program_gone: false
-                    host: .None, host_watched: 0, is_connected: false, is_host_deaf: false, dial_at: .None, open_by: now + LINK_TIMEOUT, ended_at: .None, ends_at: 0, passed: 0, arrived: 0, relay: Relay.new()
+                    number, forward: t.forwards[i].id, program: move program, program_watched: 0, stage: .Open
+                    host: .None, host_watched: 0, is_connected: false, dial_at: .None, open_by: now + LINK_TIMEOUT, look_at: 0, relay: Relay.new()
                 })
                 if t.forwards[i].block is .Some(block) {
                     let request = rex.wire.ask.tunnel_stream(t.forwards[i].session, block, "$number")
@@ -585,7 +610,7 @@ priv fn Tunnels.hear_program(mut t: Tunnels, i: u64, mut buffer: std.bytes.Bytes
             t.links[i].relay.on_program(buffer.view_of(), mut t.rng)
         }
         .Later => {}
-        .Broken => t.lose_program(i, now),
+        .Broken { kind } => t.lose_program(i, kind == .BrokenPipe, now),
     }
 }
 
@@ -596,7 +621,7 @@ priv fn Tunnels.hear_host(mut t: Tunnels, i: u64, mut buffer: std.bytes.Bytes) n
     }
     if !t.links[i].relay.hears_host() { return }
     match t.links[i].read_host(mut buffer) {
-        .Bytes { count: 0 } | .Broken => t.links[i].relay.on_host_gone(),
+        .Bytes { count: 0 } | .Broken { .. } => t.links[i].relay.on_host_gone(),
         .Bytes { count } => {
             t.budget -= std.num.min(count, t.budget)
             t.links[i].relay.on_host(buffer.view_of(), mut t.rng)

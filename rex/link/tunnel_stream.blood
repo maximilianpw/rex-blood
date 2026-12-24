@@ -13,6 +13,10 @@ struct Relay {
     priv said_all: bool,
     /// The host has nothing more to say.
     priv heard_all: bool,
+    /// The host's socket takes nothing any more, but what the host had said may still be there to read.
+    priv is_deaf: bool,
+    /// How much of `for_host` there is up to the last that the program said. Replies to pings can follow it.
+    priv unsaid: u64,
 }
 
 @derive(Copy, Eq, Show)
@@ -31,7 +35,7 @@ priv const MAX_HELD: u64 = 262_144
 priv const MAX_BYTES_MESSAGE: u64 = 1_048_576
 
 fn Relay.new() -> Relay {
-    Relay { ws: http.WsClient.closed(), phase: .Waiting, ticket: .None, held: Vec.new(), taken: 0, said_all: false, heard_all: false }
+    Relay { ws: http.WsClient.closed(), phase: .Waiting, ticket: .None, held: Vec.new(), taken: 0, said_all: false, heard_all: false, is_deaf: false, unsaid: 0 }
 }
 
 /// A data socket is about to open. `address` is what goes into the HTTP `Host` header.
@@ -61,8 +65,15 @@ fn Relay.on_host(mut r: Relay, bytes: [u8], mut rng: std.rand.Rng) {
     let seen: Vec<http.WsEvent> = Vec.new()
     let broken: Option<http.WsError> = try { r.ws.receive(bytes, mut seen)?; .None } catch { e => .Some(e) }
     while r.ws.has_pending_reply() { let _ = r.ws.encode_next_reply(next_mask(mut rng)) }
+    if r.is_deaf { r.on_host_deaf() }
     for event in move seen { r.on_event(move event, mut rng) }
     if broken is .Some(_) { r.give_up() }
+}
+
+/// The host's socket took nothing and won't again. What waits for it is dropped, so that it can't keep the rest from being read.
+fn Relay.on_host_deaf(mut r: Relay) {
+    r.is_deaf = true
+    r.host_took(r.for_host().len())
 }
 
 /// The host's socket is gone.
@@ -97,6 +108,7 @@ priv fn Relay.on_event(mut r: Relay, move event: http.WsEvent, mut rng: std.rand
 
 priv fn Relay.say(mut r: Relay, message: [u8], mut rng: std.rand.Rng) -> bool {
     let sent: Result<(), http.WsError> = try { .Ok(r.ws.send_binary(message, next_mask(mut rng))?) } catch { e => .Err(e) }
+    r.unsaid = r.for_host().len()
     sent is .Ok(_)
 }
 
@@ -128,17 +140,15 @@ fn Relay.leave(mut r: Relay, mut rng: std.rand.Rng) {
 fn Relay.cut(mut r: Relay, mut rng: std.rand.Rng) {
     r.leave(mut rng)
     if r.for_program().is_empty() { return }
-    r.held = Vec.new()
-    r.taken = 0
+    r.drop_answer()
     r.heard_all = false
     r.phase = .Over { clean: false }
 }
 
-/// Nobody is left to hear the host, which still gets what the program said.
-fn Relay.forget_program(mut r: Relay) {
+/// Drops what the host said and the program hasn't taken.
+fn Relay.drop_answer(mut r: Relay) {
     r.held = Vec.new()
     r.taken = 0
-    r.heard_all = true
 }
 
 fn Relay.has_said_all(r: Relay) -> bool { r.said_all }
@@ -156,7 +166,12 @@ fn Relay.part(mut r: Relay, mut rng: std.rand.Rng) {
 
 fn Relay.for_host(r: Relay) -> [u8] from { r } { r.ws.tx_view() }
 
-fn Relay.host_took(mut r: Relay, count: u64) { r.ws.consume_tx(count) }
+fn Relay.host_took(mut r: Relay, count: u64) {
+    r.ws.consume_tx(count)
+    r.unsaid -= std.num.min(count, r.unsaid)
+}
+
+fn Relay.unsaid(r: Relay) -> u64 { r.unsaid }
 
 fn Relay.for_program(r: Relay) -> [u8] from { r } { r.held[r.taken..] }
 
@@ -179,7 +194,7 @@ fn Relay.program_took(mut r: Relay, count: u64) {
 fn Relay.hears_host(r: Relay) -> bool { !r.is_over() && r.for_program().len() < MAX_HELD && r.for_host().len() < 2 * MAX_HELD }
 
 /// Whether to read the program's socket. If not, the program has to wait.
-fn Relay.hears_program(r: Relay) -> bool { r.phase is .Live && !r.said_all && r.for_host().len() < MAX_HELD }
+fn Relay.hears_program(r: Relay) -> bool { r.phase is .Live && !r.said_all && !r.is_deaf && r.for_host().len() < MAX_HELD }
 
 /// Whether the program has got all there is, and can be told so.
 fn Relay.told_all(r: Relay) -> bool { r.heard_all && r.for_program().is_empty() }
@@ -187,6 +202,8 @@ fn Relay.told_all(r: Relay) -> bool { r.heard_all && r.for_program().is_empty() 
 fn Relay.is_waiting(r: Relay) -> bool { r.phase is .Waiting }
 
 fn Relay.is_greeting(r: Relay) -> bool { r.phase is .Greeting }
+
+fn Relay.is_live(r: Relay) -> bool { r.phase is .Live }
 
 fn Relay.is_over(r: Relay) -> bool { r.phase is .Over { .. } }
 

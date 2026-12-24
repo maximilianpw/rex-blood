@@ -6,6 +6,8 @@ pub struct Worker {
     hosts: Vec<Desked>,
     /// How many hosts were ever opened. It tells a host from an earlier one with the same `HostId`.
     openings: u64,
+    /// How often sockets had something to say.
+    rounds: u64,
     lookups: Vec<LookUp>,
     jobs: Vec<Job>,
     events: Vec<Event>,
@@ -53,7 +55,7 @@ pub fn work(move bridge: Bridge, identity: Identity, caller: u64) -> bool
         let count = try { std.sys.Poll.wait(mut poller, mut ready, timeout)? } catch { std.sys.IoError { .. } => 0 }
         if count == 0 { continue }
         let then = std.sys.Clock.now()
-        for event in ready { w.on_ready(event, mut buffer, then) }
+        w.on_ready(ready, mut buffer, then)
     }
     w.release()
     std.sync.Shared.with_mutex(bridge.desk) { mut d => d[0].left = true }
@@ -62,7 +64,7 @@ pub fn work(move bridge: Bridge, identity: Identity, caller: u64) -> bool
 }
 
 fn Worker.new(identity: Identity) -> Worker {
-    Worker { identity: identity.clone(), hosts: Vec.new(), openings: 0, lookups: Vec.new(), jobs: Vec.new(), events: Vec.new() }
+    Worker { identity: identity.clone(), hosts: Vec.new(), openings: 0, rounds: 0, lookups: Vec.new(), jobs: Vec.new(), events: Vec.new() }
 }
 
 fn Worker.release(move w: Worker) needs { std.sys.Net } {
@@ -118,8 +120,15 @@ priv fn Worker.reached(w: Worker) -> Vec<(rex.wire.Endpoint, std.sys.SocketAddr)
     reached
 }
 
-/// A socket has something to say. The waker's token belongs to no host.
-fn Worker.on_ready(mut w: Worker, event: std.sys.PollEvent, mut buffer: std.bytes.Bytes, now: u64) needs { std.sys.Net, std.os.Libc } {
+/// Sockets have something to say. The kernel names them in the same order each time, and the last ones may find no budget left,
+/// so another one is first in each round.
+fn Worker.on_ready(mut w: Worker, ready: Vec<std.sys.PollEvent>, mut buffer: std.bytes.Bytes, now: u64) needs { std.sys.Net, std.os.Libc } {
+    w.rounds += 1
+    for i in 0u64..ready.len() { w.hear(ready[(w.rounds + i) % ready.len()], mut buffer, now) }
+}
+
+/// The waker's token belongs to no host.
+priv fn Worker.hear(mut w: Worker, event: std.sys.PollEvent, mut buffer: std.bytes.Bytes, now: u64) needs { std.sys.Net, std.os.Libc } {
     let room = MAX_LINKS - std.num.min(w.links(), MAX_LINKS)
     for host in mut w.hosts {
         if host.opening != event.token.raw >> 32 { continue }
@@ -156,8 +165,8 @@ fn Worker.turn(mut w: Worker, mut poller: std.sys.Poller, unread: Vec<(PaneId, u
     next
 }
 
-/// How many connections the forwards of all hosts carry.
-priv fn Worker.links(w: Worker) -> u64 { w.hosts.fold(0u64) { sum, host => sum + host.tunnels.count() } }
+/// How many places the connections of all forwards take.
+priv fn Worker.links(w: Worker) -> u64 { w.hosts.fold(0u64) { sum, host => sum + host.tunnels.places() } }
 
 fn Worker.want_name(mut w: Worker, name: str, opening: u64) {
     for lookup in mut w.lookups {

@@ -107,13 +107,16 @@ What we make of it:
   waits for a program that reads nothing is dropped with its forward, and the program sees a reset.
 - All forwards of all hosts together carry 256 connections. The next ones wait in the listeners' queues.
   After 1 MiB in one turn of the worker, the terminals come first.
-- A connection gives its place back without the host's close too: 5 seconds after both directions have ended, or
-  later while the host is still taking what was sent. Once it has taken nothing for 120 seconds, that is given up. The
-  client then closes with 1000 itself.
-- A program here that has said all it wanted may still wait for its answer, and to the poller one that has closed
-  altogether looks the same. Only what is sent to it tells: the kernel answers with a reset. So TCP keepalive asks every
-  10 seconds. A program that has closed is noticed after 60 to 80 seconds, since its kernel answers for it for the first
-  60. One that was reset is noticed at once. What it had said before it ended still goes to a host that is slow to take it.
+- A connection gives its place back as soon as nothing here needs it any more: both directions have ended, or the
+  program has closed after it had said all. The connection itself goes on, because Rex drops what a slow program on the
+  host hasn't read yet when the data socket closes. That all of it has reached the host's computer says nothing about that. So
+  the client waits for the host's close, or until nothing more has arrived there for 120 seconds, and then closes with
+  1000 itself. What the host says to a program that is gone is dropped. One host has at most 128 such connections. The one
+  that was still for longest makes way for another.
+- A program here that has said all it wanted may still wait for its answer, and to our socket one that has closed
+  altogether looks the same. The kernel knows better, because no process holds the other end any more. So `is_deserted`
+  asks it every second (`sock_diag`) for as long as nothing is read from the program. Where the kernel can't be asked, TCP
+  keepalive notices it after 60 to 80 seconds.
 - When the host's connection is lost, the connections are reset. The listener stays, and who connects waits
   there until the host is back with a new block. A forward that wasn't ready yet is given up, and the window says so.
 - `com.superlogical.terminal.ports` tells of one terminal only. The chooser asks up to 100 terminals of the

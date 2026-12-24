@@ -1,9 +1,9 @@
 namespace rex.link
 
 /// The host's half of a data socket, as a Rex server speaks it.
-priv struct FarEnd { from: Vec<u8>, to: Vec<u8>, is_upgraded: bool, is_welcome: bool, got: Vec<u8>, is_ended: bool }
+priv struct FarEnd { from: Vec<u8>, to: Vec<u8>, is_upgraded: bool, is_welcome: bool, got: Vec<u8>, is_ended: bool, was_closed: Option<u16> }
 
-priv fn FarEnd.new() -> FarEnd { FarEnd { from: Vec.new(), to: Vec.new(), is_upgraded: false, is_welcome: false, got: Vec.new(), is_ended: false } }
+priv fn FarEnd.new() -> FarEnd { FarEnd { from: Vec.new(), to: Vec.new(), is_upgraded: false, is_welcome: false, got: Vec.new(), is_ended: false, was_closed: .None } }
 
 priv fn FarEnd.say(mut f: FarEnd, opcode: u8, payload: [u8]) { f.to.push_bytes(http.ws_encode_frame(true, opcode, payload, .None).view_of()) }
 
@@ -23,6 +23,7 @@ priv fn FarEnd.hear(mut f: FarEnd, bytes: [u8]) -> Option<u8> {
     let ticket: Option<u8> = .None
     while http.ws_decode_frame(f.from, 65_537) is .Frame { frame, consumed } {
         f.from.consume(consumed)
+        if frame.opcode == 8 { f.was_closed = .Some(std.bytes.load_u16_be(frame.payload, 0)) }
         if frame.opcode != 2 { continue }
         if f.is_welcome {
             assert !f.is_ended
@@ -148,6 +149,24 @@ test "a host that wants more replies than it takes has to wait" {
     assert pings < 100_000
     relay.host_took(relay.for_host().len())
     assert relay.hears_host()
+}
+
+test "answers to pings aren't taken for more of what a program said" {
+    let rng = std.rand.seeded(1)
+    let relay = Relay.new()
+    relay.open("localhost", a_ticket()?, mut rng)
+    let far = FarEnd.new()
+    far.let_in(mut relay, mut rng)
+    relay.on_program([7u8; 1000], mut rng)
+    relay.on_program([], mut rng)
+    let said = relay.for_host().len()
+    far.say(9, [7u8; 100])
+    relay.on_host(far.to, mut rng)
+    assert relay.unsaid() == said && relay.for_host().len() > said
+    relay.host_took(400)
+    assert relay.unsaid() == said - 400
+    relay.host_took(relay.for_host().len())
+    assert relay.unsaid() == 0
 }
 
 test "a program that takes its time gets all there is, but isn't told so when the rest is dropped" {
@@ -308,7 +327,7 @@ priv fn FarLine.act(mut l: FarLine) {
             l.end.close(1001)
             l.is_finished = true
         }
-        5 => if l.end.to.len() < 200_000 { l.end.say(2, [5u8; 20_000]) }
+        5 => while l.end.to.len() < 200_000 { l.end.say(2, [5u8; 20_000]) }
         6 => {
             l.end.say(2, [])
             l.is_finished = true
@@ -320,6 +339,35 @@ priv fn FarLine.act(mut l: FarLine) {
         l.end.close(1000)
         l.is_finished = true
     }
+}
+
+test "a program that has closed is told from one that waits, and from one that says more" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.os.Libc } {
+        let .Some(listener) = listen_at(0) else { return assert false }
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let accepted: Vec<std.os.Fd> = Vec.new()
+        defer { for fd in move accepted { std.sys.Net.close_quiet(move fd) } }
+        let caller = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        let taken: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(listener)?) } catch { std.sys.IoError { .. } => .None }
+        if move taken is .Some(program) { accepted.push(move program) }
+        let talking = is_deserted(accepted[0])
+        let _ = (try std.sys.Net.shutdown_write(caller)).is_ok()
+        let waiting = is_deserted(accepted[0])
+        std.sys.Net.close_quiet(move caller)
+        assert !talking && !waiting && is_deserted(accepted[0])
+    }
+}
+
+test "a program isn't gone when the kernel can't find it" {
+    // `struct nlmsghdr` for an error, its number (ENOENT) and the question, which begins with another such head.
+    let answer = std.bytes.Bytes.new()
+    answer.push_u32_le(92)
+    answer.push_u32_le(2)
+    answer.push_u64_le(0)
+    answer.push_u32_le(0xFFFF_FFFE)
+    answer.push_bytes([0u8; 72])
+    assert !is_nobody(answer.view_of())
 }
 
 /// The worker with one host, and programs on this computer that connect to what it listens for.
@@ -349,11 +397,19 @@ priv fn Bench.step(mut b: Bench) needs { std.sys.Net, std.sys.Poll, std.os.Libc 
     let _ = b.worker.turn(mut b.poller, [], b.now)
     b.far.step(mut b.buffer)
     let count = try { std.sys.Poll.wait(mut b.poller, mut b.ready, .Some(SECOND / 2000))? } catch { std.sys.IoError { .. } => 0 }
-    if count > 0 { for event in b.ready { b.worker.on_ready(event, mut b.buffer, b.now) } }
+    if count > 0 { b.worker.on_ready(b.ready, mut b.buffer, b.now) }
     for event in move std.mem.replace(mut b.worker.events, Vec.new()) { if move event is .Forward { event: told, .. } { b.heard.push(move told) } }
 }
 
 priv fn Bench.run(mut b: Bench, steps: u64) needs { std.sys.Net, std.sys.Poll, std.os.Libc } { for _ in 0u64..steps { b.step() } }
+
+/// As `run`, while `c` says and hears what it can.
+priv fn Bench.run_with(mut b: Bench, steps: u64, mut c: Caller) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
+    for _ in 0u64..steps {
+        b.step()
+        c.step(mut b.buffer)
+    }
+}
 
 /// Lets the host's kernel confirm what it got, which takes 40 ms, and less than `SLOW_END_TIME` go by.
 priv fn Bench.pass_ends(mut b: Bench) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
@@ -404,7 +460,7 @@ priv fn Caller.step(mut c: Caller, mut buffer: std.bytes.Bytes) needs { std.sys.
         .Bytes { count: 0 } => c.end = .Some("done"),
         .Bytes { .. } => c.heard.push_bytes(buffer.view_of()),
         .Later => {}
-        .Broken => c.end = .Some("reset"),
+        .Broken { .. } => c.end = .Some("reset"),
     }
 }
 
@@ -495,7 +551,7 @@ test "a program that goes away ends its connection on the host" {
     }
 }
 
-test "a connection goes once both sides have said all they wanted, even if the host never closes it" {
+test "a connection keeps no place once both sides have said all they wanted, and goes in time if the host never closes it" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.os.Libc } {
         let b = Bench.open()?
         defer b.release()
@@ -503,22 +559,18 @@ test "a connection goes once both sides have said all they wanted, even if the h
         let caller = call_port(port, b"question", true)?
         defer caller.release()
         let buffer = std.bytes.Bytes.new()
-        for _ in 0u64..50 {
-            b.step()
-            caller.step(mut buffer)
-        }
-        assert caller.end == .Some("done") && b.worker.hosts[0].tunnels.count() == 1
-        assert b.worker.hosts[0].tunnels.deadline() == b.now + END_TIME
+        b.run_with(50, mut caller)
+        assert caller.end == .Some("done") && b.far.lines[1].end.got == b"question".to_vec()
+        assert b.worker.hosts[0].tunnels.places() == 0 && b.worker.hosts[0].tunnels.deadline() == b.now + END_TIME
+        // Its program may not have read that yet, although its kernel has it.
         b.pass_ends()
-        assert b.worker.hosts[0].tunnels.count() == 0
-        assert b.far.lines[1].end.got == b"question".to_vec()
+        assert b.worker.hosts[0].tunnels.count() == 1 && !b.far.lines[1].is_dead
+        for _ in 0u64..2 { b.pass_ends() }
+        assert b.worker.hosts[0].tunnels.count() == 0 && b.far.lines[1].end.was_closed == .Some(1000)
 
         // This one's host doesn't even take what the program said.
         let talker = call_port(port, b"", false)?
-        for _ in 0u64..50 {
-            b.step()
-            talker.step(mut buffer)
-        }
+        b.run_with(50, mut talker)
         assert talker.end == .Some("done")
         b.far.lines[2].is_dead = true
         while b.worker.hosts[0].tunnels.links[0].relay.for_host().len() < MAX_HELD {
@@ -532,7 +584,7 @@ test "a connection goes once both sides have said all they wanted, even if the h
         let since = b.now
         for _ in 0u64..200 {
             if b.worker.hosts[0].tunnels.count() == 0 { break }
-            since = b.worker.hosts[0].tunnels.links[0].ended_at ?? 0
+            since = if b.worker.hosts[0].tunnels.links[0].stage is .Leaving { since: still_since, .. } { still_since } else { 0 }
             b.now += END_TIME
             b.run(2)
         }
@@ -541,10 +593,7 @@ test "a connection goes once both sides have said all they wanted, even if the h
     }
 }
 
-/// Linux's number for how long an end that was closed is remembered.
-priv const TCP_LINGER2: i32 = 8
-
-test "a program that is gone keeps no place, and one that waits for its answer does" {
+test "a program that is gone keeps no place, and its host may end in its own time" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.os.Libc } {
         let b = Bench.open()?
         defer b.release()
@@ -560,28 +609,146 @@ test "a program that is gone keeps no place, and one that waits for its answer d
             waits.step(mut buffer)
             for other in mut others { other.step(mut buffer) }
         }
-        assert b.far.lines[1..].all({ line => line.end.is_ended }) && b.worker.hosts[0].tunnels.count() == 3
+        assert b.far.lines[1..].all({ line => line.end.is_ended }) && b.worker.hosts[0].tunnels.places() == 3
         // The host's kernel takes 40 ms to confirm the last of it.
         b.run(100)
         discard_unsent(others[0].fd)
         b.run(5)
-        assert b.worker.hosts[0].tunnels.count() == 2
-        // One second in place of what would take a minute.
-        std.os.set_option(others[1].fd, std.os.IPPROTO_TCP, TCP_LINGER2, 1)?
-        for link in b.worker.hosts[0].tunnels.links { probe(link.program, 1) }
+        assert b.worker.hosts[0].tunnels.places() == 2
         if others.try_pop() is .Some(closes) { closes.release() }
-        for _ in 0u64..20_000 {
-            if b.worker.hosts[0].tunnels.count() < 2 { break }
-            b.step()
-        }
-        b.run(100)
+        b.now += LOOK_EVERY
+        b.run(5)
+        assert b.worker.hosts[0].tunnels.places() == 1
+        // Its program may still be reading, and Rex drops what it hasn't read when the connection goes.
+        b.pass_ends()
+        assert b.worker.hosts[0].tunnels.count() == 3 && b.far.lines.all({ line => !line.is_dead })
+        b.far.lines[2].end.say(2, [])
+        b.far.lines[2].end.close(1000)
+        b.run(10)
+        assert b.worker.hosts[0].tunnels.count() == 2
+        for _ in 0u64..3 { b.pass_ends() }
         waits.step(mut buffer)
-        assert waits.end is .None && b.worker.hosts[0].tunnels.count() == 1
+        assert waits.end is .None && b.worker.hosts[0].tunnels.count() == 1 && b.worker.hosts[0].tunnels.places() == 1
     }
 }
 
-test "a slow host still gets all that a program said before it closed and was forgotten" {
-    provide { std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.os.Libc } {
+/// Linux's number for how long an end that was closed is remembered.
+priv const TCP_LINGER2: i32 = 8
+
+test "a program that is gone is noticed without the kernel's word for it too, only later" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.os.Libc } {
+        let b = Bench.open()?
+        defer b.release()
+        let caller = call_port(b.forward(1, 2), b"hello?", true)?
+        b.run_with(50, mut caller)
+        let is_probed = (try std.os.get_option(b.worker.hosts[0].tunnels.links[0].program, std.os.SOL_SOCKET, SO_KEEPALIVE)) == .Ok(1)
+        // One second in place of what would take a minute.
+        assert (try std.os.set_option(caller.fd, std.os.IPPROTO_TCP, TCP_LINGER2, 1)).is_ok()
+        probe(b.worker.hosts[0].tunnels.links[0].program, 1)
+        caller.release()
+        // No second goes by for `is_deserted`, which was asked once already.
+        for _ in 0u64..20_000 {
+            if b.worker.hosts[0].tunnels.places() == 0 { break }
+            b.step()
+        }
+        assert is_probed && b.worker.hosts[0].tunnels.places() == 0
+        b.pass_ends()
+        assert b.worker.hosts[0].tunnels.count() == 1 && !b.far.lines[1].is_dead
+    }
+}
+
+test "a host that answers a program that is gone still gets the rest of what that had said" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.os.Libc } {
+        let b = Bench.open()?
+        defer b.release()
+        let talker = call_port(b.forward(1, 2), b"", false)?
+        let buffer = std.bytes.Bytes.new()
+        b.run(50)
+        b.far.lines[1].is_dead = true
+        let rng = std.rand.seeded(1)
+        let said: Vec<u8> = Vec.new()
+        while b.worker.hosts[0].tunnels.links[0].relay.hears_program() {
+            if talker.unsent.is_empty() {
+                talker.unsent = some_bytes(65_536, mut rng)
+                said.push_bytes(talker.unsent)
+            }
+            b.step()
+            talker.step(mut buffer)
+        }
+        // This stays in the kernel until the host takes more.
+        let last = some_bytes(65_536, mut rng)
+        talker.unsent.push_bytes(last)
+        said.push_bytes(last)
+        while !talker.unsent.is_empty() { talker.step(mut buffer) }
+        // `is_deserted` is asked while the program is there, and then not before a second has gone by.
+        b.step()
+        talker.release()
+        // The kernel takes the answer in parts, and after the first it knows that nobody is there.
+        assert (try std.os.set_option(b.worker.hosts[0].tunnels.links[0].program, std.os.SOL_SOCKET, std.os.SO_SNDBUF, 4096)).is_ok()
+        for _ in 0u64..8 { b.far.lines[1].end.say(2, [5u8; 60_000]) }
+        b.far.lines[1].is_dead = false
+        b.run(2000)
+        assert b.far.lines[1].end.got == said && b.far.lines[1].end.is_ended
+    }
+}
+
+test "a host that speaks to a program that is gone may still read what that had said" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.os.Libc } {
+        let b = Bench.open()?
+        defer b.release()
+        let caller = call_port(b.forward(1, 5), b"question", true)?
+        b.run_with(50, mut caller)
+        caller.release()
+        b.run(200)
+        assert b.worker.hosts[0].tunnels.places() == 0 && b.worker.hosts[0].tunnels.count() == 1 && !b.far.lines[1].is_dead
+        assert b.far.lines[1].end.got == b"question".to_vec() && b.far.lines[1].end.is_ended
+        for _ in 0u64..3 { b.pass_ends() }
+        assert b.worker.hosts[0].tunnels.count() == 0 && b.far.lines[1].is_dead
+    }
+}
+
+test "no more than 128 connections go on after their end here, and the one that was still for longest ends first" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.os.Libc } {
+        let b = Bench.open()?
+        defer b.release()
+        let port = b.forward(1, 2)
+        let talker = call_port(port, b"", false)?
+        let buffer = std.bytes.Bytes.new()
+        b.run(50)
+        b.far.lines[1].is_dead = true
+        while b.worker.hosts[0].tunnels.links[0].relay.for_host().is_empty() {
+            if talker.unsent.is_empty() { talker.unsent = [7u8; 65_536].to_vec() }
+            b.step()
+            talker.step(mut buffer)
+        }
+        while !talker.unsent.is_empty() {
+            b.step()
+            talker.step(mut buffer)
+        }
+        talker.release()
+        for _ in 0..MAX_LEAVING - 1 { call_port(port, b"", false)?.release() }
+        b.run(100)
+        b.now += LOOK_EVERY
+        b.run(5)
+        b.now += END_TIME
+        b.run(5)
+        assert b.worker.hosts[0].tunnels.count() == MAX_LEAVING && b.worker.hosts[0].tunnels.places() == 0
+        // Only the first one's host still had something to take, and does now.
+        b.far.lines[1].is_dead = false
+        b.run(50)
+        b.now += LOOK_EVERY
+        call_port(port, b"", false)?.release()
+        b.run(100)
+        b.now += LOOK_EVERY
+        b.run(5)
+        assert b.far.lines.len() == MAX_LEAVING + 2 && b.far.lines[2].end.was_closed == .Some(1000)
+        for i in 1u64..b.far.lines.len() { assert b.far.lines[i].is_dead == (i == 2) }
+        assert b.worker.hosts[0].tunnels.count() == MAX_LEAVING && b.worker.hosts[0].tunnels.places() == 0
+    }
+}
+
+test "a slow host still gets all that a program said before it closed" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.os.Libc } {
         let b = Bench.open()?
         defer b.release()
         let port = b.forward(1, 2)
@@ -607,12 +774,13 @@ test "a slow host still gets all that a program said before it closed and was fo
                 b.step()
                 talker.step(mut buffer)
             }
-            assert (try std.os.set_option(talker.fd, std.os.IPPROTO_TCP, TCP_LINGER2, 1)).is_ok()
-            probe(b.worker.hosts[0].tunnels.links[0].program, 1)
             talker.release()
-            let until = std.sys.Clock.now() + 10 * SECOND
-            while b.worker.hosts[0].tunnels.links.any({ link => !link.is_program_gone }) && std.sys.Clock.now() < until { b.step() }
-            assert b.worker.hosts[0].tunnels.count() == 1 && b.worker.hosts[0].tunnels.links[0].relay.has_said_all() == (more == 0)
+            for _ in 0u64..3 {
+                b.now += LOOK_EVERY
+                b.run(5)
+            }
+            assert b.worker.hosts[0].tunnels.places() == 0 && b.worker.hosts[0].tunnels.count() == 1
+            assert b.worker.hosts[0].tunnels.links[0].relay.has_said_all() == (more == 0)
             let began = b.now
             for _ in 0u64..5000 {
                 if b.far.lines[line].end.got.len() == said { break }
@@ -624,9 +792,106 @@ test "a slow host still gets all that a program said before it closed and was fo
             }
             assert b.far.lines[line].end.got.len() == said && b.now > began + SLOW_END_TIME
             b.far.lines[line].is_dead = false
-            b.pass_ends()
+            b.far.lines[line].end.say(2, [])
+            b.far.lines[line].end.close(1000)
+            b.run(10)
             assert b.worker.hosts[0].tunnels.count() == 0
         }
+    }
+}
+
+test "a slow host behind a socket file gets all that a program said in small pieces" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.os.Libc } {
+        let b = Bench.open()?
+        defer b.release()
+        let talker = call_port(b.forward(1, 2), b"", false)?
+        defer talker.release()
+        let buffer = std.bytes.Bytes.new()
+        b.run(50)
+        let (near, far) = std.os.unix_pair_nonblocking()?
+        std.sys.Net.close_quiet(std.mem.replace(mut b.far.lines[1].fd, move far))
+        b.far.lines[1].is_dead = true
+        if std.mem.replace(mut b.worker.hosts[0].tunnels.links[0].host, .Some(move near)) is .Some(before) { std.sys.Net.close_quiet(move before) }
+        b.worker.hosts[0].tunnels.links[0].host_watched = 0
+        // The kernel counts far more memory for such pieces than there is in them.
+        for _ in 0u64..200 {
+            talker.unsent = [7u8; 100].to_vec()
+            talker.step(mut buffer)
+            b.step()
+        }
+        talker.hangs_up = true
+        for _ in 0u64..5 {
+            talker.step(mut buffer)
+            b.step()
+        }
+        discard_unsent(talker.fd)
+        b.run(5)
+        assert b.worker.hosts[0].tunnels.places() == 0
+        let began = b.now
+        while b.far.lines[1].end.got.len() < 20_000 && b.worker.hosts[0].tunnels.count() == 1 {
+            b.now += END_TIME
+            b.step()
+            buffer.clear()
+            let _ = (try std.sys.Net.recv_upto(b.far.lines[1].fd, mut buffer, 300)).is_ok()
+            b.far.hear(1, buffer.view_of())
+        }
+        assert b.far.lines[1].end.got.len() == 20_000 && b.now > began + 2 * SLOW_END_TIME
+        // Nothing more happens, except that it wants to know whether anybody is there.
+        let ended = b.now
+        while b.worker.hosts[0].tunnels.count() == 1 && b.now < ended + 2 * SLOW_END_TIME {
+            let ping = http.ws_encode_frame(true, 9, b"", .None)
+            assert std.sys.Net.send_vectored2(b.far.lines[1].fd, ping.view_of(), [])? > 0
+            b.now += END_TIME
+            b.run(3)
+        }
+        assert b.worker.hosts[0].tunnels.count() == 0
+    }
+}
+
+test "a host that asks for replies, takes none and goes away leaves nobody waiting" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.os.Libc } {
+        let b = Bench.open()?
+        defer b.release()
+        let caller = call_port(b.forward(1, 2), b"", false)?
+        defer caller.release()
+        b.run(50)
+        if b.worker.hosts[0].tunnels.links[0].host is .Some(fd) {
+            assert (try std.os.set_option(fd, std.os.SOL_SOCKET, std.os.SO_SNDBUF, 4096)).is_ok()
+        }
+        let ping = http.ws_encode_frame(true, 9, [7u8; 125], .None)
+        b.far.lines[1].is_dead = true
+        while b.worker.hosts[0].tunnels.links[0].relay.hears_host() {
+            while b.worker.hosts[0].tunnels.links[0].relay.hears_host() {
+                b.worker.hosts[0].tunnels.links[0].relay.on_host(ping.view_of(), mut b.worker.hosts[0].tunnels.rng)
+            }
+            b.step()
+        }
+        if b.far.lines.try_pop() is .Some(line) {
+            let FarLine { fd, .. } = move line
+            std.sys.Net.close_quiet(move fd)
+        }
+        b.run_with(200, mut caller)
+        assert b.worker.hosts[0].tunnels.count() == 0 && caller.end == .Some("reset")
+    }
+}
+
+test "however many hosts' programs send without a pause, each gets through" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.os.Libc } {
+        let b = Bench.open()?
+        defer b.release()
+        let port = b.forward(1, 5)
+        let callers: Vec<Caller> = Vec.new()
+        defer { for caller in move callers { caller.release() } }
+        for _ in 0u64..3 * TUNNEL_TURN / READ_SIZE { callers.push(call_port(port, b"", false)?) }
+        let buffer = std.bytes.Bytes.new()
+        for steps in [100u64, 60] {
+            for caller in mut callers { caller.heard.clear() }
+            for _ in 0..steps {
+                b.step()
+                for caller in mut callers { caller.step(mut buffer) }
+            }
+        }
+        assert callers.all({ caller => caller.heard.len() > 500_000 })
     }
 }
 
@@ -646,10 +911,7 @@ test "a program that never answers holds up nobody, and one that isn't let in is
         assert silent.end is .None && b.worker.hosts[0].tunnels.count() == 1
         let talker = call_port(echo, b"hello", true)?
         defer talker.release()
-        for _ in 0u64..200 {
-            b.step()
-            talker.step(mut buffer)
-        }
+        b.run_with(200, mut talker)
         assert talker.heard == b"hello".to_vec() && talker.end == .Some("done")
         b.far.gives_no_tickets = true
         let stuck = call_port(echo, b"", false)?
@@ -677,11 +939,7 @@ test "a program that reads slowly slows the host down, and only a little waits h
         assert waiting >= MAX_HELD && waiting < MAX_HELD + 2 * READ_SIZE
         // The host can't get rid of it any more.
         assert b.far.lines[1].end.to.len() >= 200_000
-        let buffer = std.bytes.Bytes.new()
-        for _ in 0u64..500 {
-            b.step()
-            caller.step(mut buffer)
-        }
+        b.run_with(500, mut caller)
         assert caller.heard.len() > 4 * MAX_HELD && caller.heard.all({ byte => byte == 5 })
     }
 }
@@ -714,17 +972,14 @@ test "however fast a host sends, the terminals get their turn" {
         let caller = call_port(b.forward(1, 5), b"", false)?
         defer caller.release()
         let buffer = std.bytes.Bytes.new()
-        for _ in 0u64..100 {
-            b.step()
-            caller.step(mut buffer)
-        }
+        b.run_with(100, mut caller)
         let before = caller.heard.len()
         assert before > 0
         // The worker reads what is ready, over and over, but never gets to its next turn.
         for _ in 0u64..400 {
             b.far.step(mut b.buffer)
             let _ = std.sys.Poll.wait(mut b.poller, mut b.ready, .Some(SECOND / 2000))?
-            for event in b.ready { b.worker.on_ready(event, mut b.buffer, b.now) }
+            b.worker.on_ready(b.ready, mut b.buffer, b.now)
             caller.step(mut buffer)
         }
         assert b.worker.hosts[0].tunnels.budget == 0
@@ -966,7 +1221,7 @@ test "whatever happens to forwards, their programs and the host, nothing of them
             // The kernel can take 200 ms to bring the last of what a program said.
             for i in 1u64..2000 {
                 if b.worker.hosts[0].tunnels.count() == 0 { break }
-                if i % 100 == 0 { b.now += END_TIME }
+                if i % 100 == 0 { b.now += 3 * END_TIME }
                 b.step()
             }
             assert b.worker.hosts[0].tunnels.count() == 0
