@@ -3,14 +3,25 @@ namespace rex.client
 /// How often a host whose programs aren't let in is mentioned.
 priv const REFUSAL_GAP: u64 = 60_000_000_000
 
-/// Runs a server's own action, such as one from init.lua. `args` is JSON.
-pub fn Client.invoke(mut c: Client, action: str, args: str, now: u64, mut effects: Vec<Effect>) needs { rex.link.Rex } {
+/// Runs a server's own action, such as one from init.lua. `args` is JSON. It is an action of `host`, or else of the
+/// host on show. When another host is on show by now, it runs in the session that was on show at `host`.
+pub fn Client.invoke(
+    mut c: Client,
+    action: str,
+    args: str,
+    now: u64,
+    mut effects: Vec<Effect>,
+    host: Option<rex.link.HostId> = .None,
+) needs { rex.link.Rex } {
     c.now = now
     if rex.keys.Command.parse(action, args) is .Some(command) {
         if c.waits(command) { let _ = c.keep_ahead(.Command(move command)) } else { c.perform(move command, now) }
     } else if own_title(action) is .Some(title) {
         c.say(.Warning, "$title can't run with that.${advice(action, args)}")
-    } else { c.invoke_or_wait(action, args, if action.contains(".") { .Block } else { .Lua }, .Palette, now) }
+    } else {
+        let kind: rex.wire.ActionKind = if action.contains(".") { .Block } else { .Lua }
+        if host is .Some(id) && c.current != host { c.invoke_at(id, action, args, kind, .Palette, now) } else { c.invoke_or_wait(action, args, kind, .Palette, now) }
+    }
     c.finish(now, mut effects)
 }
 
@@ -33,9 +44,6 @@ fn Client.invoke_or_wait(
     if !waits { c.invoke_here(action, args, kind, origin, now) }
 }
 
-/// A block's action runs where the block is. One from init.lua runs on this computer when its config
-/// has it, wherever the session is, and else on the session's host. One that runs on this computer can
-/// reach every other host.
 fn Client.invoke_here(
     mut c: Client,
     action: str,
@@ -44,10 +52,28 @@ fn Client.invoke_here(
     origin: rex.wire.ask.Origin,
     now: u64,
 ) needs { rex.link.Rex } {
-    let .Some(id) = c.current else { return }
-    let .Some(i) = c.host_at(id) else { return }
-    let session = match c.session_on_show() { .Some((_, j)) => c.hosts[i].sessions[j].id.clone(), .None => "" }
-    let block: Option<str> = match c.focus() { .Some(spot) => .Some(spot.block), .None => .None }
+    if c.current is .Some(id) { c.invoke_at(id, action, args, kind, origin, now) }
+}
+
+/// A block's action runs where the block is. One from init.lua runs on this computer when its config
+/// has it, wherever the session is, and else on the session's host. One that runs on this computer can
+/// reach every other host.
+priv fn Client.invoke_at(
+    mut c: Client,
+    id: rex.link.HostId,
+    action: str,
+    args: str,
+    kind: rex.wire.ActionKind,
+    origin: rex.wire.ask.Origin,
+    now: u64,
+) needs { rex.link.Rex } {
+    let .Some(i) = c.host_at(id) else {
+        c.say(.Warning, "$action can't run now, because its host is gone.")
+        return
+    }
+    let from = c.here_at(i)
+    let session = match from { .Some(here) => here.session.clone(), .None => "" }
+    let block: Option<str> = match from { .Some(here) => here.block.clone(), .None => .None }
     let at = if kind == .Lua { c.local_with(i, action) ?? i } else { i }
     let servers: Vec<rex.wire.ask.OtherServer> = if kind == .Lua && c.hosts[at].local { c.other_servers(i) } else { [] }
     let on: Option<str> = if at == i { .None } else { .Some(c.hosts[i].name.clone()) }
@@ -61,18 +87,22 @@ fn Client.invoke_here(
         c.say(.Warning, "$action can't run now, because ${c.hosts[at].name} isn't connected.")
         return
     }
+    if kind == .Block && c.current != .Some(id) {
+        // It might write what nobody sees.
+        c.say(.Warning, "${c.action_title(i, action)} can't run now, because ${c.hosts[i].name} isn't on show any more.")
+        return
+    }
     if kind == .Block && c.able().terminal {
         let live: Option<u64> = if c.focused_pane() is .Some(pane) && c.pane_at(pane) is .Some(p) && c.takes_input(p) { .Some(p) } else { .None }
         let .Some(p) = live else {
-            // It might write what nobody sees.
             if origin == .Palette { c.say(.Warning, "${c.action_title(i, action)} can't run now, because this terminal takes no input.") }
             return
         }
         // Its place is among the keys typed before it.
-        c.send_input(p, .Action { action: action.clone(), from: c.here(), moves: c.moves }, move request)
+        c.send_input(p, .Action { action: action.clone(), from, moves: c.moves }, move request)
         return
     }
-    let _ = c.ask(at, .Action { action: action.clone(), from: c.here(), moves: c.moves }, move request)
+    let _ = c.ask(at, .Action { action: action.clone(), from, moves: c.moves }, move request)
 }
 
 /// This computer's server, when its init.lua has the action and the session is on another host.
@@ -149,7 +179,7 @@ priv fn Client.is_still_at(c: Client, from: Option<Here>, moves: u64) -> bool {
     let .Some(view) = c.shown_view(i, j) else { return false }
     let has_block = match here.block { .Some(block) => find_block(view, block) is .Some(_), .None => true }
     let has_tab = match here.window { .Some(window) => tab_index(view, window) is .Some(_), .None => true }
-    c.moves == moves && has_block && has_tab
+    c.current == .Some(here.host) && c.moves == moves && has_block && has_tab
 }
 
 priv fn Client.action_title(c: Client, i: u64, action: str) -> str {
@@ -360,25 +390,25 @@ priv fn cleaned(prompt: rex.wire.Prompt) -> rex.wire.Prompt {
     clean
 }
 
-fn Client.on_prompt_ended(mut c: Client, call_id: str) {
-    let .Some(at) = c.prompts.find_index { prompt => prompt.0 == call_id } else { return }
+fn Client.on_prompt_ended(mut c: Client, host: rex.link.HostId, call_id: str) {
+    let .Some(at) = c.prompts.find_index { prompt => prompt.0 == call_id && prompt.1 == host } else { return }
     let _ = c.prompts.try_remove(at)
-    c.effects.push(.AskEnded { call_id: call_id.clone() })
+    c.effects.push(.AskEnded { host, call_id: call_id.clone() })
 }
 
 /// The questions of a connection end with it.
 fn Client.end_prompts(mut c: Client, host: rex.link.HostId) {
     while c.prompts.find_index({ prompt => prompt.1 == host }) is .Some(at) {
         let call_id = c.prompts[at].0.clone()
-        c.on_prompt_ended(call_id)
+        c.on_prompt_ended(host, call_id)
     }
 }
 
-/// Answers the question with this `call_id`. One that has ended since is let go.
-pub fn Client.answer(mut c: Client, call_id: str, answer: Answer, now: u64) needs { rex.link.Rex } {
-    if c.choose_host(call_id, answer, now) { return }
-    let .Some(at) = c.prompts.find_index { prompt => prompt.0 == call_id } else { return }
-    let .Some((_, host)) = c.prompts.try_remove(at) else { return }
+/// Answers the question with this `call_id`, which counts for one host only. One that has ended since is let go.
+pub fn Client.answer(mut c: Client, host: rex.link.HostId, call_id: str, answer: Answer, now: u64) needs { rex.link.Rex } {
+    if host == OWN_QUESTION { return c.choose_host(call_id, answer, now) }
+    let .Some(at) = c.prompts.find_index { prompt => prompt.0 == call_id && prompt.1 == host } else { return }
+    let _ = c.prompts.try_remove(at)
     let .Some(i) = c.host_at(host) else { return }
     let reply = match answer {
         .Text(text) => rex.wire.ask.reply_text(call_id, text)
