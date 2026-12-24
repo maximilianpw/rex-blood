@@ -1,6 +1,5 @@
 namespace rex.keys
 
-/// How far a command goes, for one that a server on another computer has done.
 @derive(Copy, Eq, Show)
 pub enum Reach {
     /// The sessions of one host, and how the window shows them.
@@ -46,8 +45,7 @@ priv fn is_deliberate(key: str) -> bool {
     }
 }
 
-/// Why a server on another computer may not have this shortcut here, as the end of a sentence.
-priv fn overreach(binding: rex.wire.Binding) -> Option<str> {
+priv fn why_not_allowed(binding: rex.wire.Binding) -> Option<str> {
     let args = if takes_when_as_argument(binding.action) { without_when(binding.args) } else { binding.args.clone() }
     let command = Command.parse(binding.action, args)?
     match command.reach() {
@@ -61,23 +59,27 @@ priv fn overreach(binding: rex.wire.Binding) -> Option<str> {
 }
 
 priv fn same_shortcut(a: rex.wire.Binding, b: rex.wire.Binding) -> bool {
-    a.action == b.action && a.keys == b.keys && a.mode == b.mode && (a.args == b.args || same_json(a.args, b.args))
+    a.action == b.action && a.mode == b.mode && standard_keys(a.keys) == standard_keys(b.keys)
+        && (a.args == b.args || same_json(a.args, b.args))
 }
 
-/// Takes out of another computer's keymap the shortcuts that would let its server do more here than its sessions need,
-/// and says so in the diagnostics. Those of `ours` count, whoever has them.
+priv fn is_among(layers: [rex.wire.KeyLayer], binding: rex.wire.Binding) -> bool {
+    for layer in layers { if layer.bindings.any({ own => same_shortcut(own, binding) }) { return true } }
+    false
+}
+
+/// A shortcut that is also one of `ours` stays.
 pub fn hold_back(keymap: rex.wire.Keymap, ours: [rex.wire.KeyLayer]) -> rex.wire.Keymap {
-    let known: Vec<rex.wire.Binding> = []
-    for layer in ours { for binding in layer.bindings { known.push(rex.wire.Binding { keys: standard_keys(binding.keys), ..binding.clone() }) } }
     let kept = keymap.clone()
     kept.bindings = []
     for binding in keymap.bindings {
-        let .Some(why) = overreach(binding) else {
+        let .Some(why) = why_not_allowed(binding) else {
             kept.bindings.push(binding.clone())
             continue
         }
-        let spelled = rex.wire.Binding { keys: standard_keys(binding.keys), ..binding.clone() }
-        if known.any({ own => same_shortcut(own, spelled) }) { kept.bindings.push(binding.clone()) } else if kept.diagnostics.len() < rex.wire.MAX_DIAGNOSTICS {
+        if is_among(ours, binding) {
+            kept.bindings.push(binding.clone())
+        } else if kept.diagnostics.len() < rex.wire.MAX_DIAGNOSTICS {
             kept.diagnostics.push(rex.wire.Diagnostic {
                 severity: .Warning
                 message: "This shortcut is left out: $why. Bind it in rex-blood's config on this computer, or list the host there with remote_control = true."
@@ -89,52 +91,4 @@ pub fn hold_back(keymap: rex.wire.Keymap, ours: [rex.wire.KeyLayer]) -> rex.wire
         }
     }
     kept
-}
-
-/// Stands for an action of a block, with the place of its shortcut in the keymap behind it.
-priv const VEIL: str = "rex-blood.elsewhere."
-
-/// The same shortcuts, but with names that no server knows for the actions of blocks. A server runs those by itself for a
-/// key that goes to a block, going by the last keymap that the client asked for, whichever host that was about.
-pub fn veil(keymap: rex.wire.Keymap) -> rex.wire.Keymap {
-    let veiled = keymap.clone()
-    for i in 0..veiled.bindings.len() {
-        if !veiled.bindings[i].action.contains(".") || row_named(veiled.bindings[i].action) is .Some(_) { continue }
-        veiled.bindings[i].action = "$VEIL$i"
-        veiled.bindings[i].args = "{}"
-    }
-    veiled
-}
-
-/// Puts back into `answer` what `veil` took out of `keymap`.
-pub fn unveil(mut answer: rex.wire.Keymap, keymap: rex.wire.Keymap) {
-    for binding in mut answer.bindings {
-        if !binding.action.starts_with(VEIL) { continue }
-        let place: str = binding.action[VEIL.len()..].clone()
-        let i = std.num.parse_u64(place) ?? continue
-        let .Some(meant) = keymap.bindings.get_cloned(i) else { continue }
-        binding.action = meant.action
-        binding.args = meant.args
-    }
-}
-
-/// A server's answer with the client's own `overrides` above all else in it, whatever it made of them. `names` are those
-/// that only layers of the client have.
-pub fn put_on_top(keymap: rex.wire.Keymap, overrides: [rex.wire.KeyLayer], names: [str]) -> rex.wire.Keymap {
-    let own = resolve_locally([], overrides)
-    let whole = keymap.clone()
-    whole.bindings = std.mem.take(mut own.bindings)
-    let removals: Vec<rex.wire.Removal> = []
-    for layer in overrides { for removal in layer.removals { removals.push(removal.clone()) } }
-    for binding in keymap.bindings {
-        if names.any({ name => name == binding.source }) { continue }
-        if !removals.any({ removal => removes(removal, binding) }) { whole.bindings.push(binding.clone()) }
-    }
-    for removal in removals { if removal.keys.is_empty() && removal.action is .None { whole.modes.retain { mode => removal.mode != .Some(mode.name.clone()) } } }
-    for mode in own.modes {
-        if whole.modes.find_index({ held => held.name == mode.name }) is .Some(m) {
-            for keys in mode.blocked { if !whole.modes[m].blocked.contains(keys) { whole.modes[m].blocked.push(keys.clone()) } }
-        } else { whole.modes.push(mode.clone()) }
-    }
-    whole
 }

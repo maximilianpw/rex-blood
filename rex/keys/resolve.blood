@@ -1,0 +1,163 @@
+namespace rex.keys
+
+/// A layer can't say that a mode is exclusive.
+pub fn as_layer(keymap: rex.wire.Keymap, name: str) -> rex.wire.KeyLayer {
+    let bindings = keymap.bindings.clone()
+    // A keymap lists the winner first. In a layer the last binding of a key wins.
+    bindings.reverse()
+    let removals: Vec<rex.wire.Removal> = []
+    for mode in keymap.modes {
+        for keys in mode.blocked {
+            removals.push(rex.wire.Removal { keys: keys.clone(), mode: .Some(mode.name.clone()) })
+        }
+    }
+    rex.wire.KeyLayer { name: name.clone(), bindings, removals }
+}
+
+priv struct Resolver {
+    /// Lowest first.
+    bindings: Vec<rex.wire.Binding>
+    modes: Vec<rex.wire.KeyMode>
+    diagnostics: Vec<rex.wire.Diagnostic>
+}
+
+pub fn standard_keys(keys: [str]) -> Vec<str> { [standard_spelling(key) for key in keys] }
+
+priv fn Resolver.mode_index(mut r: Resolver, name: str) -> u64 {
+    let at = r.modes.find_index { mode => mode.name == name }
+    if at is .Some(found) { return found }
+    r.modes.push(rex.wire.KeyMode { name: name.clone(), exclusive: false, blocked: [] })
+    r.modes.len() - 1
+}
+
+priv fn Resolver.warn(mut r: Resolver, message: str, source: str, key: str) {
+    r.diagnostics.push(rex.wire.Diagnostic {
+        severity: .Warning,
+        message: message.clone(),
+        source: source.clone(),
+        key: key.clone(),
+    })
+}
+
+pub fn removes(removal: rex.wire.Removal, binding: rex.wire.Binding) -> bool {
+    if binding.mode != removal.mode || removal.action is .Some(action) && action != binding.action { return false }
+    if removal.keys.is_empty() { removal.mode.is_some() } else { standard_keys(removal.keys) == standard_keys(binding.keys) }
+}
+
+priv fn Resolver.remove(mut r: Resolver, removal: rex.wire.Removal, source: str, is_default: bool) {
+    // Rex's server lets a removal with a mode and an action but no keys be.
+    if removal.keys.is_empty() && removal.action.is_some() { return }
+    let before = r.bindings.len()
+    r.bindings.retain { binding => !removes(removal, binding) }
+    if removal.keys.is_empty() {
+        r.modes.retain { mode => Option.Some(mode.name.clone()) != removal.mode }
+        return
+    }
+    let keys = standard_keys(removal.keys)
+    if removal.mode is .Some(name) && removal.action.is_none() {
+        let at = r.mode_index(name)
+        if !r.modes[at].blocked.contains(keys) { r.modes[at].blocked.push(keys) }
+        return
+    }
+    let readable = (try read_chords(keys)).is_ok()
+    if r.bindings.len() == before && !is_default && readable {
+        let key = std.text.join(keys, " ")
+        r.warn("nothing is bound to \"$key\"", source, key)
+    }
+}
+
+priv fn Resolver.add(mut r: Resolver, layer: rex.wire.KeyLayer, is_default: bool) {
+    for removal in layer.removals {
+        r.remove(removal, layer.name, is_default)
+    }
+    for binding in layer.bindings {
+        if binding.mode is .Some(name) { let _ = r.mode_index(name) }
+        r.bindings.push(rex.wire.Binding {
+            keys: standard_keys(binding.keys),
+            action: binding.action.clone(),
+            args: binding.args.clone(),
+            mode: binding.mode.clone(),
+            source: layer.name.clone(),
+        })
+    }
+}
+
+priv fn is_strict_prefix(short: [str], long: [str]) -> bool {
+    short.len() < long.len() && long[..short.len()] == short
+}
+
+/// `bindings` are highest first by now.
+priv fn Resolver.warn_conflicts(mut r: Resolver) {
+    let seen: Vec<(Option<str>, str)> = []
+    let bindings = std.mem.take(mut r.bindings)
+    for i in 0..bindings.len() {
+        let low = bindings[i]
+        let key = std.text.join(low.keys, " ")
+        for j in 0..i {
+            let high = bindings[j]
+            if high.mode != low.mode { continue }
+            let above = std.text.join(high.keys, " ")
+            let message = if is_strict_prefix(high.keys, low.keys) {
+                "key sequence \"$key\" (${low.source}) cannot start, because \"$above\" is bound to \"${high.action}\" above it (${high.source})"
+            } else if is_strict_prefix(low.keys, high.keys) {
+                "\"$key\" (${low.source}) cannot fire, because key sequence \"$above\" is bound above it (${high.source})"
+            } else {
+                continue
+            }
+            let place = (low.mode.clone(), key.clone())
+            if !seen.contains(place) {
+                r.warn(message, low.source, key)
+                seen.push(place)
+            }
+            break
+        }
+    }
+    r.bindings = bindings
+}
+
+/// For when no server answers. Layers go from lowest to highest.
+pub fn resolve_locally(
+    defaults: [rex.wire.KeyLayer],
+    overrides: [rex.wire.KeyLayer],
+) -> rex.wire.Keymap {
+    let r = Resolver { bindings: [], modes: [], diagnostics: [] }
+    for layer in defaults { r.add(layer, true) }
+    for layer in overrides { r.add(layer, false) }
+    r.bindings.reverse()
+    r.warn_conflicts()
+    let Resolver { bindings, modes, diagnostics } = move r
+    rex.wire.Keymap {
+        bindings,
+        actions: [],
+        modes,
+        diagnostics,
+        config_path: "",
+        config_hash: "",
+        instance_id: "",
+    }
+}
+
+/// The server has put our layers into its answer too. What has one of `own_names` as its source is replaced by `overrides`.
+pub fn put_on_top(keymap: rex.wire.Keymap, overrides: [rex.wire.KeyLayer], own_names: [str]) -> rex.wire.Keymap {
+    let own = resolve_locally([], overrides)
+    let whole = keymap.clone()
+    whole.bindings = std.mem.take(mut own.bindings)
+    let removals: Vec<rex.wire.Removal> = []
+    for layer in overrides { for removal in layer.removals { removals.push(removal.clone()) } }
+    for binding in keymap.bindings {
+        if own_names.any({ name => name == binding.source }) { continue }
+        if !removals.any({ removal => removes(removal, binding) }) { whole.bindings.push(binding.clone()) }
+    }
+    for removal in removals {
+        if !removal.keys.is_empty() || removal.action is .Some(_) { continue }
+        whole.modes.retain { mode => removal.mode != .Some(mode.name.clone()) }
+    }
+    for mode in own.modes {
+        let .Some(m) = whole.modes.find_index { theirs => theirs.name == mode.name } else {
+            whole.modes.push(mode.clone())
+            continue
+        }
+        for keys in mode.blocked { if !whole.modes[m].blocked.contains(keys) { whole.modes[m].blocked.push(keys.clone()) } }
+    }
+    whole
+}
