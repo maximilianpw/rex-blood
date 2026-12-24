@@ -5,7 +5,6 @@ priv fn popover_fill(scene: Scene) -> rex.look.Rgb { scene.palette.popover.fill.
 
 priv fn popover_style(scene: Scene) -> ui.Style {
     let m = scene.metrics.popup
-    let shadow = glaze(scene.palette.shadow, scene.palette.bar.fill)
     ui.Style {
         overlay: true
         blocks_input: true
@@ -15,13 +14,13 @@ priv fn popover_style(scene: Scene) -> ui.Style {
         border: .Some(solid(scene.palette.popover.border))
         shadow_blur: m.shadow_blur
         shadow_dy: m.shadow_y
-        shadow_alpha: shadow.a
+        shadow_alpha: scene.palette.shadow.alpha_over(scene.palette.bar.fill)
         fade_enter: true
     }
 }
 
 /// Everything under a dialog. A click on it dismisses the dialog.
-priv fn backdrop(scene: Scene, dim: bool, mut v: ui.View<Intent>, body: |mut ui.View<Intent>| -> ()) {
+priv fn backdrop(mut v: ui.View<Intent>, scene: Scene, dim: bool, body: |mut ui.View<Intent>| -> ()) {
     let scrim = if dim { glaze(scene.palette.scrim, scene.palette.ink) } else { ui.Color.clear() }
     let cover = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(scrim), fade_enter: dim })
     v.stack("overlay", ui.Box.fill().with_style(cover)) { mut v =>
@@ -32,7 +31,7 @@ priv fn backdrop(scene: Scene, dim: bool, mut v: ui.View<Intent>, body: |mut ui.
     }
 }
 
-priv fn draw_list(scene: Scene, list: List, mut v: ui.View<Intent>) {
+priv fn draw_list(mut v: ui.View<Intent>, scene: Scene, list: List) {
     let m = scene.metrics.popup
     let p = scene.palette.popover
     let area = list_area(scene, list)
@@ -61,13 +60,19 @@ priv fn draw_list(scene: Scene, list: List, mut v: ui.View<Intent>) {
             if list.rows.is_empty() {
                 write_aligned(mut v, scene, list.empty, rect(16.0, rows_y, area.w - 32.0, rows_h), scene.metrics.text.popup_row, p.muted, .Center)
             }
-            draw_query(scene, list, rect(0.0, y, area.w, field_h), mut v)
+            draw_query(mut v, scene, list, rect(0.0, y, area.w, field_h))
             if !list.rows.is_empty() {
                 v.stack("place", at(1.0, rows_y)) { mut v =>
                     let box = ui.Box { gap: m.row_gap, ..fixed(inner, rows_h, ui.StyleId.none()) }
                     v.scroll("rows", box.with_pad(ui.Insets.all(m.padding))) { mut v =>
-                        let place = RowPlace { typing: true, check: list.several, narrow: list.size == .Narrow, ..RowPlace.new(list.rows, inner - 2.0 * m.padding) }
-                        for i in 0..list.rows.len() { draw_row(scene, list.rows[i], place, i == list.selected, mut v) }
+                        let place = RowPlace {
+                            w: inner - 2.0 * m.padding
+                            icon: list.rows.any({ row => row.kind != .Heading && row.icon != .None })
+                            check: list.several
+                            typing: true
+                            narrow: list.size == .Narrow
+                        }
+                        for i in 0..list.rows.len() { draw_row(mut v, scene, list.rows[i], place, i == list.selected) }
                     }
                 }
                 let reel = Reel { offset: scene.scrolled.rows, view: rows_h, length: column_height(list.rows, m) }
@@ -85,7 +90,7 @@ priv fn write_asker(mut v: ui.View<Intent>, scene: Scene, asker: str, x: f32, y:
 /// From the edge of a list's window to the icons of its rows.
 priv fn list_margin(m: rex.look.PopupMetrics) -> f32 { 1.0 + m.padding + m.separator_inset + 1.0 }
 
-priv fn draw_query(scene: Scene, list: List, area: ui.Rect, mut v: ui.View<Intent>) {
+priv fn draw_query(mut v: ui.View<Intent>, scene: Scene, list: List, area: ui.Rect) {
     let m = scene.metrics.popup
     let p = scene.palette.popover
     v.stack("query", at(area.x, area.y)) { mut v =>
@@ -98,9 +103,7 @@ priv fn draw_query(scene: Scene, list: List, area: ui.Rect, mut v: ui.View<Inten
             let x = margin + m.icon + 10.0
             let look = FieldLook { fill: popover_fill(scene), ink: scene.palette.ink, muted: p.muted }
             field_text(mut v, scene, list.query, list_prompt(list), rect(x, 0.0, esc_x - x - 10.0, area.h), scene.metrics.text.popup_row, look)
-            v.canvas_static(ART, ui.Size { w: area.w, h: area.h }) { mut c =>
-                draw_icon(mut c, list.icon, margin, middle(area.h, m.icon), m.icon, p.muted)
-            }
+            draw_one_icon(mut v, area.w, area.h, list.icon, margin, m.icon, p.muted)
         }
     }
 }
@@ -112,12 +115,6 @@ priv fn list_prompt(list: List) -> str {
 /// The columns that the rows of one popup share, so that their labels line up.
 @derive(Copy)
 priv struct RowPlace { w: f32, icon: bool = false, check: bool = false, typing: bool = false, narrow: bool = false }
-
-priv fn RowPlace.new(rows: [Row], w: f32) -> RowPlace {
-    let place = RowPlace { w }
-    for row in rows { if row.kind != .Heading && row.icon != .None { place.icon = true } }
-    place
-}
 
 priv fn RowPlace.label_x(place: RowPlace, m: rex.look.PopupMetrics) -> f32 {
     let x = m.separator_inset + 1.0
@@ -133,32 +130,46 @@ priv fn row_height(row: Row, m: rex.look.PopupMetrics) -> f32 {
 
 priv const SEPARATOR_ROW: f32 = 9.0
 
-priv fn draw_row(scene: Scene, row: Row, place: RowPlace, selected: bool, mut v: ui.View<Intent>) {
+priv fn draw_row(mut v: ui.View<Intent>, scene: Scene, row: Row, place: RowPlace, selected: bool) {
+    if row.kind == .Heading { draw_heading(mut v, scene, row, place.w) } else { draw_choice_row(mut v, scene, row, place, selected) }
+}
+
+priv fn draw_heading(mut v: ui.View<Intent>, scene: Scene, row: Row, w: f32) {
+    let m = scene.metrics.popup
+    let p = scene.palette.popover
+    let h = row_height(row, m)
+    v.stack_ix(row.id, fixed(w, h, ui.StyleId.none())) { mut v =>
+        if row.label.is_empty() {
+            block(mut v, rect(m.separator_inset, middle(h, 1.0), w - 2.0 * m.separator_inset, 1.0), solid(p.separator), 0.0)
+        } else {
+            let area = rect(m.separator_inset + 1.0, 3.0, w - 2.0 * m.separator_inset, h - 3.0)
+            write(mut v, scene, row.label, area, scene.metrics.text.popup_heading, p.muted)
+        }
+    }
+}
+
+priv fn draw_choice_row(mut v: ui.View<Intent>, scene: Scene, row: Row, place: RowPlace, selected: bool) {
     let m = scene.metrics.popup
     let p = scene.palette.popover
     let w = place.w
     let h = row_height(row, m)
-    if row.kind == .Heading {
-        v.stack_ix(row.id, fixed(w, h, ui.StyleId.none())) { mut v =>
-            if row.label.is_empty() {
-                block(mut v, rect(m.separator_inset, middle(h, 1.0), w - 2.0 * m.separator_inset, 1.0), solid(p.separator), 0.0)
-            } else {
-                write(mut v, scene, row.label, rect(m.separator_inset + 1.0, 3.0, w - 2.0 * m.separator_inset, h - 3.0), scene.metrics.text.popup_heading, p.muted)
-            }
-        }
-        return
-    }
     let enabled = row.kind == .Choice
     let choice = if row.destructive { p.selected_destructive } else { p.selected }
     let muted = if selected { choice.muted } else { p.muted }
-    let ink = if !enabled { rex.look.over(p.muted, popover_fill(scene), 0.6) } else if row.destructive && !selected { p.destructive } else { scene.palette.ink }
+    let ink = if !enabled {
+        rex.look.over(p.muted, popover_fill(scene), 0.6)
+    } else if row.destructive && !selected {
+        p.destructive
+    } else {
+        scene.palette.ink
+    }
     v.stack_ix(row.id, fixed(w, h, ui.StyleId.none())) { mut v =>
         if enabled { v.on_click(.Row { id: row.id }) }
-        let flags = ui.SELECTABLE | (if selected { ui.SELECTED } else { 0u8 }) | (if enabled { 0u8 } else { ui.DISABLED }) | (if row.checked is .Some(true) { ui.CHECKED } else { 0u8 })
+        let flags = selectable(selected) | disabled_unless(enabled) | (if row.checked == .Some(true) { ui.CHECKED } else { 0u8 })
         v.describe(flags, spoken(if row.subtitle.is_empty() { row.label.clone() } else { "${row.label}, ${row.subtitle}" }, row.word))
         if selected {
-            let (border_w, border) = if place.typing { (m.selected_border_quiet, choice.border_quiet.on(choice.fill)) } else { (m.selected_border_quiet, choice.fill) }
-            outlined_block(mut v, rect(0.0, 0.0, w, h), solid(choice.fill), m.row_radius, border_w, solid(border))
+            let border = if place.typing { choice.border_quiet.on(choice.fill) } else { choice.fill }
+            outlined_block(mut v, rect(0.0, 0.0, w, h), solid(choice.fill), m.row_radius, m.selected_border_quiet, solid(border))
         }
         let right = w - m.separator_inset
         let mark: Option<f32> = if row.checked == .Some(true) && !place.check { .Some(right - m.icon) } else { .None }
@@ -179,23 +190,26 @@ priv fn draw_row(scene: Scene, row: Row, place: RowPlace, selected: bool, mut v:
             right = left - 12.0
         }
         if place.narrow && !row.detail.is_empty() {
-            right = write_ending(mut v, scene, row.detail, right, h, text.help, text.popup_row, detail_ink) - 10.0
+            right = write_ending(mut v, scene, row.detail, RowEnd { right, h, style: text.help, beside: text.popup_row }, detail_ink) - 10.0
         }
         if row.word is .Some(word) {
             let room = right - x - 10.0 - width_of(mut v, scene, row.label, text.popup_row)
-            right = write_status(mut v, scene, word, right, h, room, text.sidebar_status, text.popup_row, word_ink(word, p.status, muted)) - 10.0
+            let end = RowEnd { right, h, room, style: text.sidebar_status, beside: text.popup_row }
+            right = write_status(mut v, scene, word, end, word_ink(word, p.status, muted)) - 10.0
         }
         let line = if row.subtitle.is_empty() { rect(x, 0.0, right - x, h) } else { rect(x, 3.0, right - x, 20.0) }
         let label_end = write_label(mut v, scene, row, line, ink, selected)
         if !row.subtitle.is_empty() { write(mut v, scene, row.subtitle, rect(x, 20.0, right - x, 16.0), text.help, detail_ink) }
         if !place.narrow && !row.detail.is_empty() && right - label_end > 32.0 {
-            write(mut v, scene, row.detail, rect(label_end + 8.0, line.y + sink(text.help, text.popup_row), right - label_end - 8.0, line.h), text.help, detail_ink)
+            let area = rect(label_end + 8.0, line.y + sink(text.help, text.popup_row), right - label_end - 8.0, line.h)
+            write(mut v, scene, row.detail, area, text.help, detail_ink)
         }
         v.canvas_static(ART, ui.Size { w, h }) { mut c =>
             let icon_x = m.separator_inset + 1.0
             let icon_ink = if row.destructive || !enabled { ink } else if selected { scene.palette.ink } else { muted }
             if place.check {
-                if row.checked is .Some(true) { draw_icon(mut c, .Check, icon_x, middle(h, m.icon), m.icon, if selected { scene.palette.ink } else { p.status.accent }) }
+                let check_ink = if selected { scene.palette.ink } else { p.status.accent }
+                if row.checked == .Some(true) { draw_icon(mut c, .Check, icon_x, middle(h, m.icon), m.icon, check_ink) }
                 icon_x += m.icon + 8.0
             }
             if place.icon { draw_icon(mut c, row.icon, icon_x, middle(h, m.icon), m.icon, icon_ink) }
@@ -255,19 +269,19 @@ priv fn label_pieces(label: str, matched: [(u64, u64)]) -> Vec<Piece> {
     pieces
 }
 
-priv fn draw_menu(scene: Scene, menu: Menu, mut v: ui.View<Intent>) {
+priv fn draw_menu(mut v: ui.View<Intent>, scene: Scene, menu: Menu) {
     let m = scene.metrics.popup
-    let place = RowPlace.new(menu.rows, 0.0)
     // A menu where only some rows have an icon looks as if the others had lost theirs.
-    place.icon = every_row_has_an_icon(menu.rows)
+    let place = RowPlace { w: 0.0, icon: menu.rows.all({ row => row.kind == .Heading || row.icon != .None }) }
     let widest: f32 = 0.0
+    let small = scene.metrics.text.help
     for row in menu.rows {
         let label = width_of(mut v, scene, row.label, scene.metrics.text.popup_row)
         let keys = if row.keys.is_empty() { 0.0 } else { keycaps_width(mut v, scene, row.keys) + 24.0 }
-        let detail = if row.detail.is_empty() { 0.0 } else { width_of(mut v, scene, row.detail, scene.metrics.text.help) + 8.0 }
-        let ending = if row.ending.is_empty() { 0.0 } else { std.num.min(width_of(mut v, scene, row.ending, scene.metrics.text.help) + 1.0, m.ending) + 12.0 }
-        let first_line = label + keys + detail
-        widest = std.num.max(widest, place.label_x(m) + std.num.max(first_line, width_of(mut v, scene, row.subtitle, scene.metrics.text.help)) + ending + m.separator_inset + 1.0)
+        let detail = if row.detail.is_empty() { 0.0 } else { width_of(mut v, scene, row.detail, small) + 8.0 }
+        let ending = if row.ending.is_empty() { 0.0 } else { std.num.min(width_of(mut v, scene, row.ending, small) + 1.0, m.ending) + 12.0 }
+        let words = std.num.max(label + keys + detail, width_of(mut v, scene, row.subtitle, small))
+        widest = std.num.max(widest, place.label_x(m) + words + ending + m.separator_inset + 1.0)
     }
     place.w = std.num.clamp(widest, m.menu_min_width - 2.0 * m.padding, m.menu_max_width - 2.0 * m.padding)
     let area = menu_area(scene, menu, place.w + 2.0 * m.padding)
@@ -275,17 +289,10 @@ priv fn draw_menu(scene: Scene, menu: Menu, mut v: ui.View<Intent>) {
         let frame = v.style(ui.Style { clip_children: true, ..popover_style(scene) })
         v.stack("menu", fixed(area.w, area.h, frame)) { mut v =>
             v.scroll("rows", ui.Box { gap: m.row_gap, ..ui.Box.fill() }.with_pad(ui.Insets.all(m.padding))) { mut v =>
-                for i in 0..menu.rows.len() { draw_row(scene, menu.rows[i], place, menu.selected is .Some(s) && s == i, mut v) }
+                for i in 0..menu.rows.len() { draw_row(mut v, scene, menu.rows[i], place, menu.selected == .Some(i)) }
             }
             let reel = Reel { offset: scene.scrolled.rows, view: area.h, length: column_height(menu.rows, m) }
             draw_reel(mut v, scene, "more", rect(1.0, 1.0, area.w - 2.0, area.h - 2.0), reel, solid(popover_fill(scene)), scene.palette.popover.muted)
         }
     }
-}
-
-priv fn every_row_has_an_icon(rows: [Row]) -> bool {
-    for row in rows {
-        if row.kind != .Heading && row.icon == .None { return false }
-    }
-    true
 }

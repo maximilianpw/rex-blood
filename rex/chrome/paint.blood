@@ -2,17 +2,8 @@ namespace rex.chrome
 
 priv fn solid(color: rex.look.Rgb) -> ui.Color { ui.Color.srgb(color.r, color.g, color.b, 1.0) }
 
-/// A wash is meant for encoded sRGB, but the window blends in linear light, where the same alpha
-/// comes out weaker over dark and stronger over light. This is the alpha that gives the same colour
-/// over `under`.
-priv fn glaze(wash: rex.look.Wash, under: rex.look.Rgb) -> ui.Color {
-    let top = solid(wash.color)
-    let below = brightness(solid(under))
-    let reach = brightness(top) - below
-    if reach.abs() < 0.001 { return top.with_alpha(wash.alpha) }
-    let wanted = brightness(solid(wash.on(under)))
-    top.with_alpha(std.num.clamp((wanted - below) / reach, 0.0, 1.0))
-}
+/// `wash` as the window has to blend it over `under`.
+priv fn glaze(wash: rex.look.Wash, under: rex.look.Rgb) -> ui.Color { solid(wash.color).with_alpha(wash.alpha_over(under)) }
 
 /// `style` for a surface with a colour of its own. Where the desktop shows through, it takes away what is
 /// under it instead, because two layers would cover more than one. `tint` gives it its colour then.
@@ -40,8 +31,6 @@ priv fn raised(scene: Scene, to: rex.look.Rgb, under: rex.look.Rgb) -> ui.Color 
 priv fn share(to: f32, from: f32) -> f32 {
     if to > from { (to - from) / (1.0 - from) } else if to < from { (from - to) / from } else { 0.0 }
 }
-
-priv fn brightness(c: ui.Color) -> f32 { 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b }
 
 priv fn rect(x: f32, y: f32, w: f32, h: f32) -> ui.Rect { ui.Rect.new(x, y, std.num.max(w, 0.0), std.num.max(h, 0.0)) }
 
@@ -120,13 +109,18 @@ priv fn paragraph_height(mut v: ui.View<Intent>, scene: Scene, text: str, room: 
     line_height(style) * lines_of(mut v, scene, text, style, room).len().to_f32()
 }
 
-/// Text in at most `most` lines, the first of them in `line` and the last one cut short when there is more.
-priv fn write_lines(mut v: ui.View<Intent>, scene: Scene, text: str, line: ui.Rect, most: u64, style: rex.look.TextStyle, ink: rex.look.Rgb) {
-    let lines = lines_of(mut v, scene, text, style, line.w)
-    for i in 0..std.num.min(lines.len(), most) {
-        let words = if i + 1 == most { std.text.join([rest.clone() for rest in lines[i..]], " ") } else { lines[i].clone() }
-        write(mut v, scene, words, rect(line.x, line.y + i.to_f32() * line.h, line.w, line.h), style, ink)
-    }
+/// Text broken into at most `most` lines. The last one holds all the rest.
+priv fn first_lines(mut v: ui.View<Intent>, scene: Scene, text: str, style: rex.look.TextStyle, room: f32, most: u64) -> Vec<str> {
+    let lines = lines_of(mut v, scene, text, style, room)
+    if lines.len() <= most { return lines }
+    let first = [line.clone() for line in lines[..most - 1]]
+    first.push(std.text.join([line.clone() for line in lines[most - 1..]], " "))
+    first
+}
+
+/// The first line goes into `area`, and each one is cut short where it doesn't fit.
+priv fn write_lines(mut v: ui.View<Intent>, scene: Scene, lines: [str], area: ui.Rect, style: rex.look.TextStyle, ink: rex.look.Rgb) {
+    for i in 0..lines.len() { write(mut v, scene, lines[i], rect(area.x, area.y + i.to_f32() * area.h, area.w, area.h), style, ink) }
 }
 
 /// Text in capitals with room between the letters. Returns where it ends.
@@ -169,10 +163,15 @@ priv fn block(mut v: ui.View<Intent>, area: ui.Rect, fill: ui.Color, radius: f32
     let _ = v.paint_rect(ui.PaintRect { at: area, fill, radius })
 }
 
+priv fn framed(mut v: ui.View<Intent>, radius: f32, fill: rex.look.Rgb, border: rex.look.Rgb) -> ui.StyleId {
+    v.style(ui.Style { radius, bg: .Some(solid(fill)), border_w: 1.0, border: .Some(solid(border)) })
+}
+
 /// The shadow of what is drawn over it next. It has square corners, since the ui package shows a seam in the shadow
 /// of round ones.
 priv fn cast_shadow(mut v: ui.View<Intent>, scene: Scene, w: f32, h: f32, shadow: rex.look.Wash, down: f32, blur: f32) {
-    let style = v.style(ui.Style { overlay: true, blocks_input: false, shadow_dy: down, shadow_blur: blur, shadow_alpha: glaze(shadow, scene.palette.bar.fill).a })
+    let shadow_alpha = shadow.alpha_over(scene.palette.bar.fill)
+    let style = v.style(ui.Style { overlay: true, blocks_input: false, shadow_dy: down, shadow_blur: blur, shadow_alpha })
     v.rect("shadow", fixed(w, h, style))
 }
 
@@ -194,8 +193,18 @@ priv fn spoken(name: str, word: Option<rex.model.Word>, working: bool = false) -
     match word { .Some(w) => "$name, ${w.text()}", .None => if working { "$name, Working" } else { name.clone() } }
 }
 
+/// Flags for one of several things to choose from.
+priv fn selectable(chosen: bool) -> u8 { if chosen { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE } }
+
+priv fn disabled_unless(live: bool) -> u8 { if live { 0u8 } else { ui.DISABLED } }
+
 /// Draws icons over the whole of the open stack.
 priv const ART: str = "art"
+
+/// For a stack that has no other icon. It is in the middle between top and bottom.
+priv fn draw_one_icon(mut v: ui.View<Intent>, w: f32, h: f32, icon: Icon, x: f32, size: f32, ink: rex.look.Rgb) {
+    v.canvas_static(ART, ui.Size { w, h }) { mut c => draw_icon(mut c, icon, x, middle(h, size), size, ink) }
+}
 
 /// The height of a word or an icon that sits in the middle of `h`, from the top.
 priv fn middle(h: f32, inner: f32) -> f32 { std.f32.floor((h - inner) / 2.0) }
@@ -203,16 +212,26 @@ priv fn middle(h: f32, inner: f32) -> f32 { std.f32.floor((h - inner) / 2.0) }
 @derive(Copy)
 priv struct ButtonLook { icon: f32, radius: f32, ink: rex.look.Rgb, fill: Option<ui.Color> = .None, hover: ui.Color, pressed: ui.Color }
 
-/// A button that is nothing but an icon. `label` is what a screen reader says.
-priv fn icon_button(mut v: ui.View<Intent>, key: str, area: ui.Rect, look: ButtonLook, icon: Icon, label: str, msg: Intent) {
+/// For a button on something that isn't always the same colour, such as a row.
+priv fn button_over(scene: Scene, under: rex.look.Rgb, icon: f32, radius: f32, ink: rex.look.Rgb) -> ButtonLook {
+    let p = scene.palette.button
+    ButtonLook { icon, radius, ink, hover: raised(scene, p.hover.on(under), under), pressed: raised(scene, p.pressed.on(under), under) }
+}
+
+/// `label` is what a screen reader says. Without a `msg` the button is disabled.
+priv fn icon_button(mut v: ui.View<Intent>, key: str, area: ui.Rect, look: ButtonLook, icon: Icon, label: str, msg: Option<Intent>) {
+    let live = msg is .Some(_)
     v.stack(key, at(area.x, area.y)) { mut v =>
-        let style = v.style(ui.Style { radius: look.radius, bg: look.fill, hover_bg: .Some(look.hover), pressed_bg: .Some(look.pressed) })
+        let style = v.style(ui.Style {
+            radius: look.radius
+            bg: look.fill
+            hover_bg: if live { .Some(look.hover) } else { .None }
+            pressed_bg: if live { .Some(look.pressed) } else { .None }
+        })
         v.stack("hit", fixed(area.w, area.h, style)) { mut v =>
-            v.on_click(msg)
-            v.describe(0, label)
-            v.canvas_static(ART, ui.Size { w: area.w, h: area.h }) { mut c =>
-                draw_icon(mut c, icon, middle(area.w, look.icon), middle(area.h, look.icon), look.icon, look.ink)
-            }
+            if msg is .Some(intent) { v.on_click(intent) }
+            v.describe(disabled_unless(live), label)
+            draw_one_icon(mut v, area.w, area.h, icon, middle(area.w, look.icon), look.icon, look.ink)
         }
     }
 }
@@ -275,42 +294,36 @@ priv fn keycaps(mut v: ui.View<Intent>, scene: Scene, keys: [str], x: f32, y: f3
     }
 }
 
-/// A word such as "Done", or a dot in its colour where the word doesn't fit into `room`. Ends at
-/// `right` and returns where it starts. `beside` is the style of the name in the same row.
-priv fn write_status(
-    mut v: ui.View<Intent>, scene: Scene, word: rex.model.Word, right: f32, h: f32, room: f32, style: rex.look.TextStyle, beside: rex.look.TextStyle, ink: rex.look.Rgb,
-) -> f32 {
-    let text = word.text()
-    let w = width_of(mut v, scene, text, style)
-    if w <= room { return write_ending(mut v, scene, text, right, h, style, beside, ink) }
-    block(mut v, rect(right - DOT, middle(h, DOT), DOT, DOT), solid(ink), DOT / 2.0)
-    right - DOT
+/// Where a word, a sign or a number goes at the end of a row: it stops at `right`, on the same line as the name in the
+/// row, which has the style `beside`.
+@derive(Copy)
+priv struct RowEnd { right: f32, h: f32, room: f32 = 0.0, style: rex.look.TextStyle, beside: rex.look.TextStyle }
+
+/// A word such as "Done", or a dot in its colour where there is no room for the word. Returns where it starts.
+priv fn write_status(mut v: ui.View<Intent>, scene: Scene, word: rex.model.Word, end: RowEnd, ink: rex.look.Rgb) -> f32 {
+    if width_of(mut v, scene, word.text(), end.style) <= end.room { return write_ending(mut v, scene, word.text(), end, ink) }
+    dot(mut v, end.right - DOT, end.h, ink)
+    end.right - DOT
 }
 
 /// What something is doing.
 @derive(Copy)
-struct State { word: Option<rex.model.Word>, working: bool }
+struct State { word: Option<rex.model.Word> = .None, working: bool = false }
 
 /// Whether a spinner turns for it. Something more pressing than work has a word of its own.
 fn State.spins(state: State) -> bool { state.word == .Some(.Working) || state.working && state.word is .None }
 
-/// Draws the word or the spinner, or both when the person wants to read that something works. Ends at
-/// `right` and returns where it starts, which is `right` when there is nothing to say.
-priv fn write_state(
-    mut v: ui.View<Intent>, scene: Scene, state: State, right: f32, h: f32, room: f32, style: rex.look.TextStyle, beside: rex.look.TextStyle,
-    status: rex.look.Status, muted: rex.look.Rgb,
-) -> f32 {
+/// Draws the word or the spinner, or both when the person wants to read that something works. Returns where it starts,
+/// which is `end.right` when there is nothing to say.
+priv fn write_state(mut v: ui.View<Intent>, scene: Scene, state: State, end: RowEnd, status: rex.look.Status, muted: rex.look.Rgb) -> f32 {
     if state.spins() {
-        let x = right - SPINNER
-        draw_spinner(mut v, scene, x, middle(h, SPINNER), muted)
+        let x = end.right - SPINNER
+        draw_spinner(mut v, scene, x, middle(end.h, SPINNER), muted)
         let text = rex.model.Word.Working.text()
-        let fits = state.word is .Some(_) && width_of(mut v, scene, text, style) + SPINNER + 5.0 <= room
-        return if fits { write_ending(mut v, scene, text, x - 5.0, h, style, beside, muted) } else { x }
+        let fits = state.word is .Some(_) && width_of(mut v, scene, text, end.style) + SPINNER + 5.0 <= end.room
+        return if fits { write_ending(mut v, scene, text, RowEnd { right: x - 5.0, ..end }, muted) } else { x }
     }
-    match state.word {
-        .Some(word) => write_status(mut v, scene, word, right, h, room, style, beside, word_ink(word, status, muted))
-        .None => right
-    }
+    match state.word { .Some(word) => write_status(mut v, scene, word, end, word_ink(word, status, muted)), .None => end.right }
 }
 
 priv const SPINNER: f32 = 10.0
@@ -334,16 +347,19 @@ priv fn draw_spinner(mut v: ui.View<Intent>, scene: Scene, x: f32, y: f32, ink: 
     }
 }
 
-/// Small text that ends at `right`, on the same line as the name in the row. Returns where it starts.
-priv fn write_ending(
-    mut v: ui.View<Intent>, scene: Scene, text: str, right: f32, h: f32, style: rex.look.TextStyle, beside: rex.look.TextStyle, ink: rex.look.Rgb,
-) -> f32 {
-    let w = width_of(mut v, scene, text, style)
-    write(mut v, scene, text, rect(right - w, sink(style, beside), w + 1.0, h), style, ink)
-    right - w
+/// Returns where the text starts.
+priv fn write_ending(mut v: ui.View<Intent>, scene: Scene, text: str, end: RowEnd, ink: rex.look.Rgb) -> f32 {
+    let w = width_of(mut v, scene, text, end.style)
+    write(mut v, scene, text, rect(end.right - w, sink(end.style, end.beside), w + 1.0, end.h), end.style, ink)
+    end.right - w
 }
 
 priv const DOT: f32 = 6.0
+
+/// In the middle of something `h` high.
+priv fn dot(mut v: ui.View<Intent>, x: f32, h: f32, ink: rex.look.Rgb) {
+    block(mut v, rect(x, middle(h, DOT), DOT, DOT), solid(ink), DOT / 2.0)
+}
 
 /// The 2-point line under a tab.
 priv fn write_progress(mut v: ui.View<Intent>, scene: Scene, progress: rex.model.Progress, area: ui.Rect, under: rex.look.Rgb) {
