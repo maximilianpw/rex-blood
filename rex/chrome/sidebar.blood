@@ -17,7 +17,7 @@ priv fn draw_sidebar(scene: Scene, bar: Sidebar, mut v: ui.View<Intent>) {
         v.stack("rows", at(0.0, top)) { mut v =>
             let box = ui.Box { gap: m.row_gap, ..fixed(edge - m.border, side_list_height(scene, bar), ui.StyleId.none()) }
             v.scroll("list", box.with_pad(ui.Insets { left: m.padding_side, top: SIDE_TOP, right: m.padding_side, bottom: m.padding_side })) { mut v =>
-                draw_side_rows(scene, bar, edge - m.border - 2.0 * m.padding_side, mut v)
+                draw_side_rows(scene, bar, side_row_width(scene), mut v)
             }
         }
         draw_footer(scene, bar, edge, mut v)
@@ -32,6 +32,11 @@ priv fn side_list_top(scene: Scene, bar: Sidebar) -> f32 {
 
 priv fn side_list_height(scene: Scene, bar: Sidebar) -> f32 {
     std.num.max(scene.height - side_list_top(scene, bar) - scene.metrics.sidebar.footer_height, 0.0)
+}
+
+priv fn side_row_width(scene: Scene) -> f32 {
+    let m = scene.metrics.sidebar
+    sidebar_edge(scene) - m.border - 2.0 * m.padding_side
 }
 
 priv const SIDE_TOP: f32 = 2.0
@@ -71,7 +76,6 @@ priv fn draw_filter(mut v: ui.View<Intent>, scene: Scene, filter: Field, area: u
 /// A row of the list, by its place in the sidebar.
 @derive(Copy, Eq, Show)
 priv enum SideRow {
-    /// Between one host and the next.
     Gap { host: u64 }
     Host { host: u64 }
     Note { host: u64 }
@@ -95,11 +99,12 @@ priv fn side_rows(bar: Sidebar) -> Vec<SideRow> {
     rows
 }
 
-priv fn side_height(row: SideRow, m: rex.look.SidebarMetrics) -> f32 {
+priv fn side_height(scene: Scene, bar: Sidebar, row: SideRow) -> f32 {
+    let m = scene.metrics.sidebar
     match row {
         .Gap { .. } => m.group_gap - 2.0 * m.row_gap
         .Host { .. } => m.host_row
-        .Note { .. } => NOTE_ROW
+        .Note { host } => note_lines(scene, bar.hosts[host].note).to_f32() * NOTE_LINE + 5.0
         .Session { .. } => m.session_row
         .Tab { .. } => m.tab_row
     }
@@ -108,9 +113,9 @@ priv fn side_height(row: SideRow, m: rex.look.SidebarMetrics) -> f32 {
 priv fn draw_side_rows(scene: Scene, bar: Sidebar, w: f32, mut v: ui.View<Intent>) {
     for row in side_rows(bar) {
         match row {
-            .Gap { host } => v.spacer("gap${bar.hosts[host].id}", .Fill, .Fixed { pt: side_height(row, scene.metrics.sidebar) })
+            .Gap { host } => v.spacer("gap${bar.hosts[host].id}", .Fill, .Fixed { pt: side_height(scene, bar, row) })
             .Host { host } => draw_host(mut v, scene, bar.hosts[host], w)
-            .Note { host } => draw_host_note(mut v, scene, bar.hosts[host], w)
+            .Note { host } => draw_host_note(mut v, scene, bar.hosts[host], w, side_height(scene, bar, row))
             .Session { host, session } => draw_session(mut v, scene, bar.hosts[host], bar.hosts[host].sessions[session], w)
             .Tab { host, session, tab } => {
                 let tabs = bar.hosts[host].sessions[session].tabs
@@ -143,10 +148,17 @@ priv fn draw_host(mut v: ui.View<Intent>, scene: Scene, host: Host, w: f32) {
             write(mut v, scene, count, rect(right - count_w, 0.0, count_w + 1.0, m.host_row), scene.metrics.text.sidebar_status, p.muted)
             right -= count_w + m.gap
         }
-        write_capitals(mut v, scene, host.name, rect(x, 0.0, right - x, m.host_row), scene.metrics.text.sidebar_group, ink)
+        let here = v.scope_id()
+        let hovered = v.is_hovered(here)
+        let name_end = write_capitals(mut v, scene, host.name, rect(x, 0.0, right - x - 16.0, m.host_row), scene.metrics.text.sidebar_group, ink)
         let glyph = if online { p.hosts[host.hue % 8] } else { p.stale }
         v.canvas_static(ART, ui.Size { w, h: m.host_row }) { mut c =>
             draw_icon(mut c, .Host, m.row_padding, middle(m.host_row, 14.0), 14.0, glyph)
+            if host.folded {
+                draw_icon(mut c, .Chevron, name_end + 3.0, middle(m.host_row, 12.0), 12.0, p.muted)
+            } else if hovered {
+                draw_chevron_down(mut c, name_end + 3.0, middle(m.host_row, 12.0), 12.0, p.muted)
+            }
         }
     }
     v.on_input { move ev => menu_input(ev, host.id) }
@@ -156,7 +168,6 @@ priv fn link_text(link: Link) -> str {
     match link { .Online => "Online", .Connecting => "Connecting", .Offline => "Offline", .Refused => "Refused" }
 }
 
-/// A right click anywhere on a row.
 priv fn menu_input(ev: ui.InputEvent, id: u64) -> ui.Reply<Intent> {
     match ev.kind {
         .Down { button: .Right, .. } => .Send(.OpenMenu { id, x: ev.rect.x + ev.x, y: ev.rect.y + ev.y })
@@ -164,15 +175,23 @@ priv fn menu_input(ev: ui.InputEvent, id: u64) -> ui.Reply<Intent> {
     }
 }
 
-priv fn draw_host_note(mut v: ui.View<Intent>, scene: Scene, host: Host, w: f32) {
+priv fn draw_host_note(mut v: ui.View<Intent>, scene: Scene, host: Host, w: f32, h: f32) {
     let m = scene.metrics.sidebar
-    v.stack_at("note", host.id, fixed(w, NOTE_ROW, ui.StyleId.none())) { mut v =>
+    v.stack_at("note", host.id, fixed(w, h, ui.StyleId.none())) { mut v =>
+        v.describe(0, host.note)
         let x = m.row_padding + 14.0 + m.row_inner_gap
-        write(mut v, scene, host.note, rect(x, 0.0, w - x - m.row_padding, NOTE_ROW - 4.0), scene.metrics.text.sidebar_count, scene.palette.sidebar.muted)
+        write_lines(mut v, scene, host.note, rect(x, 0.0, w - x - m.row_padding, NOTE_LINE), note_lines(scene, host.note), scene.metrics.text.sidebar_count, scene.palette.sidebar.muted)
     }
 }
 
-priv const NOTE_ROW: f32 = 20.0
+priv const NOTE_LINE: f32 = 15.0
+
+/// How many lines a host's note gets. It is estimated, because `settle` has no font to measure with.
+priv fn note_lines(scene: Scene, note: str) -> u64 {
+    let m = scene.metrics.sidebar
+    let room = side_row_width(scene) - 2.0 * m.row_padding - 14.0 - m.row_inner_gap
+    std.num.min(estimated_lines(note, scene.metrics.text.sidebar_count.size, scene.faces, room), 3)
+}
 
 priv fn draw_session(mut v: ui.View<Intent>, scene: Scene, host: Host, session: Session, w: f32) {
     let m = scene.metrics.sidebar
@@ -213,7 +232,6 @@ priv fn draw_session(mut v: ui.View<Intent>, scene: Scene, host: Host, session: 
     v.on_input { move ev => row_input(ev, session.id) }
 }
 
-/// A double click renames, a right click opens the menu.
 priv fn row_input(ev: ui.InputEvent, id: u64) -> ui.Reply<Intent> {
     match ev.kind {
         .Down { button: .Left, clicks: 2 } => .Send(.Rename { id })
@@ -271,7 +289,6 @@ priv fn draw_nested_tab(mut v: ui.View<Intent>, scene: Scene, tab: Tab, w: f32, 
                     name: if tab.current { scene.metrics.text.tab_active } else { scene.metrics.text.tab }
                     word: scene.metrics.text.sidebar_status
                     status: p.status
-                    hover: p.hover
                 })
             }
         }
