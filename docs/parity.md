@@ -137,7 +137,7 @@ Tests: [app/commands](../rex/app/commands_tests.blood), [app/intents](../rex/app
 
 Tests: [app/commands](../rex/app/commands_tests.blood), [app/pane_drag](../rex/app/pane_drag_tests.blood),
 [app/picture](../rex/app/picture_tests.blood), [app/pointer](../rex/app/pointer_tests.blood),
-[app/reveal](../rex/app/reveal_tests.blood), [chrome/carry](../rex/chrome/carry_tests.blood),
+[app/reveal](../rex/app/reveal_tests.blood), [chrome/pane_drag](../rex/chrome/pane_drag_tests.blood),
 [client/creating](../rex/client/creating_tests.blood), [client/input](../rex/client/input_tests.blood),
 [client/pane_commands](../rex/client/pane_commands_tests.blood), [client/panes](../rex/client/panes_tests.blood),
 [look/metrics](../rex/look/metrics_tests.blood), [look/palette](../rex/look/palette_tests.blood),
