@@ -2,7 +2,7 @@
 
 What the official Rex client for the Mac does, by its documentation for Rex 1.0.1, and how far rex-blood does it. The last two sections are about features of its own. The README has a [short version](../README.md#compared-with-the-official-client).
 
-Of 379 entries 209 are done, 67 are partial, 81 are missing and 22 have no meaning on Linux or for this client.
+Of 380 entries 210 are done, 67 are partial, 81 are missing and 22 have no meaning on Linux or for this client.
 
 The evidence for an entry is one or more tests that cover it, by their names. Run them with `blood test`, as [development.md](development.md) describes. "Looked at" means that it was tried in the window and has no test of its own.
 
@@ -422,7 +422,7 @@ The evidence for an entry is one or more tests that cover it, by their names. Ru
 | Feature | State | Evidence | Remarks |
 |---|---|---|---|
 | Bindings in a mode, entering and leaving | done | [a mode of the config holds until it is left, and keeps other keys from the terminal](../rex/client/keymaps_tests.blood) |  |
-| Exclusive modes | done | [an exclusive mode swallows typing until Escape](../rex/keys/matcher_tests.blood) | Set in init.lua; a mode that exists only in config.toml can't be exclusive. |
+| Exclusive modes | done | [an exclusive mode swallows typing until Escape](../rex/keys/matcher_tests.blood) | Set with rex.mode in init.lua, or under shortcuts.modes in config.toml. |
 | Removing bindings in a mode | done | [removing a key in a mode blocks it there](../rex/keys/table_tests.blood) |  |
 
 ## Actions: Keys
@@ -439,9 +439,9 @@ The evidence for an entry is one or more tests that cover it, by their names. Ru
 | Feature | State | Evidence | Remarks |
 |---|---|---|---|
 | init.lua shortcuts, removals, modes and actions in the client | done | [the server puts rex-blood's shortcuts together with those of its config](../rex/client/keymaps_tests.blood) | config.toml and the app can add shortcuts on top. |
-| Reload: `rex config reload`, client.config.reload | done | [reading the config again asks this computer's server to do so too, once](../rex/app/commands_tests.blood) | Reload Config reads config.toml and this computer's init.lua again; for another host's init.lua, run `rex config reload` there. |
+| Reload: `rex config reload`, client.config.reload | done | [reading the config again asks this computer's server to do so too, once](../rex/app/commands_tests.blood) | Reload Config reads rex-blood's config and this computer's init.lua again; for another host's init.lua, run `rex config reload` there. |
 | Mistakes in the Rex config shown in the client | done | [problems with shortcuts name where they are](../rex/client/keymaps_tests.blood) | They are on the Diagnostics page, which Alt+Shift+, opens. |
-| client.config.copy_path | done | Looked at | Another command copies the path of rex-blood's own config.toml. |
+| client.config.copy_path | done | Looked at | Another command copies the path of rex-blood's own config. |
 
 ## Custom actions
 
@@ -549,9 +549,9 @@ The evidence for an entry is one or more tests that cover it, by their names. Ru
 
 | Feature | State | Evidence | Remarks |
 |---|---|---|---|
-| Settings panel and config.toml together | done | [a managed setting is marked, explained and left alone](../rex/panels/settings_tests.blood) | A setting in config.toml wins and is marked Managed in Settings. |
+| Settings panel and config.toml together | done | [a managed setting is marked, explained and left alone](../rex/panels/settings_tests.blood) | A setting in config.toml, or in rex-blood's own init.lua, wins and is marked Managed in Settings. |
 | client.setting.* actions (about 90 of them) | partial | [an action changes a setting for good, unless the config file has it](../rex/app/app_tests.blood) | 43 of the 88 work, from a shortcut, the palette or `rex do`; nearly all the others are for settings that rex-blood doesn't have. |
-| Settings from the server's Rex config (init.lua, rex.set) | not applicable |  | The server applies these settings itself, whichever client is connected. |
+| Settings from the server's Rex config (init.lua, rex.set) | not applicable |  | The server applies these settings itself, whichever client is connected. For those of rex-blood, rex.set goes into its own init.lua. |
 
 ## Settings: General
 
@@ -627,6 +627,7 @@ The evidence for an entry is one or more tests that cover it, by their names. Ru
 | Feature | State | Evidence | Remarks |
 |---|---|---|---|
 | rex-blood attach and import from Rex Rune | done | [attach shows what the terminal prints and stops at the key that leaves](../rex/app/attach_tests.blood)<br>[Rex Rune's files become a config and a state, and nothing that is there is replaced](../rex/app/files_tests.blood) | rex-blood attach shows a terminal inside another one; rex-blood import-rune takes over settings and shortcuts of Rex Rune. |
+| A config in Lua | done | [the examples in TOML and in Lua give the same config, also with the settings that both only mention](../rex/app/lua_example_tests.blood)<br>[a table sets each setting in it, and of two calls the later that can be used counts](../rex/app/lua_config_tests.blood) | ~/.config/rex-blood/init.lua takes the place of config.toml, with the functions of Rex's own init.lua. |
 
 ## Settings: rex-blood's own
 

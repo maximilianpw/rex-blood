@@ -13,11 +13,11 @@ and kept out of Git.
 | Package | Holds | Touches |
 |---|---|---|
 | `rex.wire` | What the server and a client say: endpoints, control messages, requests and answers, the framing of a terminal stream | nothing |
-| `rex.config` | Settings, the state file, the Rex Rune importer: text in, values out | nothing |
+| `rex.config` | Settings from TOML or from the calls of a config in Lua, the state file, the Rex Rune importer: text in, values out | nothing |
 | `rex.keys` | Chords, commands, the keymap table and its matcher | nothing |
 | `rex.model` | Pane rectangles, focus and divider geometry, agent status roll-up, titles | nothing |
 | `rex.look` | Themes, the palette derived from one, sizes | nothing |
-| `rex.native` | libghostty-vt behind the `Snapshots` service, the call that wakes a window, and the one that drops what a terminal hasn't read yet. The only package that calls C | libghostty-vt, the terminal around `attach` |
+| `rex.native` | libghostty-vt behind the `Snapshots` service, Lua for a config that is written in it, the call that wakes a window, and the one that drops what a terminal hasn't read yet. The only package that calls C | libghostty-vt, Lua, the terminal around `attach` |
 | `rex.screen` | One terminal as a person sees it: contents, scrolling, selection, links, Find, copy mode, pictures | nothing |
 | `rex.chrome` | Everything around the terminals: a `Scene` in, a picture and `Intent`s out | nothing |
 | `rex.panels` | Everything that opens over the window: palette, choosers, menus, settings, questions | nothing |
@@ -41,6 +41,7 @@ program.
 - Files travel on a worker of their own (`rex.transfer.work`), in pieces of 64 KiB, so a long one never holds up
   a terminal or the window. None is ever whole in memory, apart from an image from the clipboard. When the window
   closes, that worker isn't waited for long, so `Bridge.remove_unfinished` takes away what it was still writing.
+- A config in Lua that has changed runs on a thread of its own, see [The config](#the-config).
 - `Rex.send` puts an order on a shared desk and wakes the worker. The worker puts events there and rings
   the `Doorbell` once, until the UI drains them.
 - A pane with 2 MiB of contents and output that wasn't drained, or that waits for its snapshot to be
@@ -315,6 +316,32 @@ hovering claim nothing, and neither does losing a pane to another client, or two
 it. A pane on screen that nobody owns is claimed while the window has the focus. Only an owner sends a size,
 at most 25 a second while the window is dragged. Anyone else draws the grid as it is.
 
+## The config
+
+The config is TOML or Lua ([decision 14](decisions/0014-config-in-lua.md)), and one piece of code reads the settings of both
+(`walk_config`). It goes over the parsed file, or over a small table for each call that the Lua made. So a setting has the
+same name, limits and messages in both. Only the places differ: a call has a line and no column.
+
+`rex.native.run_lua_config` starts a new Lua for each run. A prelude, itself in Lua, defines the global `rex` and then runs
+the person's file. Its functions only write down what they were called with and where. The answer is that list of calls as
+JSON, with the error that stopped the file, if one did. The prelude knows no settings, and `rex.config` never sees Lua: it
+goes through the calls in order (`reload_calls`), where the last one that can be used counts.
+
+`require`, `dofile` and `loadfile` open nothing. When they need a file that nobody has looked for yet, its path is the answer.
+The run ends right there, or the person's code would take the file for one that is missing and do what it does without it.
+`rex.app` reads the file through its `Fs` service and runs everything again with that, or with the reason why there is none. So
+the tests can use files in memory, and what is watched is exactly what was read or looked for. A module that isn't there yet is
+watched too.
+
+A hook looks at the steps, the time, the memory and the calls every 10,000 steps. Past a limit every further step of the
+person's code fails, or a `pcall` in a loop would go on. A few steps can already double a text beyond all memory, so Lua also
+gets its memory from `lua_alloc`, which gives it 256 MiB at most. Nothing can stop a call into C that waits. So the window never
+runs the file itself when it has changed: another thread does, one run at a time, and the window takes the result when it is
+there. Until then the last config is in force. What the file prints has another thread of its own, because a terminal may take
+nothing for as long as it likes. Then what the last four runs print is kept. A window that closes doesn't wait for a
+config that still runs, and for one that prints a second at most. The start, `check-config` and `attach` do wait for the file,
+because they need the config first.
+
 ## Keymap
 
 See [decision 3](decisions/0003-keymap-precedence.md). Every host has its own keymap, asked for when it
@@ -326,7 +353,7 @@ both, and matches either. A window can't ask what is on a key, so `rex.keys.Layo
 (`Client.learn_key`), and shortcuts are shown by that. Until a key says otherwise the keyboard counts as a US one.
 
 A server knows no shortcuts that work only while Find is open, but it says which layer each one came from. So
-those from `config.toml` are in a layer of their own, `rex.keys.SEARCH_LAYER`.
+those from rex-blood's config are in a layer of their own, `rex.keys.SEARCH_LAYER`.
 
 For a host that isn't trusted (`Host.is_trusted`), `rex.keys.hold_back` first takes out what `Command.reach` says goes
 too far. `rex.keys.put_on_top` puts the person's own layers above whatever a server answered. A request to this
@@ -339,8 +366,15 @@ seconds no longer counts. Rex takes a few milliseconds for a keymap, also while 
 
 `Client.bindings` lists the shortcuts that a press can really run where the focus is. It finds out by pressing
 each one's keys, on its own and in the whole keymap, so it can't disagree with the matcher. A shortcut in
-`config.toml` for an action that neither rex-blood nor any connected server has is a problem with its line, once
+rex-blood's config for an action that neither rex-blood nor any connected server has is a problem with its line, once
 all of them have said what they have.
+
+Each server gets the shortcuts of rex-blood's config and complains about all it doesn't know, though another one may have
+that action or mode. Rex's problems have no codes, so `Client.on_keymap` tells these apart by their text, as Rex 1.0.1
+writes it. By its text it also knows a mode that the config of this computer declares and binds nothing in. If a later Rex
+writes them in another way, there can be a false alarm among the problems, and such a mode can be stricter on another host
+than this computer's config says. What this computer's server says about another host's shortcuts gets that host's name and
+line back, and so does what rex-blood itself can't use of them (`part_of_host`).
 
 ## Actions, status and notifications
 

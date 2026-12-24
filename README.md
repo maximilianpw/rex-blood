@@ -73,13 +73,22 @@ uses Super.
 | `Alt+F`, `Alt+Shift+C` | Find, copy mode |
 | `Alt+,` | Settings, with all shortcuts |
 
-[docs/config.md](docs/config.md#rex-bloods-own-shortcuts) has the whole list. Shortcuts, key modes and actions from your `init.lua` work as they do in the official client.
+[docs/config.md](docs/config.md#rex-bloods-own-shortcuts) has the whole list. Shortcuts, key modes and actions from Rex's `init.lua` work as they do in the official client.
 [Decision 3](docs/decisions/0003-keymap-precedence.md) says which one wins when two have the same keys.
 
 ## Configure
 
 Everything has a default. [docs/config.md](docs/config.md) describes `~/.config/rex-blood/config.toml`, which can be a read-only file from
 Nix. rex-blood reads it again when it changes, and keeps the last good value of a setting with a mistake in it.
+
+You can also write the config [in Lua](docs/config.md#the-config-in-lua), in `~/.config/rex-blood/init.lua`, with the functions
+that you know from Rex's own `init.lua`:
+
+```lua
+rex.set("font.size", 13)
+rex.bind("ctrl+b>c", "client.tab.new")
+rex.host{ label = "Desk", endpoint = "http://desk:7297" }
+```
 
 By default the window follows the light or dark look of your desktop, and the terminals follow the window:
 
@@ -90,7 +99,7 @@ If you come from [Rex Rune](https://github.com/shuv1337/rex-rune), `rex-blood im
 ## Compared with the official client
 
 The state is measured against the documentation of Rex 1.0.1 for the Mac. [docs/parity.md](docs/parity.md) goes through
-all 379 entries one by one, and names the tests that cover them. "Looked at" means tried in the running window against a real
+all 380 entries one by one, and names the tests that cover them. "Looked at" means tried in the running window against a real
 Rex 1.0.1 server.
 
 | Feature | State | Evidence | What is missing |
@@ -109,7 +118,7 @@ Rex 1.0.1 server.
 | Shortcuts, key sequences and modes from `init.lua` and the config | done | [table](rex/keys/table_tests.blood), [matcher](rex/keys/matcher_tests.blood), [keymaps](rex/client/keymaps_tests.blood); looked at | |
 | Changing shortcuts in the app | done | [recording](rex/panels/recording_tests.blood); looked at | |
 | Actions written in Lua, their questions, `rex do` | done | [actions](rex/client/actions_tests.blood), [questions](rex/panels/questions_tests.blood); looked at | |
-| Settings in the app and in a file | partial | [settings](rex/panels/settings_tests.blood), [config](rex/config/config_tests.blood); looked at | About half of the Mac's settings, among them animations and cursor shaders |
+| Settings in the app and in a file, in TOML or Lua | partial | [settings](rex/panels/settings_tests.blood), [config](rex/config/config_tests.blood), [Lua](rex/app/lua_config_tests.blood); looked at | About half of the Mac's settings, among them animations and cursor shaders |
 | Themes, following the desktop's light and dark | partial | [themes](rex/panels/themes_tests.blood), [theme files](rex/app/theme_files_tests.blood); looked at | An editor for themes |
 | Fonts, weights, ligatures, fallbacks, line height | partial | [fonts](rex/app/fonts_tests.blood); looked at | Faces by name, letter spacing |
 | Search in the history | done | [search](rex/screen/search_tests.blood); looked at | |

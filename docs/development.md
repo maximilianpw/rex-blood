@@ -1,7 +1,7 @@
 # Development
 
 You need Nix with flakes on x86-64 Linux, and a CPU with AVX2. The flake pins everything else: Blood 0.0.19,
-libghostty-vt and the window libraries.
+libghostty-vt, Lua 5.1 and the window libraries.
 
 ## Build and run
 
@@ -39,7 +39,7 @@ blood check rex           # types and ownership
 blood lint rex            # has to end with 0 findings
 blood test rex            # or one package, such as rex/wire
 blood test rex -k snapshot
-blood run --dev rex.app.main -- check-config docs/examples/config.toml
+blood run --dev rex.app.main -- check-config docs/examples/init.lua
 blood build rex.app.main -o .blood/rex-blood
 ```
 
@@ -54,10 +54,20 @@ the shell, Blood builds its window toolkit without windows and says nothing.
 nix flake check -L
 ```
 
-It builds the package, runs `blood check`, `blood lint` and `blood test` on `rex`, and tries the Home Manager
-module with `docs/examples/config.toml`. The tests have no display, no network and an empty home directory there, but
+It builds the package, runs `blood check`, `blood lint` and `blood test` on `rex`, compares what `rex/native` says
+about C with the headers of libghostty-vt and Lua, and tries the Home Manager module with a config in TOML, with some in Lua
+and with some that it has to refuse. The tests have no display, no network and an empty home directory there, but
 they have fonts and a software GPU, so a window that is never shown can be drawn. Tangled runs the same command
 for pushes to `main` and for pull requests.
+
+## Change the config
+
+A new setting needs a field in `Config`, a line in a `walk_` function in `rex/config/settings.blood`, a row in
+`docs/config.md` and a line in both files of `docs/examples`. The tests say what is missing. It works in TOML and in Lua
+then, because one piece of code reads both.
+
+The functions that a config in Lua can call are in `rex/native/lua_prelude.blood`, and what their calls mean is in
+`rex/config/lua_calls.blood`. Lua is a C library, so only the tests of `rex/native` and `rex/app` run it.
 
 ## Change Blood's version
 

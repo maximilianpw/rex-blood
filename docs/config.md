@@ -4,15 +4,19 @@ rex-blood has two files and two directories of themes.
 
 | File | Who writes it | What is in it |
 |---|---|---|
-| `$XDG_CONFIG_HOME/rex-blood/config.toml` (usually `~/.config/rex-blood/config.toml`) | You, or Nix | Your settings, hosts and shortcuts. rex-blood only reads it, so it can be read-only. |
+| `$XDG_CONFIG_HOME/rex-blood/config.toml` (usually `~/.config/rex-blood/config.toml`), or `init.lua` [in its place](#the-config-in-lua) | You, or Nix | Your settings, hosts and shortcuts. rex-blood only reads it, so it can be read-only. |
 | `$XDG_STATE_HOME/rex-blood/state.toml` (usually `~/.local/state/rex-blood/state.toml`) | rex-blood | The window size, recent sessions, the paths you inserted, folded hosts and sessions, the order of the hosts, those you disconnected, tabs you muted, whether the bar and the activity view are on and how that is sorted, hosts you added in the app, and settings and shortcuts you changed in the app. |
 | `$XDG_CONFIG_HOME/rex-blood/themes/` | You, or Nix | [Themes of your own](#themes-of-your-own), one in each file. |
 | `$XDG_DATA_HOME/rex-blood/themes/` (usually `~/.local/share/rex-blood/themes/`) | rex-blood | Themes that you imported in the app. |
 
 A setting in `config.toml` always wins, and the app can't change it. So leave out what you want to change
-in the app and have remembered, such as `sidebar.open`. Hosts and shortcuts of both files count.
+in the app and have remembered, such as `sidebar.open`. Hosts and shortcuts from `state.toml` count beside yours.
 
-All of them are optional. [`examples/config.toml`](examples/config.toml) has every setting in it.
+All of them are optional. [`examples/config.toml`](examples/config.toml) has every setting in it, and so has
+[`examples/init.lua`](examples/init.lua).
+
+What this page says about `config.toml` holds for rex-blood's `init.lua` too, which is described in
+[The config in Lua](#the-config-in-lua). Everywhere else on this page `init.lua` is Rex's own.
 
 ## When something is wrong
 
@@ -35,7 +39,137 @@ config.toml:9:24: shortcuts.bindings[0].args.index: Use a whole number from 1, o
 - If the file isn't valid TOML, nothing in it applies. You get one message with its place, and everything
   stays as it was.
 
-`rex-blood check-config` lists the mistakes in the file and in your themes and does nothing else.
+`rex-blood check-config` lists the mistakes in the file and in your themes and does nothing else. It ends with status
+1 when there is one.
+
+## The config in Lua
+
+You can write the config in Lua instead, in `~/.config/rex-blood/init.lua`. It has the functions of
+[Rex's own `init.lua`](https://www.superlogical.com/rex/docs/customize/config) and can say all that `config.toml` can:
+
+```lua
+rex.set("font.size", 13)
+rex.set("appearance", { mode = "dark", dark_theme = "nord" })
+
+rex.host{ label = "Build machine", endpoint = "http://build.example:7297" }
+
+rex.unbind("ctrl+k")
+for i = 1, 9 do
+  rex.bind("ctrl+b>" .. i, "client.tab.goto", { index = i })
+end
+```
+
+- When both files are there, `config.toml` counts. rex-blood then says that it doesn't read `init.lua` until
+  `config.toml` is gone, so a new `init.lua` never takes away a config that works. Try the new one with
+  `rex-blood check-config ~/.config/rex-blood/init.lua` before you delete the old one.
+- `--config FILE` and `check-config FILE` take that file alone, as Lua when its name ends in `.lua`.
+- Rex's `init.lua` is another file, in `~/.config/rex`, and the Rex server runs it. rex-blood uses the hosts, shortcuts,
+  modes and actions in there anyway. You don't have to repeat them.
+
+### What to write
+
+| In `init.lua` | In `config.toml` |
+|---|---|
+| `rex.set("font.size", 13)` | `font.size = 13` |
+| `rex.set("font", { size = 13, weight = 400 })` | `[font]` with `size` and `weight` |
+| `rex.set{ font = { size = 13 }, sidebar = { open = false } }` | `[font]` and `[sidebar]` |
+| `rex.host{ label = "Shed", endpoint = "http://shed.example:7297" }` | `[[hosts]]` with `name` and `address` |
+| `rex.bind("alt+t", "client.tab.new")` | `[[shortcuts.bindings]]` with `keys` and `action` |
+| `rex.bind("ctrl+b>d", "pane.split", { direction = "down" })` | the same with `args` |
+| `rex.bind("resize/h", "pane.resize", { direction = "left" })` | the same with `mode = "resize"` |
+| `rex.bind("alt+g", "client.find.next", nil, { when = "searching" })` | the same with `when` |
+| `rex.unbind("ctrl+k")` | `[[shortcuts.removals]]` with `keys` |
+| `rex.unbind("ctrl+tab", "client.tab.next_global")` | the same with `action` |
+| `rex.unbind{ mode = "resize" }` | the same with `mode` alone |
+| `rex.mode("resize", { exclusive = true })` | `[[shortcuts.modes]]` |
+
+- The names of the [settings](#settings), their values and their limits are the same in both files. A list is written
+  `{ "one", "two" }`.
+- `rex.set` with a table sets what the table names and leaves the rest alone. When a setting is set twice, the later call
+  counts, unless there is a mistake in it. Whether there is a theme of that name shows only at the end, so a name that
+  nobody has leaves the theme as it was before the file ran.
+- `rex.unbind` also takes away what this file has bound before it. In `config.toml` a removal never does.
+- `rex.host` takes `remote_control = true` as well. Of a list of `endpoints` rex-blood uses the first with `http://` or a
+  socket, and no other one when that doesn't answer.
+- `require("keys")` runs `keys.lua` beside `init.lua`, or `keys/init.lua`. `require("keys.tabs")` runs `keys/tabs.lua`. As in
+  Rex, you can add other directories to `package.path`, such as one with a module that both programs use.
+- `rex.log("text")` and `print("text")` write to the terminal that rex-blood was started from.
+
+### What belongs in Rex's `init.lua`
+
+rex-blood only writes down what the file asks for. It never calls one of its functions later. So these do nothing here and
+give a warning:
+
+- `rex.action`, and a function in place of an action's name in `rex.bind`. Define the action in `~/.config/rex/init.lua`. Its key
+  can be here: `rex.bind("alt+s", "scratch")`.
+- The settings that Rex itself has, `resume` and all below it.
+- `rex.session`, `rex.client`, `rex.ui`, `rex.call` and what else asks a server. There is none while the file is read, so they
+  return `nil` and the reason.
+- `rex.exec`, which Rex allows while it reads its own file. A config of rex-blood can't run commands.
+
+`rex.on` works in neither file, only in scripts for `rex do`.
+
+`rex.bind`, `rex.unbind`, `rex.mode` and `rex.host` are written the same in both files, so you can copy most of them. These
+are the exceptions:
+
+- rex-blood can't use a host with an `ssh://` or `https://` address.
+- It doesn't know the keys of the number pad, Caps Lock and the keys that only some keyboards have, such as `[IntlRo]`.
+- The modifiers come before the key, and each only once. Rex takes `a+ctrl` too.
+- Rex refuses some keys that rex-blood takes, such as `ctrl+?`, `alt+ö` and `[PrintScreen]`.
+- Rex leaves out a host that has `remote_control`. It doesn't know `when` either, so such a shortcut always works there.
+
+`rex.set` can't be copied, because the settings are different ones. For a file that both programs run, `rex.blood` is true in
+rex-blood and `nil` in Rex:
+
+```lua
+if not rex.blood then
+  rex.action{ name = "scratch", title = "Scratch", run = function() end }
+end
+```
+
+### Mistakes in it
+
+A call with a mistake is left out, and the rest of the file applies. In a table for `rex.set` only the setting with the
+mistake is left out. What counts instead is as described [above](#when-something-is-wrong). rex-blood names the file and the
+line of the call:
+
+```
+init.lua:3: font.size: Use a number from 8 to 48.
+keys.lua:12: rex.bind key: "hyper+x" can't be used, because "hyper" isn't a modifier.
+init.lua:20: warning: rex.action: rex-blood can't run an action. Define “scratch” in Rex's own init.lua, and it works here too.
+```
+
+- If the file isn't valid Lua or an error stops it half way, nothing in it applies and everything stays as it was.
+- The file is stopped after 50 million steps of Lua or 3 seconds of work, with 128 MiB of memory in use, or after 5,000 calls
+  of these functions. That is such an error too.
+- Lua forgets where a call right after `return` was, as in `return rex.set("font.size", 99)`. Such a mistake has the line of
+  what came before it, or none.
+- `check-config` shows warnings as well, but they alone don't make it end with status 1.
+
+### When it is read again
+
+rex-blood runs the file again by itself when it changes, or one that it has loaded with `require`, `dofile` or `loadfile`.
+Rex reads its own file again only after `rex config reload`. What the file reads with `io.open` isn't watched. After a change there, run
+Reload Config in the command palette.
+
+One reading can run the file several times, because it starts anew with each file that it loads. So it is no place to write
+files.
+
+The file runs beside the window, which goes on with the last config until it is done. Something that waits, such as reading a
+named pipe, can't be stopped. Then the last config stays, and rex-blood says so after a few seconds. When rex-blood starts, the
+window opens only after the file has run.
+
+### How its Lua differs from Rex's
+
+It is Lua 5.1 with its standard library, as in Rex. `os.execute`, `io.popen` and `os.exit` raise an error, and compiled Lua and
+libraries written in C can't be loaded, as it is there. These are different:
+
+- `goto` is missing, and so is what Rex's documentation lists as [extensions to Lua 5.1](https://www.superlogical.com/rex/docs/reference/lua#extensions-to-lua-51),
+  such as `bit`, `utf8` and `table.move`. Rex 1.0.1 doesn't have those extensions yet either.
+- `string.format("%s", x)` takes only a text or a number. Write `tostring(x)` for anything else.
+- `rex.unbind` returns nothing. In Rex it returns how many shortcuts it has taken away.
+- `rex.json` and `rex.profile` only give a warning. So do `rex.bindings()` and `rex.modes()`, which return an empty list.
+- `debug` has only `getinfo` and `traceback`, `os.setlocale` raises an error, and `io.read` finds nothing to read.
 
 ## state.toml
 
@@ -58,7 +192,7 @@ Font sizes are in points, which are 1/72 inch. There are 96 pixels to the inch, 
 pixels. The sizes of the window's own parts are in pixels. Both grow with the scale of your display.
 
 Every setting can be written under its table or in one line: `[font]` and then `size = 13` is the same as
-`font.size = 13`. In a setting that takes one of a few words, `-` and `_` are the same.
+`font.size = 13`. In Lua it is `rex.set("font.size", 13)`. In a setting that takes one of a few words, `-` and `_` are the same.
 
 ### Font
 
@@ -68,7 +202,7 @@ Every setting can be written under its table or in one line: `[font]` and then `
 | `font.size` | `14.5` | a number from 8 to 48 | In points, which are 1/72 inch. |
 | `font.weight` | `500` | a whole number from 1 to 1000 | 400 is regular, 500 medium, 700 bold. |
 | `font.bold_weight` | none | a whole number from 1 to 1000 | The weight of bold text. Left out, it is 300 more than `font.weight`, up to 900. |
-| `font.fallbacks` | `[]` | a list of text, such as ["one", "two"] | Fonts to try, in order, for characters the font lacks. Emoji come from a colour font first. |
+| `font.fallbacks` | `[]` | a list of text in quotes | Fonts to try, in order, for characters the font lacks. Emoji come from a colour font first. |
 | `font.line_height` | `1.0` | a number from 0.8 to 2 | A multiple of the font's own row height. |
 | `font.ligatures` | `true` | true or false | Draws characters such as -> and != as one symbol, where the font has it. |
 
@@ -156,7 +290,6 @@ Every setting can be written under its table or in one line: `[font]` and then `
 | `terminal.bold_is_bright` | `false` | true or false | Draws bold text in the bright one of its colour. |
 | `terminal.links_open_files` | `"ask_first"` | "ask_first", "always_open" or "never_open" | What a link to a file does. |
 | `terminal.recent_paths` | `true` | true or false | Lists the paths you inserted last first in Insert Path. It keeps up to 20 for each host in `state.toml`, and none when this is off. |
-
 | `terminal.startup_command` | none | a program and its arguments, such as "fish --private" | What new tabs, panes and sessions on this computer run instead of your shell. Your login shell starts it, so it is found on your `PATH`. |
 
 ### Closing
@@ -187,7 +320,8 @@ Every setting can be written under its table or in one line: `[font]` and then `
 | `shortcuts.replace_defaults` | `false` | true or false | Starts without rex-blood's own shortcuts. |
 | `shortcuts.show_hints` | `true` | true or false | Shows what can follow after the first key of a sequence. |
 | `shortcuts.bindings` | none | a list of tables, each under [[shortcuts.bindings]] | Shortcuts to add. Each has `keys` and an `action`, and may have `args`, `when` and `mode`. |
-| `shortcuts.removals` | none | a list of tables, each under [[shortcuts.removals]] | Keys to free. Each has `keys`, and may have an `action` and a `mode`. |
+| `shortcuts.removals` | none | a list of tables, each under [[shortcuts.removals]] | Keys to free. Each has `keys`, and may have an `action` and a `mode`. One with a `mode` alone takes away the whole mode. |
+| `shortcuts.modes` | none | a list of tables, each under [[shortcuts.modes]] | Options for key modes. Each entry has a `name`, and may be `exclusive`: then keys that the mode doesn't bind do nothing while it is on. |
 
 ## Hosts in detail
 
@@ -267,7 +401,7 @@ action = "session.switch"
 ```
 
 - `keys` is one shortcut, or several with `>` between them to press one after the other. It can also be a
-  list, `["ctrl+b", "d"]`, which you need when one of the keys is `>` itself.
+  list, `["ctrl+b", "d"]`. A `>` where a key has to come is that key, as in `alt+>` and `ctrl+b>>`.
 - A key is named by the character it types on your keyboard. `ctrl+[KeyT]` is the key where a US keyboard has T
   instead, whatever yours types there. The names are the
   [W3C codes](https://www.w3.org/TR/uievents-code/#code-value-tables), such as `[Digit1]` and `[Slash]`. Once you have
@@ -277,7 +411,8 @@ action = "session.switch"
   the file. Only the server knows the others, and it says so when they don't fit.
 - `when = "searching"` makes a shortcut work only while Find is open, whatever its action is. The same keys
   can do something else the rest of the time. `when = "always"` is the same as leaving it out.
-- `mode` puts a shortcut in one of Rex's key modes, such as `resize`.
+- `mode` puts a shortcut in one of Rex's key modes, such as `resize`. An entry under `[[shortcuts.modes]]` says whether that
+  mode is `exclusive`, whatever the Rex config of this computer or of the host says.
 - A removal frees the keys from rex-blood's own shortcuts and from those of the Rex config. With an
   `action` it frees them from that action only. It never touches your own `bindings`, so to replace a
   shortcut, remove the keys and bind them again.
@@ -306,8 +441,8 @@ When keys are bound in several places, the first of these wins:
 |---|---|---|
 | 1 | `config.toml` | It binds `alt+t` to `pane.zoom`. `Alt+T` zooms the pane everywhere, whatever the others say. |
 | 2 | The app | In Settings you gave `Alt+Y` to New Tab. It opens a tab, although `init.lua` binds it to `pane.zoom`. |
-| 3 | `init.lua` on this computer | It binds `alt+u` to `client.tab.new`, and the host's `init.lua` to `pane.zoom`. `Alt+U` opens a tab. |
-| 4 | `init.lua` on the host that has the session | It binds `alt+d` to `pane.split.down`. In that host's sessions `Alt+D` splits downwards, not to the right as rex-blood has it. |
+| 3 | Rex's `init.lua` on this computer | It binds `alt+u` to `client.tab.new`, and the host's `init.lua` to `pane.zoom`. `Alt+U` opens a tab. |
+| 4 | Rex's `init.lua` on the host that has the session | It binds `alt+d` to `pane.split.down`. In that host's sessions `Alt+D` splits downwards, not to the right as rex-blood has it. |
 | 5 | rex-blood's own shortcuts | Nobody else binds `alt+n`. `Alt+N` makes a session. |
 
 - For a session on this computer, 3 and 4 are the same file. `client.local_rex_config = false` leaves out 3 for
@@ -406,7 +541,6 @@ args = { increase = 2 }
 | `terminal.links.custom_schemes` | `terminal.links_open_apps` | `ask`, `always`, `never` |
 | `terminal.titles.prefer_generated` | `tabs.prefer_generated_titles` | true or false |
 | `terminal.path_browser.recent_paths` | `terminal.recent_paths` | true or false |
-
 | `terminal.shell.command` | `terminal.startup_command` | text |
 
 ### rex-blood's own shortcuts
@@ -506,16 +640,31 @@ The flake's Home Manager module, `homeModules.default`, adds `programs.rex-blood
 `config.toml` as it is, so its names are the ones above. TOML has no `null`, so leave a setting out instead of
 setting it to `null`, and write a shortcut without an action as a removal.
 
+For [a config in Lua](#the-config-in-lua) set `lua` and leave out `settings`. It is a directory such as `./rex-blood`, with an
+`init.lua` and what that requires, or a single file, or the text of one:
+
+```nix
+programs.rex-blood = {
+  enable = true;
+  lua = ''
+    rex.set("font.size", 13)
+    rex.bind("alt+n", "session.new")
+  '';
+};
+```
+
 `themes` is a set of [themes of your own](#themes-of-your-own). Each is a file, such as
-`themes.garden = ./garden.itermcolors`, or the text of one, and its name is the one that `settings` uses.
+`themes.garden = ./garden.itermcolors`, or the text of one, and its name is the one that the config uses.
 
 Building your configuration runs `rex-blood check-config` on the files, so a mistake stops
-`home-manager switch`:
+`home-manager switch`. A warning doesn't.
 
 ```
-rex-blood can't use all of programs.rex-blood's settings and themes. Lines and columns are those of the files made from them:
-/nix/store/...-rex-blood-config/config.toml:2:1: font.siz: There is no such setting. Did you mean font.size?
+/build/rex-blood/config.toml:2:1: font.siz: There is no such setting. Did you mean font.size?
+rex-blood can't use all of programs.rex-blood's config and themes. The files made from them are in /nix/store/...-rex-blood-config
 ```
+
+The build can't see your home directory or your environment, so a config in Lua has to do without what it looks for in them.
 
 Write every path in `settings` as a string, in double quotes. Nix copies a path of its own kind, such as `./notes`, into its
 store, and rex-blood would then use the copy. The module refuses one and says which setting it is.
