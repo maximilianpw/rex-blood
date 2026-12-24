@@ -32,6 +32,8 @@ priv fn any_state(mut t: std.Tape) -> State {
         window: maybe(mut t) { mut t => WindowSize { width: t.uint_span(1, 65535).to_u32(), height: t.uint_span(1, 65535).to_u32() } },
         hosts: [Host { name: any_text(mut t), address: "http://h$i.example:${t.uint_span(1, 65535)}", remote_control: t.bool() } for i in 0..t.pick(4)],
         recent: t.vec(4) { mut t => Visit { host: "http://h${t.pick(4)}.example:7297", session_id: any_text(mut t) } },
+        used_paths: t.vec(4) { mut t => UsedPath { host: "http://h${t.pick(4)}.example:7297", path: "/${t.pick(4)}${any_text(mut t)}" } },
+
         font_family: maybe(mut t) { mut t => any_text(mut t) },
         font_size: maybe(mut t) { mut t => number(mut t, 8, 48) },
         font_weight: maybe(mut t) { mut t => t.uint_span(1, 1000).to_u32() },
@@ -89,6 +91,8 @@ priv fn any_state(mut t: std.Tape) -> State {
         clipboard_read: t.draw<Option<ClipboardRead>>(),
         bold_is_bright: t.draw<Option<bool>>(),
         links_open_files: t.draw<Option<AppLinks>>(),
+        recent_paths: t.draw<Option<bool>>(),
+
         startup_command: maybe(mut t) { mut t => StartupCommand { argv: ["sh", any_text(mut t)] } },
         show_hints: t.draw<Option<bool>>(),
         cursor_style: t.draw<Option<CursorStyle>>(),
@@ -140,7 +144,7 @@ test "the app can change every setting but the shortcuts" {
     let known = [setting.path.clone() for setting in settings()]
     assert [path.clone() for path in changeable if !known.contains(path)] == [
         "version", "window", "toolbar", "sidebar.folded", "sidebar.folded_sessions", "sidebar.host_order", "sidebar.parted_hosts", "sidebar.muted_tabs"
-        "sidebar.activity_by_session", "sidebar.activity", "shortcuts.changed", "recent"
+        "sidebar.activity_by_session", "sidebar.activity", "shortcuts.changed", "recent", "used_paths"
     ]
     assert [path.clone() for path in known if !changeable.contains(path)] == [
         "shortcuts.replace_defaults", "shortcuts.bindings", "shortcuts.removals",
@@ -330,4 +334,33 @@ test "a host that was added in the app gets another name, address and place" {
     assert state.recent[0].host == "http://sea.example:7297" && state.folded_hosts == .Some(["http://sea.example:7297"])
     state.hosts.push(host("New", "http://new.example:7297"))
     assert apply(parsed.config, parsed.set, state).hosts[3].name == "New"
+}
+
+priv fn used_path(host: u64, path: str) -> UsedPath { UsedPath { host: "http://h$host.example:7297", path: path.clone() } }
+
+test "used paths are newest first, once each, at most 20 on a host and 200 in all" {
+    let state = State {}
+    for host in 0..12 {
+        for i in 0..30 { state.use_path(used_path(host, "/$i")) }
+        state.use_path(used_path(host, "/20"))
+    }
+    assert state.used_paths.len() == 200 && state.paths_on("http://h0.example:7297") == []
+    let paths = state.paths_on("http://h11.example:7297")
+    assert paths.len() == 20 && paths[..3] == ["/20", "/29", "/28"] && paths[19] == "/10"
+    state.use_path(used_path(11, "/${"a".repeat(5000)}"))
+    assert state.paths_on("http://h11.example:7297") == paths
+    assert read_state(write_state(state)) == StateRead { state, problems: [] }
+    let long = State { used_paths: [used_path(0, "/$i") for i in 0..40] }
+    assert read_state(write_state(long)).state.used_paths == [used_path(0, "/$i") for i in 0..20]
+}
+
+test "paths that two windows used are both kept, and forgetting them counts" {
+    let before = State { used_paths: [used_path(1, "/a"), used_path(1, "/b")] }
+    let theirs = before.clone()
+    theirs.use_path(used_path(1, "/c"))
+    let ours = before.clone()
+    ours.use_path(used_path(1, "/b"))
+    ours.use_path(used_path(2, "/d"))
+    assert theirs.with_changes(before, ours).used_paths == [used_path(2, "/d"), used_path(1, "/b"), used_path(1, "/c"), used_path(1, "/a")]
+    assert theirs.with_changes(before, State {}).used_paths == [used_path(1, "/c")]
 }

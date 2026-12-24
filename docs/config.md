@@ -155,6 +155,8 @@ Every setting can be written under its table or in one line: `[font]` and then `
 | `terminal.images` | `true` | true or false | Shows images that programs draw. Without it their room stays empty. |
 | `terminal.bold_is_bright` | `false` | true or false | Draws bold text in the bright one of its colour. |
 | `terminal.links_open_files` | `"ask_first"` | "ask_first", "always_open" or "never_open" | What a link to a file does. |
+| `terminal.recent_paths` | `true` | true or false | Lists the paths you inserted last first in Insert Path. It keeps up to 20 for each host in `state.toml`, and none when this is off. |
+
 | `terminal.startup_command` | none | a program and its arguments, such as "fish --private" | What new tabs, panes and sessions on this computer run instead of your shell. Your login shell starts it, so it is found on your `PATH`. |
 
 ### Closing
@@ -378,6 +380,8 @@ args = { increase = 2 }
 | `terminal.selection.copy_on_select` | `clipboard.copy_on_select` | true or false |
 | `terminal.links.custom_schemes` | `terminal.links_open_apps` | `ask`, `always`, `never` |
 | `terminal.titles.prefer_generated` | `tabs.prefer_generated_titles` | true or false |
+| `terminal.path_browser.recent_paths` | `terminal.recent_paths` | true or false |
+
 | `terminal.shell.command` | `terminal.startup_command` | text |
 
 ### rex-blood's own shortcuts
