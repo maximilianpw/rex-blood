@@ -26,6 +26,10 @@ pub struct Setup {
     /// The session shown last on each host, newest first: the endpoint as `Endpoint.format` writes it,
     /// and the session's ID.
     pub history: Vec<(str, str)>
+    /// What an earlier window left. It only counts for `Client.new`.
+    pub kept: Kept = Kept {}
+    /// What servers call this client. For `Client.new` it is what `rex.link` tells them when it connects.
+    pub label: str = ""
 }
 
 /// How a terminal's cells fit its pane. Lengths are in points except the last two, which are in
@@ -71,17 +75,23 @@ pub enum Effect {
     Notify { spot: Spot, notice: rex.model.Notice }
     /// The notification about this pane no longer matters. The pane may be in another session by now.
     Withdraw { spot: Spot }
-    /// Something to tell the person inside the window. A plain sentence.
-    Say { text: str, tone: Tone }
+    /// Something to tell the person inside the window. A plain sentence. `offers` is what they may want next.
+    Say { text: str, tone: Tone, offers: Option<rex.keys.Command> = .None }
     /// Text a program put on the clipboard. The caller applies the clipboard setting.
     Copy { text: str, spot: Spot }
     OpenUrl { url: str, spot: Spot }
+    /// Open this address on this computer. It leads to a port of a host.
+    OpenLocal { url: str }
+    /// What `Client.read_ports` found so far, or a sentence that says why it can't.
+    Ports { pane: rex.link.PaneId, result: Result<PortsFound, str> }
     /// A custom action asks something. Answer with `Client.answer`.
     Ask { host: rex.link.HostId, prompt: rex.wire.Prompt }
     /// The question was answered elsewhere or withdrawn.
     AskEnded { call_id: str }
     /// The answer to `Client.read_folder`, or a sentence that says why there is none.
     Folder { ask: FolderAsk, result: Result<rex.wire.Folder, str> }
+    /// The answer to `Client.send_file` and `Client.fetch_file`, or the end of a sentence that says why there is none.
+    Passage { ask: u64, result: Result<Passage, str> }
     /// What is shown changed. Draw again.
     Changed
 }
@@ -91,6 +101,15 @@ pub enum Effect {
 pub struct Client {
     priv config: rex.config.Config
     priv hosts: Vec<Host> = []
+    /// The addresses of hosts in the order that the person gave them.
+    priv host_order: Vec<str> = []
+    /// The addresses of the hosts that the person disconnected.
+    priv parted: Vec<str> = []
+    /// Tabs that were muted in an earlier window and haven't been found on a host yet.
+    priv muted_before: Vec<str> = []
+    priv label: str
+    /// What `rex.link` still calls this client when it connects.
+    priv first_label: str
     priv current: Option<rex.link.HostId> = .None
     priv history: Vec<(str, str)>
     priv stage: Option<Stage> = .None
@@ -117,12 +136,13 @@ pub struct Client {
     priv performed: Vec<Performed> = []
     /// The shortcuts for a host whose server hasn't said.
     priv local_keys: rex.keys.Table
+    priv layout: rex.keys.Layout = rex.keys.Layout.new()
     priv local_in_force: Vec<rex.wire.Binding>
     priv matcher: rex.keys.Matcher
     priv held: Vec<Held> = []
     /// A session that was made or brought back, to go to when the server announces it.
     priv expected: Option<Spot> = .None
-    /// What was closed and can still be brought back, and since when.
+    /// What was closed and can still be brought back, and until when.
     priv closed: Vec<(Closing, u64)> = []
     priv leaving: Vec<Leaving> = []
     /// What the server has closed and can bring back, and the person hasn't been told of.
@@ -133,6 +153,9 @@ pub struct Client {
     priv next_host: u32 = 1u32
     priv next_pane: u64 = 1
     priv next_call: u64 = 1
+    priv forwards: Vec<Forward> = []
+    priv next_forward: u64 = 1
+    priv port_search: Option<PortSearch> = .None
     /// Something changed that `settle` has to act on.
     priv unsettled: bool = false
     priv dirty: bool = false
@@ -154,13 +177,19 @@ pub fn Client.new(move setup: Setup, now: u64) -> Client needs { rex.link.Rex } 
     let c = Client {
         config: setup.config.clone()
         history: std.mem.take(mut setup.history)
-        local_in_force: in_force(keymap, local_keys)
+        host_order: std.mem.take(mut setup.kept.host_order)
+        parted: std.mem.take(mut setup.kept.parted_hosts)
+        muted_before: std.mem.take(mut setup.kept.muted_tabs)
+        label: setup.label.clone()
+        first_label: setup.label.clone()
+        local_in_force: in_force(keymap, local_keys, rex.keys.Layout.new())
         local_keys
         matcher: rex.keys.Matcher.new()
         focus_told: rex.model.FocusTold.new()
         now
     }
     for host in hosts { c.add_host(host, true) }
+    c.arrange_hosts()
     c.current = c.first_host()
     c.settle(now)
     c
@@ -171,11 +200,12 @@ pub fn Client.configure(mut c: Client, move setup: Setup, now: u64, mut effects:
     c.config = setup.config.clone()
     if !same_keys {
         let keymap = local_keymap(c.config)
-        c.local_keys = rex.keys.Table.build(keymap)
-        c.local_in_force = in_force(keymap, c.local_keys)
+        c.local_keys = rex.keys.Table.build(keymap, c.layout)
+        c.local_in_force = in_force(keymap, c.local_keys, c.layout)
         c.matcher.reset()
         c.want_keymaps(now)
     }
+    c.rename_client(setup.label)
     c.match_hosts(setup.hosts)
     for i in 0..c.hosts.len() { c.want_listed(i) }
     c.touch()
@@ -188,6 +218,7 @@ pub fn Client.on_link(mut c: Client, move event: rex.link.Event, now: u64, mut e
         .Answered { host, id, result } => c.on_answer(host, id, move result, now),
         .Server { host, event: happened } => c.on_server(host, move happened, now),
         .Pane { pane, event: happened } => c.on_pane(pane, move happened, now),
+        .Forward { forward, event: happened, .. } => c.on_forward(forward, happened),
     }
     c.finish(now, mut effects)
 }
@@ -256,6 +287,7 @@ pub fn Client.set_focused(mut c: Client, focused: bool, now: u64) needs { rex.li
     if focused == c.focused { return }
     c.focused = focused
     c.claim_all = focused
+    if focused && c.session_on_show() is .Some((i, j)) && c.hosts[i].sessions[j].attached == .Refused { c.hosts[i].sessions[j].attached = .No }
     c.touch()
     c.settle(now)
 }
@@ -304,8 +336,10 @@ fn Client.settle(mut c: Client, now: u64) needs { rex.link.Rex } {
     c.tell_focus()
     c.end_holds()
     c.forget_left()
+    c.forget_muted()
     c.see()
     c.withdraw_gone()
+    c.forget_forwards()
     c.note_visit()
     c.pump_reads(now)
     if c.run_ahead(now) { c.settle(now) }

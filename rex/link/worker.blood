@@ -70,11 +70,16 @@ fn Worker.take_order(mut w: Worker, move order: Order, now: u64) needs { std.sys
             }
         }
         .Close { host } => if w.at_desk(host) is .Some(i) { w.hosts[i].leave(now) },
+        .Command { host, command: .Forward { forward, session, port } } => match w.at_desk(host) {
+            .Some(i) => w.hosts[i].tunnels.start(forward, session, port),
+            .None => w.events.push(.Forward { host, forward, event: .Ended { why: "The host isn't there any more." } }),
+        },
+        .Command { host, command: .StopForwarding { forward } } => if w.at_desk(host) is .Some(i) { w.hosts[i].tunnels.stop(forward) },
         .Command { host, command } => match w.at_desk(host) {
             .Some(i) => w.hosts[i].machine.command(move command, now),
             .None => match move command {
                 .Call { id, .. } | .Input { id, .. } => w.events.push(.Answered { host, id, result: .Err(.NotSent) }),
-                .Attach { .. } | .Detach { .. } | .Reconnect => {}
+                .Attach { .. } | .Detach { .. } | .Reconnect | .Forward { .. } | .StopForwarding { .. } => {}
             },
         },
         .Found { name, found } => {
@@ -100,7 +105,12 @@ fn Worker.at_desk(w: Worker, host: HostId) -> Option<u64> {
 
 /// A socket has something to say. The waker's token belongs to no host.
 fn Worker.on_ready(mut w: Worker, event: std.sys.PollEvent, mut buffer: std.bytes.Bytes, now: u64) needs { std.sys.Net } {
-    for host in mut w.hosts { if host.opening == event.token.raw >> 32 { host.on_ready(event, mut buffer, now) } }
+    let room = MAX_LINKS - std.num.min(w.links(), MAX_LINKS)
+    for host in mut w.hosts {
+        if host.opening != event.token.raw >> 32 { continue }
+        host.tunnels.room = room
+        host.on_ready(event, mut buffer, now)
+    }
 }
 
 /// Does what the machines ask for. Returns when the next one has something to do by itself.
@@ -108,7 +118,9 @@ fn Worker.turn(mut w: Worker, mut poller: std.sys.Poller, unread: Vec<(PaneId, u
     needs { std.sys.Poll, std.sys.Net, std.os.Libc }
 {
     let next: Option<u64> = .None
+    let was_full = w.links() >= MAX_LINKS
     for i in 0u64..w.hosts.len() {
+        w.hosts[i].tunnels.room = MAX_LINKS - std.num.min(w.links(), MAX_LINKS)
         if w.hosts[i].turn(mut poller, unread, now) is .Some(name) { w.want_name(name, w.hosts[i].opening) }
         let opening = w.hosts[i].opening
         let undecoded = std.mem.replace(mut w.hosts[i].machine.undecoded, Vec.new())
@@ -118,14 +130,19 @@ fn Worker.turn(mut w: Worker, mut poller: std.sys.Poller, unread: Vec<(PaneId, u
         }
         let fresh = std.mem.replace(mut w.hosts[i].machine.events, Vec.new())
         for event in move fresh { w.events.push(move event) }
-        if w.hosts[i].machine.deadline() is .Some(at) { next = .Some(std.num.min(next ?? at, at)) }
+        if w.hosts[i].deadline() is .Some(at) { next = .Some(std.num.min(next ?? at, at)) }
     }
+    // A host that had its turn while there was no room gets another one.
+    if was_full && w.links() < MAX_LINKS { next = .Some(now) }
     let i = 0u64
     while i < w.hosts.len() {
         if w.hosts[i].has_left() { if w.hosts.try_remove(i) is .Some(gone) { gone.release() } } else { i += 1 }
     }
     next
 }
+
+/// How many connections the forwards of all hosts carry.
+priv fn Worker.links(w: Worker) -> u64 { w.hosts.fold(0u64) { sum, host => sum + host.tunnels.count() } }
 
 fn Worker.want_name(mut w: Worker, name: str, opening: u64) {
     for lookup in mut w.lookups {

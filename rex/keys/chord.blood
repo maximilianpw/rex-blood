@@ -13,6 +13,8 @@ pub struct Mods {
 pub enum Key {
     /// A key that types a character, named by the character it types without Shift.
     Char(u32)
+    /// A place on the keyboard, whatever it types, named by the character that a US keyboard types there.
+    Place(u32)
     Enter
     Escape
     Tab
@@ -86,11 +88,11 @@ pub fn ChordError.message(e: ChordError) -> str {
     }
 }
 
-/// A key as written. A physical key and the character it types are different spellings.
+/// A key as written. `[ArrowLeft]` and `left` are one key with two spellings.
 @derive(Copy, Eq)
 priv struct Spelled {
     chord: Chord
-    physical: bool
+    is_code: bool
 }
 
 /// A key that the server has no name for is written as its W3C code in brackets.
@@ -226,8 +228,13 @@ priv fn named_key(key: Key) -> Option<NamedKey> {
     .None
 }
 
+/// The character that names a key on a US keyboard.
+priv fn us_named(key: Key) -> Option<u32> {
+    match key { .Char(c) => .Some(c), .Place(c) => .Some(c), _ => .None }
+}
+
 priv fn code_of(key: Key) -> Option<str> {
-    if key is .Char(c) {
+    if us_named(key) is .Some(c) {
         if is_ascii_letter(c) {
             return .Some("Key${scalar_text(upper_scalar(c))}")
         }
@@ -244,11 +251,11 @@ priv fn key_of_code(code: str) -> Option<Key> {
         if std.text.eq_ignore_ascii_case(named.code, code) { return .Some(named.key) }
     }
     for us in US_KEYS {
-        if std.text.eq_ignore_ascii_case(us.code, code) { return .Some(.Char(us.plain)) }
+        if std.text.eq_ignore_ascii_case(us.code, code) { return .Some(.Place(us.plain)) }
     }
     if code.len() == 4 && std.text.eq_ignore_ascii_case(code[0..3], "key") {
         let letter = code.byte(3).to_u32()
-        if is_ascii_letter(letter) { return .Some(.Char(lower_scalar(letter))) }
+        if is_ascii_letter(letter) { return .Some(.Place(lower_scalar(letter))) }
     }
     .None
 }
@@ -286,17 +293,17 @@ priv fn read_spelling(text: str) -> Spelled fails { ChordError } {
     for part in parts {
         mods.hold(part.trim())?
     }
-    if is_plus { return Spelled { chord: Chord { mods, key: .Char('+') }, physical: false } }
+    if is_plus { return Spelled { chord: Chord { mods, key: .Char('+') }, is_code: false } }
     let written = name.trim()
     if written.is_empty() { fail .NoKey }
     if written.len() > 2 && written.starts_with("[") && written.ends_with("]") {
         let .Some(key) = key_of_code(written[1..written.len() - 1]) else {
             fail .UnknownKey { name: written }
         }
-        return Spelled { chord: Chord { mods, key }, physical: true }
+        return Spelled { chord: Chord { mods, key }, is_code: true }
     }
     let .Some(key) = key_named(written) else { fail .UnknownKey { name: written } }
-    Spelled { chord: Chord { mods, key }, physical: false }
+    Spelled { chord: Chord { mods, key }, is_code: false }
 }
 
 priv struct ModNames { ctrl: str, alt: str, shift: str, cmd: str }
@@ -314,8 +321,8 @@ priv fn Mods.prefix(mods: Mods, names: ModNames) -> str {
     out
 }
 
-/// Reads one chord, such as `ctrl+shift+t`. Case and the order of modifiers don't matter. A
-/// physical key such as `[KeyT]` becomes the character it types on a US keyboard.
+/// Reads one chord, such as `ctrl+shift+t` or, for a place on the keyboard, `ctrl+[KeyT]`. Case and
+/// the order of modifiers don't matter.
 pub fn Chord.parse(text: str) -> Chord fails { ChordError } {
     read_spelling(text)?.chord
 }
@@ -325,17 +332,20 @@ pub fn Chord.format(chord: Chord) -> str {
     let out = chord.mods.prefix(SPELLED_MODS)
     match chord.key {
         .Char(c) => out.push(scalar_text(c)),
+        .Place(_) => out.push("[${code_of(chord.key) ?? ""}]"),
         _ => if named_key(chord.key) is .Some(named) { out.push(named.name) },
     }
     out
 }
 
-/// The chord as people read it, such as `Ctrl+Shift+T`.
+/// The chord as people read it, such as `Ctrl+Shift+T`. `Layout.typed` turns a place into the
+/// character there; without that it is `[KeyT]`.
 pub fn Chord.label(chord: Chord) -> str {
     let out = chord.mods.prefix(LABELLED_MODS)
     match chord.key {
         .Char('+') => out.push("Plus"),
         .Char(c) => out.push(scalar_text(upper_scalar(c))),
+        .Place(_) => out.push("[${code_of(chord.key) ?? ""}]"),
         _ => if named_key(chord.key) is .Some(named) { out.push(named.label) },
     }
     out
@@ -356,17 +366,17 @@ pub fn format_keys(chords: [Chord]) -> str {
 }
 
 /// A shortcut as people read it, such as `Ctrl+B then C`.
-pub fn label_keys(chords: [Chord]) -> str {
-    let parts = [chord.label() for chord in chords]
+pub fn label_keys(chords: [Chord], layout: Layout = Layout {}) -> str {
+    let parts = [layout.typed(chord).label() for chord in chords]
     std.text.join(parts, " then ")
 }
 
-/// The server's spelling of a chord, which keeps physical keys apart from characters. A spelling
-/// that can't be read stays as written.
+/// The server's spelling of a chord, which keeps a code apart from a name. A spelling that can't be
+/// read stays as written.
 priv fn standard_spelling(text: str) -> str {
     let spelled = try read_spelling(text)
     let .Ok(found) = spelled else { return text.clone() }
-    if found.physical && code_of(found.chord.key) is .Some(code) {
+    if found.is_code && code_of(found.chord.key) is .Some(code) {
         let out = found.chord.mods.prefix(SPELLED_MODS)
         out.push("[$code]")
         return out

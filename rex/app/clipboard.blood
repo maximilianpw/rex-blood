@@ -1,0 +1,84 @@
+namespace rex.app
+
+/// A program's question for the clipboard that was put to the person, and that a yes hasn't answered yet.
+@derive(Copy)
+struct Reading {
+    pane: rex.link.PaneId
+    question: rex.screen.ClipboardQuestion
+    /// Since when the person can have read it: since it came up or something was typed.
+    readable_at: u64
+    /// When its program last asked.
+    heard_at: u64
+}
+
+/// An Enter this soon after the question came up, or after other keys, was typed for something else.
+priv const TOO_SOON: u64 = 600_000_000
+
+/// A program that wasn't allowed to read has to be silent this long before the person is asked again. One that asks
+/// without end would otherwise keep every key from its terminal.
+priv const SILENCE: u64 = 2_000_000_000
+
+/// In base64 this just fits into the longest message that a Rex server takes, which is 1 MiB.
+priv const MOST_GIVEN: u64 = 750_000
+
+/// A program wants to know what is on the clipboard. Only the one that the person works with gets to hear it.
+fn App.clipboard_asked(mut a: App, pane: rex.link.PaneId, question: rex.screen.ClipboardQuestion, now: u64) {
+    if !a.active || a.client.focused_pane() != .Some(pane) { return }
+    match a.config.clipboard.read {
+        .Deny => {}
+        .Allow => a.give_to_program(pane, question),
+        .Ask => if a.waiting_reader is .Some(last) && last.pane == pane && now < last.heard_at + SILENCE {
+            a.waiting_reader = .Some(Reading { heard_at: now, ..last })
+        } else if !a.panels.is_open() {
+            a.ask_about_clipboard(Reading { pane, question, readable_at: now, heard_at: now })
+        }
+    }
+}
+
+priv fn App.ask_about_clipboard(mut a: App, reading: Reading) {
+    let .Some(spot) = a.client.spot_of(reading.pane) else { return }
+    let host = match a.client.hosts().find({ row => row.host == spot.host }) {
+        .Some(row) if !row.local => row.name.clone(),
+        _ => "this computer",
+    }
+    let name = rex.model.clean_text(a.client.block_name(spot.block), 60)
+    let wanted = if reading.question.is_about_selected() { "which text was selected last" } else { "what is on the clipboard" }
+    a.waiting_reader = .Some(reading)
+    a.panels.confirm(
+        rex.client.Confirm {
+            title: "Let a program read the clipboard?"
+            body: "The program in “$name” on $host wants to know $wanted. It may be a password."
+            accept: "Allow"
+            destructive: false
+        },
+        .GiveClipboard(reading.pane),
+    )
+    a.stale = true
+}
+
+/// The person said yes.
+fn App.allow_reading(mut a: App, pane: rex.link.PaneId, now: u64) {
+    let .Some(reading) = a.waiting_reader.take() else { return }
+    if reading.pane != pane { return }
+    if now < reading.readable_at + TOO_SOON { a.ask_about_clipboard(Reading { readable_at: now, ..reading }) } else {
+        a.give_to_program(pane, reading.question)
+    }
+}
+
+/// Something was typed while a panel is open, by a person who may not have seen the question yet.
+fn App.typed_over_question(mut a: App, now: u64) {
+    if a.waiting_reader is .Some(reading) { a.waiting_reader = .Some(Reading { readable_at: now, ..reading }) }
+}
+
+priv fn App.give_to_program(mut a: App, pane: rex.link.PaneId, question: rex.screen.ClipboardQuestion) {
+    if !a.errands.any({ errand => errand is .ReadForProgram { .. } }) { a.errands.push(.ReadForProgram { pane, question }) }
+}
+
+/// The clipboard, after `Errand.ReadForProgram`. An empty one is an answer too, or the program would wait for it.
+pub fn App.read_for_program(mut a: App, pane: rex.link.PaneId, question: rex.screen.ClipboardQuestion, text: str, now: u64)
+    needs { rex.link.Rex }
+{
+    let fits = text.len() <= MOST_GIVEN
+    if !fits { a.say("There is too much on the clipboard to tell the program that asked for it.", .Warning, now) }
+    let _ = a.client.answer_program(pane, question.answer(if fits { text } else { "" }), now)
+}

@@ -1,0 +1,171 @@
+namespace rex.chrome
+
+/// Two hosts. The first has `count` sessions with as many tabs as `each`: 1000 and up, with their tabs from
+/// 10000 in steps of 100. The second has the sessions 20 and 21, with the tabs 2000 and 2100.
+priv fn crowded(count: u64, each: u64) -> Scene {
+    let scene = full_scene()
+    let first = a_host(1, [with_tabs(a_session(1000 + i, "session $i"), 10_000 + 100 * i, each) for i in 0..count])
+    first.sessions[0].current = true
+    first.sessions[0].tabs[0].current = true
+    let second = a_host(2, [with_tabs(a_session(20, "nightly"), 2000, 2), with_tabs(a_session(21, "weekly"), 2100, 2)])
+    scene.sidebar = .Some(Sidebar { width: 236.0, hosts: [first, second], filter: .None, reveal: .None })
+    scene
+}
+
+priv fn a_host(id: u64, sessions: Vec<Session>) -> Host {
+    Host { id, name: "host $id", link: .Online, note: "", folded: false, hue: 0, sessions: sessions.clone() }
+}
+
+priv fn with_tabs(session: Session, first: u64, count: u64) -> Session {
+    Session { tabs: [a_tab(first + k, "tab $k") for k in 0..count], tab_count: count, folded: .Some(false), takes_tabs: true, ..session.clone() }
+}
+
+priv fn Rig.change(mut rig: Rig, put: |mut Sidebar| -> ()) needs { ui.WindowHost } {
+    let Some(shown) = rig.app.scene.sidebar else { return }
+    let bar = shown.clone()
+    put(mut bar)
+    rig.app.scene.sidebar = .Some(bar)
+    rig.show()
+}
+
+/// Presses in the middle of one thing and carries it to a point.
+priv fn Rig.carry(mut rig: Rig, id: ui.Id, x: f32, y: f32) needs { ui.WindowHost } {
+    let from = rig.place(id)
+    rig.now += 1_000_000_000
+    rig.move_to(from.x + 60.0, from.y + from.h / 2.0)
+    rig.press(.Left, from.x + 60.0, from.y + from.h / 2.0)
+    rig.move_to(x, y)
+}
+
+test "the tabs of every session answer, and a session folds by the button in the place of its icon" {
+    provide { ui.WindowHost } {
+        let rig = Rig.new(crowded(3, 2))
+        assert rig.click(row_id(10_101)) == [.Pick { id: 10_101 }]
+        assert rig.click(row_id(10_201), .Middle) == [.Close { id: 10_201 }]
+        assert rig.click(row_id(10_201), .Right).len() == 1
+        assert rig.click(row_id(1001)) == [.Pick { id: 1001 }]
+        let fold = row_id(1001).child("fold").child("hit")
+        assert rig.click(fold) == [.Fold { id: 1001 }]
+        // Whoever presses it twice doesn't want to rename the session.
+        let place = rig.place(fold)
+        rig.press(.Left, place.x + 8.0, place.y + 8.0)
+        rig.release(.Left, place.x + 8.0, place.y + 8.0)
+        assert rig.heard() == [.Fold { id: 1001 }]
+        assert said_of(rig.app.scene, fold, 20.0) is .Some(open) && open.text == FOLD
+        rig.move_to(700.0, 500.0)
+        assert rig.place(fold).w == 0.0
+        rig.change { mut bar =>
+            bar.hosts[0].sessions[1].tabs = []
+            bar.hosts[0].sessions[1].folded = .Some(true)
+        }
+        assert rig.place(fold).w > 0.0 && rig.place(row_id(10_101)).w == 0.0
+        assert said_of(rig.app.scene, fold, 20.0) is .Some(shut) && shut.text == UNFOLD
+    }
+}
+
+test "only the rows in sight are drawn, however many there are" {
+    provide { ui.WindowHost } {
+        let rig = Rig.new(crowded(60, 10))
+        let Some(bar) = rig.app.scene.sidebar else { assert false; return }
+        let list = rig.place(side_list_id())
+        for wheel in [0.0f32, 4000.0, 30000.0] {
+            let _ = rig.view.eph.scroll_by(side_list_id(), wheel, side_list_length(rig.app.scene, bar) - list.h, rig.view.now_ns)
+            rig.show()
+            let drawn: u64 = 0
+            let missing: Vec<u64> = []
+            for place in side_places(rig.app.scene, bar, rig.view.scroll_of(side_list_id())) {
+                let Some(id) = side_row_id(bar, place.row) else { continue }
+                let shown = rig.place(row_id(id))
+                if shown.w > 0.0 { drawn += 1 }
+                let in_sight = place.y + place.h > list.y && place.y < list.bottom()
+                if in_sight && shown.w == 0.0 || shown.w > 0.0 && (shown.y - place.y).abs() > 0.5 { missing.push(id) }
+            }
+            assert missing.is_empty() && drawn > 15 && drawn < 32
+        }
+    }
+}
+
+test "a dragged session lands among those of its host, by all that it has" {
+    provide { ui.WindowHost } {
+        let rig = Rig.new(crowded(3, 2))
+        let last = rig.place(row_id(10_201))
+        rig.carry(row_id(1000), 80.0, last.bottom() - 4.0)
+        assert rig.app.scene.dragged == .Some(Dragged { id: 1000, before: 0, kind: .Session })
+        assert rig.app.scene.sidebar is .Some(bar) && drop_place(rig.app.scene, bar) == .Some(last.bottom() + 1.0)
+        let third = rig.place(row_id(1002))
+        rig.move_to(80.0, third.y + 4.0)
+        assert rig.app.scene.dragged == .Some(Dragged { id: 1000, before: 1002, kind: .Session })
+        assert rig.app.scene.sidebar is .Some(now) && drop_place(rig.app.scene, now) == .Some(third.y - 1.0)
+        let line = rig.place(root_id().child("sidebar").child("drop").child("line"))
+        assert line.y == third.y - 2.0 && line.w == third.w && line.h == 2.0
+        rig.release(.Left, 80.0, third.y + 4.0)
+        assert rig.heard() == [.Reorder { id: 1000, before: 1002 }]
+        let own = rig.place(row_id(10_001))
+        rig.carry(row_id(1000), 80.0, own.y + 4.0)
+        rig.release(.Left, 80.0, own.y + 4.0)
+        assert rig.heard().is_empty()
+        rig.change { mut bar => bar.hosts[0].link = .Offline }
+        rig.carry(row_id(1000), 80.0, last.y)
+        assert rig.app.scene.dragged is .None
+        rig.release(.Left, 80.0, last.y)
+    }
+}
+
+test "a dragged host lands before or after another" {
+    provide { ui.WindowHost } {
+        let rig = Rig.new(crowded(2, 1))
+        let first = rig.place(row_id(1))
+        rig.carry(row_id(2), 80.0, first.y + 2.0)
+        assert rig.app.scene.dragged == .Some(Dragged { id: 2, before: 1, kind: .Host })
+        rig.release(.Left, 80.0, first.y + 2.0)
+        assert rig.heard() == [.Reorder { id: 2, before: 1 }]
+        let last = rig.place(row_id(2101))
+        rig.carry(row_id(1), 80.0, last.bottom() - 1.0)
+        rig.release(.Left, 80.0, last.bottom() - 1.0)
+        assert rig.heard() == [.Reorder { id: 1, before: 0 }]
+    }
+}
+
+test "a tab of a session that isn't on show moves within it, and to others of its own host" {
+    provide { ui.WindowHost } {
+        let rig = Rig.new(crowded(3, 2))
+        let end = rig.place(row_id(10_101))
+        rig.carry(row_id(10_100), 80.0, end.bottom() - 2.0)
+        assert rig.app.scene.dragged == .Some(Dragged { id: 10_100, before: 0 })
+        rig.release(.Left, 80.0, end.bottom() - 2.0)
+        assert rig.heard() == [.Reorder { id: 10_100, before: 0 }]
+        // Anywhere among the tabs of another session is on that session.
+        let other = rig.place(row_id(10_201))
+        rig.carry(row_id(10_100), 80.0, other.y + 4.0)
+        assert rig.app.scene.dragged == .Some(Dragged { id: 10_100, before: 1002 })
+        rig.release(.Left, 80.0, other.y + 4.0)
+        // The first host has the session on show. It isn't where this tab could go.
+        let far = rig.place(row_id(1001))
+        rig.carry(row_id(2000), 80.0, far.y + 4.0)
+        assert rig.app.scene.dragged is .Some(d) && d.id == 2000 && d.before < 2100
+        rig.release(.Left, 80.0, far.y + 4.0)
+    }
+}
+
+test "the row on show stays in sight when others come above it, unless the pointer is at work there" {
+    provide { ui.WindowHost } {
+        for over in [false, true] {
+            let scene = crowded(3, 2)
+            if scene.sidebar is .Some(bar) { scene.sidebar = .Some(Sidebar { reveal: .Some(2101), ..bar.clone() }) }
+            let rig = Rig.new(scene)
+            assert rig.place(row_id(2101)).w > 0.0 && rig.app.scene.scrolled.sidebar == 0.0
+            rig.move_to(if over { 80.0 } else { 700.0 }, 300.0)
+            rig.change { mut bar => bar.hosts[0].sessions[1] = with_tabs(a_session(1001, "session 1"), 10_100, 30) }
+            assert (rig.app.scene.scrolled.sidebar > 0.0) == !over
+            assert (rig.place(row_id(2101)).w > 0.0) == !over
+        }
+    }
+}
+
+test "under the filter only the row that Enter goes to is marked" {
+    let bar = Sidebar { width: 236.0, hosts: [], filter: .None, reveal: .None }
+    assert is_marked(bar, 5, true) && !is_marked(bar, 6, false)
+    bar.filter = .Some(Field.empty())
+    bar.chosen = .Some(6)
+    assert !is_marked(bar, 5, true) && is_marked(bar, 6, false)
+}

@@ -5,13 +5,13 @@ namespace rex.chrome
 priv struct TabStrip { first: u64, shown: u64, width: f32, arrows: bool }
 
 /// `wanted` is what the widest tab would like. Tabs shrink before any is left out, and the current
-/// one always stays in sight.
-priv fn tab_strip(count: u64, current: u64, wanted: f32, room: f32, m: rex.look.TabMetrics) -> TabStrip {
+/// one always stays in sight. Where the strip `fills` its room, two tabs or more are as wide as that takes.
+priv fn tab_strip(count: u64, current: u64, wanted: f32, room: f32, m: rex.look.TabMetrics, fills: bool = false) -> TabStrip {
     if count == 0 || room <= 0.0 { return TabStrip { first: 0, shown: 0, width: 0.0, arrows: false } }
     let least = if count == 1 { m.lone_min_width } else { m.min_width }
     let ideal = std.num.clamp(std.f32.ceil(wanted), m.min_width, m.max_width)
     let share = tab_share(room, count, m)
-    if share >= least { return TabStrip { first: 0, shown: count, width: std.num.min(ideal, share), arrows: false } }
+    if share >= least { return TabStrip { first: 0, shown: count, width: if fills && count > 1 { share } else { std.num.min(ideal, share) }, arrows: false } }
 
     let inner = std.num.max(room - 2.0 * (m.arrow + m.gap), 0.0)
     let shown = std.num.clamp(std.f32.floor((inner - 2.0 * m.track_inset + m.gap) / (m.min_width + m.gap)).to_u64(), 1, count)
@@ -26,7 +26,7 @@ priv fn tab_share(room: f32, count: u64, m: rex.look.TabMetrics) -> f32 {
     std.f32.floor((room - 2.0 * m.track_inset - (n - 1.0) * m.gap) / n)
 }
 
-priv fn draw_tabs(mut v: ui.View<Intent>, scene: Scene, tabs: [Tab], area: ui.Rect) {
+priv fn draw_tabs(mut v: ui.View<Intent>, scene: Scene, tabs: [Tab], area: ui.Rect, fills: bool) {
     let m = scene.metrics.tabs
     let current: u64 = 0
     let wanted: f32 = 0.0
@@ -38,7 +38,7 @@ priv fn draw_tabs(mut v: ui.View<Intent>, scene: Scene, tabs: [Tab], area: ui.Re
         let name = width_of(mut v, scene, tab.name, scene.metrics.text.tab_active)
         wanted = std.num.max(wanted, name + icons + word + 2.0 * m.padding)
     }
-    let strip = tab_strip(tabs.len(), current, wanted, area.w, m)
+    let strip = tab_strip(tabs.len(), current, wanted, area.w, m, fills)
     if strip.shown == 0 { return }
     let last = strip.first + strip.shown - 1
     let x = area.x
@@ -112,16 +112,9 @@ priv fn draw_tab(mut v: ui.View<Intent>, scene: Scene, tab: Tab, area: ui.Rect, 
             if lands_before(scene, tab.id) { block(mut v, rect(-2.0, 2.0, 2.0, area.h - 4.0), solid(scene.palette.accent), 1.0) }
             if last && lands_last(scene) { block(mut v, rect(area.w, 2.0, 2.0, area.h - 4.0), solid(scene.palette.accent), 1.0) }
             let ink = if is_dragged(scene, tab.id) { p.muted } else if tab.current { scene.palette.ink } else { p.muted }
-            let tight = area.w < 1.5 * m.min_width
-            let padding = if tight { 9.0 } else { m.padding - 2.0 }
             draw_tab_content(mut v, scene, tab, TabPlace {
-                w: area.w
+                room: strip_room(scene, area.w)
                 h: area.h
-                left: padding
-                right: padding
-                gap: if tight { 6.0 } else { m.inner_gap }
-                icon: m.icon - 1.0
-                most_icons: TOP_ICONS
                 hovered
                 ink
                 muted: p.muted
@@ -136,15 +129,33 @@ priv fn draw_tab(mut v: ui.View<Intent>, scene: Scene, tab: Tab, area: ui.Rect, 
     }
 }
 
-/// Where the parts of a tab go, on top or in the sidebar.
+/// Where the icons and the name of a tab go, on top or in the sidebar.
+@derive(Copy)
+priv struct TabRoom { w: f32, left: f32, right: f32, gap: f32, icon: f32, most_icons: u64 }
+
+priv fn strip_room(scene: Scene, w: f32) -> TabRoom {
+    let m = scene.metrics.tabs
+    let tight = w < 1.5 * m.min_width
+    let padding = if tight { 9.0 } else { m.padding - 2.0 }
+    TabRoom { w, left: padding, right: padding, gap: if tight { 6.0 } else { m.inner_gap }, icon: m.icon - 1.0, most_icons: TOP_ICONS }
+}
+
+priv fn nested_room(scene: Scene, w: f32) -> TabRoom {
+    let m = scene.metrics.sidebar
+    TabRoom { w, left: m.tab_padding_left, right: m.row_padding, gap: m.tab_gap, icon: SIDE_ICON, most_icons: SIDE_ICONS }
+}
+
+/// The name of a tab under the pointer, which shares its row with the close button.
+priv fn tab_name_there(scene: Scene, tab: Tab, room: TabRoom) -> NameThere {
+    let style = if tab.current { scene.metrics.text.tab_active } else { scene.metrics.text.tab }
+    NameThere { name: tab.name.clone(), style, room: room.w - CLOSE - 8.0 - name_x(room, icons_shown(tab, room)) }
+}
+
+priv fn name_x(room: TabRoom, icons: u64) -> f32 { room.left + (if icons > 0 { icons_width(icons, room.icon) + room.gap } else { 0.0 }) }
+
 priv struct TabPlace {
-    w: f32
+    room: TabRoom
     h: f32
-    left: f32
-    right: f32
-    gap: f32
-    icon: f32
-    most_icons: u64
     hovered: bool
     ink: rex.look.Rgb
     muted: rex.look.Rgb
@@ -166,50 +177,49 @@ priv fn icons_width(count: u64, size: f32) -> f32 {
     if count == 0 { 0.0 } else { count.to_f32() * (size + ICON_GAP) - ICON_GAP }
 }
 
-priv fn icons_shown(tab: Tab, place: TabPlace) -> u64 {
-    let count = std.num.min(tab.icons.len(), place.most_icons)
-    let room = place.w - place.left - place.right - place.gap - NAME_LEAST
-    while count > 1 && icons_width(count, place.icon) > room { count -= 1 }
+priv fn icons_shown(tab: Tab, room: TabRoom) -> u64 {
+    let count = std.num.min(tab.icons.len(), room.most_icons)
+    let most = room.w - room.left - room.right - room.gap - NAME_LEAST
+    while count > 1 && icons_width(count, room.icon) > most { count -= 1 }
     count
 }
 
 priv fn draw_tab_content(mut v: ui.View<Intent>, scene: Scene, tab: Tab, place: TabPlace) {
-    let icons = icons_shown(tab, place)
-    let x = place.left
-    if icons > 0 { x += icons_width(icons, place.icon) + place.gap }
+    let icons = icons_shown(tab, place.room)
+    let x = name_x(place.room, icons)
     if tab.editing is .Some(field) {
-        draw_field(mut v, scene, field, rect(x - 5.0, 4.0, place.w - x + 1.0, place.h - 8.0), place.name)
+        draw_field(mut v, scene, field, rect(x - 5.0, 4.0, place.room.w - x + 1.0, place.h - 8.0), place.name)
         draw_tab_icons(mut v, scene, tab, place, icons, false)
         return
     }
-    let right = place.w - place.right
+    let right = place.room.w - place.room.right
     let ink = if tab.unread && !tab.muted { scene.palette.ink } else { place.ink }
     let silenced = tab.muted && !place.hovered
     if place.hovered {
-        right = place.w - CLOSE - 8.0
+        right = place.room.w - CLOSE - 8.0
     } else if tab.muted {
-        right -= MUTED_ICON + place.gap
+        right -= MUTED_ICON + place.room.gap
     } else {
-        let room = right - x - place.gap - width_of(mut v, scene, tab.name, place.name)
+        let room = right - x - place.room.gap - width_of(mut v, scene, tab.name, place.name)
         // A bar that fills up moves by itself.
         let working = tab.working && !(tab.progress is .Some(progress) && progress.percent is .Some(_))
         let left = write_state(mut v, scene, State { word: tab.word, working }, right, place.h, room, place.word, place.name, place.status, place.muted)
         if left < right {
-            right = left - place.gap
+            right = left - place.room.gap
         } else if tab.unread {
             block(mut v, rect(right - DOT, middle(place.h, DOT), DOT, DOT), solid(place.status.accent), DOT / 2.0)
-            right -= DOT + place.gap
+            right -= DOT + place.room.gap
         }
     }
     write(mut v, scene, tab.name, rect(x, 0.0, right - x, place.h), place.name, ink)
     if tab.progress is .Some(progress) {
         let h = scene.metrics.tabs.progress_height
-        write_progress(mut v, scene, progress, rect(place.left, place.h - h - 1.0, place.w - 2.0 * place.left, h), place.under)
+        write_progress(mut v, scene, progress, rect(place.room.left, place.h - h - 1.0, place.room.w - 2.0 * place.room.left, h), place.under)
     }
     draw_tab_icons(mut v, scene, tab, place, icons, silenced)
     if place.hovered {
         let look = ButtonLook { icon: 12.0, radius: 5.0, ink: place.muted, hover: raised(scene, scene.palette.button.hover.on(place.under), place.under), pressed: raised(scene, scene.palette.button.pressed.on(place.under), place.under) }
-        icon_button(mut v, "close", rect(place.w - CLOSE - 5.0, middle(place.h, CLOSE), CLOSE, CLOSE), look, .Close, "Close ${tab.name}", .Close { id: tab.id })
+        icon_button(mut v, "close", rect(place.room.w - CLOSE - 5.0, middle(place.h, CLOSE), CLOSE, CLOSE), look, .Close, "Close ${tab.name}", .Close { id: tab.id })
     }
 }
 
@@ -217,13 +227,13 @@ priv const MUTED_ICON: f32 = 12.0
 
 /// The icons of a tab's programs, and at its end the sign that it is muted.
 priv fn draw_tab_icons(mut v: ui.View<Intent>, scene: Scene, tab: Tab, place: TabPlace, count: u64, silenced: bool) {
-    v.canvas_static(ART, ui.Size { w: place.w, h: place.h }) { mut c =>
+    v.canvas_static(ART, ui.Size { w: place.room.w, h: place.h }) { mut c =>
         for i in 0..count {
             let icon = tab.icons[i]
             let ink = if is_dragged(scene, tab.id) { place.ink } else { program_ink(scene, icon, place.hues, place.ink) }
-            draw_icon(mut c, icon, place.left + i.to_f32() * (place.icon + ICON_GAP), middle(place.h, place.icon), place.icon, ink)
+            draw_icon(mut c, icon, place.room.left + i.to_f32() * (place.room.icon + ICON_GAP), middle(place.h, place.room.icon), place.room.icon, ink)
         }
-        if silenced { draw_icon(mut c, .BellOff, place.w - place.right - MUTED_ICON, middle(place.h, MUTED_ICON), MUTED_ICON, place.muted) }
+        if silenced { draw_icon(mut c, .BellOff, place.room.w - place.room.right - MUTED_ICON, middle(place.h, MUTED_ICON), MUTED_ICON, place.muted) }
     }
 }
 
@@ -236,7 +246,7 @@ priv fn tab_input(ev: ui.InputEvent, tab: Tab, w: f32) -> ui.Reply<Intent> {
 
 priv fn is_dragged(scene: Scene, id: u64) -> bool { scene.dragged is .Some(d) && d.id == id }
 
-/// What letting go of a dragged tab does. Hardly moved, it was a click.
+/// What letting go of something dragged does. Hardly moved, it was a click.
 priv fn drop_of(scene: Scene, id: u64, ev: ui.DragEvent) -> Option<Intent> {
     if !(ev.kind is .End) { return .None }
     if std.num.max(ev.dx.abs(), ev.dy.abs()) < scene.metrics.tabs.drag_slop { return .Some(.Pick { id }) }
@@ -247,8 +257,8 @@ priv fn drop_of(scene: Scene, id: u64, ev: ui.DragEvent) -> Option<Intent> {
 }
 
 /// Whether letting go now moves the dragged tab to this session.
-priv fn lands_in(scene: Scene, session: u64) -> bool { scene.dragged is .Some(d) && d.before == session }
+priv fn lands_in(scene: Scene, session: u64) -> bool { scene.dragged is .Some(d) && d.kind == .Tab && d.before == session }
 
 priv fn lands_before(scene: Scene, id: u64) -> bool { scene.dragged is .Some(d) && d.before == id && d.id != id }
 
-priv fn lands_last(scene: Scene) -> bool { scene.dragged is .Some(d) && d.before == 0 }
+priv fn lands_last(scene: Scene) -> bool { scene.dragged is .Some(d) && d.kind == .Tab && d.before == 0 }

@@ -23,12 +23,16 @@ enum Errand {
     SetSelected(str)
     ReadClipboard
     ReadSelected
+    /// For a program that asked, which gets it from `App.read_for_program`.
+    ReadForProgram { pane: rex.link.PaneId, question: rex.screen.ClipboardQuestion }
     /// The font, its size or the padding changed: bind and measure it, then call `App.dress`.
     Refont
     Retitle(str)
     ToggleFullscreen
     /// Opens an address with the person's program for it.
     Open(str)
+    /// Opens another window of this program.
+    OpenWindow
     /// To the front, with a token from the desktop.
     ComeForward(str)
     /// Gives the images of a terminal back.
@@ -39,6 +43,12 @@ enum Errand {
     ReadConfig
     /// Copies a theme file to the app's own and uses it.
     ImportTheme(str)
+    /// Files to or from another computer. `App.on_transfer` hears what comes of it.
+    Carry(rex.transfer.Order)
+    /// Then calls `App.fetch_file`.
+    Fetch { pane: rex.link.PaneId, path: str }
+    /// Reads what was let go over the window, then calls `App.dropped`.
+    TakeDrop { pane: Option<rex.link.PaneId>, files: bool }
 }
 
 /// Everything the window knows and decides, apart from the screen it is drawn on.
@@ -77,11 +87,13 @@ pub struct App {
     /// The pointer was over the chrome at its last move, so the chrome has to hear that it left.
     over_chrome: bool = false
     grip: Grip = .None
+    /// The button that took hold. Only its release lets go.
+    gripped_by: rex.screen.Button = .Left
     /// What an input method is still putting together for the text that a panel edits.
     composing: str = ""
     /// Tells a second click on a divider from the first.
     divider_clicks: ui.terminal.ClickTracker = ui.terminal.ClickTracker.new()
-    folded: Vec<rex.link.HostId> = []
+    filter: Option<Filter> = .None
     /// Whether the bar along the top is shown.
     bar: bool = true
     /// The sidebar lists what programs do, on every host, instead of the sessions.
@@ -91,8 +103,12 @@ pub struct App {
     notices: Notices
     /// What a notice says about the config file, or empty.
     complaint: str = ""
+    waiting_reader: Option<Reading> = .None
     /// Which pane each desktop notification is about.
     announced: Vec<(str, rex.client.Spot)> = []
+    transfers: Transfers = Transfers.new(1, "", "")
+    /// The pane that something from another program is dragged over.
+    dragged: Option<rex.link.PaneId> = .None
     title: str = ""
     errands: Vec<Errand> = []
     picture: rex.chrome.Scene
@@ -111,7 +127,7 @@ pub struct Info {
     config_writable: bool
     state_path: str
     version: str
-    /// What servers call this window. They hear it once, when it opens.
+    /// What this computer is called, and with it this client while the config has no name for it.
     client_name: str
     /// The kind of desktop, such as "wayland GNOME", or empty.
     desktop: str = ""
@@ -136,7 +152,7 @@ pub fn App.new(move start: Start, look: rex.screen.Look, now: u64) -> App needs 
     let theme = theme_for(config, start.dark, .None, start.themes)
     let metrics = rex.look.Metrics.new(density(config))
     let palette = rex.look.Palette.new(theme)
-    let client = rex.client.Client.new(client_setup(config, start.state, start.server), now)
+    let client = rex.client.Client.new(client_setup(config, start.state, start.server, start.info.client_name), now)
     let app = App {
         client: move client
         panels: rex.panels.Panels.new()
@@ -164,8 +180,7 @@ pub fn App.new(move start: Start, look: rex.screen.Look, now: u64) -> App needs 
     }
     app.bar = app.state.toolbar ?? true
     app.activity = app.state.activity_only ?? false
-    let folded = app.state.folded_hosts.clone() ?? []
-    app.folded = [row.host for row in app.client.hosts() if folded.contains(row.address)]
+    app.by_session = app.state.activity_by_session ?? false
     app.client.set_colors(wire_colors(app.config, app.theme, app.themes), now)
     app.client.set_focused(true, now)
     app.report_problems(now)
@@ -212,17 +227,32 @@ fn density(config: rex.config.Config) -> rex.look.Density {
 }
 
 /// The hosts of the config, then those added in the app, after this computer's own.
-fn client_setup(config: rex.config.Config, state: rex.config.State, server: Option<rex.wire.Endpoint>) -> rex.client.Setup {
+fn client_setup(config: rex.config.Config, state: rex.config.State, server: Option<rex.wire.Endpoint>, client_name: str) -> rex.client.Setup {
     let hosts: Vec<rex.client.HostSetup> = []
     if server is .Some(endpoint) {
-        hosts.push(rex.client.HostSetup { name: "This computer", endpoint: endpoint.clone(), local: true, remote_control: config.client.remote_control })
+        hosts.push(rex.client.HostSetup {
+            name: first_name(config, endpoint), endpoint: endpoint.clone(), local: endpoint is .Unix { .. }, remote_control: config.client.remote_control
+        })
     }
     for host in config.hosts {
         let endpoint = try { rex.wire.Endpoint.parse(host.address)? } catch { rex.wire.BadEndpoint { .. } => continue }
         if hosts.any({ known => known.endpoint == endpoint }) { continue }
         hosts.push(rex.client.HostSetup { name: host.name.clone(), endpoint, local: false, remote_control: false })
     }
-    rex.client.Setup { config: config.clone(), hosts, history: [(visit.host.clone(), visit.session_id.clone()) for visit in state.recent] }
+    rex.client.Setup {
+        config: config.clone(), hosts, history: [(visit.host.clone(), visit.session_id.clone()) for visit in state.recent]
+        kept: kept_in(state), label: config.client.label.clone() ?? client_name.clone()
+    }
+}
+
+/// What the server that the window starts with is called.
+priv fn first_name(config: rex.config.Config, endpoint: rex.wire.Endpoint) -> str {
+    let .Tcp { host, .. } = endpoint else { return "This computer" }
+    for known in config.hosts {
+        let same = try { rex.wire.Endpoint.parse(known.address)? == endpoint } catch { rex.wire.BadEndpoint { .. } => false }
+        if same { return known.name.clone() }
+    }
+    host.clone()
 }
 
 /// The size of each pane and where they all go.
@@ -252,7 +282,7 @@ fn App.restage(mut a: App, now: u64) needs { rex.link.Rex } {
 /// Where the panes go.
 fn App.stage(a: App) -> rex.model.Area { rex.chrome.stage(a.width, a.height, a.bar, a.sidebar_width(), a.metrics) }
 
-fn App.sidebar_width(a: App) -> Option<f32> { if a.config.sidebar.open { .Some(a.config.sidebar.width.to_f32()) } else { .None } }
+fn App.sidebar_width(a: App) -> Option<f32> { if a.config.sidebar.open || a.filter is .Some(_) { .Some(a.config.sidebar.width.to_f32()) } else { .None } }
 
 priv fn App.header_height(a: App, place: rex.look.PanePlace) -> f32 {
     let mode: rex.look.HeaderMode = match a.config.panes.headers { .Always => .Always, .Hidden => .Hidden, .Hover => .Hover, .Auto => .Auto }
@@ -286,7 +316,7 @@ fn App.reconfigure(mut a: App, now: u64) needs { rex.link.Rex, rex.desktop.Deskt
     a.config = rex.config.apply(rex.config.apply(a.config_file.config, a.config_file.set, a.state), [], a.here)
     a.metrics = rex.look.Metrics.new(density(a.config))
     let effects: Vec<rex.client.Effect> = []
-    a.client.configure(client_setup(a.config, a.state, a.server), now, mut effects)
+    a.client.configure(client_setup(a.config, a.state, a.server, a.info.client_name), now, mut effects)
     a.retheme(now)
     if before.font != a.config.font || before.panes.padding != a.config.panes.padding
         || before.panes.padding_vertical != a.config.panes.padding_vertical || before.terminal != a.config.terminal
@@ -300,12 +330,12 @@ fn App.reconfigure(mut a: App, now: u64) needs { rex.link.Rex, rex.desktop.Deskt
 
 fn App.retheme(mut a: App, now: u64) needs { rex.link.Rex } {
     let theme = theme_for(a.config, a.dark, a.trial, a.themes)
+    a.client.set_colors(wire_colors(a.config, theme, a.themes), now)
     if theme == a.theme && terminal_theme_for(a.config, theme, a.themes) == a.look.theme { return }
     a.theme = theme
     a.palette = rex.look.Palette.new(a.theme)
     a.look.theme = terminal_theme_for(a.config, a.theme, a.themes)
     for terminal in mut a.terminals { terminal.screen.dress(a.look, now) }
-    a.client.set_colors(wire_colors(a.config, a.theme, a.themes), now)
     a.stale = true
 }
 
@@ -330,7 +360,7 @@ fn App.report_problems(mut a: App, now: u64) {
     if problems.is_empty() { return }
     let more = if problems.len() > 1 { " There are ${problems.len()} problems; Settings lists them all." } else { "" }
     a.complaint = "${problems[0]}$more"
-    a.notices.add(a.complaint, .Warning, now)
+    a.notices.add(a.complaint, .Warning, now, .Some(.OpenDiagnostics))
 }
 
 /// The desktop turned light or dark.
@@ -342,7 +372,7 @@ pub fn App.set_dark(mut a: App, dark: bool, now: u64) needs { rex.link.Rex } {
 
 /// When something is due without anything happening.
 pub fn App.deadline(a: App, now: u64) -> Option<u64> {
-    let first: Option<u64> = earliest(a.client.deadline(), a.notices.deadline())
+    let first: Option<u64> = earliest(a.transfers.deadline(), earliest(a.client.deadline(), a.notices.deadline()))
     for terminal in a.terminals { first = earliest(first, terminal.screen.deadline(now)) }
     if a.shows_activity() { first = earliest(first, .Some(a.composed_at + AGO_STEP)) }
     first
@@ -367,10 +397,11 @@ pub fn App.tick(mut a: App, now: u64) needs { rex.link.Rex, rex.desktop.Desktop 
         let pane = a.terminals[i].pane
         a.act(pane, move acts, now)
     }
+    if a.transfers.tick(now) { a.stale = true }
     if a.notices.expire(now) || a.shows_activity() && now >= a.composed_at + AGO_STEP { a.stale = true }
 }
 
-fn App.shows_activity(a: App) -> bool { a.activity && a.config.sidebar.open }
+fn App.shows_activity(a: App) -> bool { a.activity && a.config.sidebar.open && a.filter is .None }
 
 /// Gives every terminal back to whoever wants it. Everything on the servers keeps running.
 pub fn App.leave(mut a: App) needs { rex.link.Rex } { a.client.leave() }

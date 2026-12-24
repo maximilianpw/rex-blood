@@ -1,0 +1,117 @@
+namespace rex.client
+
+/// The same hosts, as a window begins that comes after this one.
+priv fn World.next_window(w: World, names: Vec<str>) -> Setup { Setup { kept: w.client.kept(), ..setup(names) } }
+
+test "a host that was disconnected stays so in the next window, until the person connects it" {
+    let next = setup(["desk", "forge"])
+    provide { rex.link.Rex.Memory } {
+        let w = world_with(setup(["desk", "forge"]))
+        w.start(0, two_panes())
+        assert w.client.kept() == Kept {}
+        w.run_command(.DisconnectHost { host: .Some("desk") })
+        w.client.order_hosts([endpoint("forge").format()])
+        assert w.client.kept() == Kept { parted_hosts: ["unix:///run/desk.sock"], host_order: ["http://forge:7297"] }
+        next = w.next_window(["desk", "forge"])
+    }
+    provide { rex.link.Rex.Memory } {
+        let w = world_with(move next)
+        assert w.opened.len() == 1 && w.opened[0].starts_with("http://forge:7297")
+        let rows = w.client.hosts()
+        assert rows[0].name == "forge" && rows[1].phase is .Parted
+        assert w.client.shown() == .NoSession { host: rows[0].host }
+        w.run_command(.ReconnectHost { host: .Some("desk") })
+        assert w.opened.len() == 2 && w.client.kept().parted_hosts.is_empty()
+    }
+}
+
+test "a muted tab stays muted in the next window, and is forgotten once its host says that it has gone" {
+    let next = setup(["desk", "forge"])
+    provide { rex.link.Rex.Memory } {
+        let w = world_with(setup(["desk", "forge"]))
+        w.start(0, two_sessions())
+        w.run_command(.MuteTab { window_id: .Some("w2"), muted: .Some(true) })
+        w.run_command(.MuteTab { window_id: .Some("w3"), muted: .Some(true) })
+        assert w.client.kept().muted_tabs == ["w2", "w3"]
+        next = w.next_window(["desk", "forge"])
+    }
+    provide { rex.link.Rex.Memory } {
+        let w = world_with(move next)
+        assert w.client.kept().muted_tabs == ["w2", "w3"]
+        w.start(1, [])
+        // The tab that desk no longer has may be on a host that desk is about to name.
+        w.servers[0].slow = ["hosts.list"]
+        w.start(0, [a_session("work", [a_tab("w1", leaf("a")), a_tab("w2", leaf("c"))])])
+        assert w.client.hosts()[0].sessions[0].tabs[1].muted && w.client.kept().muted_tabs == ["w3", "w2"]
+        w.release(0)
+        assert w.client.kept().muted_tabs == ["w2"]
+        w.disconnect(0)
+        assert w.client.kept().muted_tabs == ["w2"]
+        w.connect(0)
+        w.close(w.a_tab_of("w2"))
+        // It can be brought back.
+        assert w.client.kept().muted_tabs == ["w2"]
+        w.pass(61 * SECOND_NS)
+        assert w.client.kept().muted_tabs.is_empty()
+    }
+}
+
+test "servers hear the new name of this client at once, and again when they are back" {
+    provide { rex.link.Rex.Memory } {
+        let w = world_with(Setup { label: "desk", ..setup(["desk", "forge"]) })
+        w.start(0, two_panes())
+        w.start(1, [])
+        assert w.asked("client.set_label").is_empty()
+        w.client.configure(Setup { label: "studio", ..setup(["desk", "forge"]) }, w.now, mut w.effects)
+        w.run()
+        assert w.asked("client.set_label") == ["client.set_label {\"label\":\"studio\"}", "client.set_label {\"label\":\"studio\"}"]
+        w.disconnect(1)
+        w.connect(1)
+        assert w.asked("client.set_label").len() == 1
+        // rex.link says that name by itself.
+        w.client.configure(Setup { label: "desk", ..setup(["desk", "forge"]) }, w.now, mut w.effects)
+        w.run()
+        assert w.asked("client.set_label").len() == 2
+        w.disconnect(1)
+        w.connect(1)
+        assert w.asked("client.set_label").is_empty()
+    }
+}
+
+test "a disconnected host stays so when the local server lists it under another name" {
+    provide { rex.link.Rex.Memory } {
+        let w = world_with(setup(["desk"]))
+        w.servers[0].answers = [("hosts.list", "{\"hosts\":[{\"label\":\"cellar\",\"endpoints\":[\"cellar\"]}],\"hash\":\"1\"}")]
+        w.start(0, two_panes())
+        assert w.servers.len() == 2
+        w.run_command(.DisconnectHost { host: .Some("cellar") })
+        assert w.servers.len() == 1
+        w.servers[0].answers = [("hosts.list", "{\"hosts\":[{\"label\":\"wine cellar\",\"endpoints\":[\"cellar\"]}],\"hash\":\"2\"}")]
+        w.happen(0, .HostsChanged { hash: "2" })
+        let rows = w.client.hosts()
+        assert rows.len() == 2 && rows[1].name == "wine cellar"
+        assert rows[1].phase is .Parted && w.servers.len() == 1
+        assert w.client.kept().parted_hosts == ["http://cellar:7297"]
+    }
+}
+
+test "a host that the person adds is connected, even if they disconnected one at that address long ago" {
+    provide { rex.link.Rex.Memory } {
+        let w = world_with(Setup { kept: Kept { parted_hosts: ["http://forge:7297"] }, ..setup(["desk"]) })
+        w.start(0, two_panes())
+        w.client.configure(setup(["desk", "forge"]), w.now, mut w.effects)
+        w.run()
+        assert w.client.hosts()[1].phase is .Connecting && w.servers.len() == 2
+        assert w.client.kept().parted_hosts.is_empty()
+    }
+}
+
+test "a muted tab stays muted when it moves to another session" {
+    provide { rex.link.Rex.Memory } {
+        let w = world(two_sessions())
+        w.run_command(.MuteTab { window_id: .Some("w2"), muted: .Some(true) })
+        w.other(0, rex.wire.ask.move_tab_to_session("work", "w2", "notes", false))
+        assert w.servers[0].sessions[1].tabs.len() == 2
+        assert w.client.kept().muted_tabs == ["w2"]
+    }
+}

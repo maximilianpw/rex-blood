@@ -1,0 +1,184 @@
+Window.font_style can leave a font's ligatures out, so that '->' and '!=' stay two characters. That turns
+off the features liga, clig and calt for the one face slot.
+
+diff -ru a/pkg/ui/host/abi.blood b/pkg/ui/host/abi.blood
+--- a/pkg/ui/host/abi.blood
++++ b/pkg/ui/host/abi.blood
+@@ -533,7 +533,7 @@
+     fn primary_write(host: u64, text: [u8]) -> u64 = "blood_linux_primary_write"
+     fn clipboard_image(host: u64) -> u64 = "blood_linux_clipboard_image"
+     fn offer_read(host: u64, dropped: u64, mut out: [u8]) -> u64 = "blood_linux_offer_read"
+-    fn font_style(host: u64, face: u64, family: [u8], weight: u64, italic: u64) -> u64 = "blood_linux_font_style"
++    fn font_style(host: u64, face: u64, family: [u8], weight: u64, italic: u64, ligatures: u64) -> u64 = "blood_linux_font_style"
+     fn clear_fallbacks(host: u64) -> u64 = "blood_linux_clear_fallbacks"
+     fn add_fallback(host: u64, family: [u8]) -> u64 = "blood_linux_add_fallback"
+ }
+diff -ru a/pkg/ui/linux/shell_linux.c b/pkg/ui/linux/shell_linux.c
+--- a/pkg/ui/linux/shell_linux.c
++++ b/pkg/ui/linux/shell_linux.c
+@@ -1287,10 +1287,11 @@
+     return ui_gpu_register_face(s->gpu, (uint32_t)face, spec, spec_len, (uint32_t)(weight > 3u ? 3u : weight)) ? 1u : 0u;
+ }
+ 
+-uint64_t blood_linux_font_style(uint64_t host, uint64_t face, const uint8_t *spec, uint64_t spec_len, uint64_t weight, uint64_t italic) {
++uint64_t blood_linux_font_style(uint64_t host, uint64_t face, const uint8_t *spec, uint64_t spec_len, uint64_t weight, uint64_t italic, uint64_t ligatures) {
+     BORROW_SHELL(s, host);
+     if (!s || !s->gpu || face > 255u || weight < 100u || weight > 900u) return 0;
+-    return ui_gpu_register_face(s->gpu, (uint32_t)face, spec, spec_len, (uint32_t)weight | (italic != 0u ? UI_FONT_ITALIC : 0u)) ? 1u : 0u;
++    uint32_t style = (italic != 0u ? UI_FONT_ITALIC : 0u) | (ligatures != 0u ? 0u : UI_FONT_UNJOINED);
++    return ui_gpu_register_face(s->gpu, (uint32_t)face, spec, spec_len, (uint32_t)weight | style) ? 1u : 0u;
+ }
+ 
+ uint64_t blood_linux_clear_fallbacks(uint64_t host) {
+@@ -2055,8 +2056,8 @@
+     return 0;
+ }
+ 
+-uint64_t blood_linux_font_style(uint64_t host, uint64_t face, const uint8_t *spec, uint64_t spec_len, uint64_t weight, uint64_t italic) {
+-    (void)italic;
++uint64_t blood_linux_font_style(uint64_t host, uint64_t face, const uint8_t *spec, uint64_t spec_len, uint64_t weight, uint64_t italic, uint64_t ligatures) {
++    (void)italic; (void)ligatures;
+     return blood_linux_font(host, face, spec, spec_len, weight);
+ }
+ 
+diff -ru a/pkg/ui/linux/text_linux.c b/pkg/ui/linux/text_linux.c
+--- a/pkg/ui/linux/text_linux.c
++++ b/pkg/ui/linux/text_linux.c
+@@ -53,6 +53,7 @@
+     float weight;  // 100 to 900, which a variable font is set to
+     bool  italic;
+     bool  slanted; // the family has no italic: its upright glyphs are sheared
++    bool  unjoined; // no ligatures
+     bool  color;
+     bool  set;
+ } FaceFile;
+@@ -366,7 +367,8 @@
+     memcpy(name, spec, (size_t)spec_len);
+     name[spec_len] = 0;
+     FaceFile found = { .set = false };
+-    (void)find_font(t, name, open_type_weight(weight & ~UI_FONT_ITALIC), (weight & UI_FONT_ITALIC) != 0u, &found);
++    (void)find_font(t, name, open_type_weight(weight & ~(UI_FONT_ITALIC | UI_FONT_UNJOINED)), (weight & UI_FONT_ITALIC) != 0u, &found);
++    found.unjoined = (weight & UI_FONT_UNJOINED) != 0u;
+     // Whatever the slot held before, no glyph or sized face made from it is used again.
+     drop_slot(t, face);
+     t->atlas_full = true;
+@@ -789,7 +791,13 @@
+     hb_buffer_clear_contents(t->buf);
+     hb_buffer_add_utf8(t->buf, (const char *)s, (int)len, from, (int)(to - from));
+     hb_buffer_guess_segment_properties(t->buf);
+-    hb_shape(f->hb, t->buf, NULL, 0);
++    static const hb_feature_t unjoined[] = {
++        { HB_TAG('l', 'i', 'g', 'a'), 0, HB_FEATURE_GLOBAL_START, HB_FEATURE_GLOBAL_END },
++        { HB_TAG('c', 'l', 'i', 'g'), 0, HB_FEATURE_GLOBAL_START, HB_FEATURE_GLOBAL_END },
++        { HB_TAG('c', 'a', 'l', 't'), 0, HB_FEATURE_GLOBAL_START, HB_FEATURE_GLOBAL_END },
++    };
++    bool whole = !slot_file(t, slot)->unjoined;
++    hb_shape(f->hb, t->buf, whole ? NULL : unjoined, whole ? 0u : (unsigned int)(sizeof(unjoined) / sizeof(unjoined[0])));
+     unsigned int count = 0;
+     const hb_glyph_info_t *info = hb_buffer_get_glyph_infos(t->buf, &count);
+     const hb_glyph_position_t *pos = hb_buffer_get_glyph_positions(t->buf, &count);
+diff -ru a/pkg/ui/linux/ui_linux.h b/pkg/ui/linux/ui_linux.h
+--- a/pkg/ui/linux/ui_linux.h
++++ b/pkg/ui/linux/ui_linux.h
+@@ -115,7 +115,7 @@
+ uint64_t blood_linux_clipboard_image(uint64_t host);
+ uint64_t blood_linux_offer_read(uint64_t host, uint64_t dropped, uint8_t *out, uint64_t cap);
+ uint64_t blood_linux_font(uint64_t host, uint64_t face, const uint8_t *spec, uint64_t spec_len, uint64_t weight);
+-uint64_t blood_linux_font_style(uint64_t host, uint64_t face, const uint8_t *spec, uint64_t spec_len, uint64_t weight, uint64_t italic);
++uint64_t blood_linux_font_style(uint64_t host, uint64_t face, const uint8_t *spec, uint64_t spec_len, uint64_t weight, uint64_t italic, uint64_t ligatures);
+ uint64_t blood_linux_clear_fallbacks(uint64_t host);
+ uint64_t blood_linux_add_fallback(uint64_t host, const uint8_t *spec, uint64_t spec_len);
+ uint64_t blood_linux_image(uint64_t host, uint64_t image, const uint8_t *rgba, uint64_t rgba_len, uint64_t w, uint64_t h);
+@@ -147,6 +147,8 @@
+ #define UI_COLOR_ATLAS_DIM 1024u
+ // Added to a font's weight to ask for its italic.
+ #define UI_FONT_ITALIC  0x10000u
++// Added to a font's weight to give every character a glyph of its own.
++#define UI_FONT_UNJOINED 0x20000u
+ #define UI_NO_CLIP      0xFFFFFFFFu
+ 
+ // Optional AT-SPI D-Bus accessibility bridge (a11y_linux.c -> shell_linux.c).
+@@ -171,7 +173,7 @@
+ void           ui_text_set_scale(UiText *t, float scale);
+ // Starts the atlas over when the last frame filled it; call before a frame's first shape.
+ void           ui_text_begin_frame(UiText *t);
+-// 'weight' is a step from 0 to 3 or 100 to 900, and may carry UI_FONT_ITALIC.
++// 'weight' is a step from 0 to 3 or 100 to 900, and may carry UI_FONT_ITALIC and UI_FONT_UNJOINED.
+ bool           ui_text_register_face(UiText *t, uint32_t face, const uint8_t *spec, uint64_t spec_len, uint32_t weight);
+ // Fonts to take a missing character from before any other, in the order they are added. An emoji still
+ // comes from a colour font first. Adding answers false when the font isn't installed.
+diff -ru a/pkg/ui/linux_shell_tests.blood b/pkg/ui/linux_shell_tests.blood
+--- a/pkg/ui/linux_shell_tests.blood
++++ b/pkg/ui/linux_shell_tests.blood
+@@ -2730,6 +2730,52 @@
+     }
+ }
+ 
++test "without ligatures every character keeps its own glyph" {
++    if std.os.target_os() != 0u8 { return }
++    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
++        let cf = run(["pkg-config", "--cflags", "freetype2", "harfbuzz", "fontconfig"])?
++        let lf = run(["pkg-config", "--libs", "freetype2", "harfbuzz", "fontconfig"])?
++        if !(cf.status is std.sys.Exit.Code { code: 0 }) || !(lf.status is std.sys.Exit.Code { code: 0 }) { return }
++        let td = std.r#test.TempDir.with_prefix("ui_linux_ligatures")?
++        defer std.r#test.TempDir.close_quiet(move td)
++        let cpath: str = td.join("ligatures.c")?
++        let bpath: str = td.join("ligatures.bin")?
++        let probe: str = r##"#include "pkg/ui/linux/text_linux.c"
++
++// Whether '->' is drawn with the glyphs that '-' and '>' have on their own.
++static bool is_plain(UiText *t, const char *family, uint32_t style) {
++    if (!ui_text_register_face(t, UI_FACE_USER, (const uint8_t *)family, strlen(family), 400u | style)) return true;
++    float width = 0.0f;
++    uint32_t n = shape(t, UI_FACE_USER, 256u, (const uint8_t *)"->", 2u, &width);
++    SizedFont *f = get_font(t, UI_FACE_USER, 256u);
++    return f && n == 2u && t->shaped[0].gid == FT_Get_Char_Index(f->ft, '-') && t->shaped[1].gid == FT_Get_Char_Index(f->ft, '>');
++}
++
++int main(void) {
++    UiText *t = ui_text_create(1.0f);
++    if (!t) return 1;
++    static const char *const families[] = { "monospace", "Maple Mono NF", "JetBrains Mono", "Fira Code", "Cascadia Code" };
++    for (size_t i = 0; i < sizeof(families) / sizeof(families[0]); i++) {
++        if (!is_plain(t, families[i], UI_FONT_UNJOINED)) return 10 + (int)i;
++        printf("%s: %s\n", families[i], is_plain(t, families[i], 0u) ? "plain" : "joined");
++    }
++    ui_text_destroy(t);
++    return 0;
++}
++"##
++        std.sys.write_text(cpath, probe)?
++        let argv: Vec<str> = ["clang-23", "-std=c23", "-Wall", "-Wextra", "-Wshadow", "-Werror", "-I."]
++        for f in std.text.split_whitespace(cf.stdout) { argv.push(f.clone()) }
++        argv.push(cpath)
++        for f in std.text.split_whitespace(lf.stdout) { argv.push(f.clone()) }
++        for a in ["-lm", "-o", bpath.clone()] { argv.push(a.clone()) }
++        let built = run(argv)?
++        assert built.status is std.sys.Exit.Code { code: 0 }
++        let ran = run([bpath])?
++        assert ran.status is std.sys.Exit.Code { code: 0 }
++    }
++}
++
+ test "fallback fonts that aren't installed are named" {
+     if std.os.target_os() != 0u8 { return }
+     provide { ui.WindowHost, ui.LinuxHost } {
+diff -ru a/pkg/ui/window/linux.blood b/pkg/ui/window/linux.blood
+--- a/pkg/ui/window/linux.blood
++++ b/pkg/ui/window/linux.blood
+@@ -9,11 +9,12 @@
+ 
+ /// Registers face slot `face` (`ui.FACE_USER` or above) with the font family or font file `family` in a
+ /// weight from 100 to 900. A variable font takes exactly that weight and any other its nearest one, and
+-/// a family without an italic is slanted. False when the family isn't installed.
+-pub fn Window.font_style(mut w: ui.Window, face: u8, family: str, weight: u32, italic: bool) -> bool needs { ui.LinuxHost } {
++/// a family without an italic is slanted. Without `ligatures` every character keeps a glyph of its own, as
++/// in `->`. False when the family isn't installed.
++pub fn Window.font_style(mut w: ui.Window, face: u8, family: str, weight: u32, italic: bool, ligatures: bool = true) -> bool needs { ui.LinuxHost } {
+     w.fontset_rev += 1
+     let bytes = ui.engine.shell_bytes(family)
+-    ui.LinuxHost.font_style(w.core.host_handle(), face.to_u64(), bytes.view_of(), weight.to_u64(), ui.engine.shell_flag(italic)) == 1
++    ui.LinuxHost.font_style(w.core.host_handle(), face.to_u64(), bytes.view_of(), weight.to_u64(), ui.engine.shell_flag(italic), ui.engine.shell_flag(ligatures)) == 1
+ }
+ 
+ /// Takes characters that a face lacks from these font families or font files first, in this order, and

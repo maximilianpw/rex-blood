@@ -1,0 +1,89 @@
+namespace rex.app
+
+priv const STUDIO: str = "[[hosts]]\nname = \"studio\"\naddress = \"http://studio.example:7297\""
+
+/// A desk whose window shows the session of another computer.
+priv fn studio_desk() -> Desk needs { rex.link.Rex, rex.link.RexControl, rex.desktop.Desktop } {
+    let d = desk(STUDIO)
+    let effects: Vec<rex.client.Effect> = []
+    d.app.client.show(d.host, "s1", .None, .None, d.now, mut effects)
+    d.app.carry_out(move effects, d.now)
+    d.run()
+    d.app.errands.clear()
+    d
+}
+
+priv fn Desk.clicks_link(mut d: Desk, address: str) needs { rex.link.Rex, rex.desktop.Desktop } {
+    let pane = d.app.terminals[0].pane
+    d.app.act(pane, [.Open(.Url(address.clone()))], d.now)
+}
+
+/// The forwards that were asked for since the last look: which they are, and the port.
+priv fn forwards_asked() -> Vec<(rex.link.ForwardId, u16)> needs { rex.link.RexControl } {
+    let found: Vec<(rex.link.ForwardId, u16)> = []
+    for asked in rex.link.RexControl.asked() { if asked is .Command { command: .Forward { forward, port, .. }, .. } { found.push((forward, port)) } }
+    found
+}
+
+priv fn Desk.opens(mut d: Desk) -> Vec<str> {
+    let found: Vec<str> = []
+    for errand in move std.mem.take(mut d.app.errands) { if move errand is .Open(address) { found.push(address) } }
+    found
+}
+
+test "a link to another computer's own port opens here once the port is forwarded" {
+    provide { rex.link.Rex.Memory(), rex.desktop.Desktop.Memory() } {
+        let d = studio_desk()
+        d.clicks_link("http://localhost:3000/x")
+        let asked = forwards_asked()
+        assert asked.len() == 1 && asked[0].1 == 3000 && d.opens() == []
+        rex.link.RexControl.happen(.Forward { host: d.host, forward: asked[0].0, event: .Ready { port: 4000 } })
+        d.run()
+        assert d.opens() == ["http://localhost:4000/x"]
+        d.clicks_link("https://example.com/")
+        assert d.opens() == ["https://example.com/"] && forwards_asked().is_empty()
+        d.clicks_link("http://localhost:22/")
+        rex.link.RexControl.happen(.Forward { host: d.host, forward: forwards_asked()[0].0, event: .Ended { why: "It was refused." } })
+        d.run()
+        assert d.opens() == [] && d.app.notices.rows().any({ row => row.text == "Port 22 of studio can't be forwarded. It was refused." })
+    }
+}
+
+test "Open Link in the menu, and a program that hands its click to the server, lead to the forward too" {
+    provide { rex.link.Rex.Memory(), rex.desktop.Desktop.Memory() } {
+        let d = studio_desk()
+        d.app.perform([.OpenUrl("http://127.0.0.1:3000/")], d.now)
+        assert d.opens() == [] && forwards_asked().len() == 1
+        let _ = d.hear(ui.engine.HostEvent { kind: ui.engine.EV_FOCUS, mods: 0, a: 0, b: 0, t_ns: 0 })
+        d.app.on_link(.Server { host: d.host, event: .Session { session_id: "s1", event: .Block { block_id: "b1", event: .UrlClicked { url: "http://localhost:3001/" } } } }, d.now)
+        assert d.opens() == [] && [asked.1 for asked in forwards_asked()] == [3001]
+    }
+}
+
+test "a link to a port of this computer opens as it is" {
+    provide { rex.link.Rex.Memory(), rex.desktop.Desktop.Memory() } {
+        let d = desk("")
+        d.app.errands.clear()
+        d.clicks_link("http://localhost:3000/x")
+        assert d.opens() == ["http://localhost:3000/x"] && forwards_asked().is_empty()
+    }
+}
+
+test "the port chooser asks the terminals of the host, and stops asking once it is closed" {
+    provide { rex.link.Rex.Memory(), rex.desktop.Desktop.Memory() } {
+        let d = studio_desk()
+        d.app.command(.ForwardPort, d.now)
+        d.run()
+        assert d.app.panels.is_open() && d.asked("terminal.ports").len() == 3
+        d.app.command(.Close, d.now)
+        assert !d.app.panels.is_open()
+        let changed: rex.wire.Event = .Session { session_id: "s1", event: .Block { block_id: "b1", event: .Other { name: "ports_changed" } } }
+        let answer = std.json.Value.parse("{\"status\":\"ok\",\"ports\":[]}")?
+        for id in d.waiting { rex.link.RexControl.happen(.Answered { host: d.host, id, result: .Ok(answer.clone()) }) }
+        d.run()
+        d.log = []
+        rex.link.RexControl.happen(.Server { host: d.host, event: move changed })
+        d.run()
+        assert d.asked("terminal.ports") == []
+    }
+}

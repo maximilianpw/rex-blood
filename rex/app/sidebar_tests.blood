@@ -1,0 +1,194 @@
+namespace rex.app
+
+/// The desk with a second session, whose tabs are `make` and `notes`.
+priv fn two_sessions(config: str) -> Desk needs { rex.link.Rex, rex.link.RexControl, rex.desktop.Desktop } {
+    let d = desk(config)
+    let known = d.waiting.len()
+    rex.link.RexControl.happen(.Server { host: d.host, event: .SessionCreated(rex.wire.SessionName { session_id: "s2", label: "two" }) })
+    d.run()
+    let tabs = "${tab_json("make", "c1")},${tab_json("notes", "c2")}"
+    let view = "{\"revision\":1,\"session_id\":\"s2\",\"label\":\"two\",\"active_window_id\":\"make\",\"windows\":[$tabs]}"
+    // One of the new questions is for the view. The others can't use the answer.
+    for id in d.waiting[known..].clone() {
+        rex.link.RexControl.happen(.Answered { host: d.host, id, result: .Ok(std.json.Value.parse(view) catch { std.json.Bad { .. } => .Null }) })
+    }
+    d.run()
+    let _ = d.asked("")
+    d
+}
+
+priv fn tab_json(id: str, block: str) -> str {
+    let layer = "{\"layer_id\":\"$id-tiled\",\"kind\":\"tiled\",\"bounds\":[0,0,1,1],\"layout\":{\"block_id\":\"$block\"},\"blocks\":[{\"block_id\":\"$block\",\"label\":\"shell\",\"creator_name\":\"${rex.wire.TERMINAL_CREATOR}\"}]}"
+    "{\"window_id\":\"$id\",\"label\":\"$id\",\"focused_block_id\":\"$block\",\"layers\":[$layer]}"
+}
+
+/// The sessions in the sidebar, each with the tabs that are listed under it.
+priv fn Desk.listed(d: Desk) -> Vec<str> {
+    let Some(bar) = d.app.picture.sidebar else { return [] }
+    let rows: Vec<str> = []
+    for host in bar.hosts {
+        for session in host.sessions { rows.push("${session.name}: ${std.text.join([tab.name.clone() for tab in session.tabs], " ")}".trim().clone()) }
+    }
+    rows
+}
+
+priv fn Desk.intend(mut d: Desk, intent: rex.chrome.Intent) needs { rex.link.Rex, rex.link.RexControl, rex.desktop.Desktop } {
+    d.app.intents.push(intent)
+    d.app.on_intents(d.now)
+    d.run()
+}
+
+priv fn Desk.tab(mut d: Desk, session: str, window: str) -> u64 { d.app.ids.number(.Tab { host: d.host, session: session.clone(), window: window.clone() }) }
+priv fn Desk.session(mut d: Desk, session: str) -> u64 { d.app.ids.number(.Session { host: d.host, session: session.clone() }) }
+
+/// What is on show, as the session and the tab.
+priv fn Desk.on_show(d: Desk) -> str {
+    match d.app.client.shown() { .Session { session, window, .. } => "$session ${window ?? "-"}", _ => "" }
+}
+
+test "every session lists its tabs, and one that is folded says how many it has, also after a restart" {
+    provide { rex.link.Rex.Memory(), rex.desktop.Desktop.Memory() } {
+        let d = two_sessions("")
+        assert d.listed() == ["one: w1 w2", "two: make notes"]
+        // The tab that a session would show isn't on show.
+        assert d.app.picture.sidebar is .Some(side) && !side.hosts[0].sessions[1].tabs.any({ tab => tab.current })
+        let two = d.session("s2")
+        d.intend(.Fold { id: two })
+        assert d.listed() == ["one: w1 w2", "two:"] && d.saves() && d.app.state.folded_sessions == .Some(["s2"])
+        assert d.app.picture.sidebar is .Some(bar) && bar.hosts[0].sessions[1].tab_count == 2 && bar.hosts[0].sessions[1].folded == .Some(true)
+        d.app.command(.FoldSession { session_id: .Some("s2"), how: .Expand }, d.now)
+        d.app.command(.FoldSession { session_id: .None, how: .CollapseOthers }, d.now)
+        d.run()
+        assert d.listed() == ["one: w1 w2", "two:"]
+        d.app.command(.FoldSession { session_id: .None, how: .Collapse }, d.now)
+        d.run()
+        assert d.listed() == ["one:", "two:"] && d.app.picture.sidebar is .Some(all) && all.reveal == .Some(d.session("s1"))
+    }
+}
+
+test "with the tabs on top there is nothing to fold" {
+    provide { rex.link.Rex.Memory(), rex.desktop.Desktop.Memory() } {
+        let d = two_sessions("tabs.position = \"top\"")
+        assert d.listed() == ["one:", "two:"] && d.app.picture.sidebar is .Some(bar) && bar.hosts[0].sessions[0].folded is .None
+        assert !d.app.client.can(.FoldSession { session_id: .None, how: .Collapse })
+    }
+}
+
+test "a tab of another session is shown, moved and closed where it is" {
+    provide { rex.link.Rex.Memory(), rex.desktop.Desktop.Memory() } {
+        let d = two_sessions("closing.confirm = \"never\"")
+        let make = d.tab("s2", "make")
+        let notes = d.tab("s2", "notes")
+        d.intend(.Reorder { id: notes, before: make })
+        let moved = d.asked("move")
+        assert moved.len() == 1 && moved[0].contains("s2") && moved[0].contains("notes") && moved[0].contains("make")
+        assert d.on_show() == "s1 w1"
+        d.intend(.Pick { id: notes })
+        assert d.on_show() == "s2 notes"
+    }
+}
+
+/// Types letters and digits.
+priv fn Desk.type_in(mut d: Desk, text: str) needs { rex.link.Rex, rex.link.RexControl, rex.desktop.Desktop } {
+    for c in text.chars() { d.tap(typing(c, c, 30u32, 0u32)) }
+}
+
+priv fn Desk.chosen(d: Desk) -> Option<u64> { d.app.picture.sidebar?.chosen }
+
+test "the filter has the keyboard, narrows as it is typed into and goes to what is chosen" {
+    provide { rex.link.Rex.Memory(), rex.desktop.Desktop.Memory() } {
+        let d = two_sessions("")
+        d.intend(.Fold { id: d.session("s2") })
+        d.app.command(.FilterSidebar, d.now)
+        d.run()
+        assert d.listed() == ["one: w1 w2", "two: make notes"] && d.chosen() == .Some(d.tab("s1", "w1"))
+        let _ = d.asked("")
+        d.type_in("two no")
+        assert d.listed() == ["two: notes"] && d.chosen() == .Some(d.tab("s2", "notes"))
+        assert d.asked("client.key").is_empty()
+        d.tap(named(ui.engine.HOST_KEY_ENTER, 28, 0u32))
+        assert d.on_show() == "s2 notes" && d.app.filter is .None && d.listed() == ["one: w1 w2", "two:"]
+        d.type_in("a")
+        assert d.asked("client.key").len() > 0
+    }
+}
+
+test "the arrow keys go from match to match, and Escape gives the keyboard back" {
+    provide { rex.link.Rex.Memory(), rex.desktop.Desktop.Memory() } {
+        let d = two_sessions("")
+        d.app.command(.FilterSidebar, d.now)
+        d.type_in("two")
+        assert d.chosen() == .Some(d.session("s2"))
+        for wanted in [d.tab("s2", "make"), d.tab("s2", "notes"), d.session("s2")] {
+            d.tap(named(ui.engine.HOST_KEY_DOWN, 108, 0u32))
+            assert d.chosen() == .Some(wanted)
+        }
+        d.tap(named(ui.engine.HOST_KEY_UP, 103, 0u32))
+        assert d.chosen() == .Some(d.tab("s2", "notes"))
+        d.type_in("zz")
+        assert d.listed().is_empty() && d.chosen() is .None
+        d.tap(named(ui.engine.HOST_KEY_ENTER, 28, 0u32))
+        assert d.on_show() == "s1 w1" && d.app.filter is .Some(_)
+        d.tap(named(ui.engine.HOST_KEY_ESCAPE, 1, 0u32))
+        assert d.app.filter is .None && d.listed().len() == 2 && d.on_show() == "s1 w1"
+    }
+}
+
+test "the filter brings a hidden sidebar for as long as it is open, and a click in a terminal ends it" {
+    provide { rex.link.Rex.Memory(), rex.desktop.Desktop.Memory() } {
+        let d = two_sessions("sidebar.open = false")
+        assert d.app.picture.sidebar is .None
+        d.app.command(.FilterSidebar, d.now)
+        d.run()
+        assert d.app.picture.sidebar is .Some(_)
+        let (x, y) = d.middle("b2")
+        let _ = d.hear(at(ui.engine.EV_MOVE, x, y))
+        let _ = d.hear(at(ui.engine.EV_DOWN, x, y))
+        let _ = d.hear(at(ui.engine.EV_UP, x, y))
+        assert d.app.filter is .None && d.app.picture.sidebar is .None && !d.app.config.sidebar.open
+    }
+}
+
+test "a shortcut ends the filter, and pasted or composed text goes into it" {
+    provide { rex.link.Rex.Memory(), rex.desktop.Desktop.Memory() } {
+        let d = two_sessions("")
+        d.app.command(.FilterSidebar, d.now)
+        d.app.pasted("no\ntes", d.now)
+        assert d.app.filter is .Some(pasted) && pasted.field.text == "no tes"
+        d.tap(named(ui.engine.HOST_KEY_BACKSPACE, 14, CTRL))
+        let _ = d.app.hear(committed(), "tes", d.now)
+        assert d.app.filter is .Some(composed) && composed.field.text == "no tes"
+        d.tap(typing('t', 't', 20u32, ALT))
+        assert d.app.filter is .None && d.asked("window").len() == 1
+    }
+}
+
+test "words of a filter can be spread over the names of a tab, its session and a host that is elsewhere" {
+    let tabs: Vec<rex.chrome.Tab> = [rex.chrome.Tab { id: 3, name: "Serve", current: false, word: .None, progress: .None, icons: [] }]
+    let session = rex.chrome.Session { id: 2, name: "atlas", current: false, word: .None, tab_count: 1, tabs }
+    let host = rex.chrome.Host { id: 1, name: "studio", link: .Online, note: "", folded: false, hue: 0, sessions: [session] }
+    let found = [narrow([host.clone()], ["Studio"], query).rows.clone() for query in ["", "atl", "ser atl", "studio ser", "studio", "serve x"]]
+    assert found == [[2, 3], [2, 3], [3], [3], [2, 3], []]
+    assert narrow([host.clone()], [""], "studio").hosts.is_empty() && narrow([host.clone()], [""], " ").hosts.len() == 1
+}
+
+priv fn Desk.host_names(d: Desk) -> Vec<str> { [host.name.clone() for host in d.app.client.hosts()] }
+
+test "a dragged session goes among those of its host, and a dragged host keeps its place for the next start" {
+    provide { rex.link.Rex.Memory(), rex.desktop.Desktop.Memory() } {
+        let d = two_sessions("[[hosts]]\nname = \"studio\"\naddress = \"studio.example:7297\"")
+        d.intend(.Reorder { id: d.session("s2"), before: d.session("s1") })
+        assert d.listed()[..2] == ["two: make notes", "one: w1 w2"][..]
+        d.intend(.Reorder { id: d.session("s2"), before: 0 })
+        assert d.listed()[..2] == ["one: w1 w2", "two: make notes"][..]
+        assert d.host_names() == ["This computer", "studio"]
+        let here = d.app.client.hosts()[0].host
+        let studio = d.app.client.hosts()[1].host
+        d.intend(.Reorder { id: d.app.ids.number(.Host(studio)), before: d.app.ids.number(.Host(here)) })
+        assert d.host_names() == ["studio", "This computer"]
+        assert d.app.state.host_order == .Some(["http://studio.example:7297", "unix:///run/rex.sock"])
+        assert d.saves()
+        d.intend(.Reorder { id: d.app.ids.number(.Host(studio)), before: 0 })
+        assert d.host_names() == ["This computer", "studio"]
+    }
+}

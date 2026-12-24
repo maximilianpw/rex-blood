@@ -5,7 +5,7 @@ rex-blood has two files and two directories of themes.
 | File | Who writes it | What is in it |
 |---|---|---|
 | `$XDG_CONFIG_HOME/rex-blood/config.toml` (usually `~/.config/rex-blood/config.toml`) | You, or Nix | Your settings, hosts and shortcuts. rex-blood only reads it, so it can be read-only. |
-| `$XDG_STATE_HOME/rex-blood/state.toml` (usually `~/.local/state/rex-blood/state.toml`) | rex-blood | The window size, recent sessions, folded hosts, whether the bar and the activity filter are on, hosts you added in the app, and settings and shortcuts you changed in the app. |
+| `$XDG_STATE_HOME/rex-blood/state.toml` (usually `~/.local/state/rex-blood/state.toml`) | rex-blood | The window size, recent sessions, folded hosts and sessions, the order of the hosts, those you disconnected, tabs you muted, whether the bar and the activity view are on and how that is sorted, hosts you added in the app, and settings and shortcuts you changed in the app. |
 | `$XDG_CONFIG_HOME/rex-blood/themes/` | You, or Nix | [Themes of your own](#themes-of-your-own), one in each file. |
 | `$XDG_DATA_HOME/rex-blood/themes/` (usually `~/.local/share/rex-blood/themes/`) | rex-blood | Themes that you imported in the app. |
 
@@ -154,7 +154,7 @@ Every setting can be written under its table or in one line: `[font]` and then `
 
 | Setting | Default | Use | What it does |
 |---|---|---|---|
-| `closing.confirm` | `"always"` | "always", "never" or "if_program" | Asks before closing. `if_program` asks only while a program runs. |
+| `closing.confirm` | `"always"` | "always", "never" or "if_program" | Asks before closing. `if_program` asks only while a program runs that doesn't say it is idle. |
 | `closing.undo` | `"1m"` | "off", or a time in seconds or minutes from "1s" to "10m" | How long something closed can be brought back. Rex servers older than 1.0.2 always keep it for about a minute. |
 
 ### This client
@@ -190,10 +190,12 @@ remote_control = true
 ```
 
 - `address` is `http://` with a name or an IP address and a port, or the path of a Unix socket, such as
-  `unix:///run/build/rex.sock`. You can leave out `http://` and `unix://`. An IPv6 address goes in brackets:
-  `http://[2001:db8::7]:7297`.
+  `unix:///run/build/rex.sock`. You can leave out `http://` and `unix://`. A name or an IPv4 address with
+  nothing around it means port 7297. An IPv6 address goes in brackets: `http://[2001:db8::7]:7297`.
 - rex-blood can't connect over HTTPS or SSH itself. You can forward the server's socket or port with `ssh -L`
   and use the forwarded one.
+- To reach a port of a host from this computer, run Forward Port… while one of its terminals has the focus, or
+  Ctrl+click a link to `localhost` in it. Nothing needs to be set up for that.
 - Two hosts can't have the same address.
 - `remote_control = true` lets that server and its other clients run actions in this one, such as closing a
   tab. It is off unless you turn it on, because it trusts everyone who can use that server. While it is off
@@ -255,6 +257,10 @@ action = "session.switch"
 
 - `keys` is one shortcut, or several with `>` between them to press one after the other. It can also be a
   list, `["ctrl+b", "d"]`, which you need when one of the keys is `>` itself.
+- A key is named by the character it types on your keyboard. `ctrl+[KeyT]` is the key where a US keyboard has T
+  instead, whatever yours types there. The names are the
+  [W3C codes](https://www.w3.org/TR/uievents-code/#code-value-tables), such as `[Digit1]` and `[Slash]`. Once you have
+  pressed the key, rex-blood shows such a shortcut with the character that is on it.
 - `action` is the name of an action of rex-blood, of Rex or of your own Rex config.
 - `args` is a table of the action's arguments. Those of rex-blood's own actions are checked with the rest of
   the file. Only the server knows the others, and it says so when they don't fit.

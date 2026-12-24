@@ -26,14 +26,18 @@ pub fn App.hear(mut a: App, event: ui.engine.HostEvent, text: str, now: u64) -> 
         ui.engine.EV_MOVE | ui.engine.EV_DOWN | ui.engine.EV_UP => return a.point(event, now),
         ui.engine.EV_SCROLL => return a.scroll(event, now),
         ui.engine.EV_MODS => a.hold_mods(mods_of(event), now),
-        ui.engine.EV_PREEDIT => if a.panels.is_open() {
+        ui.engine.EV_PREEDIT => if a.panels.is_open() || a.filter is .Some(_) {
             a.composing = text.clone()
             a.stale = true
-        } else if a.focused_terminal() is .Some(i) && !a.terminals[i].screen.is_searching() {
+        } else if a.focused_terminal() is .Some(i) {
             a.terminals[i].screen.compose(text, text.len())
             a.stale = true
         }
         ui.engine.EV_COMMIT => a.insert(text, now),
+        ui.engine.EV_DRAG => a.drag_over(event),
+        ui.engine.EV_DROP => a.let_drop(event),
+        // They belong to the window, also where a program follows the mouse.
+        ui.engine.EV_NAVIGATE => if !a.panels.is_open() { a.command(if event.mods == 0 { .GoBack } else { .GoForward }, now) }
         _ => if press_of(event) is .Some(press) { a.press(press, now) },
     }
     .Done
@@ -49,7 +53,7 @@ priv fn App.set_active(mut a: App, active: bool, now: u64) needs { rex.link.Rex 
 /// Only a pane that hears what is typed has a solid cursor.
 fn App.sync_focus(mut a: App, now: u64) {
     let focused = a.client.focused_pane()
-    let active = a.active && !a.panels.is_open() && (focused is .Some(pane) && a.client.is_live(pane))
+    let active = a.active && !a.panels.is_open() && a.filter is .None && (focused is .Some(pane) && a.client.is_live(pane))
     for terminal in mut a.terminals { terminal.screen.set_focused(active && focused == .Some(terminal.pane), now) }
 }
 
@@ -73,8 +77,10 @@ priv fn App.keep_text(mut a: App, text: str, now: u64) -> bool needs { rex.link.
         let facts = a.facts_now()
         a.panels.paste(text, facts, mut does)
         a.perform(move does, now)
+        a.typed_over_question(now)
         return true
     }
+    if a.filter_text(text) { return true }
     let .Some(i) = a.focused_terminal() else { return false }
     if a.terminals[i].screen.is_searching() {
         a.terminals[i].screen.search_text(text)
@@ -86,6 +92,7 @@ priv fn App.keep_text(mut a: App, text: str, now: u64) -> bool needs { rex.link.
 /// Decides who gets a key: what is open over the window, then copy mode, the shortcuts, Find and the terminal.
 priv fn App.press(mut a: App, press: rex.keys.Press, now: u64) needs { rex.link.Rex, rex.desktop.Desktop } {
     a.stale = true
+    a.client.learn_key(press)
     let effects: Vec<rex.client.Effect> = []
     if a.panels.is_open() {
         // The key that opened a panel goes up while it is open, and the pane that got it wants to know.
@@ -98,11 +105,13 @@ priv fn App.press(mut a: App, press: rex.keys.Press, now: u64) needs { rex.link.
         let facts = a.facts_now()
         let used = a.panels.press(press, facts, mut does)
         a.perform(move does, now)
+        a.typed_over_question(now)
         // Copy mode's rule keeps a key that no shortcut takes from the terminal.
         if !used { let _ = a.client.press(press, rex.keys.Context { copy_mode: true }, now, mut effects) }
         a.carry_out(move effects, now)
         return
     }
+    if a.filter is .Some(_) { return a.filter_key(press, now) }
     let at = a.focused_terminal()
     let searching = if at is .Some(i) { a.terminals[i].screen.is_searching() } else { false }
     let copying = if at is .Some(i) { a.terminals[i].screen.is_copying() } else { false }
@@ -126,7 +135,7 @@ priv fn App.press(mut a: App, press: rex.keys.Press, now: u64) needs { rex.link.
     a.carry_out(move effects, now)
 }
 
-priv fn App.copy_key(mut a: App, i: u64, press: rex.keys.Press, now: u64) -> bool needs { rex.link.Rex } {
+priv fn App.copy_key(mut a: App, i: u64, press: rex.keys.Press, now: u64) -> bool needs { rex.link.Rex, rex.desktop.Desktop } {
     let acts: Vec<rex.screen.Act> = []
     let used = a.terminals[i].screen.copy_key(press, now, mut acts)
     let pane = a.terminals[i].pane
@@ -148,7 +157,7 @@ pub fn App.pasted(mut a: App, text: str, now: u64) needs { rex.link.Rex, rex.des
 
 /// The pointer chose a piece of the text that a panel edits.
 fn App.pick_text(mut a: App, picked: rex.chrome.Picked) {
-    a.panels.pick_text(picked)
+    if a.panels.is_open() { a.panels.pick_text(picked) } else { a.pick_filter_text(picked) }
     a.stale = true
 }
 
@@ -160,6 +169,11 @@ fn App.pane_at(a: App, x: f32, y: f32) -> Option<rex.link.PaneId> {
         return match a.ids.item(pane.id) { .Some(.Pane(id)) => .Some(id), _ => .None }
     }
     .None
+}
+
+/// Whether the pointer was on a terminal's scrollbar when it last moved, which lies next to a border.
+fn App.is_on_thumb(a: App, x: f32, y: f32) -> bool {
+    a.pane_at(x, y) is .Some(pane) && a.terminal_at(pane) is .Some(i) && a.terminals[i].screen.is_on_thumb()
 }
 
 /// A point in the window as the terminal of `pane` counts it.
@@ -174,7 +188,6 @@ priv fn App.point(mut a: App, event: ui.engine.HostEvent, now: u64) -> Heard nee
     let x = event.a.to_f32() / 16.0
     let y = event.b.to_f32() / 16.0
     let before = a.divider_under()
-    let left = a.terminal_under()
     a.pointer = .Some((x, y))
     let button = button_of(event)
     if event.kind == ui.engine.EV_UP { return a.let_go(button, x, y, event, now) }
@@ -203,13 +216,15 @@ priv fn App.point(mut a: App, event: ui.engine.HostEvent, now: u64) -> Heard nee
     let was_over = a.over_chrome
     a.over_chrome = covered
     if a.pane_pointed() != a.picture.pointed { a.stale = true }
-    if left is .Some(pane) && a.terminal_under() != left { a.point_in(pane, .Left, mods_of(event), now) }
+    let under = a.terminal_under()
+    for pane in [terminal.pane for terminal in a.terminals if terminal.screen.is_pointed() && under != .Some(terminal.pane)] {
+        a.point_in(pane, .Left, mods_of(event), now)
+    }
     if event.kind == ui.engine.EV_DOWN { return a.take_hold(button, x, y, event, now) }
     if covered || was_over {
         if a.picture.dividers.len() > 0 { a.stale = true }
         return .Chrome
     }
-    if a.divider_under() != before { a.stale = true }
     if a.pane_at(x, y) is .Some(pane) {
         let (px, py) = a.within(pane, x, y)
         a.point_in(pane, .Moved { x: px, y: py }, mods_of(event), now)
@@ -220,6 +235,7 @@ priv fn App.point(mut a: App, event: ui.engine.HostEvent, now: u64) -> Heard nee
             a.stale = true
         }
     }
+    if a.divider_under() != before { a.stale = true }
     .Done
 }
 
@@ -244,7 +260,7 @@ priv fn App.terminal_under(a: App) -> Option<rex.link.PaneId> {
 }
 
 /// Ctrl shows links, and Shift selects text where a program follows the mouse, also while the pointer rests.
-priv fn App.hold_mods(mut a: App, mods: rex.keys.Mods, now: u64) needs { rex.link.Rex } {
+priv fn App.hold_mods(mut a: App, mods: rex.keys.Mods, now: u64) needs { rex.link.Rex, rex.desktop.Desktop } {
     let under: Option<rex.link.PaneId> = match a.grip { .Terminal(pane) => .Some(pane), .None => a.terminal_under(), _ => .None }
     let (.Some(pane), .Some((x, y))) = (under, a.pointer) else { return }
     let (px, py) = a.within(pane, x, y)
@@ -252,7 +268,7 @@ priv fn App.hold_mods(mut a: App, mods: rex.keys.Mods, now: u64) needs { rex.lin
 }
 
 priv fn App.point_in(mut a: App, pane: rex.link.PaneId, pointer: rex.screen.Pointer, mods: rex.keys.Mods, now: u64)
-    needs { rex.link.Rex }
+    needs { rex.link.Rex, rex.desktop.Desktop }
 {
     let .Some(i) = a.terminal_at(pane) else { return }
     let acts: Vec<rex.screen.Act> = []
@@ -270,6 +286,7 @@ fn App.focus(mut a: App, pane: rex.link.PaneId, now: u64) needs { rex.link.Rex, 
 priv fn App.take_hold(mut a: App, button: rex.screen.Button, x: f32, y: f32, event: ui.engine.HostEvent, now: u64) -> Heard
     needs { rex.link.Rex, rex.desktop.Desktop }
 {
+    a.gripped_by = button
     match rex.chrome.spot_at(a.picture, x, y) {
         .Chrome => {
             a.grip = .Chrome
@@ -286,15 +303,16 @@ priv fn App.take_hold(mut a: App, button: rex.screen.Button, x: f32, y: f32, eve
             a.grip = .Edge { layer_id, area, side, x, y }
             return .Done
         }
-        .Divider { index } if button == .Left => if a.client.placement().dividers.get_cloned(index) is .Some(divider) {
-            if a.divider_clicks.record(.Left, x, y, now) == .Double { a.client.drag_divider(divider, 0.5, now) }
-            a.grip = .Divider(divider)
+        .Divider { index } if button == .Left && !a.is_on_thumb(x, y) => if a.client.placement().dividers.get_cloned(index) is .Some(divider) {
+            // After a double click a shaky hand would drag the split away from the middle again.
+            if a.divider_clicks.record(.Left, x, y, now) == .Double { a.client.drag_divider(divider, 0.5, now) } else { a.grip = .Divider(divider) }
             a.stale = true
             return .Done
         }
         _ => {}
     }
     let .Some(pane) = a.pane_at(x, y) else { return .Done }
+    a.close_filter(now)
     a.focus(pane, now)
     let mods = mods_of(event)
     let .Some(i) = a.terminal_at(pane) else { return .Done }
@@ -316,8 +334,9 @@ priv fn App.take_hold(mut a: App, button: rex.screen.Button, x: f32, y: f32, eve
 }
 
 priv fn App.let_go(mut a: App, button: rex.screen.Button, x: f32, y: f32, event: ui.engine.HostEvent, now: u64) -> Heard
-    needs { rex.link.Rex }
+    needs { rex.link.Rex, rex.desktop.Desktop }
 {
+    if !(a.grip is .None) && button != a.gripped_by { return if a.grip is .Chrome | .Header { .. } { .Chrome } else { .Done } }
     let grip = std.mem.replace(mut a.grip, .None)
     a.over_chrome = rex.chrome.covers(a.picture, x, y)
     match grip {
@@ -335,7 +354,7 @@ priv fn App.let_go(mut a: App, button: rex.screen.Button, x: f32, y: f32, event:
     }
 }
 
-priv fn App.scroll(mut a: App, event: ui.engine.HostEvent, now: u64) -> Heard needs { rex.link.Rex } {
+priv fn App.scroll(mut a: App, event: ui.engine.HostEvent, now: u64) -> Heard needs { rex.link.Rex, rex.desktop.Desktop } {
     let (x, y) = a.pointer ?? (0.0, 0.0)
     if rex.chrome.covers(a.picture, x, y) { return .Chrome }
     let .Some(pane) = a.pane_at(x, y) else { return .Done }
@@ -402,8 +421,8 @@ pub fn App.cursor(a: App) -> Option<ui.PointerCursor> {
     match rex.chrome.spot_at(a.picture, x, y) {
         .Chrome | .Header { .. } => return .None
         .Edge { side, .. } => return .Some(side.pointer())
-        .Divider { index } => return .Some(across(a.client.placement().dividers.get_cloned(index)?.direction))
-        .Pane { .. } | .Nothing => {}
+        .Divider { index } if !a.is_on_thumb(x, y) => return .Some(across(a.client.placement().dividers.get_cloned(index)?.direction))
+        .Pane { .. } | .Divider { .. } | .Nothing => {}
     }
     let pane = a.pane_at(x, y)?
     let i = a.terminal_at(pane)?
@@ -414,7 +433,7 @@ priv fn across(direction: rex.wire.Direction) -> ui.PointerCursor { if direction
 
 /// Where an input method shows its own window: at the text cursor.
 pub fn App.caret(a: App) -> Option<rex.model.Area> {
-    if !a.active || a.panels.is_open() { return .None }
+    if !a.active || a.panels.is_open() || a.filter is .Some(_) { return .None }
     let i = a.focused_terminal()?
     let caret = a.terminals[i].screen.caret()?
     for shown in a.picture.panes {

@@ -17,6 +17,16 @@ struct Keys {
     alone: bool = false
 }
 
+fn Keys.set_layout(mut keys: Keys, layout: rex.keys.Layout) -> bool {
+    let .Some(keymap) = keys.keymap.clone() else { return false }
+    let .Some(held) = std.mem.replace(mut keys.table, .None) else { return false }
+    let table = held
+    let changed = table.set_layout(layout)
+    if changed { keys.in_force = in_force(keymap, table, layout) }
+    keys.table = .Some(move table)
+    changed
+}
+
 @derive(Copy, Eq, Show)
 enum Step {
     /// The server that has the sessions.
@@ -39,21 +49,21 @@ pub fn Client.bindings(c: Client) -> Vec<rex.wire.Binding> {
 }
 
 /// The bindings that do what they say when their keys are pressed.
-fn in_force(keymap: rex.wire.Keymap, table: rex.keys.Table) -> Vec<rex.wire.Binding> {
+fn in_force(keymap: rex.wire.Keymap, table: rex.keys.Table, layout: rex.keys.Layout) -> Vec<rex.wire.Binding> {
     let found: Vec<rex.wire.Binding> = []
     for binding in keymap.bindings {
         let twice = found.any { held => held.keys == binding.keys && held.mode == binding.mode && held.action == binding.action && held.args == binding.args }
-        if !twice && fires(binding, keymap, table) { found.push(binding.clone()) }
+        if !twice && fires(binding, keymap, table, layout) { found.push(binding.clone()) }
     }
     found
 }
 
 /// Whether the whole keymap makes of the keys what the binding alone does.
-priv fn fires(binding: rex.wire.Binding, keymap: rex.wire.Keymap, table: rex.keys.Table) -> bool {
-    let chords: Vec<rex.keys.Chord> = []
+priv fn fires(binding: rex.wire.Binding, keymap: rex.wire.Keymap, table: rex.keys.Table, layout: rex.keys.Layout) -> bool {
+    let presses: Vec<rex.keys.Press> = []
     for key in binding.keys {
         let chord = try rex.keys.Chord.parse(key)
-        if chord is .Ok(known) { chords.push(known) } else { return false }
+        if chord is .Ok(known) { presses.push(layout.press_of(known)) } else { return false }
     }
     let empty = rex.wire.Keymap {
         bindings: []
@@ -67,32 +77,52 @@ priv fn fires(binding: rex.wire.Binding, keymap: rex.wire.Keymap, table: rex.key
     let without = rex.keys.Table.build(empty)
     let alone = rex.keys.Table.build(rex.wire.Keymap { bindings: [binding.clone()], ..empty })
     for searching in [false, true] {
-        let does = outcome_of(chords, binding.mode, alone, searching)
-        let nothing = binding.action != "client.key.forward" && does == outcome_of(chords, binding.mode, without, searching)
-        if does is .Some(_) && !nothing && does == outcome_of(chords, binding.mode, table, searching) { return true }
+        let does = outcome_of(presses, binding.mode, alone, searching)
+        let nothing = binding.action != "client.key.forward" && does == outcome_of(presses, binding.mode, without, searching)
+        if does is .Some(_) && !nothing && does == outcome_of(presses, binding.mode, table, searching) { return true }
     }
     false
 }
 
 /// What the last of these keys does. `.None` when an earlier one does something already.
-priv fn outcome_of(chords: Vec<rex.keys.Chord>, mode: Option<str>, table: rex.keys.Table, searching: bool) -> Option<rex.keys.Outcome> {
+priv fn outcome_of(presses: Vec<rex.keys.Press>, mode: Option<str>, table: rex.keys.Table, searching: bool) -> Option<rex.keys.Outcome> {
     let matcher = rex.keys.Matcher.new()
     if mode is .Some(name) {
         matcher.enter(table, name, false) catch { rex.keys.UnknownMode { .. } => return .None }
     }
     let last: Option<rex.keys.Outcome> = .None
-    for chord in chords {
+    for press in presses {
         if last is .Some(before) && before != .Pending { return .None }
-        last = .Some(matcher.press(table, rex.keys.Press.from_chord(chord), rex.keys.Context { searching }, { _command => true }))
+        last = .Some(matcher.press(table, press, rex.keys.Context { searching }, { _command => true }))
     }
     last
 }
+
+/// Learns from a key press what the person's keyboard has where, so that a shortcut for a place on the
+/// keyboard can be shown by the character there. Give it each press, also those that a panel takes.
+pub fn Client.learn_key(mut c: Client, press: rex.keys.Press) {
+    if !c.layout.learn(press) { return }
+    let layout = c.layout.clone()
+    if c.local_keys.set_layout(layout) {
+        c.local_in_force = in_force(local_keymap(c.config), c.local_keys, layout)
+        c.dirty = true
+    }
+    let changed = false
+    for host in mut c.hosts { if host.keys.set_layout(layout) { changed = true } }
+    c.dirty = c.dirty || changed
+}
+
+/// What is known of the person's keyboard, for showing `Client.bindings`.
+pub fn Client.layout(c: Client) -> rex.keys.Layout { c.layout.clone() }
 
 /// The shortcuts in force for the host on show.
 fn Client.table(c: Client) -> view rex.keys.Table from { c } {
     if c.current is .Some(id) && c.host_at(id) is .Some(i) && c.hosts[i].keys.table is .Some(table) { return table }
     c.local_keys
 }
+
+/// The label of the shortcut that runs an action without arguments on the host on show, or empty.
+pub fn Client.shortcut_for(c: Client, action: str) -> str { c.table().shortcut_for(action, .Some("{}")) ?? "" }
 
 /// Asks for the shortcuts anew: from the host, and then from this computer's server for what its config says.
 fn Client.want_keymap(mut c: Client, i: u64, now: u64) needs { rex.link.Rex } {
@@ -178,8 +208,8 @@ priv fn Client.use_keymap(mut c: Client, i: u64, keymap: rex.wire.Keymap) {
     if c.hosts[i].keys.keymap is .Some(held) && held == keymap { return }
     // A mode may be gone, and half a sequence means nothing in another keymap.
     if c.current == .Some(c.hosts[i].id) { c.matcher.reset() }
-    let table = rex.keys.Table.build(keymap)
-    c.hosts[i].keys.in_force = in_force(keymap, table)
+    let table = rex.keys.Table.build(keymap, c.layout)
+    c.hosts[i].keys.in_force = in_force(keymap, table, c.layout)
     c.hosts[i].keys.table = .Some(move table)
     c.hosts[i].keys.keymap = .Some(keymap.clone())
     c.dirty = true

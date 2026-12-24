@@ -3,7 +3,8 @@ namespace rex.desktop
 /// A program that opens something for the person, from its start until it is reaped.
 pub struct Opener {
     child: std.sys.IoChild,
-    target: str,
+    /// `.None` for another window of this program.
+    target: Option<str>,
     started_at: u64,
     /// When to look next whether it has ended.
     look_at: u64,
@@ -30,26 +31,34 @@ fn environment() -> Vec<str> needs { std.sys.Env } {
     entries
 }
 
-/// Starts `program` in a session of its own, so that it outlives this one. With a token its window can come to the
-/// front. Fails with a sentence to show.
-pub fn Opener.start(program: str, target: str, environment: Vec<str>, token: Option<str>, now: u64) -> Result<Opener, str> needs { std.sys.Process } {
+/// Opens `target` with `program`. With a token its window can come to the front. Fails with a sentence to show.
+pub fn Opener.open(program: str, target: str, environment: Vec<str>, token: Option<str>, now: u64) -> Result<Opener, str> needs { std.sys.Process } {
     let command = std.sys.command(program)
     // A name that starts with a dash would be read as an option.
     command.args.push(if target.starts_with("-") { "./$target" } else { target.clone() })
     let entries = environment.clone()
     if token is .Some(granted) { entries.push("$TOKEN=$granted") }
     command.env = .Some(entries)
-    let options = std.sys.SpawnOptions {
-        stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true
-    }
-    let started: Result<std.sys.IoChild, str> = try { .Ok(std.sys.spawn_io(command, options)?) } catch {
+    try { .Ok(start(command, .Some(target.clone()), now)?) } catch {
         std.sys.IoError { kind: .NotFound, .. } => .Err("Nothing can be opened, because $program isn't installed."),
         std.sys.IoError { .. } => .Err("${shown(target)} can't be opened, because $program doesn't start."),
     }
-    match move started {
-        .Ok(child) => .Ok(Opener { child: move child, target: target.clone(), started_at: now, look_at: now + FIRST_LOOK }),
-        .Err(why) => .Err(why),
+}
+
+/// Starts another window of this program. Fails with a sentence to show.
+pub fn Opener.new_window(program: str, args: Vec<str>, environment: Vec<str>, now: u64) -> Result<Opener, str> needs { std.sys.Process } {
+    let command = std.sys.command(program)
+    command.args = args.clone()
+    command.env = .Some(environment.clone())
+    try { .Ok(start(command, .None, now)?) } catch { std.sys.IoError { .. } => .Err("A new window can't be opened, because $program doesn't start.") }
+}
+
+/// In a session of its own, so that it outlives this program.
+priv fn start(command: std.sys.Command, target: Option<str>, now: u64) -> Opener needs { std.sys.Process } fails { std.sys.IoError } {
+    let options = std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true
     }
+    Opener { child: std.sys.spawn_io(command, options)?, target: target.clone(), started_at: now, look_at: now + FIRST_LOOK }
 }
 
 /// Reaps those that have ended. Returns a sentence for each that failed.
@@ -69,11 +78,11 @@ pub fn reap_openers(mut openers: Vec<Opener>, now: u64) -> Vec<str> needs { std.
             continue
         }
         if age < FAILS_WITHIN {
-            let target = shown(openers[i].target)
-            match exit {
-                .Code { code: 0 } | .Unknown => {}
-                .Code { code: 2 } => failures.push("$target doesn't exist."),
-                .Code { .. } | .Signal { .. } => failures.push("No program could open $target."),
+            match (exit, openers[i].target) {
+                (.Code { code: 0 } | .Unknown, _) => {}
+                (_, .None) => failures.push("The new window ended with an error."),
+                (.Code { code: 2 }, .Some(target)) => failures.push("${shown(target)} doesn't exist."),
+                (_, .Some(target)) => failures.push("No program could open ${shown(target)}."),
             }
         }
         if openers.try_remove(i) is .Some(opener) { opener.let_go() }

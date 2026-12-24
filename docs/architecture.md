@@ -21,9 +21,10 @@ and kept out of Git.
 | `rex.screen` | One terminal as a person sees it: contents, scrolling, selection, links, Find, copy mode, pictures | nothing |
 | `rex.chrome` | Everything around the terminals: a `Scene` in, a picture and `Intent`s out | nothing |
 | `rex.panels` | Everything that opens over the window: palette, choosers, menus, settings, questions | nothing |
-| `rex.desktop` | Notifications, the colour scheme and opening links behind the `Desktop` service, over D-Bus | the session bus |
+| `rex.desktop` | Notifications, the colour scheme, opening links and choosing files behind the `Desktop` service, over D-Bus | the session bus |
 | `rex.link` | Connections to hosts behind the `Rex` service | sockets |
 | `rex.client` | Everything the app knows and decides without a window: hosts, sessions, tabs, what is attached, owned and sized, commands, shortcuts, status, notifications | servers, through `rex.link` only |
+| `rex.transfer` | Files on their way to and from hosts behind the `Carrier` service, and the names and lists of files | sockets, files |
 | `rex.app` | `main`, the window's loop, files, and what connects all of the above | window, files |
 
 `rex.chrome-demo` draws invented scenes with `rex.chrome` and saves pictures of them. It isn't part of the
@@ -37,6 +38,8 @@ program.
 - Looking up a host name blocks and decoding a big snapshot takes long, so `rex.link.help` does both, on as
   many threads as the program forks. They share one queue, and names never take the last one. A look-up
   can't be interrupted: when `Bridge.is_busy()` after `has_left()`, the program exits without joining.
+- Files travel on a worker of their own (`rex.transfer.work`), in pieces of 64 KiB, so a long one never holds up
+  a terminal or the window. None is ever whole in memory, apart from an image from the clipboard.
 - `Rex.send` puts an order on a shared desk and wakes the worker. The worker puts events there and rings
   the `Doorbell` once, until the UI drains them.
 - A pane with 2 MiB of contents and output that wasn't drained, or that waits for its snapshot to be
@@ -72,6 +75,39 @@ It takes care of what no caller should have to know:
 - An address counts as good once a Rex server has said hello there. One that is silent makes way for the next
   one of the same name. Terminals use the address that the host's control connection is on.
 
+## Forwarded ports
+
+`rex.link.Tunnels` keeps the forwards of one host, next to its `Machine` on the same thread and poller. The
+window sees `Command.Forward` and `ForwardEvent`, `Client.forwards` and nothing of what follows.
+
+What Rex does, as tried with 1.0.1:
+
+- `session.new_block` with the flavour `com.superlogical.tunnel.dial` and `options` of `host`, `port` and
+  `client_address` makes a block that no window shows, but `rex forward ls` does. It belongs to the client that
+  made it, and only that one can use it.
+- For each connection the client asks `data.connect` for a ticket, with `data_ref_id` `conn:NAME`, where no two
+  have the same name, and the subprotocol `rex.data.bytes.v1`. The socket opens and says hello like a
+  terminal's. Then every binary message is bytes of the connection.
+- An empty message ends its direction, as a FIN does. When both have ended, the server closes with 1000.
+  Anything else is a reset: 1001 when the host's program refused or broke off, 4000 when the block was closed.
+- A block outlasts its owner, as one that nobody can use. It has to be closed, and a `block.close` that is
+  followed at once by the end of the connection isn't carried out. So the goodbye waits for the answer, for a
+  second at most. What a killed rex-blood left is closed with the next forward in that session. That may be
+  the block of one that is only away, but it makes a new one anyway.
+
+What we make of it:
+
+- A forward listens on 127.0.0.1 only. When the port is taken there or on `::1`, where browsers look first, it
+  listens on any free one.
+- `Relay` is one connection as a state machine without a socket. It holds at most 256 KiB for either side and
+  what one read brought. A side that has that much waiting isn't read, so a slow reader slows the sender.
+- All forwards of all hosts together carry 256 connections. The next ones wait in the listeners' queues.
+  After 1 MiB in one turn of the worker, the terminals come first.
+- When the host's connection is lost, the connections are reset. The listener stays, and who connects waits
+  there until the host is back with a new block. A forward that wasn't ready yet is given up, and the window says so.
+- `com.superlogical.terminal.ports` tells of one terminal only. The chooser asks up to 100 terminals of the
+  host, and again after `ports_changed`, for as long as it is open.
+
 ## A pane, from the server to the screen
 
 Ticket, terminal socket, Ghostty snapshot, `Snapshots.decode`, VT into Blood's `vt`, then the live stream.
@@ -102,6 +138,15 @@ change whose result is certain enough to show at once: another tab or focus, zoo
 pane's place, bringing one back. It goes away when the server refuses it, when a view with its revision comes,
 or after 8 seconds. New, closed and moved panes appear when the server has them.
 
+The order of the sessions is each server's, and a session dragged elsewhere (`Client.move_session`) is such a wish
+too. The order of the hosts (`Client.order_hosts`) is this app's own.
+
+A host that the person disconnected is `Phase.Parted`: nobody connects it again until they ask for that. Two hosts
+may have one name, so whatever names a host goes by its address. `Client.kept` is what the client wants remembered:
+the disconnected hosts, the muted tabs and the order of the hosts. The app puts it in `state.toml` whenever it
+changes and hands it back with `Setup.kept` at the next start. A muted tab is forgotten once its host is connected
+and no longer has it.
+
 After every event `settle` compares what is shown with what was asked for: it attaches to the session, opens
 the terminals of the tab, claims and sizes them, and marks their status as seen. The 24 terminals shown last
 stay attached, so going back to one is instant.
@@ -128,7 +173,9 @@ that it is done once the server has closed it, and after 9 seconds that nobody h
 The server keeps for undo only what a client closes in a session it is attached to, and only for that
 connection. A tab or a session in the background is therefore attached to first and closed once that is
 answered. When attaching fails it stays open. Undo offers only what this connection closed, and for no longer
-than the server keeps it. The message that something has closed names the shortcut in force for undo.
+than the server keeps it. A server with API 33 or newer is told how long that should be (`closing.undo`), at most 10
+minutes. An older one, and one that hasn't said which it has, counts as keeping it for a minute. The message that
+something has closed names the shortcut in force for undo.
 
 With `tabs.closing_last = "close_session"` closing the last tab or its last pane is closing the session, with that
 question and that undo. A session whose programs have all ended by themselves is closed as well. One whose last tab
@@ -166,6 +213,10 @@ See [decision 3](decisions/0003-keymap-precedence.md). Every host has its own ke
 connects and whenever a server says its config changed. Until it is there, and when a server says nothing for
 8 seconds, rex-blood's own shortcuts work alone.
 
+`ctrl+t` is the key that types a t, and `ctrl+[KeyT]` the one where a US keyboard has it (`Key.Place`). A press says
+both, and matches either. A window can't ask what is on a key, so `rex.keys.Layout` learns it from each press
+(`Client.learn_key`), and shortcuts are shown by that. Until a key says otherwise the keyboard counts as a US one.
+
 A server knows no shortcuts that work only while Find is open, but it says which layer each one came from. So
 those from `config.toml` are in a layer of their own, `rex.keys.SEARCH_LAYER`.
 
@@ -184,6 +235,7 @@ all of them have said what they have.
 - Other programs may run actions in the window (`rex -C LABEL do ACTION`) when they are clients of this
   computer's own server ([decision 12](decisions/0012-remote-control.md)), and those of another host only with
   `remote_control` at that host. Being refused shows in the window, once a minute per host. The answer comes after a check that the pane and the session they name are there and that the action can run.
+  What the window itself couldn't do, such as a theme that isn't there, it says with `Client.window_failed`.
 - The status of a program comes from events. What happened before a connection is read once per terminal, the
   session on show first, at most 3 reads at a time per host. A read that fails is tried again, later each time,
   and after an `event_dropped` everything is read again. An answer never undoes an event that came after the
@@ -194,9 +246,43 @@ all of them have said what they have.
 - The program in the focused pane is told that it got or lost the focus (`block.event` focus) when the window, the
   tab or the pane changes. A panel over the window changes nothing.
 - `TabRow`, `PaneRow` and `MinimizedRow` carry what the program says about its state, and the first two also its
-  name and since when. The start is known only for a state that an event told. A `HostRow` sums up its sessions,
-  and keeps why the host was away while it is connecting again.
-- Only the focused pane of the focused window may set the clipboard.
+  name and since when. The start is known only for a state that an event told. A `TabRow` has an `Agent` for each pane
+  whose program told its state. `notifications.show_in_tabs` takes away the marks (`word`, `progress`, `unread`)
+  and nothing else, so the activity view shows everything either way. A muted tab has no marks and no agents. A
+  `HostRow` sums up its sessions, and keeps why the host was away while it is connecting again.
+- What is unread is known pane by pane: looking at a tab reads the panes that are on show in it.
+- Servers are told the client's name when it connects, and at once when `client.label` changes.
+- Only the focused pane of the focused window may set the clipboard. A question for it (OSC 52 with `?`) comes in the
+  bytes of the terminal and no server answers it, so `Screen` hears it and `rex/app/clipboard.blood` answers, for the
+  same pane only. While one question waits for the person, others are dropped. An Enter within 0.6 seconds of the
+  question or of another key was typed for something else and doesn't count. After a no, the pane has to be silent for
+  2 seconds before the person is asked again, or a program that asks without end would keep every key.
+
+## Files
+
+A pasted image, and files that are pasted, dropped or chosen, go to the host of the pane, which types their paths
+there. `rex.app` (`transfers.blood`) asks for a ticket when the worker is ready for the next file, since one lasts
+60 seconds, and `rex.transfer` carries the bytes.
+
+`upload_begin` and `download_begin` want a `ref` with a new UUID, `upload:UUID` or `download:UUID`, and answer with a
+ticket. The stream is a WebSocket to `/api/data` with the subprotocol `rex.data.bytes.v1`. Its HELLO, WELCOME and REJECT
+are those of a terminal's stream. After that:
+
+- An upload is binary messages of at most 65536 bytes, exactly as many bytes as `upload_begin` was told, and then
+  one empty message. The server closes with 1000 once it has the file, with 4006 when the count is wrong and with
+  1009 when a message is too long. It takes 100 MiB a file and 16 uploads at once per terminal.
+- A download is binary messages of at most 32768 bytes, one empty message, and a close with 1000.
+- `upload_begin` can name a batch with a count and an index. The server types the paths, quoted for a shell and in
+  one go, when the last file of the batch has arrived. A batch that stays incomplete types nothing, so cancelling
+  or failing half way leaves the prompt alone.
+
+`download_begin` takes a path as it is, resolves `~` and folders on its own host, and knows no line numbers or
+`file://`: `without_line` and `rex.transfer.path_of` take those off first. The name in its answer is only a wish.
+`safe_name` makes a plain name out of it, and the worker creates the file under one that isn't taken.
+
+A file whose size changes while it is read fails, because the server was told another one. What another program
+puts on the clipboard as an image comes through a pipe. The worker reads it to its end, at most 64 MiB in at most
+10 seconds, before anything asks for a ticket, so a program that never finishes holds up nothing.
 
 ## The desktop
 

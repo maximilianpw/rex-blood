@@ -1,0 +1,52 @@
+namespace rex.client
+
+/// What a connection needs that carries a file to or from a host.
+@derive(Eq, Show)
+pub struct Passage {
+    pub endpoint: rex.wire.Endpoint
+    pub ticket: str
+    /// Of a file that comes from there, as that host writes it.
+    pub name: str = ""
+    pub size: u64 = 0
+}
+
+/// Asks the pane's host to take `file` and to type its path once its batch is complete. `Effect.Passage` answers `ask`.
+pub fn Client.send_file(mut c: Client, ask: u64, pane: rex.link.PaneId, file: rex.wire.Upload, now: u64, mut effects: Vec<Effect>) needs { rex.link.Rex } {
+    match c.reachable(pane) {
+        .Some((i, spot)) => { let _ = c.ask(i, .Passage { ask, sends: true }, rex.wire.ask.upload(spot.session, spot.block, file)) }
+        .None => c.no_passage(ask, pane)
+    }
+    c.finish(now, mut effects)
+}
+
+/// Asks the pane's host for `file`. `Effect.Passage` answers `ask`.
+pub fn Client.fetch_file(mut c: Client, ask: u64, pane: rex.link.PaneId, file: rex.wire.Download, now: u64, mut effects: Vec<Effect>) needs { rex.link.Rex } {
+    match c.reachable(pane) {
+        .Some((i, spot)) => { let _ = c.ask(i, .Passage { ask, sends: false }, rex.wire.ask.download(spot.session, spot.block, file)) }
+        .None => c.no_passage(ask, pane)
+    }
+    c.finish(now, mut effects)
+}
+
+priv fn Client.no_passage(mut c: Client, ask: u64, pane: rex.link.PaneId) {
+    let why = if c.spot_of(pane).is_none() { "this terminal is closed." } else { "this terminal's host isn't connected." }
+    c.effects.push(.Passage { ask, result: .Err(why) })
+}
+
+fn Client.on_passage(mut c: Client, i: u64, ask: u64, sends: bool, result: Result<std.json.Value, rex.link.CallError>) {
+    c.effects.push(.Passage { ask, result: c.passage(i, sends, result) })
+}
+
+priv fn Client.passage(c: Client, i: u64, sends: bool, result: Result<std.json.Value, rex.link.CallError>) -> Result<Passage, str> {
+    let value = match result {
+        .Ok(value) => value
+        .Err(error) => return .Err(c.reason(i, error))
+    }
+    let .Some(endpoint) = c.hosts[i].endpoint else { return .Err("${c.hosts[i].name} has no address.") }
+    try {
+        if sends { .Ok(Passage { endpoint: endpoint.clone(), ticket: rex.wire.read_ticket(value)? }) } else {
+            let offer = rex.wire.read_offer(value)?
+            .Ok(Passage { endpoint: endpoint.clone(), ticket: offer.ticket, name: offer.name, size: offer.size })
+        }
+    } catch { rex.wire.Malformed { .. } => .Err("${c.hosts[i].name} sent something rex-blood can't read.") }
+}

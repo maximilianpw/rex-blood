@@ -1,0 +1,310 @@
+namespace rex.client
+
+/// A port of a host that programs on this computer reach at 127.0.0.1, until the window closes.
+struct Forward {
+    id: rex.link.ForwardId
+    host: rex.link.HostId
+    port: u16
+    program: str
+    /// The port on this computer, once there is one.
+    listens_at: Option<u16> = .None
+    /// Links to open then.
+    links: Vec<LocalLink> = []
+}
+
+@derive(Eq, Show)
+pub struct ForwardRow {
+    pub forward: rex.link.ForwardId
+    pub host: str
+    /// The host's.
+    pub port: u16
+    pub program: str
+    /// The port on this computer.
+    pub listens_at: u16
+    /// Whether the host is there. If not, connections wait for it.
+    pub online: bool
+}
+
+/// A port that a program in a terminal listens on.
+@derive(Eq, Show)
+pub struct PortRow {
+    pub port: u16
+    /// Empty when unknown.
+    pub program: str = ""
+    /// Whether the terminal is the pane that was asked about, and not another one of its host.
+    pub here: bool = false
+}
+
+@derive(Eq, Show)
+pub struct PortsFound {
+    /// Those of the pane first, then by number.
+    pub ports: Vec<PortRow>
+    /// Some terminals haven't answered yet.
+    pub searching: bool
+}
+
+/// The ports of the terminals on a pane's host, for as long as somebody looks at them. The pane's own come first.
+struct PortSearch { pane: rex.link.PaneId, host: rex.link.HostId, terminals: Vec<Searched> }
+
+priv struct Searched {
+    session: str
+    block: str
+    state: SearchState = .Due
+    ports: Vec<rex.wire.Port> = []
+    /// Why they can't be read, or empty.
+    failure: str = ""
+}
+
+@derive(Copy, Eq)
+priv enum SearchState {
+    Due
+    Asked
+    /// Its ports changed since it was asked.
+    Outdated
+    Known
+}
+
+/// A server can say that a link was clicked, as often as it likes.
+priv const MAX_FORWARDS: u64 = 64
+priv const MAX_WAITING_LINKS: u64 = 8
+priv const LONGEST_LINK: u64 = 8192
+/// Another terminal's ports aren't looked for. They can be typed.
+priv const MAX_SEARCHED: u64 = 100
+
+/// Has this computer listen for a port of the pane's host, and says where.
+pub fn Client.forward_port(mut c: Client, pane: rex.link.PaneId, port: u16, program: str, now: u64, mut effects: Vec<Effect>) needs { rex.link.Rex } {
+    if c.spot_of(pane) is .Some(spot) { c.start_forward(spot, port, program, .None) } else { c.say(.Warning, "This terminal is closed.") }
+    c.finish(now, mut effects)
+}
+
+pub fn Client.stop_forward(mut c: Client, forward: rex.link.ForwardId, now: u64, mut effects: Vec<Effect>) needs { rex.link.Rex } {
+    if c.forwards.find_index({ f => f.id == forward }) is .Some(at) && c.forwards.try_remove(at) is .Some(f) {
+        rex.link.Rex.send(f.host, .StopForwarding { forward })
+        c.say(.Success, "${c.port_of(f)} isn't forwarded any more.")
+    }
+    c.finish(now, mut effects)
+}
+
+pub fn Client.forwards(c: Client) -> Vec<ForwardRow> {
+    let rows: Vec<ForwardRow> = []
+    for f in c.forwards {
+        if c.host_at(f.host) is .Some(i) && f.listens_at is .Some(listens_at) {
+            rows.push(ForwardRow { forward: f.id, host: c.hosts[i].name.clone(), port: f.port, program: f.program.clone(), listens_at, online: c.hosts[i].is_online() })
+        }
+    }
+    rows
+}
+
+/// Follows a link in a terminal when it is to a port of the terminal's own computer and that isn't this one. False for any other.
+pub fn Client.follow_local(mut c: Client, spot: Spot, address: str, now: u64, mut effects: Vec<Effect>) -> bool needs { rex.link.Rex } {
+    let .Some(i) = c.host_at(spot.host) else { return false }
+    if c.hosts[i].local { return false }
+    let .Some(link) = read_local(address) else { return false }
+    c.start_forward(spot, link.port, "", .Some(link))
+    c.finish(now, mut effects)
+    true
+}
+
+priv fn Client.start_forward(mut c: Client, spot: Spot, port: u16, program: str, followed: Option<LocalLink>) needs { rex.link.Rex } {
+    let .Some(i) = c.host_at(spot.host) else { return }
+    let known = c.forwards.find_index { f => f.host == spot.host && f.port == port }
+    if !c.hosts[i].is_online() && (known is .None || followed is .Some(_)) {
+        c.say(.Error, "Port $port of ${c.hosts[i].name} can't be reached, because the host isn't connected.")
+        return
+    }
+    if known is .Some(at) {
+        match (c.forwards[at].listens_at, followed) {
+            (.Some(here), .Some(link)) => c.effects.push(.OpenLocal { url: link.at(here) })
+            (.Some(here), .None) => c.say(.Info, "Port $port of ${c.hosts[i].name} is at 127.0.0.1:$here already.")
+            (.None, .Some(link)) => if !c.forwards[at].links.contains(link) && c.forwards[at].links.len() < MAX_WAITING_LINKS { c.forwards[at].links.push(link.clone()) }
+            (.None, .None) => {}
+        }
+        return
+    }
+    if c.forwards.len() >= MAX_FORWARDS {
+        c.say(.Error, "Port $port of ${c.hosts[i].name} can't be forwarded, because $MAX_FORWARDS ports are already. Stop one of them first.")
+        return
+    }
+    let id = rex.link.ForwardId { raw: c.next_forward }
+    c.next_forward += 1
+    c.forwards.push(Forward { id, host: spot.host, port, program: program.clone(), links: match followed { .Some(link) => [link.clone()], .None => [] } })
+    rex.link.Rex.send(spot.host, .Forward { forward: id, session: spot.session.clone(), port })
+}
+
+fn Client.on_forward(mut c: Client, id: rex.link.ForwardId, event: rex.link.ForwardEvent) {
+    let .Some(at) = c.forwards.find_index { f => f.id == id } else { return }
+    match event {
+        .Ready { port: here } => {
+            c.forwards[at].listens_at = .Some(here)
+            let which = c.port_of(c.forwards[at])
+            let wanted = c.forwards[at].port
+            c.say(.Success, if here == wanted { "$which is at 127.0.0.1:$here now." } else { "$which is at 127.0.0.1:$here now, because port $wanted can't be used on this computer." })
+            for link in std.mem.take(mut c.forwards[at].links) { c.effects.push(.OpenLocal { url: link.at(here) }) }
+        }
+        .Ended { why } => if c.forwards.try_remove(at) is .Some(f) {
+            if f.listens_at is .Some(_) { c.say(.Warning, "${c.port_of(f)} isn't forwarded any more. $why") } else { c.say(.Error, "${c.port_of(f)} can't be forwarded. $why") }
+        }
+    }
+    c.dirty = true
+}
+
+priv fn Client.port_of(c: Client, f: Forward) -> str {
+    match c.host_at(f.host) { .Some(i) => "Port ${f.port} of ${c.hosts[i].name}", .None => "Port ${f.port}" }
+}
+
+/// Gives up the forwards that a host didn't get to before its connection was lost. Those that work wait for it.
+fn Client.on_forwards_cut(mut c: Client, id: rex.link.HostId) needs { rex.link.Rex } {
+    while c.forwards.find_index({ f => f.host == id && f.listens_at is .None }) is .Some(at) && c.forwards.try_remove(at) is .Some(f) {
+        rex.link.Rex.send(id, .StopForwarding { forward: f.id })
+        c.say(.Error, "${c.port_of(f)} can't be forwarded, because the connection was lost.")
+    }
+}
+
+/// A host that is closed took its forwards with it, and one that is connected again has another ID.
+fn Client.forget_forwards(mut c: Client) {
+    let known = [host.id for host in c.hosts]
+    c.forwards.retain { f => known.contains(f.host) }
+    if c.port_search is .Some(search) && !known.contains(search.host) { c.port_search = .None }
+}
+
+// Ports to choose from
+
+/// Looks for the ports that programs in the terminals of the pane's host listen on, and goes on looking until
+/// `leave_ports`. `Effect.Ports` tells each time more is known.
+pub fn Client.read_ports(mut c: Client, pane: rex.link.PaneId, now: u64, mut effects: Vec<Effect>) needs { rex.link.Rex } {
+    c.port_search = .None
+    let host: Option<u64> = if c.spot_of(pane) is .Some(spot) { c.host_at(spot.host) } else { .None }
+    if host is .Some(i) && c.hosts[i].is_online() {
+        c.port_search = .Some(PortSearch { pane, host: c.hosts[i].id, terminals: c.terminals_of(i, pane) })
+        c.ask_ports()
+    } else {
+        c.effects.push(.Ports { pane, result: .Err(if host is .None { "This terminal is closed." } else { "This terminal's host isn't connected." }) })
+    }
+    c.finish(now, mut effects)
+}
+
+pub fn Client.leave_ports(mut c: Client) { c.port_search = .None }
+
+priv fn Client.terminals_of(c: Client, i: u64, pane: rex.link.PaneId) -> Vec<Searched> {
+    let found: Vec<Searched> = []
+    if c.spot_of(pane) is .Some(spot) { found.push(Searched { session: spot.session, block: spot.block }) }
+    for j in 0..c.hosts[i].sessions.len() {
+        let .Some(view) = c.shown_view(i, j) else { continue }
+        for tab in view.tabs {
+            for layer in tab.layers {
+                for block in layer.blocks {
+                    if found.len() >= MAX_SEARCHED { return found }
+                    if !is_terminal(block) || found.any({ one => one.block == block.block_id }) { continue }
+                    found.push(Searched { session: view.session_id.clone(), block: block.block_id.clone() })
+                }
+            }
+        }
+    }
+    found
+}
+
+priv fn Client.ask_ports(mut c: Client) needs { rex.link.Rex } {
+    let .Some(taken) = std.mem.replace(mut c.port_search, .None) else { return }
+    let search = taken
+    if c.host_at(search.host) is .Some(i) {
+        for one in mut search.terminals {
+            if one.state != .Due { continue }
+            one.state = .Asked
+            let _ = c.ask(i, .Ports { pane: search.pane, block: one.block.clone() }, rex.wire.ask.ports(one.session, one.block))
+        }
+    }
+    c.port_search = .Some(move search)
+}
+
+fn Client.on_ports(mut c: Client, i: u64, pane: rex.link.PaneId, block: str, result: Result<std.json.Value, rex.link.CallError>) needs { rex.link.Rex } {
+    let failure = ""
+    let ports: Vec<rex.wire.Port> = match result {
+        .Ok(answer) => try { rex.wire.read_ports(answer)? } catch {
+            rex.wire.Malformed { .. } => {
+                failure = "The server's answer can't be read."
+                []
+            }
+        }
+        .Err(error) => {
+            failure = "The ports can't be read: ${c.reason(i, error)}"
+            []
+        }
+    }
+    let .Some(taken) = std.mem.replace(mut c.port_search, .None) else { return }
+    let search = taken
+    if search.pane == pane && search.terminals.find_index({ one => one.block == block }) is .Some(at) {
+        search.terminals[at].state = if search.terminals[at].state == .Outdated { .Due } else { .Known }
+        search.terminals[at].ports = move ports
+        search.terminals[at].failure = move failure
+        c.effects.push(.Ports { pane, result: search.found() })
+    }
+    c.port_search = .Some(move search)
+    c.ask_ports()
+}
+
+fn Client.on_ports_changed(mut c: Client, block: str) needs { rex.link.Rex } {
+    let .Some(taken) = std.mem.replace(mut c.port_search, .None) else { return }
+    let search = taken
+    if search.terminals.find_index({ one => one.block == block }) is .Some(at) {
+        search.terminals[at].state = if search.terminals[at].state is .Asked | .Outdated { .Outdated } else { .Due }
+    }
+    c.port_search = .Some(move search)
+    c.ask_ports()
+}
+
+priv fn PortSearch.found(search: PortSearch) -> Result<PortsFound, str> {
+    let searching = search.terminals.any { one => one.state != .Known }
+    let ports: Vec<PortRow> = []
+    for i in 0..search.terminals.len() {
+        let one = search.terminals[i]
+        for port in one.ports {
+            if ports.len() < rex.wire.MAX_PORTS && !ports.any({ row => row.port == port.number }) { ports.push(PortRow { port: port.number, program: port.program.clone(), here: i == 0 }) }
+        }
+    }
+    if ports.is_empty() && !searching && search.terminals.all({ one => !one.failure.is_empty() }) { return .Err(search.terminals[0].failure.clone()) }
+    ports.sort_by { a, b => if a.here != b.here { b.here.cmp(a.here) } else { a.port.cmp(b.port) } }
+    .Ok(PortsFound { ports, searching })
+}
+
+// Links
+
+/// An address of the web whose host is the computer that reads it.
+@derive(Eq, Show)
+struct LocalLink {
+    /// With the user name, if there is one.
+    before: str
+    host: str
+    port: u16
+    after: str
+}
+
+fn LocalLink.at(link: LocalLink, port: u16) -> str { "${link.before}${link.host}:$port${link.after}" }
+
+fn read_local(address: str) -> Option<LocalLink> {
+    if address.len() > LONGEST_LINK || std.bytes.of_str(address).any({ b => b < 32 || b == 127 }) { return .None }
+    let start = (address.find("://") ?? return .None) + 3
+    let default: u16 = match std.text.ascii_lower_str(address[..start - 3].clone()) { "http" => 80, "https" => 443, _ => return .None }
+    // Browsers take a backslash for a slash.
+    let end = start + std.text.skip_bytes(address[start..], 0, { b => b != '/' && b != '?' && b != '#' && b != '\\' })
+    let authority = address[start..end]
+    let from = if (try std.text.rfind(authority, "@")).ok() is .Some(at) { at + 1 } else { 0 }
+    let place = authority[from..]
+    let host_end = if place.starts_with("[") { (place.find("]") ?? return .None) + 1 } else { place.find(":") ?? place.len() }
+    let port = default
+    if host_end < place.len() {
+        if !place[host_end..].starts_with(":") { return .None }
+        let digits = place[host_end + 1..]
+        if !digits.is_empty() {
+            let number = if std.text.skip_bytes(digits, 0, { b => std.text.is_ascii_digit(b) }) == digits.len() { std.num.parse_u64(digits) ?? 0 } else { 0 }
+            if number == 0 || number > 65535 { return .None }
+            port = number.to_u16()
+        }
+    }
+    // It listens on 127.0.0.1. "localhost" stays, because sites and certificates tell the two apart.
+    let host = match std.text.ascii_lower_str(place[..host_end].clone()) {
+        "localhost" => "localhost"
+        "127.0.0.1" | "0.0.0.0" | "[::1]" | "[::]" => "127.0.0.1"
+        _ => return .None
+    }
+    .Some(LocalLink { before: address[..start + from].clone(), host, port, after: address[end..].clone() })
+}
