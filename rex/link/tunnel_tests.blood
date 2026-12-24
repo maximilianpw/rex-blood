@@ -39,6 +39,17 @@ priv fn FarEnd.hear(mut f: FarEnd, bytes: [u8]) -> Option<u8> {
     ticket
 }
 
+/// Carries what both say until `relay` is let in.
+priv fn FarEnd.let_in(mut f: FarEnd, mut relay: Relay, mut rng: std.rand.Rng) {
+    for _ in 0u64..2 {
+        let _ = f.hear(relay.for_host().to_vec())
+        relay.host_took(relay.for_host().len())
+        relay.on_host(f.to, mut rng)
+        f.to.clear()
+    }
+    assert f.is_welcome && relay.phase is .Live
+}
+
 priv fn some_bytes(count: u64, mut rng: std.rand.Rng) -> Vec<u8> { [(rng.next() & 0xFF).to_u8() for _ in 0u64..count] }
 
 priv fn a_ticket() -> rex.wire.Ticket fails { rex.wire.Malformed } { rex.wire.Ticket.parse(std.enc.base64_str([9u8; 16], .UrlNoPad))? }
@@ -101,7 +112,7 @@ test "whatever a host sends, a connection ends and nothing traps" {
         let relay = Relay.new()
         relay.open("localhost", a_ticket()?, mut rng)
         let far = FarEnd.new()
-        let _ = far.hear(relay.for_host().to_vec())
+        if seed % 2 == 0 { far.let_in(mut relay, mut rng) } else { let _ = far.hear(relay.for_host().to_vec()) }
         for _ in 0u64..20 {
             match below(mut rng, 6) {
                 0 => far.to.push_bytes(some_bytes(below(mut rng, 40), mut rng))
@@ -119,6 +130,40 @@ test "whatever a host sends, a connection ends and nothing traps" {
         relay.on_host_gone()
         assert relay.is_over() && !relay.is_clean()
     }
+}
+
+test "a host that wants more replies than it takes has to wait" {
+    let rng = std.rand.seeded(1)
+    let relay = Relay.new()
+    relay.open("localhost", a_ticket()?, mut rng)
+    let far = FarEnd.new()
+    far.let_in(mut relay, mut rng)
+    let pings = 0u64
+    while relay.hears_host() && pings < 100_000 {
+        far.say(9, [7u8; 100])
+        relay.on_host(far.to, mut rng)
+        far.to.clear()
+        pings += 1
+    }
+    assert pings < 100_000
+    relay.host_took(relay.for_host().len())
+    assert relay.hears_host()
+}
+
+test "a program that takes its time gets all there is, but isn't told so when the rest is dropped" {
+    let rng = std.rand.seeded(1)
+    let relay = Relay.new()
+    relay.open("localhost", a_ticket()?, mut rng)
+    let far = FarEnd.new()
+    far.let_in(mut relay, mut rng)
+    far.say(2, b"the whole answer")
+    far.say(2, [])
+    far.close(1000)
+    relay.on_host(far.to, mut rng)
+    relay.leave(mut rng)
+    assert relay.is_clean() && relay.for_program() == b"the whole answer" && !relay.told_all()
+    relay.cut(mut rng)
+    assert !relay.is_clean() && relay.for_program().is_empty() && !relay.told_all()
 }
 
 /// A Rex server whose tunnels lead to programs that depend on the port: 1 repeats what it hears, 2 never answers, 3 says how much
@@ -488,6 +533,27 @@ test "a program that reads slowly slows the host down, and only a little waits h
             caller.step(mut buffer)
         }
         assert caller.heard.len() > 4 * MAX_HELD && caller.heard.all({ byte => byte == 5 })
+    }
+}
+
+test "a program that takes nothing holds up neither the end of its forward nor the goodbye to the host" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.os.Libc } {
+        let b = Bench.open()?
+        defer b.release()
+        let stuck = call_port(b.forward(1, 5), b"", false)?
+        defer stuck.release()
+        b.run(1000)
+        assert !b.worker.hosts[0].tunnels.links[0].relay.for_program().is_empty()
+        b.worker.take_order(.Command { host: FIRST, command: .StopForwarding { forward: ForwardId { raw: 1 } } }, b.now)
+        b.run(10)
+        assert b.worker.hosts[0].tunnels.count() == 0
+        let stuck_too = call_port(b.forward(2, 5), b"", false)?
+        defer stuck_too.release()
+        b.run(1000)
+        assert b.worker.hosts[0].tunnels.count() == 1
+        b.worker.take_order(.Close { host: FIRST }, b.now)
+        b.run(10)
+        assert b.worker.hosts.is_empty()
     }
 }
 
