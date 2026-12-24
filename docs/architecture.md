@@ -108,11 +108,12 @@ What we make of it:
 - All forwards of all hosts together carry 256 connections. The next ones wait in the listeners' queues.
   After 1 MiB in one turn of the worker, the terminals come first.
 - A connection gives its place back without the host's close too: 5 seconds after both directions have ended, or
-  120 while the host is still taking what was sent. The client then closes with 1000 itself.
+  later while the host is still taking what was sent. Once it has taken nothing for 120 seconds, that is given up. The
+  client then closes with 1000 itself.
 - A program here that has said all it wanted may still wait for its answer, and to the poller one that has closed
-  altogether looks the same. Only what is sent to it tells: the kernel answers with a reset. So once its direction has
-  ended, TCP keepalive asks every 10 seconds. A program that has closed is noticed after 60 to 80 seconds, since
-  its kernel answers for it for the first 60. One that was reset is noticed at once.
+  altogether looks the same. Only what is sent to it tells: the kernel answers with a reset. So TCP keepalive asks every
+  10 seconds. A program that has closed is noticed after 60 to 80 seconds, since its kernel answers for it for the first
+  60. One that was reset is noticed at once. What it had said before it ended still goes to a host that is slow to take it.
 - When the host's connection is lost, the connections are reset. The listener stays, and who connects waits
   there until the host is back with a new block. A forward that wasn't ready yet is given up, and the window says so.
 - `com.superlogical.terminal.ports` tells of one terminal only. The chooser asks up to 100 terminals of the
@@ -139,8 +140,8 @@ reply is dropped.
 
 Copy mode, Find and a drag know rows by number. `Screen.lost_rows` tells how far the numbers moved up because rows
 left the history. `vt.Terminal.renumbered` counts what gives every number another row: the other screen, a reset,
-another width. The first two end copy mode and a drag, also when a program is back within one piece of output. After
-all three Find hides its marks until it has searched again.
+another width. The first two end copy mode and a drag, also when a program is back within one piece of output, and so
+does a terminal that the server sends anew. After all of them Find hides its marks until it has searched again.
 
 History out of sight is compressed while nothing happens, and reading one cell of a compressed page unpacks all of
 it. What reads more than a few cells there has to unpack the history first, as `Screen.steered` and
@@ -148,7 +149,8 @@ it. What reads more than a few cells there has to unpack the history first, as `
 
 An address is shown to a person through `rex.screen.shown_address`, in the line below a terminal and in the question
 before an unusual link. The host that will be asked is always in it, and what stands before an `@` is left out unless
-it is a plain user name.
+it is a plain user name. The questions before a file is opened or fetched show its path through
+`shown_path_in_lines`, which keeps the end of the file's name.
 
 ## What is on show
 

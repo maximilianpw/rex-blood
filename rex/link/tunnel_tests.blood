@@ -529,13 +529,14 @@ test "a connection goes once both sides have said all they wanted, even if the h
         while !talker.unsent.is_empty() { talker.step(mut buffer) }
         talker.release()
         b.run(5)
-        for _ in 1..SLOW_END_TIME / END_TIME {
+        let since = b.now
+        for _ in 0u64..200 {
+            if b.worker.hosts[0].tunnels.count() == 0 { break }
+            since = b.worker.hosts[0].tunnels.links[0].ended_at ?? 0
             b.now += END_TIME
             b.run(2)
         }
-        assert b.worker.hosts[0].tunnels.count() == 1
-        b.now += END_TIME
-        b.run(2)
+        assert since > 0 && b.now == since + SLOW_END_TIME
         assert b.worker.hosts[0].tunnels.count() == 0
     }
 }
@@ -560,6 +561,8 @@ test "a program that is gone keeps no place, and one that waits for its answer d
             for other in mut others { other.step(mut buffer) }
         }
         assert b.far.lines[1..].all({ line => line.end.is_ended }) && b.worker.hosts[0].tunnels.count() == 3
+        // The host's kernel takes 40 ms to confirm the last of it.
+        b.run(100)
         discard_unsent(others[0].fd)
         b.run(5)
         assert b.worker.hosts[0].tunnels.count() == 2
@@ -574,6 +577,56 @@ test "a program that is gone keeps no place, and one that waits for its answer d
         b.run(100)
         waits.step(mut buffer)
         assert waits.end is .None && b.worker.hosts[0].tunnels.count() == 1
+    }
+}
+
+test "a slow host still gets all that a program said before it closed and was forgotten" {
+    provide { std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.os.Libc } {
+        let b = Bench.open()?
+        defer b.release()
+        let port = b.forward(1, 2)
+        let buffer = std.bytes.Bytes.new()
+        // The first leaves less than what waits for a host at most, the second more.
+        for more in [0u64, 400_000] {
+            let talker = call_port(port, b"", false)?
+            for _ in 0u64..50 { b.step() }
+            let line = b.far.lines.len() - 1
+            b.far.lines[line].is_dead = true
+            let said = 0u64
+            while b.worker.hosts[0].tunnels.links[0].relay.for_host().is_empty() {
+                if talker.unsent.is_empty() {
+                    talker.unsent = [7u8; 65_536].to_vec()
+                    said += 65_536
+                }
+                b.step()
+                talker.step(mut buffer)
+            }
+            talker.unsent.push_bytes(Vec.filled<u8>(more, 7))
+            said += more
+            while !talker.unsent.is_empty() {
+                b.step()
+                talker.step(mut buffer)
+            }
+            assert (try std.os.set_option(talker.fd, std.os.IPPROTO_TCP, TCP_LINGER2, 1)).is_ok()
+            probe(b.worker.hosts[0].tunnels.links[0].program, 1)
+            talker.release()
+            let until = std.sys.Clock.now() + 10 * SECOND
+            while b.worker.hosts[0].tunnels.links.any({ link => !link.is_program_gone }) && std.sys.Clock.now() < until { b.step() }
+            assert b.worker.hosts[0].tunnels.count() == 1 && b.worker.hosts[0].tunnels.links[0].relay.has_said_all() == (more == 0)
+            let began = b.now
+            for _ in 0u64..5000 {
+                if b.far.lines[line].end.got.len() == said { break }
+                b.far.lines[line].is_dead = false
+                b.step()
+                b.far.lines[line].is_dead = true
+                b.now += END_TIME
+                b.step()
+            }
+            assert b.far.lines[line].end.got.len() == said && b.now > began + SLOW_END_TIME
+            b.far.lines[line].is_dead = false
+            b.pass_ends()
+            assert b.worker.hosts[0].tunnels.count() == 0
+        }
     }
 }
 
@@ -908,8 +961,12 @@ test "whatever happens to forwards, their programs and the host, nothing of them
             let kept = [f.block.clone() ?? "" for f in b.worker.hosts[0].tunnels.forwards]
             assert kept.is_empty() || kept.len() == b.far.blocks.len() && kept.all({ block => b.far.blocks.contains(block) })
             for caller in move std.mem.replace(mut callers, Vec.new()) { caller.release() }
-            b.run(20)
-            b.pass_ends()
+            // The kernel can take 200 ms to bring the last of what a program said.
+            for i in 1u64..2000 {
+                if b.worker.hosts[0].tunnels.count() == 0 { break }
+                if i % 100 == 0 { b.now += END_TIME }
+                b.step()
+            }
             assert b.worker.hosts[0].tunnels.count() == 0
             b.worker.take_order(.Close { host: FIRST }, b.now)
             b.run(10)
