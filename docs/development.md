@@ -89,8 +89,12 @@ can draw a window that is never shown. Tangled runs the same command for pushes 
 The word in front of a declaration says who uses it:
 
 - `pub`: other packages.
-- No word: other files of the same package. Blood 0.0.19 lets other packages use it too, so only this rule stops them.
-- `priv`: mostly its own file. Blood keeps it in the package, and a `priv` method also in its file.
+- No word: other files of its package.
+- `priv`: its file, and the tests of that file.
+
+Blood 0.0.19 enforces less. It lets the whole package use what is `priv`, and other packages what has no word. Only
+a `priv` method, and a dot call on a `priv` type, stay in their file, so what tests call that way has no word. In
+`rex/native`, the numbers from C are `priv` wherever they are used, because the check `native-abi` looks for that.
 
 The tests of `NAME.blood` are in `NAME_tests.blood` beside it. What several test files of a package share is in its
 `support_tests.blood`. The `fake_server_tests.blood` of `rex/client`, `rex/link` and `rex/transfer` is a Rex server made
