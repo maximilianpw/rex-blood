@@ -78,7 +78,7 @@ priv const WRITE: str = "com.superlogical.terminal.write"
 
 /// Bytes that an ordinary key press can't express, such as text from an input method. Ordered with keys.
 pub fn Client.write(mut c: Client, pane: rex.link.PaneId, text: str, now: u64) -> bool needs { rex.link.Rex } {
-    if c.awaiting is .Some(_) && c.focused_pane() == .Some(pane) { return false }
+    if c.focused_pane() == .Some(pane) && c.keep_ahead(.Text(text.clone())) { return true }
     let .Some(p) = c.ready_pane(pane, true, now) else { return false }
     let spot = c.panes[p].spot.clone()
     let w = std.json.Writer.new()
@@ -118,16 +118,18 @@ pub fn Client.press(
     let pressed: Pressed = match move outcome {
         .CopyMode => .CopyMode
         .Pending | .Consumed => .Taken
-        .Forward { prefix } => if c.forward(press, prefix, now) { .Sent } else { .Taken }
+        .Forward { prefix } => {
+            let key = press.to_wire()
+            if c.keep_ahead(.Key { key: key.clone(), prefix: prefix.clone() }) { .Taken } else if c.send_key(key, prefix, now) { .Sent } else { .Taken }
+        }
         .Perform { command } => {
-            // The window asks first and then calls `run`.
-            if c.confirm_for(command) is .Some(_) { c.effects.push(.Window { command: move command, pane: c.focused_pane() }) } else {
-                c.perform(move command, now)
-            }
+            let waits = is_about_focus(command) && c.keep_ahead(.Shortcut(command.clone()))
+            if !waits { c.run_shortcut(command, now) }
             .Taken
         }
         .Invoke { action, args, kind } => {
-            c.invoke_here(action, args, kind, .Key, now)
+            let waits = c.keep_ahead(.Invoke { action: action.clone(), args: args.clone(), kind })
+            if !waits { c.invoke_here(action, args, kind, .Key, now) }
             .Taken
         }
     }
@@ -135,13 +137,18 @@ pub fn Client.press(
     pressed
 }
 
+/// The window asks first where that is wanted, and then calls `run`.
+fn Client.run_shortcut(mut c: Client, command: rex.keys.Command, now: u64) needs { rex.link.Rex } {
+    if c.confirm_for(command) is .Some(_) { c.effects.push(.Window { command: command.clone(), pane: c.focused_pane() }) } else {
+        c.perform(command.clone(), now)
+    }
+}
+
 /// Sends a key to the server, which runs a Lua function bound to it or hands it to the program.
-priv fn Client.forward(mut c: Client, press: rex.keys.Press, prefix: Vec<str>, now: u64) -> bool needs { rex.link.Rex } {
-    if c.awaiting is .Some(_) { return false }
+fn Client.send_key(mut c: Client, key: rex.wire.KeyPress, prefix: Vec<str>, now: u64) -> bool needs { rex.link.Rex } {
     let .Some(pane) = c.focused_pane() else { return false }
     let .Some(p) = c.ready_pane(pane, true, now) else { return false }
     let spot = c.panes[p].spot.clone()
-    let key = press.to_wire()
     if key.key == "unidentified" && key.text.is_empty() { return false }
     c.send_input(p, .Key, rex.wire.ask.client_key(spot.session, spot.block, key, prefix[..]))
     true
@@ -176,6 +183,18 @@ pub fn Client.focus_pane(mut c: Client, pane: rex.link.PaneId, now: u64, mut eff
     c.finish(now, mut effects)
 }
 
+/// Focus alone leaves a floating layer behind the ones that cover it.
+fn Client.wish_focus(mut c: Client, i: u64, j: u64, block: str, now: u64) needs { rex.link.Rex } {
+    if c.shown_view(i, j) is .Some(view) && find_block(view, block) is .Some((t, l, _)) {
+        let layer = view.tabs[t].layers[l].clone()
+        if layer.kind == .Floating && l + 1 < view.tabs[t].layers.len() {
+            c.wish(i, j, .Restore { layer: layer.layer_id.clone() }, now)
+            if layer.blocks.len() == 1 { return }
+        }
+    }
+    c.wish(i, j, .Focus { block: block.clone() }, now)
+}
+
 /// Moves the focus within the session on show, and claims the terminal that gets it.
 fn Client.focus_block(mut c: Client, block: str, now: u64) needs { rex.link.Rex } {
     let .Some((i, j)) = c.session_on_show() else { return }
@@ -187,7 +206,7 @@ fn Client.focus_block(mut c: Client, block: str, now: u64) needs { rex.link.Rex 
     if !focused {
         // Keys typed so far were meant for the other pane.
         c.matcher.cancel_sequence()
-        c.wish(i, j, .Focus { block: block.clone() }, now)
+        c.wish_focus(i, j, block, now)
     }
     if c.focused && c.pane_of(c.hosts[i].id, block) is .Some(p) { c.claim_pane(p, now) }
 }
