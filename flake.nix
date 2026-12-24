@@ -8,10 +8,20 @@
       url = "file+https://raw.githubusercontent.com/NixOS/nixpkgs/0d10570cb71a5014b4d9904f4c6c20c0546b6bad/pkgs/by-name/bl/blood/package.nix";
       flake = false;
     };
+    # Only `nix flake check` uses it, to try the Home Manager module.
+    home-manager = {
+      url = "github:nix-community/home-manager/ed41c13dd52700787c21d860c1a916e142d2bd44";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
   };
 
   outputs =
-    { nixpkgs, blood-recipe, ... }:
+    {
+      self,
+      nixpkgs,
+      blood-recipe,
+      home-manager,
+    }:
     let
       system = "x86_64-linux";
       pkgs = nixpkgs.legacyPackages.${system};
@@ -39,6 +49,18 @@
           blood
         ];
         env.BLOOD_CC = "${blood-cc}/bin/clang";
+      };
+
+      checks.${system} = import ./nix/checks.nix {
+        inherit pkgs rex-blood home-manager;
+        homeModule = self.homeModules.default;
+      };
+
+      homeModules.default = import ./nix/home-module.nix self;
+
+      # Always this flake's own build, because rex.native fits one version of libghostty-vt.
+      overlays.default = final: _: {
+        inherit (self.packages.${final.stdenv.hostPlatform.system}) rex-blood;
       };
     };
 }
