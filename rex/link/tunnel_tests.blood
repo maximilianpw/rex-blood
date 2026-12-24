@@ -173,6 +173,8 @@ priv struct FarHost {
     port: u16,
     lines: Vec<FarLine>,
     blocks: Vec<str>,
+    /// Who the worker's client is.
+    client: str,
     /// Those of `blocks` that nobody owns.
     lost: Vec<str>,
     keys: Vec<(str, str)>,
@@ -191,7 +193,7 @@ priv fn FarHost.open() -> FarHost needs { std.sys.Net } fails { std.sys.IoError 
     let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
     let _ = (try std.sys.Net.set_nonblocking(listener, true)).is_ok()
     let port = try { std.sys.Net.local_port(listener)? } catch { std.sys.IoError { .. } => 0 }
-    FarHost { listener: move listener, port, lines: Vec.new(), blocks: Vec.new(), lost: Vec.new(), keys: Vec.new(), made: 0, loses_answers: false, gives_no_tickets: false, was_said_goodbye: false }
+    FarHost { listener: move listener, port, lines: Vec.new(), blocks: Vec.new(), client: "client:1", lost: Vec.new(), keys: Vec.new(), made: 0, loses_answers: false, gives_no_tickets: false, was_said_goodbye: false }
 }
 
 priv fn FarHost.release(move h: FarHost) needs { std.sys.Net } {
@@ -245,20 +247,20 @@ priv fn FarHost.hear(mut h: FarHost, i: u64, bytes: [u8]) {
 priv fn FarHost.on_text(mut h: FarHost, i: u64, text: str) {
     let message = try { std.json.decode_value_bytes(text, 32)? } catch { std.json.Bad { .. } => { assert false; return } }
     if text_at(message, "type") == "hello" {
-        h.lines[i].end.say(1, std.bytes.of_str("{\"type\":\"welcome\",\"protocol\":\"rex.control.v1\",\"limits\":{\"max_message_bytes\":1048576},\"client\":{\"id\":\"client:1\",\"reconnect_token\":\"secret\"},\"api_revision\":31}"))
+        h.lines[i].end.say(1, std.bytes.of_str("{\"type\":\"welcome\",\"protocol\":\"rex.control.v1\",\"limits\":{\"max_message_bytes\":1048576},\"client\":{\"id\":\"${h.client}\",\"reconnect_token\":\"secret\"},\"api_revision\":31}"))
         return
     }
     let .Some(payload) = message.get_view("payload") else { return }
     let block = text_at(payload, "block_id")
     let answer = match text_at(message, "method") {
-        "session.bootstrap" => "\"payload\":{\"client_id\":\"client:1\",\"server_status\":{\"instance_id\":\"run\"},\"attach_all\":{\"sessions\":[{\"session_id\":\"session:one\",\"label\":\"one\"}]},\"selected_session\":{\"view\":$EMPTY_VIEW}}"
+        "session.bootstrap" => "\"payload\":{\"client_id\":\"${h.client}\",\"server_status\":{\"instance_id\":\"run\"},\"attach_all\":{\"sessions\":[{\"session_id\":\"session:one\",\"label\":\"one\"}]},\"selected_session\":{\"view\":$EMPTY_VIEW}}"
         "session.new_block" => {
             assert text_at(payload, "flavor") == "com.superlogical.tunnel.dial"
             let .Some(options) = payload.get_view("options") else { assert false; return }
             assert text_at(options, "host") == "localhost"
             let to = match options.get_view("port") { .Some(port) => port.as_u64() ?? 0, .None => 0 }
             let key = text_at(payload, "idempotency_key")
-            // For a key it knows, Rex answers with the block it made before and doesn't change its owner.
+            // For a key it knows, Rex answers with the block it made before and doesn't change its owner, whoever asks.
             let made = match h.keys.find({ known => known.0 == key }) { .Some(known) => known.1.clone(), .None => "$to/${h.made + 1}" }
             if !h.blocks.contains(made) {
                 h.made += 1
@@ -269,7 +271,7 @@ priv fn FarHost.on_text(mut h: FarHost, i: u64, text: str) {
             "\"payload\":{\"block_id\":\"$made\",\"revision\":1}"
         }
         "session.list_blocks" => {
-            let list = ["{\"block_id\":\"$block\",\"label\":\"rex-blood 127.0.0.1:1\",\"flavor\":\"com.superlogical.tunnel.dial\"${if h.lost.contains(block) { "" } else { ",\"owner\":\"client:1\"" }}}" for block in h.blocks]
+            let list = ["{\"block_id\":\"$block\",\"label\":\"rex-blood 127.0.0.1:1\",\"flavor\":\"com.superlogical.tunnel.dial\"${if h.lost.contains(block) { "" } else { ",\"owner\":\"${h.client}\"" }}}" for block in h.blocks]
             "\"payload\":{\"blocks\":[${std.text.join(list, ",")}]}"
         }
         "block.close" => {
@@ -656,22 +658,25 @@ test "a forward comes back with its host on the same port, and what it carried e
     }
 }
 
-test "a tunnel whose making was cut off is replaced, and the forward stays" {
+test "a tunnel whose making was cut off is taken up again, or replaced when the server doesn't know the client any more" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.os.Libc } {
-        let b = Bench.open()?
-        defer b.release()
-        b.far.loses_answers = true
-        b.worker.take_order(.Command { host: FIRST, command: .Forward { forward: ForwardId { raw: 1 }, session: "session:one", port: 1 } }, b.now)
-        b.run(200)
-        assert b.far.blocks == ["1/1"]
-        b.far.lost.push("1/1")
-        b.far.loses_answers = false
-        std.sys.Net.shutdown_write(b.far.lines[0].fd)?
-        b.far.lines[0].is_dead = true
-        b.run(5)
-        b.now += SECOND
-        b.run(200)
-        assert b.far.blocks == ["1/2"] && b.heard.len() == 1 && b.heard[0] is .Ready { .. }
+        for is_known in [true, false] {
+            let b = Bench.open()?
+            defer b.release()
+            b.far.loses_answers = true
+            b.worker.take_order(.Command { host: FIRST, command: .Forward { forward: ForwardId { raw: 1 }, session: "session:one", port: 1 } }, b.now)
+            b.run(200)
+            let before = b.far.blocks.clone()
+            assert before.len() == 1
+            b.far.loses_answers = false
+            if !is_known { b.far.forget_client() }
+            b.far.cut_line(0)
+            b.run(5)
+            b.now += SECOND
+            b.run(200)
+            assert b.far.blocks.len() == 1 && (b.far.blocks == before) == is_known
+            assert b.heard.len() == 1 && b.heard[0] is .Ready { .. }
+        }
     }
 }
 
@@ -735,6 +740,13 @@ test "what a killed rex-blood left on the host is closed" {
     }
 }
 
+/// Forgets who the worker's client was. It gets another ID, and what it made has no owner any more.
+priv fn FarHost.forget_client(mut h: FarHost) {
+    h.made += 1
+    h.client = "client:${h.made}"
+    h.lost = h.blocks.clone()
+}
+
 priv fn FarHost.cut_line(mut h: FarHost, i: u64) needs { std.sys.Net } {
     if h.lines[i].is_dead { return }
     h.lines[i].is_dead = true
@@ -777,7 +789,7 @@ test "whatever happens to forwards, their programs and the host, nothing of them
                     5 => if !callers.is_empty() { if callers.try_remove(below(mut rng, callers.len())) is .Some(gone) { gone.release() } }
                     6 => if !b.far.lines.is_empty() {
                         let i = below(mut rng, b.far.lines.len())
-                        if b.far.lines[i].control is .Some(_) { b.far.lost = b.far.blocks.clone() }
+                        if b.far.lines[i].control is .Some(_) && below(mut rng, 2) == 0 { b.far.forget_client() }
                         b.far.cut_line(i)
                     }
                     7 => b.now += below(mut rng, 3 * SECOND)
@@ -791,7 +803,7 @@ test "whatever happens to forwards, their programs and the host, nothing of them
             b.far.gives_no_tickets = false
             b.far.loses_answers = false
             for i in 0u64..b.far.lines.len() { b.far.cut_line(i) }
-            b.far.lost = b.far.blocks.clone()
+            b.far.forget_client()
             for _ in 0u64..60 {
                 b.now += SECOND
                 b.run(3)
