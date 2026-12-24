@@ -1,0 +1,225 @@
+namespace rex.client
+
+/// A key as a keyboard sends it, with its place on the keyboard.
+fn World.key(mut w: World, chord: str, motion: rex.wire.KeyMotion) -> Pressed needs { rex.link.Rex, rex.link.RexControl } {
+    let press = a_press(chord)
+    let name = match press.key { .Char(_) => "key_$chord", .Backspace => "backspace", _ => "unidentified" }
+    press.physical = .Some(rex.keys.PhysicalKey { name })
+    press.repeat = motion == .Repeat
+    press.released = motion == .Release
+    let pressed = w.client.press(press, rex.keys.Context {}, w.now, mut w.effects)
+    w.run()
+    pressed
+}
+
+/// What went to a terminal, oldest first: `block:text`, with `^` before the text of a repeat and `!` for a release.
+fn World.sent(mut w: World) -> str {
+    let found: Vec<str> = []
+    for line in std.mem.take(mut w.log) {
+        let at = std.text.skip_bytes(line, 0, { b => b != ' ' })
+        let p = parsed(line[std.num.min(at + 1, line.len())..])
+        let block = text(p, "block_id")
+        if line.starts_with("client.key ") {
+            let .Some(key) = p.get_view("key") else { continue }
+            let motion = text(key, "action")
+            let mark = if motion == "release" { "!" } else if motion == "repeat" { "^" } else { "" }
+            found.push("$block:$mark${std.text.strip_prefix(text(key, "key"), "key_") ?? text(key, "key")}")
+        }
+        if line.starts_with("block.event ") { found.push("$block:event") }
+        if line.starts_with("client.action ") { found.push("$block:${text(p, "action")}") }
+    }
+    std.text.join(found, " ")
+}
+
+test "whatever is typed, pasted or sent by a shortcut waits for the pane that opens" {
+    provide { rex.link.Rex.Memory } {
+        let w = world([a_session("work", [a_tab("w1", leaf("a"))])])
+        w.servers[0].slow = ["session.new_split"]
+        w.run_command(.SplitPane { side: .Right })
+        w.log = []
+        assert w.client.paste(w.pane("a"), "text", w.now)
+        let _ = w.type_key("alt+backspace")
+        let _ = w.type_key("x")
+        assert w.client.write(w.pane("a"), "é", w.now)
+        w.client.invoke("com.superlogical.terminal.scroll", "{}", w.now, mut w.effects)
+        w.run_command(.ClearPane)
+        assert w.sent() == ""
+        w.release(0)
+        let new = "block-new-1"
+        assert w.sent() == "$new:event $new:event $new:x $new:com.superlogical.terminal.write $new:com.superlogical.terminal.scroll $new:com.superlogical.terminal.clear"
+    }
+}
+
+test "typing doesn't go back to the old pane while a slow server still opens the new one" {
+    provide { rex.link.Rex.Memory } {
+        let w = world(three_tabs())
+        w.servers[0].slow = ["session.new_window"]
+        w.run_command(.NewTab)
+        let _ = w.type_key("x")
+        w.pass(5 * SECOND_NS)
+        let _ = w.type_key("y")
+        assert w.sent() == ""
+        w.release(0)
+        assert w.focused() == "block-new-2" && w.said().is_empty()
+        w.servers[0].slow = ["session.new_window"]
+        w.run_command(.NewTab)
+        let _ = w.type_key("x")
+        w.log = []
+        w.pass(11 * SECOND_NS)
+        assert w.said() == ["What you typed was dropped, because the new pane took more than 10 seconds to open."]
+        let _ = w.type_key("z")
+        assert w.sent() == "block-new-2:z"
+        w.release(0)
+        w.servers[0].slow = ["session.new_window"]
+        w.run_command(.NewTab)
+        w.pass(11 * SECOND_NS)
+        assert w.said() == ["The new pane takes more than 10 seconds to open. What you type goes to the pane on show again."]
+    }
+}
+
+test "what was typed for a new pane waits through a short break in the connection" {
+    provide { rex.link.Rex.Memory } {
+        let w = world(three_tabs())
+        w.servers[0].slow = ["session.view"]
+        w.run_command(.NewTab)
+        let _ = w.type_key("x")
+        w.log = []
+        w.disconnect(0)
+        w.pass(SECOND_NS)
+        assert w.sent() == ""
+        w.connect(0)
+        w.release(0)
+        assert w.sent() == "block-new-2:x"
+    }
+}
+
+test "what was typed for a new pane never reaches another one that got the focus" {
+    provide { rex.link.Rex.Memory } {
+        let w = world(three_tabs())
+        w.servers[0].slow = ["session.view"]
+        w.run_command(.NewTab)
+        let _ = w.type_key("x")
+        w.other(0, rex.wire.ask.focus_tab("work", "w2"))
+        w.log = []
+        w.release(0)
+        assert w.focused() == "b" && w.sent() == ""
+        assert w.said() == ["What you typed was dropped, because another pane has the focus now."]
+        let _ = w.type_key("y")
+        assert w.sent() == "b:y"
+    }
+}
+
+test "a click into the pane on show ends the wait for another" {
+    provide { rex.link.Rex.Memory } {
+        let w = world(three_tabs())
+        w.servers[0].slow = ["session.new_window"]
+        w.run_command(.NewTab)
+        w.client.focus_pane(w.pane("a"), w.now, mut w.effects)
+        w.log = []
+        let _ = w.type_key("x")
+        assert w.sent() == "a:x"
+    }
+}
+
+test "a shortcut that writes to a terminal does nothing while the terminal isn't live" {
+    provide { rex.link.Rex.Memory } {
+        let write = a_binding("ctrl+g", "com.superlogical.terminal.write", "{\"data\":\"rm\"}", .None)
+        let keymap = a_keymap([write])
+        keymap.actions.push(rex.wire.ActionInfo { name: "com.superlogical.terminal.write", title: "", kind: .Block })
+        let w = world_of_keys(keymap)
+        w.log = []
+        let _ = w.type_key("ctrl+g")
+        assert w.sent() == "a:com.superlogical.terminal.write"
+        rex.link.RexControl.happen(.Pane { pane: w.pane("a"), event: .Interrupted })
+        w.run()
+        let _ = w.type_key("ctrl+g")
+        let _ = w.type_key("alt+backspace")
+        w.run_command(.ClearPane)
+        assert w.sent() == ""
+        w.said()
+        w.client.invoke("com.superlogical.terminal.write", "{}", w.now, mut w.effects)
+        w.run()
+        assert w.sent() == "" && w.said() == ["com.superlogical.terminal.write can't run now, because this terminal takes no input."]
+    }
+}
+
+test "a held key repeats and ends in the pane where it was pressed" {
+    provide { rex.link.Rex.Memory } {
+        let w = world(two_panes())
+        w.log = []
+        assert w.key("x", .Press) == .Sent
+        assert w.key("x", .Repeat) == .Sent
+        // Another client turns to the other pane, and takes it.
+        w.other(0, rex.wire.ask.focus_block("work", "b"))
+        w.take_from_us(["b"])
+        assert w.focused() == "b"
+        assert w.key("x", .Repeat) == .Taken
+        assert w.key("x", .Release) == .Taken
+        assert w.sent() == "a:x a:^x a:!x"
+        assert w.owner("b") == "client:other"
+        assert w.key("x", .Press) == .Sent && w.owner("b") == "client:me"
+        assert w.key("x", .Release) != .CopyMode
+        assert w.sent() == "b:x b:!x"
+    }
+}
+
+test "a release never takes a pane, and a key that another window's pane got is let go when the focus leaves" {
+    provide { rex.link.Rex.Memory } {
+        let w = world(two_panes())
+        let _ = w.key("x", .Press)
+        w.take_from_us(["a"])
+        w.log = []
+        let _ = w.key("x", .Release)
+        assert w.sent() == "a:!x" && w.owner("a") == "client:other"
+        let _ = w.key("y", .Press)
+        w.log = []
+        w.client.set_focused(false, w.now)
+        w.run()
+        assert w.sent() == "a:!y"
+        w.client.set_focused(true, w.now)
+        let _ = w.key("y", .Release)
+        assert w.sent() == ""
+    }
+}
+
+test "a key pressed before a new pane was asked for ends where it began, and one pressed for it goes there whole" {
+    provide { rex.link.Rex.Memory } {
+        let w = world([a_session("work", [a_tab("w1", leaf("a"))])])
+        w.servers[0].slow = ["session.new_split"]
+        w.log = []
+        let _ = w.key("x", .Press)
+        w.run_command(.SplitPane { side: .Right })
+        let _ = w.key("x", .Release)
+        let _ = w.key("y", .Press)
+        let _ = w.key("y", .Release)
+        assert w.sent() == "a:x a:!x"
+        w.release(0)
+        assert w.sent() == "block-new-1:y block-new-1:!y"
+    }
+}
+
+test "the pointer passing over a pane turns to it but takes it from nobody" {
+    provide { rex.link.Rex.Memory } {
+        let w = world(two_panes())
+        w.take_from_us(["b"])
+        w.client.hover(w.pane("b"), w.now, mut w.effects)
+        w.run()
+        assert w.focused() == "b" && w.owner("b") == "client:other"
+        let _ = w.type_key("x")
+        assert w.owner("b") == "client:me"
+        w.take_from_us(["a"])
+        w.client.focus_pane(w.pane("a"), w.now, mut w.effects)
+        w.run()
+        assert w.owner("a") == "client:me"
+        // While a pane opens, it is the one that gets the focus.
+        w.servers[0].slow = ["session.new_split"]
+        w.run_command(.SplitPane { side: .Down })
+        let _ = w.type_key("y")
+        w.client.hover(w.pane("b"), w.now, mut w.effects)
+        w.run()
+        assert w.focused() == "a"
+        w.log = []
+        w.release(0)
+        assert w.sent().ends_with(":y") && w.focused() != "a" && w.focused() != "b"
+    }
+}
