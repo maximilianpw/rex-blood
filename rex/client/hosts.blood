@@ -29,6 +29,8 @@ struct Host {
     suggested: Option<str> = .None
     /// Counts what the server told, so that an answer can be told from newer events.
     clock: u64 = 1
+    /// The sessions that went while a list of them was on its way, with the clock then.
+    gone: Vec<(str, u64)> = []
     keys: Keys = Keys {}
     reads: Reads = Reads {}
     notices: Notices
@@ -172,7 +174,7 @@ fn Client.on_server(mut c: Client, id: rex.link.HostId, move event: rex.wire.Eve
     match move event {
         .SessionCreated(name) => {
             if c.session_at(i, name.session_id) is .Some(_) { return }
-            c.hosts[i].sessions.push(Session.new(name))
+            c.hosts[i].sessions.push(Session { since: c.hosts[i].clock, ..Session.new(name) })
             c.want_view(i, c.hosts[i].sessions.len() - 1)
             c.on_arrival(id, name.session_id, now)
             c.touch()
@@ -202,14 +204,23 @@ fn Client.on_server(mut c: Client, id: rex.link.HostId, move event: rex.wire.Eve
     }
 }
 
-/// The answer to `session.list`, for when an event went missing.
-fn Client.on_sessions(mut c: Client, i: u64, result: Result<std.json.Value, rex.link.CallError>) needs { rex.link.Rex } {
+fn Client.note_gone(mut c: Client, i: u64, session: str) {
+    if c.awaits_list(i) { c.hosts[i].gone.push((session.clone(), c.hosts[i].clock)) }
+}
+
+priv fn Client.awaits_list(c: Client, i: u64) -> bool { c.calls.any { asked => asked.host == c.hosts[i].id && asked.purpose is .Sessions } }
+
+/// The answer to `session.list`, for when an event went missing. What was announced since it was asked
+/// for, at `clock`, is newer.
+fn Client.on_sessions(mut c: Client, i: u64, result: Result<std.json.Value, rex.link.CallError>, clock: u64) needs { rex.link.Rex } {
+    let gone = c.hosts[i].gone.clone()
+    if !c.awaits_list(i) { c.hosts[i].gone.clear() }
     let .Ok(answer) = result else { return }
     let names = try { rex.wire.read_sessions(answer)? } catch { rex.wire.Malformed { .. } => return }
-    let gone = [session.id.clone() for session in c.hosts[i].sessions if !names.any({ name => name.session_id == session.id })]
-    for id in gone { c.on_session_gone(i, id) }
+    let missing = [session.id.clone() for session in c.hosts[i].sessions if session.since <= clock && !names.any({ name => name.session_id == session.id })]
+    for id in missing { c.on_session_gone(i, id) }
     for name in names {
-        if c.session_at(i, name.session_id) is .Some(_) { continue }
+        if c.session_at(i, name.session_id) is .Some(_) || gone.any({ left => left.0 == name.session_id && left.1 > clock }) { continue }
         c.hosts[i].sessions.push(Session.new(name))
         c.want_view(i, c.hosts[i].sessions.len() - 1)
     }
