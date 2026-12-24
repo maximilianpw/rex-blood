@@ -56,6 +56,8 @@ priv fn follow(mut w: Window, move options: AttachOptions) -> Outcome needs { re
         for item in move heard {
             let typed = w.on_heard(move item, now)
             if !typed.is_empty() { a.on_input(typed.view_of()) }
+            for act in w.acts { a.on_mouse(act) }
+            w.settle_acts()
         }
         a.on_size(w.grid())
         w.tick(now)
@@ -68,22 +70,26 @@ priv fn follow(mut w: Window, move options: AttachOptions) -> Outcome needs { re
 fn Window.on_pane(mut w: Window, pane: rex.link.PaneId, event: rex.link.PaneEvent, now: u64) {
     w.dirty = true
     if event is .Restored { cols, rows, vt: contents, .. } {
-        let screen = Screen.new(pane, rex.wire.GridSize { cols, rows, cell_width: 0, cell_height: 0 }, w.look, now)
-        screen.feed(contents.view_of(), now)
-        w.picture.screens = [move screen]
+        let size = rex.wire.GridSize { cols, rows, cell_width: 0, cell_height: 0 }
+        if w.picture.screens.is_empty() {
+            let screen = rex.screen.Screen.new(size, w.look, now)
+            screen.set_focused(true, now)
+            w.picture.screens = [Shown { pane, screen: move screen }]
+        }
+        w.picture.screens[0].pane = pane
+        w.picture.screens[0].screen.restore(size, contents.view_of(), now)
         return
     }
     let .Some(i) = w.picture.screens.find_index { s => s.pane == pane } else { return }
     match event {
-        .Output(bytes) => w.picture.screens[i].feed(bytes.view_of(), now),
-        .Resized(size) => w.picture.screens[i].resize(size, now),
+        .Output(bytes) => w.picture.screens[i].screen.feed(bytes.view_of(), now),
+        .Resized(size) => w.picture.screens[i].screen.resize(size, now),
         _ => {}
     }
 }
 
 fn Window.tick(mut w: Window, now: u64) {
-    let actions: Vec<ui.terminal.PaneAction> = []
-    for screen in mut w.picture.screens { screen.state.tick(now, mut actions) }
+    for shown in mut w.picture.screens { shown.screen.tick(now, mut w.acts) }
 }
 
 /// Deals with one event and gives back the bytes it typed.
@@ -104,41 +110,13 @@ fn Window.on_heard(mut w: Window, move heard: Heard, now: u64) -> std.bytes.Byte
         ui.engine.EV_MOVE | ui.engine.EV_DOWN | ui.engine.EV_UP => {
             w.pointer = .Some((event.a.to_f32() / 16.0, event.b.to_f32() / 16.0))
         }
-        ui.engine.EV_FOCUS | ui.engine.EV_BLUR => w.dirty = true,
+        ui.engine.EV_FOCUS | ui.engine.EV_BLUR => {
+            for shown in mut w.picture.screens { shown.screen.set_focused(event.kind == ui.engine.EV_FOCUS, now) }
+            return std.bytes.Bytes.new()
+        }
         _ => {}
     }
     w.typed(event, text, now)
 }
 
 priv fn on_message(mut picture: Picture, move message: u8, move cmds: ui.Cmds<u8>) -> ui.Cmds<u8> { cmds }
-
-priv fn Window.typed(mut w: Window, event: ui.engine.HostEvent, text: str, now: u64) -> std.bytes.Bytes needs { ui.WindowHost } {
-    let out = std.bytes.Bytes.new()
-    if w.picture.screens.is_empty() { return out }
-    if w.picture.screens[0].state.has_pending_snapshot() { w.picture.screens[0].state.flush_snapshot() }
-    let context = ui.terminal.InputContext {
-        overlay_open: !(w.picture.screens[0].state.overlay is .None)
-        has_selection: w.picture.screens[0].state.selection is .Some(_)
-        platform: .Other
-    }
-    let (x, y) = w.pointer ?? (0.0, 0.0)
-    let metrics = w.picture.screens[0].state.metrics
-    let size = w.picture.screens[0].state.term.size()
-    let stamped = ui.engine.HostEvent { t_ns: now, ..event }
-    let .Some(input) = ui.terminal.translate_host_event(stamped, metrics, size, x, y, context, text, mut w.tracker) else { return out }
-    let actions: Vec<ui.terminal.PaneAction> = []
-    w.picture.screens[0].state.handle_input(input, now, mut actions)
-    for action in move actions {
-        match move action {
-            .SendBytes(bytes) => out.push_bytes(bytes.view_of()),
-            .CopyText(copied) => { let _ = w.host.clipboard_write(copied) }
-            .RequestPaste => if w.host.clipboard_read() is .Some(pasted) {
-                let more: Vec<ui.terminal.PaneAction> = []
-                w.picture.screens[0].state.handle_input(.Paste(pasted), now, mut more)
-                for reply in move more { if move reply is .SendBytes(bytes) { out.push_bytes(bytes.view_of()) } }
-            }
-            _ => {}
-        }
-    }
-    out
-}

@@ -1,0 +1,95 @@
+namespace rex.app
+
+/// Gives an event of the window to the terminal, and gives back the bytes it typed.
+fn Window.typed(mut w: Window, event: ui.engine.HostEvent, text: str, now: u64) -> std.bytes.Bytes needs { ui.WindowHost } {
+    if w.picture.screens.is_empty() { return std.bytes.Bytes.new() }
+    let (x, y) = w.pointer ?? (0.0, 0.0)
+    let mods = mods_of(ui.terminal.mods_from_host(event.mods))
+    let button: rex.screen.Button = match ui.engine.button_from_mods(event.mods) { .Middle => .Middle, .Right => .Right, _ => .Left }
+    let pointer: Option<rex.screen.Pointer> = match event.kind {
+        ui.engine.EV_DOWN => .Some(.Pressed { button, x, y }),
+        ui.engine.EV_UP => .Some(.Released { button, x, y }),
+        ui.engine.EV_MOVE | ui.engine.EV_MODS => .Some(.Moved { x, y }),
+        ui.engine.EV_SCROLL => {
+            let steps = !ui.engine.wheel_precise(event.mods)
+            .Some(.Wheel { x, y, delta_x: event.a.to_f32() / 16.0, delta_y: 0.0 - event.b.to_f32() / 16.0, steps })
+        }
+        _ => .None,
+    }
+    if pointer is .Some(moved) {
+        w.picture.screens[0].screen.pointer(moved, mods, now, mut w.acts)
+        let _ = w.host.set_cursor(w.picture.screens[0].screen.cursor_shape())
+        return std.bytes.Bytes.new()
+    }
+    w.on_key(event, text, mods, now)
+}
+
+priv fn Window.on_key(mut w: Window, event: ui.engine.HostEvent, text: str, mods: rex.keys.Mods, now: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    if event.kind == ui.engine.EV_KEY && ui.terminal.key_from_host(event.a, ui.terminal.mods_from_host(event.mods)) is .Some(key) {
+        let context = rex.keys.Context { searching: w.picture.screens[0].screen.is_searching(), copy_mode: w.picture.screens[0].screen.is_copying() }
+        let press = rex.keys.Press { key: key_of(key), mods }
+        let matcher = std.mem.replace(mut w.matcher, rex.keys.Matcher.new())
+        let does = matcher.press(w.shortcuts, press, context) { command => w.picture.screens[0].screen.can(command) }
+        w.matcher = move matcher
+        if does is .Perform { command } && w.picture.screens[0].screen.run(command, now, mut w.acts) { return out }
+    }
+    let context = ui.terminal.InputContext { overlay_open: false, has_selection: false, platform: .Other }
+    let metrics = w.picture.screens[0].screen.pane.metrics
+    let size = w.picture.screens[0].screen.pane.term.size()
+    let .Some(input) = ui.terminal.translate_host_event(ui.engine.HostEvent { t_ns: now, ..event }, metrics, size, 0.0, 0.0, context, text, mut w.tracker) else { return out }
+    let press = match input {
+        .Key(key) => {
+            if key.action == .Release { return out }
+            rex.keys.Press { key: key_of(key.key), mods: mods_of(key.mods), text: key.text.clone() }
+        }
+        .Commit { text: typed, .. } => rex.keys.Press { key: first_letter(typed), text: typed.clone() },
+        .Preedit { text: composing, cursor } => {
+            w.picture.screens[0].screen.compose(composing, cursor)
+            return out
+        }
+        _ => return out,
+    }
+    if w.picture.screens[0].screen.is_copying() {
+        w.picture.screens[0].screen.copy_key(press, now, mut w.acts)
+    } else if w.picture.screens[0].screen.is_searching() {
+        w.picture.screens[0].screen.search_key(press, now, mut w.acts)
+    } else {
+        w.picture.screens[0].screen.typed(now)
+        match input {
+            .Key(key) => out.push_bytes(w.picture.screens[0].screen.pane.term.encode_key(key, .None).view_of()),
+            _ => out.push_str(press.text),
+        }
+    }
+    out
+}
+
+/// Does what the terminal asked for that isn't for the program.
+fn Window.settle_acts(mut w: Window) needs { ui.WindowHost } {
+    for act in std.mem.replace(mut w.acts, Vec.new()) {
+        match act {
+            .Copy(text) => { let _ = w.host.clipboard_write(text) }
+            // Until the window has notices, its title is the only place to say something.
+            .Open(link) => { let _ = w.host.set_title("$link") }
+            .Say(text) => { let _ = w.host.set_title(text) }
+            _ => {}
+        }
+    }
+}
+
+priv fn mods_of(mods: vt.KeyMods) -> rex.keys.Mods { rex.keys.Mods { ctrl: mods.ctrl, alt: mods.alt, shift: mods.shift, cmd: mods.super_key } }
+
+priv fn first_letter(text: str) -> rex.keys.Key {
+    for c in text.chars() { return if c == ' ' { .Space } else { .Char(c) } }
+    .Char(0)
+}
+
+priv fn key_of(key: vt.Key) -> rex.keys.Key {
+    match key {
+        .Char(c) => if c == ' ' { .Space } else { .Char(c) },
+        .Enter => .Enter, .Tab => .Tab, .Backspace => .Backspace, .Escape => .Escape, .Insert => .Insert, .Delete => .Delete
+        .Left => .Left, .Right => .Right, .Up => .Up, .Down => .Down, .Home => .Home, .End => .End, .PageUp => .PageUp, .PageDown => .PageDown
+        .F(3) => .F3,
+        _ => .Char(0),
+    }
+}

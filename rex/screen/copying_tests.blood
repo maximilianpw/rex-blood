@@ -1,0 +1,126 @@
+namespace rex.screen
+
+priv fn keys(mut s: Screen, text: str) -> Vec<Act> {
+    let acts: Vec<Act> = []
+    for press in typed_as(text) { s.copy_key(press, SECOND, mut acts) }
+    acts
+}
+
+priv fn copying(cols: u16, rows: u16, contents: str) -> Screen {
+    let s = screen_with(cols, rows, contents)
+    let acts: Vec<Act> = []
+    assert s.run(.EnterCopyMode, SECOND, mut acts)
+    assert s.is_copying()
+    s
+}
+
+test "copy mode selects, copies and gives the terminal back" {
+    let s = copying(20, 3, "\u{1b}[32malpha\u{1b}[m beta\r\ngamma")
+    assert s.mode_text() == .Some("Copy mode")
+    let acts = keys(mut s, "gvey")
+    assert acts == [Act.Selected("alpha"), Act.Copy("alpha")]
+    assert !s.is_copying() && !s.has_selection() && (s.mode_text() is .None)
+}
+
+test "yy copies a line that goes on over several rows whole" {
+    let s = copying(5, 4, "abcdefgh\r\nnext")
+    assert keys(mut s, "gyy") == [Act.Selected("abcdefgh"), Act.Copy("abcdefgh")]
+}
+
+test "leaving copy mode returns to where the terminal was" {
+    let s = copying(20, 3, lines_of(40))
+    let _ = keys(mut s, "g")
+    assert s.top_row() == 0
+    let _ = keys(mut s, "q")
+    assert s.pane.term.viewport_offset() == 0
+    s.scroll_lines(-10)
+    let top = s.top_row()
+    let acts: Vec<Act> = []
+    assert s.run(.EnterCopyMode, SECOND, mut acts)
+    let _ = keys(mut s, "G")
+    assert s.run(.ExitCopyMode, SECOND, mut acts)
+    assert s.top_row() == top
+}
+
+test "new output leaves copy mode where it is" {
+    let s = copying(20, 3, lines_of(10))
+    let _ = keys(mut s, "2kVj")
+    let top = s.top_row()
+    let selected = s.pane.term.selected_text()
+    s.feed("\r\nmore\r\nand more\r\nand more", 2 * SECOND)
+    assert s.top_row() == top
+    assert s.pane.term.selected_text() == selected
+    assert s.mode_text() == .Some("Copy mode, line selection, 3 from the bottom")
+}
+
+test "a program that takes over the screen ends copy mode" {
+    let s = copying(20, 3, lines_of(10))
+    let _ = keys(mut s, "kv")
+    s.feed("\u{1b}[?1049h", 2 * SECOND)
+    assert !s.is_copying() && !s.has_selection()
+    s.feed("\u{1b}[?1049l", 2 * SECOND)
+    assert !s.has_selection()
+}
+
+test "copy mode searches from its cursor in both directions" {
+    let s = copying(20, 4, "one foo\r\ntwo\r\nfoo three\r\nfour foo")
+    let _ = keys(mut s, "g/foo")
+    assert s.is_searching() && s.is_copying()
+    assert cursor_of(mut s) == Place { row: 0, col: 4 }
+    let acts: Vec<Act> = []
+    s.copy_key(key(.Enter), SECOND, mut acts)
+    assert !s.is_searching() && s.is_copying() && s.match_spans().len() == 3
+    let _ = keys(mut s, "n")
+    assert cursor_of(mut s) == Place { row: 2, col: 0 }
+    let _ = keys(mut s, "nn")
+    assert cursor_of(mut s) == Place { row: 0, col: 4 }
+    let _ = keys(mut s, "N")
+    assert cursor_of(mut s) == Place { row: 3, col: 5 }
+    let _ = keys(mut s, "?two")
+    s.copy_key(key(.Enter), SECOND, mut acts)
+    assert cursor_of(mut s) == Place { row: 1, col: 0 }
+}
+
+test "giving up a search in copy mode goes back to where it began" {
+    let s = copying(20, 3, lines_of(30))
+    let _ = keys(mut s, "?line 1")
+    assert cursor_of(mut s).row == 19
+    let acts: Vec<Act> = []
+    s.copy_key(key(.Escape), SECOND, mut acts)
+    assert !s.is_searching() && s.is_copying()
+    assert cursor_of(mut s).row == 29
+}
+
+test "copy mode works on compressed history" {
+    let s = screen_with(120, 3, lines_of(9000))
+    let _ = s.pane.compress_now(1000)
+    assert s.pane.term.primary.pages.cold_count > 0
+    let acts: Vec<Act> = []
+    assert s.run(.EnterCopyMode, SECOND, mut acts)
+    let _ = keys(mut s, "gvey")
+    let _ = s.pane.compress_now(1000)
+    s.feed("\r\nmore", SECOND)
+    assert s.pane.term.letter(0, 0) == 'l'
+}
+
+test "copy mode survives another grid and any output" {
+    verify.property(seed: 5, trials: 60) { mut t =>
+        let s = copying(12, 4, lines_of(t.pick(40) + 1))
+        for _ in 0..t.pick(30) {
+            match t.pick(4) {
+                0 => s.resize(grid((t.pick(30) + 1).to_u16(), (t.pick(10) + 1).to_u16()), SECOND),
+                1 => s.feed(["\r\nnew\r\nlines", "\u{1b}[2J", "\u{1b}[3J", "\u{1b}[?1049h", "\u{1b}[?1049l", "\u{1b}[H日本語"][t.pick(6)], SECOND),
+                2 => { let _ = keys(mut s, ["5k", "v", "V", "g", "G", "3w", "$", "?li", "n", "\u{1b}"][t.pick(10)]) }
+                _ => {
+                    let acts: Vec<Act> = []
+                    let _ = s.run(.EnterCopyMode, SECOND, mut acts)
+                }
+            }
+            s.settle()
+        }
+        let rows = s.pane.term.row_count()
+        match s.pane.term.selection() { .Some(sel) => sel.anchor.abs_row < rows && sel.focus.abs_row < rows, .None => true }
+    }
+}
+
+priv fn cursor_of(mut s: Screen) -> Place { match s.steered() { .Some(mode) => mode.cursor, .None => Place { row: 999, col: 999 } } }

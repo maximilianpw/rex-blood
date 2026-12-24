@@ -1,0 +1,150 @@
+namespace rex.screen
+
+/// The first row on the screen, counted from the oldest line that is kept.
+fn Screen.top_row(s: Screen) -> u64 { s.pane.term.scrollback_len().saturating_sub(s.pane.term.viewport_offset()) }
+
+/// How many rows have left the history for good. A row's number and this add up to a number for good.
+fn Screen.lost_rows(s: Screen) -> u64 { screen_of(s.pane.term).evicted_rows }
+
+fn Screen.scroll_to(mut s: Screen, target: vt.ScrollTarget) {
+    let was = s.pane.term.viewport_offset()
+    s.pane.term.scroll(target)
+    if s.pane.term.viewport_offset() == was { return }
+    s.undress()
+    s.pane.snap_dirty = true
+    s.dirty = true
+}
+
+/// Shows the history from a row on.
+fn Screen.show_from(mut s: Screen, row: u64) {
+    let offset = s.pane.term.scrollback_len().saturating_sub(row)
+    s.scroll_to(.Delta(offset.to_i64() - s.pane.term.viewport_offset().to_i64()))
+}
+
+/// Negative goes back.
+fn Screen.scroll_lines(mut s: Screen, lines: i64) {
+    if s.steered() is .Some(copying) {
+        let mode = move copying
+        mode.scroll(lines, s.pane.term)
+        s.steer(mode)
+        return
+    }
+    s.scroll_to(.Delta(0 - lines))
+}
+
+priv fn Screen.scroll_pages(mut s: Screen, count: f64) {
+    if !std.f64.is_finite(count) || count == 0.0 { return }
+    let rows = std.f64.clamp(count, -10_000.0, 10_000.0) * s.pane.term.rows().to_f64()
+    let whole = std.f64.round(rows).to_i64()
+    s.scroll_lines(if whole != 0 { whole } else if count < 0.0 { -1 } else { 1 })
+}
+
+priv fn Screen.jump_to_prompt(mut s: Screen, back: bool, mut acts: Vec<Act>) {
+    if s.pane.term.prompt_marks_len() == 0 {
+        acts.push(.Say("No prompts to jump to. The shell has to mark them, which its Rex integration does."))
+        return
+    }
+    let top = s.top_row()
+    let found = if back { s.pane.term.prev_prompt_row(top) } else { s.pane.term.next_prompt_row(top) }
+    let .Some(row) = found else {
+        if !back { s.scroll_to(.Bottom) }
+        return
+    }
+    let .Some(copying) = s.steered() else {
+        s.show_from(row)
+        return
+    }
+    let mode = move copying
+    mode.top = row
+    mode.go(Place { row, col: 0 }, s.pane.term)
+    s.steer(mode)
+}
+
+/// Runs scrolling, prompts (OSC 133), search, selection and copy mode. False for a command that isn't
+/// about a terminal's contents.
+pub fn Screen.run(mut s: Screen, command: rex.keys.Command, now: u64, mut acts: Vec<Act>) -> bool {
+    match command {
+        .Copy => {
+            if !s.has_selection() { return false }
+            acts.push(.Copy(s.pane.term.selected_text()))
+        }
+        .SelectAll => s.select_all(mut acts),
+        .EnterCopyMode => s.enter_copy_mode(),
+        .ExitCopyMode => s.leave_copy_mode(),
+        .OpenSearch => s.open_search(s.short_selection()),
+        .NextMatch => s.step_match(false),
+        .PreviousMatch => s.step_match(true),
+        .CloseSearch => s.give_up_search(),
+        .PreviousPrompt => s.jump_to_prompt(true, mut acts),
+        .NextPrompt => s.jump_to_prompt(false, mut acts),
+        .ScrollLines { count } => s.scroll_lines(count),
+        .ScrollPages { count } => s.scroll_pages(count),
+        .ScrollToTop => s.scroll_lines(0 - MANY_LINES),
+        .ScrollToBottom => s.scroll_lines(MANY_LINES),
+        _ => return false,
+    }
+    true
+}
+
+/// More than any history has.
+priv const MANY_LINES: i64 = 1_000_000_000
+
+/// Whether `run` would do something with it now.
+pub fn Screen.can(s: Screen, command: rex.keys.Command) -> bool {
+    match command {
+        .Copy => s.has_selection(),
+        .ExitCopyMode => s.is_copying(),
+        .CloseSearch => s.find.open,
+        .SelectAll | .EnterCopyMode | .OpenSearch | .NextMatch | .PreviousMatch | .PreviousPrompt | .NextPrompt => true,
+        .ScrollLines { .. } | .ScrollPages { .. } | .ScrollToTop | .ScrollToBottom => !s.pane.term.is_alt_screen() && s.pane.term.scrollback_len() > 0,
+        _ => false,
+    }
+}
+
+pub fn Screen.has_selection(s: Screen) -> bool { s.pane.term.selection() is .Some(_) }
+
+fn Screen.select(mut s: Screen, selection: vt.Selection) {
+    if s.pane.term.selection() == .Some(selection) { return }
+    s.undress()
+    s.pane.term.set_selection(selection)
+    s.pane.snap_dirty = true
+    s.dirty = true
+}
+
+fn Screen.clear_selection(mut s: Screen) {
+    if !s.has_selection() { return }
+    s.undress()
+    s.pane.term.clear_selection()
+    s.pane.snap_dirty = true
+    s.dirty = true
+}
+
+priv fn Screen.select_all(mut s: Screen, mut acts: Vec<Act>) {
+    let last = s.pane.term.row_count() - 1
+    let end = Place { row: last, col: s.pane.term.cols() - 1 }
+    if s.steered() is .Some(copying) {
+        let mode = move copying
+        mode.mark = .Some(Mark { at: Place { row: 0, col: 0 }, shape: .Char })
+        mode.go(end, s.pane.term)
+        s.steer(mode)
+    } else {
+        s.select(selection_between(Place { row: 0, col: 0 }, end, .Char))
+    }
+    s.announce_selection(mut acts)
+}
+
+/// The desktop's own convention: what is selected can be pasted with the middle button.
+fn Screen.announce_selection(s: Screen, mut acts: Vec<Act>) {
+    let text = s.pane.term.selected_text()
+    if text.is_empty() { return }
+    if s.look.copy_on_select { acts.push(.Copy(text.clone())) }
+    acts.push(.Selected(text))
+}
+
+priv const SHORT: u64 = 200
+
+/// The selection when it could be what to search for: one line, and not a long one.
+priv fn Screen.short_selection(s: Screen) -> str {
+    let text = s.pane.term.selected_text()
+    if text.len() > SHORT || text.contains("\n") || text.contains("\r") { "" } else { text }
+}

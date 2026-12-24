@@ -1,0 +1,143 @@
+namespace rex.screen
+
+/// Copy mode on one terminal.
+struct Copying {
+    mode: CopyMode
+    /// What the terminal had lost from its history when `mode` counted its rows.
+    lost: u64
+    full_screen: bool
+    /// Where the terminal was scrolled to, as a row that nothing renumbers. `.None` follows the output.
+    came_from: Option<u64>
+    /// The direction of the search that `n` repeats.
+    forward: bool = true
+    /// To come back to when a search is given up.
+    before_search: Option<CopyMode> = .None
+}
+
+pub fn Screen.is_copying(s: Screen) -> bool { s.copying is .Some(_) }
+
+/// Such as "Copy mode" or "Copy mode, line selection, 12 from the bottom", for the window's hint.
+pub fn Screen.mode_text(s: Screen) -> Option<str> {
+    let .Some(copying) = s.copying else { return .None }
+    .Some(copying.mode.describe(s.pane.term.viewport_offset()))
+}
+
+/// A key while copy mode is on and no shortcut took it.
+pub fn Screen.copy_key(mut s: Screen, press: rex.keys.Press, now: u64, mut acts: Vec<Act>) {
+    if s.find.open {
+        s.search_key(press, now, mut acts)
+        return
+    }
+    let .Some(mode) = s.steered() else { return }
+    let step = mode.key(press, s.pane.term)
+    s.steer(mode)
+    match step {
+        .Moved | .Unused => {}
+        .Leave => s.leave_copy_mode(),
+        .Yank(selection) => {
+            s.pane.term.set_selection(selection)
+            let text = s.pane.term.selected_text()
+            s.leave_copy_mode()
+            if text.is_empty() { return }
+            acts.push(.Selected(text.clone()))
+            acts.push(.Copy(text))
+        }
+        .Find { forward } => {
+            s.note_search(forward, s.steered())
+            s.open_search("")
+        }
+        .NextMatch { against } => s.step_match(s.searches_forward() != against)
+    }
+}
+
+fn Screen.enter_copy_mode(mut s: Screen) {
+    if s.copying is .Some(_) { return }
+    s.close_search()
+    s.clear_selection()
+    s.pane.term.decompress_all_scrollback()
+    let top = s.top_row()
+    let cursor = s.pane.term.cursor()
+    let rows = s.pane.term.rows()
+    let row = std.num.min(cursor.row + s.pane.term.viewport_offset(), rows - 1)
+    s.copying = .Some(Copying {
+        mode: CopyMode.start(Place { row: top + row, col: cursor.col }, top, s.pane.term)
+        lost: s.lost_rows()
+        full_screen: s.pane.term.is_alt_screen()
+        came_from: if s.pane.term.viewport_offset() == 0 { .None } else { .Some(top + s.lost_rows()) }
+    })
+    s.mouse.forget_drag()
+    s.apply_copy_mode()
+}
+
+fn Screen.leave_copy_mode(mut s: Screen) {
+    let .Some(copying) = std.mem.replace(mut s.copying, Option.None) else { return }
+    s.close_search()
+    s.clear_selection()
+    s.dirty = true
+    match copying.came_from {
+        .None => s.scroll_to(.Bottom),
+        .Some(row) => s.show_from(row.saturating_sub(s.lost_rows())),
+    }
+}
+
+/// A copy of copy mode's state to move about in, for `steer` to put back.
+fn Screen.steered(mut s: Screen) -> Option<CopyMode> {
+    // Reading a compressed page unpacks all of it for each cell.
+    if s.copying is .Some(_) && s.pane.term.primary.pages.cold_count > 0 { s.pane.term.decompress_all_scrollback() }
+    match s.copying { .Some(copying) => .Some(copying.mode.clone()), .None => .None }
+}
+
+/// Puts copy mode where `mode` is, and the terminal with it.
+fn Screen.steer(mut s: Screen, move mode: CopyMode) {
+    let .Some(copying) = s.copying.take() else { return }
+    s.copying = .Some(Copying { mode: move mode, ..copying })
+    s.apply_copy_mode()
+}
+
+/// `before` is where a search begins, until it is settled or given up.
+fn Screen.note_search(mut s: Screen, forward: bool, move before: Option<CopyMode>) {
+    let .Some(copying) = s.copying.take() else { return }
+    s.copying = .Some(Copying { forward, before_search: move before, ..copying })
+}
+
+fn Screen.searches_forward(s: Screen) -> bool { s.copying is .Some(copying) && copying.forward }
+
+fn Screen.apply_copy_mode(mut s: Screen) {
+    let (top, selected) = match s.copying { .Some(copying) => (copying.mode.top, copying.mode.selection()), .None => return }
+    s.show_from(top)
+    match selected {
+        .Some(selection) => s.select(selection),
+        .None => s.clear_selection(),
+    }
+    s.dirty = true
+}
+
+/// New output leaves copy mode where it is: rows that fall out of the history are counted off, and the
+/// view stays put. A program that takes over the screen or gives it back ends it.
+fn Screen.follow_output(mut s: Screen) {
+    let .Some(copying) = s.copying.take() else { return }
+    if copying.full_screen != s.pane.term.is_alt_screen() {
+        s.close_search()
+        s.pane.term.primary.selection = .None
+        s.clear_selection()
+        s.scroll_to(.Bottom)
+        return
+    }
+    let lost = s.lost_rows()
+    let mode = copying.mode.clone()
+    mode.lose_rows(lost - copying.lost)
+    mode.settle(s.pane.term)
+    s.copying = .Some(Copying { mode, lost, ..copying })
+    s.apply_copy_mode()
+}
+
+/// Another width numbers the rows anew, so what was selected can't be found again.
+fn Screen.recount_copy_mode(mut s: Screen) {
+    let .Some(copying) = s.copying.take() else { return }
+    let mode = copying.mode.clone()
+    mode.mark = .None
+    mode.top = s.top_row()
+    mode.settle(s.pane.term)
+    s.copying = .Some(Copying { mode, lost: s.lost_rows(), ..copying })
+    s.apply_copy_mode()
+}

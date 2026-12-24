@@ -1,0 +1,368 @@
+namespace rex.screen
+
+@derive(Copy, Eq, Show)
+enum Shape { Char, Line, Block }
+
+/// Where a selection started. It ends at the cursor.
+@derive(Copy, Eq, Show)
+struct Mark { at: Place, shape: Shape }
+
+/// Moving about and selecting with the keyboard alone, with vi's keys.
+///
+/// A plain state machine over `Lines`. The cursor and the mark are always in the history, and the
+/// cursor is always on the screen.
+@derive(Eq, Show)
+struct CopyMode {
+    cursor: Place
+    /// The first row on the screen.
+    top: u64
+    mark: Option<Mark> = .None
+    /// The column that moving up and down keeps to. `END` after `$`.
+    goal: Option<u64> = .None
+    /// 0 when no digit has been typed.
+    number: u64 = 0
+    waiting: Waiting = .Nothing
+    last_find: Option<LetterFind> = .None
+}
+
+/// The key that finishes what has been typed so far.
+@derive(Copy, Eq, Show)
+enum Waiting {
+    Nothing
+    Letter { forward: bool, short: bool }
+    /// The second `y` of `yy`.
+    Yank
+}
+
+/// What a key asks of the screen besides moving.
+@derive(Copy, Eq, Show)
+enum CopyStep {
+    Moved
+    /// Not a key of copy mode.
+    Unused
+    Leave
+    Yank(vt.Selection)
+    Find { forward: bool }
+    /// The next match in the direction of the search, or against it.
+    NextMatch { against: bool }
+}
+
+priv const END: u64 = std.u64.MAX
+priv const MAX_NUMBER: u64 = 9999
+
+fn CopyMode.start<L: Lines>(at: Place, top: u64, lines: L) -> CopyMode {
+    let m = CopyMode { cursor: at, top }
+    m.settle(lines)
+    m
+}
+
+/// Puts everything back inside the history after the lines changed, and the cursor on the screen.
+fn CopyMode.settle<L: Lines>(mut m: CopyMode, lines: L) {
+    m.cursor = m.inside(m.cursor, lines)
+    if m.mark is .Some(mark) {
+        let last = lines.row_count() - 1
+        let at = Place { row: std.num.min(mark.at.row, last), col: std.num.min(mark.at.col, lines.width() - 1) }
+        m.mark = .Some(Mark { at: head(lines, at), shape: mark.shape })
+    }
+    m.top = std.num.min(m.top, lines.row_count() - lines.height())
+    if m.cursor.row < m.top { m.top = m.cursor.row }
+    if m.cursor.row >= m.top + lines.height() { m.top = m.cursor.row + 1 - lines.height() }
+}
+
+/// The cursor stays on what is written in a row, except in a block, which has to be able to end past
+/// the end of a short line.
+priv fn CopyMode.inside<L: Lines>(m: CopyMode, p: Place, lines: L) -> Place {
+    let row = std.num.min(p.row, lines.row_count() - 1)
+    let in_block = m.mark is .Some(mark) && mark.shape == .Block
+    let limit = if in_block { lines.width() - 1 } else { last_col(lines, row) }
+    head(lines, Place { row, col: std.num.min(p.col, limit) })
+}
+
+/// The oldest `rows` lines are gone.
+fn CopyMode.lose_rows(mut m: CopyMode, rows: u64) {
+    m.top = m.top.saturating_sub(rows)
+    m.cursor = without_rows(m.cursor, rows)
+    if m.mark is .Some(mark) { m.mark = .Some(Mark { at: without_rows(mark.at, rows), shape: mark.shape }) }
+}
+
+priv fn without_rows(p: Place, rows: u64) -> Place {
+    if p.row >= rows { Place { row: p.row - rows, col: p.col } } else { Place { row: 0, col: 0 } }
+}
+
+fn CopyMode.go<L: Lines>(mut m: CopyMode, to: Place, lines: L) {
+    m.goal = .None
+    m.cursor = to
+    m.settle(lines)
+}
+
+fn CopyMode.selection(m: CopyMode) -> Option<vt.Selection> {
+    let .Some(mark) = m.mark else { return .None }
+    let kind: vt.SelectionKind = match mark.shape { .Char => .Char, .Line => .Line, .Block => .Block }
+    .Some(vt.Selection { anchor: vt.AbsPoint.new(mark.at.row, mark.at.col), focus: vt.AbsPoint.new(m.cursor.row, m.cursor.col), kind })
+}
+
+/// Moves the view and keeps the cursor on it.
+fn CopyMode.scroll<L: Lines>(mut m: CopyMode, rows: i64, lines: L) {
+    m.top = std.num.min(moved(m.top, rows), lines.row_count() - lines.height())
+    let row = std.num.max(m.top, std.num.min(m.cursor.row, m.top + lines.height() - 1))
+    if row != m.cursor.row { m.to_row(row, lines) }
+}
+
+priv fn moved(at: u64, by: i64) -> u64 {
+    if by < 0 { at.saturating_sub((0 - by).to_u64()) } else { at + by.to_u64() }
+}
+
+priv fn CopyMode.to_row<L: Lines>(mut m: CopyMode, row: u64, lines: L) {
+    let goal = m.goal ?? m.cursor.col
+    m.cursor = Place { row, col: goal }
+    m.settle(lines)
+    m.goal = .Some(goal)
+}
+
+/// Moves the view and the cursor alike.
+priv fn CopyMode.page<L: Lines>(mut m: CopyMode, rows: i64, lines: L) {
+    let row = std.num.min(moved(m.cursor.row, rows), lines.row_count() - 1)
+    m.top = std.num.min(moved(m.top, rows), lines.row_count() - lines.height())
+    m.to_row(row, lines)
+}
+
+/// One key. With Shift, the arrows and their neighbours select as they do in a text field.
+fn CopyMode.key<L: Lines>(mut m: CopyMode, press: rex.keys.Press, lines: L) -> CopyStep {
+    let waiting = std.mem.replace(mut m.waiting, Waiting.Nothing)
+    if press.key == .Escape || (press.mods.ctrl && press.key == .Char('c')) { return m.step_back(waiting) }
+    if waiting is .Letter { forward, short } {
+        let .Some(letter) = letter_of(press) else { return .Moved }
+        m.find_letter(LetterFind { letter, forward, short }, false, lines)
+        return .Moved
+    }
+    if m.takes_digit(press) { return .Moved }
+    let typed = m.number
+    m.number = 0
+    if waiting == .Yank && letter_of(press) == .Some('y') { return m.whole_lines(std.num.max(typed, 1), lines) }
+    if press.mods.cmd || press.mods.ctrl || press.mods.alt { return m.chord(press, typed, lines) }
+    match press.key {
+        .Char(_) => match letter_of(press) { .Some(letter) => m.letter(letter, typed, lines), .None => .Unused },
+        .Enter => m.take(lines),
+        _ => m.named(press, typed, lines),
+    }
+}
+
+/// Escape takes back one thing at a time: what is half typed, then the selection, then copy mode.
+priv fn CopyMode.step_back(mut m: CopyMode, waiting: Waiting) -> CopyStep {
+    if waiting != .Nothing || m.number > 0 {
+        m.number = 0
+        return .Moved
+    }
+    if m.mark is .None { return .Leave }
+    m.mark = .None
+    .Moved
+}
+
+priv fn letter_of(press: rex.keys.Press) -> Option<u32> {
+    match press.key {
+        .Char(c) => .Some(if press.mods.shift && c >= 'a' && c <= 'z' { c - 32 } else { c }),
+        .Space => .Some(' '),
+        _ => .None,
+    }
+}
+
+priv fn CopyMode.takes_digit(mut m: CopyMode, press: rex.keys.Press) -> bool {
+    if press.mods.ctrl || press.mods.alt || press.mods.cmd { return false }
+    let .Char(c) = press.key else { return false }
+    if c < '0' || c > '9' || (c == '0' && m.number == 0) { return false }
+    m.number = std.num.min(m.number * 10 + (c - '0').to_u64(), MAX_NUMBER)
+    true
+}
+
+priv fn CopyMode.letter<L: Lines>(mut m: CopyMode, letter: u32, typed: u64, lines: L) -> CopyStep {
+    let times = std.num.max(typed, 1)
+    match letter {
+        'h' => m.left(times, lines),
+        'l' | ' ' => m.right(times, lines),
+        'k' => m.up(times, lines),
+        'j' => m.down(times, lines),
+        'w' => m.repeat(times, lines) { p => word_forward(lines, p, false) },
+        'W' => m.repeat(times, lines) { p => word_forward(lines, p, true) },
+        'b' => m.repeat(times, lines) { p => word_back(lines, p, false) },
+        'B' => m.repeat(times, lines) { p => word_back(lines, p, true) },
+        'e' => m.repeat(times, lines) { p => word_end(lines, p, false) },
+        'E' => m.repeat(times, lines) { p => word_end(lines, p, true) },
+        '{' => m.repeat(times, lines) { p => paragraph_back(lines, p) },
+        '}' => m.repeat(times, lines) { p => paragraph_forward(lines, p) },
+        '0' => m.go(Place { row: m.cursor.row, col: 0 }, lines),
+        '^' => m.go(Place { row: m.cursor.row, col: first_col(lines, m.cursor.row) }, lines),
+        '$' => m.to_line_end(times, lines),
+        'g' => m.go(Place { row: typed.saturating_sub(1), col: 0 }, lines),
+        'G' => m.go(Place { row: if typed > 0 { typed - 1 } else { lines.row_count() - 1 }, col: 0 }, lines),
+        'H' => m.to_row(m.top + std.num.min(times, lines.height()) - 1, lines),
+        'M' => m.to_row(m.top + (lines.height() - 1) / 2, lines),
+        'L' => m.to_row(m.top + lines.height() - std.num.min(times, lines.height()), lines),
+        '%' => if matching_bracket(lines, m.cursor) is .Some(at) { m.go(at, lines) },
+        'f' => m.waiting = .Letter { forward: true, short: false },
+        'F' => m.waiting = .Letter { forward: false, short: false },
+        't' => m.waiting = .Letter { forward: true, short: true },
+        'T' => m.waiting = .Letter { forward: false, short: true },
+        ';' | ',' => if m.last_find is .Some(last) {
+            for _ in 0..times { m.find_letter(LetterFind { forward: last.forward == (letter == ';'), ..last }, true, lines) }
+            m.last_find = .Some(last)
+        },
+        'v' => m.toggle(.Char, lines),
+        'V' => m.toggle(.Line, lines),
+        'o' => if m.mark is .Some(mark) {
+            m.mark = .Some(Mark { at: m.cursor, shape: mark.shape })
+            m.go(mark.at, lines)
+        },
+        'y' => {
+            if m.mark is .Some(_) { return m.take(lines) }
+            m.waiting = .Yank
+            m.number = typed
+        }
+        'Y' => return m.whole_lines(times, lines),
+        'D' => return .Yank(selection_between(m.cursor, Place { row: m.cursor.row, col: last_col(lines, m.cursor.row) }, .Char)),
+        '/' => return .Find { forward: true },
+        '?' => return .Find { forward: false },
+        'n' => return .NextMatch { against: false },
+        'N' => return .NextMatch { against: true },
+        'q' => return .Leave,
+        _ => return .Unused,
+    }
+    .Moved
+}
+
+priv fn CopyMode.named<L: Lines>(mut m: CopyMode, press: rex.keys.Press, typed: u64, lines: L) -> CopyStep {
+    let times = std.num.max(typed, 1)
+    let extends = press.mods.shift
+    match press.key {
+        .Left | .Backspace => m.extend(extends && press.key == .Left, lines) { mut m => m.left(times, lines) },
+        .Right | .Space => m.extend(extends && press.key == .Right, lines) { mut m => m.right(times, lines) },
+        .Up => m.extend(extends, lines) { mut m => m.up(times, lines) },
+        .Down => m.extend(extends, lines) { mut m => m.down(times, lines) },
+        .Home => m.extend(extends, lines) { mut m => m.go(Place { row: m.cursor.row, col: 0 }, lines) },
+        .End => m.extend(extends, lines) { mut m => m.to_line_end(times, lines) },
+        .PageUp => m.extend(extends, lines) { mut m => m.page(0 - page_rows(times, lines), lines) },
+        .PageDown => m.extend(extends, lines) { mut m => m.page(page_rows(times, lines), lines) },
+        _ => return .Unused,
+    }
+    .Moved
+}
+
+priv fn CopyMode.chord<L: Lines>(mut m: CopyMode, press: rex.keys.Press, typed: u64, lines: L) -> CopyStep {
+    let times = std.num.max(typed, 1)
+    let mods = press.mods
+    if mods.ctrl && !mods.alt && !mods.cmd && !mods.shift {
+        let .Char(c) = press.key else { return .Unused }
+        let half = std.num.max(lines.height() / 2, 1)
+        match c {
+            'u' => m.page(0 - (half * times).to_i64(), lines),
+            'd' => m.page((half * times).to_i64(), lines),
+            'b' => m.page(0 - page_rows(times, lines), lines),
+            'f' => m.page(page_rows(times, lines), lines),
+            'y' => m.scroll(0 - times.to_i64(), lines),
+            'e' => m.scroll(times.to_i64(), lines),
+            'v' => m.toggle(.Block, lines),
+            _ => return .Unused,
+        }
+        return .Moved
+    }
+    if !mods.shift { return .Unused }
+    if mods.alt && !mods.cmd && !mods.ctrl {
+        match press.key {
+            .Left => m.extend(true, lines) { mut m => m.repeat(times, lines) { p => word_back(lines, p, false) } },
+            .Right => m.extend(true, lines) { mut m => m.repeat(times, lines) { p => word_end(lines, p, false) } },
+            _ => return .Unused,
+        }
+        return .Moved
+    }
+    if !mods.cmd || mods.alt || mods.ctrl { return .Unused }
+    match press.key {
+        .Left => m.extend(true, lines) { mut m => m.go(Place { row: m.cursor.row, col: 0 }, lines) },
+        .Right => m.extend(true, lines) { mut m => m.to_line_end(1, lines) },
+        .Up => m.extend(true, lines) { mut m => m.go(Place { row: 0, col: 0 }, lines) },
+        .Down => m.extend(true, lines) { mut m =>
+            let last = lines.row_count() - 1
+            m.go(Place { row: last, col: last_col(lines, last) }, lines)
+        },
+        _ => return .Unused,
+    }
+    .Moved
+}
+
+/// As vi does, two rows of the last page stay in sight.
+priv fn page_rows<L: Lines>(times: u64, lines: L) -> i64 { (std.num.max(lines.height(), 3) - 2).to_i64() * times.to_i64() }
+
+priv fn CopyMode.extend<L: Lines>(mut m: CopyMode, extends: bool, lines: L, go: (mut CopyMode) -> ()) {
+    if extends && (m.mark is .None) { m.mark = .Some(Mark { at: m.cursor, shape: .Char }) }
+    go(mut m)
+}
+
+/// Stops early where a motion leads nowhere, so that no number makes it slow.
+priv fn CopyMode.repeat<L: Lines>(mut m: CopyMode, times: u64, lines: L, motion: (Place) -> Place) {
+    let at = m.cursor
+    for _ in 0..times {
+        let next = motion(at)
+        if next == at { break }
+        at = next
+    }
+    m.go(at, lines)
+}
+
+priv fn CopyMode.left<L: Lines>(mut m: CopyMode, times: u64, lines: L) {
+    m.repeat(times, lines) { p => if p.col == 0 { p } else { head(lines, Place { row: p.row, col: p.col - 1 }) } }
+}
+
+priv fn CopyMode.right<L: Lines>(mut m: CopyMode, times: u64, lines: L) {
+    m.repeat(times, lines) { p =>
+        let wide: u64 = if lines.letter(p.row, p.col + 1) == TAIL { 2 } else { 1 }
+        if p.col + wide < lines.width() { Place { row: p.row, col: p.col + wide } } else { p }
+    }
+}
+
+priv fn CopyMode.up<L: Lines>(mut m: CopyMode, times: u64, lines: L) { m.to_row(m.cursor.row.saturating_sub(times), lines) }
+
+priv fn CopyMode.down<L: Lines>(mut m: CopyMode, times: u64, lines: L) { m.to_row(std.num.min(m.cursor.row + times, lines.row_count() - 1), lines) }
+
+priv fn CopyMode.to_line_end<L: Lines>(mut m: CopyMode, times: u64, lines: L) {
+    m.goal = .Some(END)
+    m.down(times - 1, lines)
+}
+
+priv fn CopyMode.find_letter<L: Lines>(mut m: CopyMode, find: LetterFind, again: bool, lines: L) {
+    m.last_find = .Some(find)
+    if find_letter(lines, m.cursor, find, again) is .Some(at) { m.go(at, lines) }
+}
+
+priv fn CopyMode.toggle<L: Lines>(mut m: CopyMode, shape: Shape, lines: L) {
+    m.mark = match m.mark {
+        .Some(mark) => if mark.shape == shape { .None } else { .Some(Mark { at: mark.at, shape }) },
+        .None => .Some(Mark { at: m.cursor, shape }),
+    }
+    m.settle(lines)
+}
+
+priv fn CopyMode.take<L: Lines>(m: CopyMode, lines: L) -> CopyStep {
+    match m.selection() { .Some(selection) => .Yank(selection), .None => .Leave }
+}
+
+priv fn CopyMode.whole_lines<L: Lines>(m: CopyMode, count: u64, lines: L) -> CopyStep {
+    let row = std.num.min(m.cursor.row + count - 1, lines.row_count() - 1)
+    .Yank(selection_between(m.cursor, Place { row, col: 0 }, .Line))
+}
+
+fn selection_between(from: Place, to: Place, kind: vt.SelectionKind) -> vt.Selection {
+    vt.Selection { anchor: vt.AbsPoint.new(from.row, from.col), focus: vt.AbsPoint.new(to.row, to.col), kind }
+}
+
+/// Such as "Copy mode, line selection, 12 from the bottom".
+fn CopyMode.describe(m: CopyMode, from_bottom: u64) -> str {
+    let text = "Copy mode"
+    if m.mark is .Some(mark) {
+        text.push(match mark.shape { .Char => ", character selection", .Line => ", line selection", .Block => ", block selection" })
+    }
+    if from_bottom > 0 { text.push(", $from_bottom from the bottom") }
+    text
+}
+
+fn CopyMode.shown_cursor(m: CopyMode, rows: u64) -> vt.CursorSnapshot {
+    if m.cursor.row < m.top || m.cursor.row >= m.top + rows { return .ScrolledAway }
+    .Visible { row: m.cursor.row - m.top, col: m.cursor.col, shape: .Block, blink: false }
+}
