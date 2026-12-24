@@ -9,7 +9,7 @@ pub struct Paths {
     pub state: str
     /// The directory of the themes that were imported. Empty when there is none.
     pub themes: str = ""
-    /// The person's own.
+    /// Empty when it isn't known.
     pub home: str = ""
 }
 
@@ -18,9 +18,9 @@ pub fn Paths.find() -> Paths needs { std.sys.Env } {
     Paths {
         config: std.path.join(directory, "config.toml")
         lua: .Some(std.path.join(directory, "init.lua"))
-        state: std.path.join(absolute("XDG_STATE_HOME") ?? std.path.join(home(), ".local/state"), "rex-blood/state.toml")
-        themes: std.path.join(absolute("XDG_DATA_HOME") ?? std.path.join(home(), ".local/share"), "rex-blood/themes")
-        home: home()
+        state: std.path.join(absolute("XDG_STATE_HOME") ?? std.path.join(home_or_root(), ".local/state"), "rex-blood/state.toml")
+        themes: std.path.join(absolute("XDG_DATA_HOME") ?? std.path.join(home_or_root(), ".local/share"), "rex-blood/themes")
+        home: std.sys.Env.var_non_empty("HOME") ?? ""
     }
 }
 
@@ -34,9 +34,9 @@ fn Paths.with_config(paths: Paths, config: str) -> Paths { Paths { config: confi
 /// Where Rex Rune keeps its files.
 fn rune_directory() -> str needs { std.sys.Env } { std.sys.Env.var_non_empty("REX_CONFIG_DIR") ?? std.path.join(config_home(), "rex-rune") }
 
-priv fn home() -> str needs { std.sys.Env } { std.sys.Env.var_non_empty("HOME") ?? "/" }
+priv fn home_or_root() -> str needs { std.sys.Env } { std.sys.Env.var_non_empty("HOME") ?? "/" }
 
-priv fn config_home() -> str needs { std.sys.Env } { absolute("XDG_CONFIG_HOME") ?? std.path.join(home(), ".config") }
+priv fn config_home() -> str needs { std.sys.Env } { absolute("XDG_CONFIG_HOME") ?? std.path.join(home_or_root(), ".config") }
 
 /// The XDG rules say to ignore a relative path.
 priv fn absolute(name: str) -> Option<str> needs { std.sys.Env } {
@@ -51,6 +51,26 @@ pub fn local_server() -> rex.wire.Endpoint needs { std.sys.Env } fails { rex.wir
         fail rex.wire.BadEndpoint { why: "XDG_RUNTIME_DIR isn't set, so the local server can't be found. Set REX_SERVER to its address." }
     }
     rex.wire.Endpoint.default_local(runtime)
+}
+
+/// Where the desktop keeps downloads, or empty when nobody can say.
+fn downloads_folder(home: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let named = std.sys.Env.var_non_empty("XDG_DOWNLOAD_DIR") ?? ""
+    if named.is_empty() && !home.is_empty() {
+        let read = try std.sys.Fs.read("${config_home()}/user-dirs.dirs")
+        if read is .Ok(dirs) { named = download_dir_in(str.from_utf8_lossy(dirs)) }
+    }
+    if named.starts_with("$$HOME/") && !home.is_empty() { named = "$home${named[5..]}" }
+    if named.starts_with("/") { named } else if home.starts_with("/") { "$home/Downloads" } else { "" }
+}
+
+/// What `user-dirs.dirs` says, as it writes it.
+fn download_dir_in(dirs: str) -> str {
+    for line in dirs.split("\n") {
+        let parts = line.split("\"")
+        if parts.len() == 3 && parts[0].trim() == "XDG_DOWNLOAD_DIR=" { return parts[1].clone() }
+    }
+    ""
 }
 
 /// More than any config a person writes.
@@ -171,10 +191,13 @@ priv fn known_theme(mut parsed: rex.config.Parsed, path: str, place: Option<rex.
     current.clone()
 }
 
-/// One line for each problem in `parsed`, with its place if it has one. `path` is the config's own.
-pub fn problem_lines(path: str, parsed: rex.config.Parsed) -> Vec<str> {
-    [problem_line(path, problem) for problem in parsed.problems]
+fn Files.all_problem_lines(f: Files) -> Vec<str> {
+    let lines = problem_lines(f.source.path(f.paths), f.parsed.problems)
+    lines.append_move(problem_lines("", f.theme_files.problems))
+    lines
 }
+
+fn problem_lines(config_path: str, problems: Vec<rex.config.Problem>) -> Vec<str> { [problem_line(config_path, problem) for problem in problems] }
 
 fn problem_line(path: str, problem: rex.config.Problem) -> str {
     let file = if problem.file.is_empty() { path.clone() } else { std.path.join(std.path.parent(path) ?? "", problem.file) }
@@ -322,7 +345,7 @@ fn Files.save(mut f: Files, state: rex.config.State) -> Option<str> needs { std.
     for attempt in 0..TRIES {
         if attempt > 0 { std.sys.Clock.sleep(std.time.nanos(PAUSE)) }
         try {
-            make_dirs(std.path.parent(path) ?? "/")?
+            std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
             return std.sys.Fs.with_lock("$path.lock", .ExclusiveNonBlocking) { f.save_alone(state)? }?
         } catch {
             std.sys.IoError { kind: .WouldBlock, .. } => continue,
@@ -355,17 +378,9 @@ priv fn Files.save_alone(mut f: Files, state: rex.config.State) -> Option<str> n
     note
 }
 
-/// Makes the directories on the way too.
 fn write_file(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    make_dirs(std.path.parent(path) ?? "/")?
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
     std.sys.Fs.write_atomic(path, std.bytes.of_str(text))?
-}
-
-fn make_dirs(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    if std.sys.Fs.exists(path)? { return }
-    make_dirs(std.path.parent(path) ?? "/")?
-    // Another window can be making it at the same time.
-    std.sys.Fs.create_dir(path) catch { std.sys.IoError { kind: .Exists, .. } => return, _ => ? }
 }
 
 /// Remembers how large the window is and what it showed. Answers as `save` does.
@@ -390,18 +405,21 @@ fn App.note_kept(mut a: App) {
     a.errands.push(.SaveState)
 }
 
-/// What the config calls this client, or else the name of this computer.
-fn client_name(config: rex.config.Config) -> str needs { std.sys.Env } {
-    config.client.label.clone() ?? (std.sys.Env.hostname() catch { std.sys.IoError { .. } => "rex-blood" })
-}
+priv fn computer_name() -> str needs { std.sys.Env } { std.sys.Env.hostname() catch { std.sys.IoError { .. } => "rex-blood" } }
 
-fn Files.info(f: Files, client_name: str) -> Info needs { std.sys.Fs, std.sys.Env } {
+/// What the servers are told that this client is called.
+fn client_label(config: rex.config.Config) -> str needs { std.sys.Env } { config.client.label.clone() ?? computer_name() }
+
+fn Files.config(f: Files) -> rex.config.Config { rex.config.apply(f.parsed.config, f.parsed.set, f.state) }
+
+fn Files.info(f: Files) -> Info needs { std.sys.Fs, std.sys.Env } {
     let session = std.sys.Env.var_non_empty("XDG_SESSION_TYPE") ?? ""
     let desktop = std.sys.Env.var_non_empty("XDG_CURRENT_DESKTOP") ?? ""
     let config_path = f.source.path(f.paths)
     Info {
         config_writable: is_writable(config_path), config_path, state_path: f.paths.state.clone(), version: VERSION
-        client_name: client_name.clone(), home: f.paths.home.clone(), desktop: std.text.strip_prefix("$session $desktop", " ") ?? "$session $desktop"
+        desktop: std.text.strip_prefix("$session $desktop", " ") ?? "$session $desktop", computer_name: computer_name()
+        home: f.paths.home.clone(), downloads_folder: downloads_folder(f.paths.home)
     }
 }
 

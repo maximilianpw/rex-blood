@@ -1,21 +1,9 @@
 namespace rex.app
 
-/// A program's question for the clipboard that was put to the person, and that a yes hasn't answered yet.
 @derive(Copy)
-struct Reading {
-    pane: rex.link.PaneId
-    question: rex.screen.ClipboardQuestion
-    /// Since when the person can have read it: since it came up or something was typed.
-    readable_at: u64
-    /// When its program last asked.
-    heard_at: u64
-}
+struct ClipboardReader { pane: rex.link.PaneId, question: rex.screen.ClipboardQuestion, last_asked_at: u64 }
 
-/// A program's wish to put a text on the clipboard, as `Reading`.
-struct Writing { spot: rex.client.Spot, text: str, readable_at: u64, heard_at: u64 }
-
-/// An Enter this soon after the question came up, or after other keys, was typed for something else.
-const TOO_SOON: u64 = 600_000_000
+struct ClipboardWriter { spot: rex.client.Spot, last_asked_at: u64 }
 
 /// A program that got a no has to be silent this long before the person is asked again. One that asks
 /// without end would otherwise keep every key from its terminal.
@@ -30,23 +18,18 @@ fn App.clipboard_asked(mut a: App, pane: rex.link.PaneId, question: rex.screen.C
     match a.config.clipboard.read {
         .Deny => {}
         .Allow => a.give_to_program(pane, question),
-        .Ask => if a.waiting_reader is .Some(last) && last.pane == pane && now < last.heard_at + SILENCE {
-            a.waiting_reader = .Some(Reading { heard_at: now, ..last })
-        } else if !a.panels.is_open() {
-            a.ask_about_clipboard(Reading { pane, question, readable_at: now, heard_at: now })
-        }
+        .Ask => if a.clipboard_reader is .Some(last) && last.pane == pane && now < last.last_asked_at + SILENCE {
+            a.clipboard_reader = .Some(ClipboardReader { last_asked_at: now, ..last })
+        } else if !a.panels.is_open() { a.ask_to_read(pane, question, now) }
     }
 }
 
-priv fn App.ask_about_clipboard(mut a: App, reading: Reading) {
-    let .Some(spot) = a.client.spot_of(reading.pane) else { return }
-    let host = match a.client.hosts().find({ row => row.host == spot.host }) {
-        .Some(row) if !row.local => row.name.clone(),
-        _ => "this computer",
-    }
+priv fn App.ask_to_read(mut a: App, pane: rex.link.PaneId, question: rex.screen.ClipboardQuestion, now: u64) {
+    let .Some(spot) = a.client.spot_of(pane) else { return }
+    let host = a.name_of(spot.host) ?? "this computer"
     let name = rex.model.clean_text(a.client.block_name(spot.block), 60)
-    let wanted = if reading.question.is_about_selected() { "which text was selected last" } else { "what is on the clipboard" }
-    a.waiting_reader = .Some(reading)
+    let wanted = if question.is_about_selected() { "which text was selected last" } else { "what is on the clipboard" }
+    a.clipboard_reader = .Some(ClipboardReader { pane, question, last_asked_at: now })
     a.panels.confirm(
         rex.client.Confirm {
             title: "Let a program read the clipboard?"
@@ -54,25 +37,13 @@ priv fn App.ask_about_clipboard(mut a: App, reading: Reading) {
             accept: "Allow"
             destructive: false
         },
-        .GiveClipboard(reading.pane),
+        .GiveClipboard(pane),
     )
-    a.stale = true
+    a.guard_question(now)
 }
 
-/// The person said yes.
-fn App.allow_reading(mut a: App, pane: rex.link.PaneId, now: u64) {
-    let .Some(reading) = a.waiting_reader.take() else { return }
-    if reading.pane != pane { return }
-    if now < reading.readable_at + TOO_SOON { a.ask_about_clipboard(Reading { readable_at: now, ..reading }) } else {
-        a.give_to_program(pane, reading.question)
-    }
-}
-
-/// Something was typed while a panel is open, by a person who may not have seen the question yet.
-fn App.typed_over_question(mut a: App, now: u64) {
-    if a.waiting_reader is .Some(reading) { a.waiting_reader = .Some(Reading { readable_at: now, ..reading }) }
-    if a.waiting_writer.take() is .Some(writing) { a.waiting_writer = .Some(Writing { readable_at: now, ..writing }) }
-    if a.offered.take() is .Some(offered) { a.offered = .Some(Offered { readable_at: now, ..offered }) }
+fn App.allow_reading(mut a: App, pane: rex.link.PaneId) {
+    if a.clipboard_reader.take() is .Some(reader) && reader.pane == pane { a.give_to_program(pane, reader.question) }
 }
 
 /// A program has a text for the clipboard.
@@ -81,19 +52,15 @@ fn App.clipboard_offered(mut a: App, spot: rex.client.Spot, text: str, now: u64)
         .Allow => a.errands.push(.SetClipboard(text.clone())),
         .Deny => {}
         .Ask => {
-            let is_repeated = a.waiting_writer is .Some(last) && last.spot == spot && now < last.heard_at + SILENCE
-            if is_repeated {
-                if a.waiting_writer.take() is .Some(last) { a.waiting_writer = .Some(Writing { heard_at: now, ..last }) }
-            } else if !a.panels.is_open() {
-                a.ask_to_write(Writing { spot: spot.clone(), text: text.clone(), readable_at: now, heard_at: now })
-            }
+            if a.clipboard_writer is .Some(last) && last.spot == spot && now < last.last_asked_at + SILENCE {
+                a.clipboard_writer = .Some(ClipboardWriter { spot: spot.clone(), last_asked_at: now })
+            } else if !a.panels.is_open() { a.ask_to_write(spot, text, now) }
         }
     }
 }
 
-priv fn App.ask_to_write(mut a: App, move writing: Writing) {
-    let text = writing.text.clone()
-    a.waiting_writer = .Some(move writing)
+priv fn App.ask_to_write(mut a: App, spot: rex.client.Spot, text: str, now: u64) {
+    a.clipboard_writer = .Some(ClipboardWriter { spot: spot.clone(), last_asked_at: now })
     a.panels.confirm(
         rex.client.Confirm {
             title: "Let a program use the clipboard?"
@@ -101,16 +68,14 @@ priv fn App.ask_to_write(mut a: App, move writing: Writing) {
             accept: "Allow"
             destructive: false
         },
-        .Copy(text),
+        .Copy(text.clone()),
     )
-    a.stale = true
+    a.guard_question(now)
 }
 
-/// The person said yes to a text for the clipboard.
-fn App.allow_writing(mut a: App, text: str, now: u64) {
-    let .Some(writing) = a.waiting_writer.take() else { return }
-    if writing.text != text { return }
-    if now < writing.readable_at + TOO_SOON { a.ask_to_write(Writing { readable_at: now, ..writing }) } else { a.errands.push(.SetClipboard(text.clone())) }
+fn App.allow_writing(mut a: App, text: str) {
+    a.clipboard_writer = .None
+    a.errands.push(.SetClipboard(text.clone()))
 }
 
 priv fn preview(text: str) -> str {

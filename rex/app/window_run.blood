@@ -60,7 +60,7 @@ priv fn show_window(stand: std.sync.Shared<std.sync.Mutex<Stand>>, server: Optio
     fails { std.sys.IoError }
 {
     let size = files.state.window ?? rex.config.WindowSize { width: 1280, height: 800 }
-    let .Some(window) = Window.open(size.width.to_f32(), size.height.to_f32(), true, app_id) else {
+    let .Some(window) = Window.open(size.width.to_f32(), size.height.to_f32(), true, app_id, options.clone()) else {
         std.sys.Stdio.eprintln("rex-blood can't open a window here. It needs Wayland or X11, and Vulkan.")
         return 1
     }
@@ -78,8 +78,7 @@ priv fn show_window(stand: std.sync.Shared<std.sync.Mutex<Stand>>, server: Optio
     let done = std.sync.Channel.unbounded<LuaConfig>()
     defer std.sync.Channel.release(move done)
     let caller = std.perf.thread_id()
-    let name = client_name(rex.config.apply(files.parsed.config, files.parsed.set, files.state))
-    let identity = rex.link.Identity { name: "rex-blood", version: VERSION, label: move name }
+    let identity = rex.link.Identity { name: "rex-blood", version: VERSION, label: client_label(files.config()) }
     let host = window.host.host_handle()
     provide { LinkBell(host), DeskBell(host), TransferBell(host), LinkAddresses(links) } {
         scope {
@@ -90,7 +89,9 @@ priv fn show_window(stand: std.sync.Shared<std.sync.Mutex<Stand>>, server: Optio
             let desktop = fork { rex.desktop.work(desk.share(), caller) }
             let transfers = fork { rex.transfer.work(carrier.share(), caller) }
             let configs = fork { run_configs(wanted, done, host, caller) }
-            provide { rex.link.Rex.Live(links), rex.desktop.Desktop.Live(desk), rex.transfer.Carrier.Live(carrier), LuaRunner.Live(wanted, done) } { live(mut window, mut files, stand, server, client_name(rex.config.Config {}), options) }
+            provide {
+                rex.link.Rex.Live(links), rex.desktop.Desktop.Live(desk), rex.transfer.Carrier.Live(carrier), LuaRunner.Live(wanted, done)
+            } { live(mut window, mut files, stand, server) }
             links.close()
             desk.close()
             carrier.close()
@@ -113,20 +114,21 @@ priv fn show_window(stand: std.sync.Shared<std.sync.Mutex<Stand>>, server: Optio
     0
 }
 
-priv fn live(mut window: Window, mut files: Files, stand: std.sync.Shared<std.sync.Mutex<Stand>>, server: Option<rex.wire.Endpoint>, client_name: str, options: Vec<str>)
+priv fn live(mut window: Window, mut files: Files, stand: std.sync.Shared<std.sync.Mutex<Stand>>, server: Option<rex.wire.Endpoint>)
     needs { ui.WindowHost, ui.LinuxHost, rex.link.Rex, rex.desktop.Desktop, rex.transfer.Carrier, LuaRunner, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio }
 {
-    let config = rex.config.apply(files.parsed.config, files.parsed.set, files.state)
+    let config = files.config()
+    let themes = files.theme_files.themes.clone()
     let dark = config.appearance.mode != .System || is_desktop_dark()
-    let (look, missing) = window.look(config.font, config, terminal_theme_for(config, theme_for(config, dark, .None, files.theme_files.themes), files.theme_files.themes))
+    let terminal_theme = terminal_theme_for(config, theme_for(config, dark, .None, themes), themes)
+    let (look, missing) = window.look(config.font, config, terminal_theme)
     let now = std.sys.Clock.now()
-    let app = App.new(Start { config_file: files.parsed.clone(), state: files.state.clone(), themes: files.theme_files.themes.clone(), theme_problems: files.theme_files.shown_problems(), dark, width: window.width, height: window.height, server: server.clone(), info: files.info(client_name) }, look, now)
-    app.faces = window.faces
-    window.options = options.clone()
-    app.transfers = Transfers.new(a_seed(), downloads_folder(), std.sys.Env.var_non_empty("HOME") ?? "")
-    if missing is .Some(why) { app.say(why, .Warning, now) }
-    window.missing = missing
-    if files.state_problem is .Some(why) { app.say(why, .Warning, now) }
+    let start = Start {
+        config_file: files.parsed.clone(), state: files.state.clone(), themes, theme_problems: files.theme_files.problems.clone(), dark
+        width: window.plain.0, height: window.plain.1, server: server.clone(), info: files.info(), faces: window.faces, seed: a_seed()
+    }
+    let app = App.new(move start, look, now)
+    for why in [missing, files.state_problem.clone()] { if why is .Some(text) { app.say(text, .Warning, now) } }
     let next_check = now + FILE_CHECK
     let from_links: Vec<rex.link.Event> = []
     let from_desktop: Vec<rex.desktop.Event> = []
@@ -138,11 +140,11 @@ priv fn live(mut window: Window, mut files: Files, stand: std.sync.Shared<std.sy
         let now = std.sys.Clock.now()
         window.finish_opening(now)
         rex.link.Rex.drain(mut from_links)
-        for event in move std.mem.replace(mut from_links, Vec.new()) { app.on_link(move event, now) }
+        for event in move std.mem.take(mut from_links) { app.on_link(move event, now) }
         rex.desktop.Desktop.drain(mut from_desktop)
-        for event in move std.mem.replace(mut from_desktop, Vec.new()) { app.on_desktop(move event, now) }
+        for event in move std.mem.take(mut from_desktop) { app.on_desktop(move event, now) }
         rex.transfer.Carrier.drain(mut from_carrier)
-        for event in move std.mem.replace(mut from_carrier, Vec.new()) { app.on_transfer(move event, now) }
+        for event in move std.mem.take(mut from_carrier) { app.on_transfer(move event, now) }
         // `tick` tells programs what became of what they asked for, so that is done first.
         window.run_errands(mut app, mut files, now)
         app.tick(now)
@@ -179,8 +181,7 @@ fn Window.run_errands(mut w: Window, mut app: App, mut files: Files, now: u64)
     needs { ui.WindowHost, ui.LinuxHost, rex.link.Rex, rex.desktop.Desktop, rex.transfer.Carrier, LuaRunner, std.sys.Clock, std.sys.Fs }
 {
     while !app.errands.is_empty() {
-        let errands = std.mem.replace(mut app.errands, Vec.new())
-        for errand in move errands {
+        for errand in move std.mem.take(mut app.errands) {
             match move errand {
                 .SetClipboard(text) => { let _ = w.host.clipboard_write(text) }
                 .SetSelected(text) => { let _ = w.host.primary_write(text) }
@@ -194,8 +195,7 @@ fn Window.run_errands(mut w: Window, mut app: App, mut files: Files, now: u64)
                     let theme = terminal_theme_for(app.config, app.theme, app.themes)
                     let (look, missing) = w.look(app.font(), app.config, theme)
                     app.dress(look, now)
-                    if missing is .Some(why) && missing != w.missing { app.say(why, .Warning, now) }
-                    w.missing = missing
+                    if missing is .Some(why) { app.say(why, .Warning, now) }
                 }
                 .Retitle(title) => { let _ = w.host.set_title(title) }
                 .ToggleFullscreen => w.host.set_fullscreen(!w.host.is_fullscreen()),

@@ -22,9 +22,7 @@ pub fn App.on_desktop(mut a: App, move event: rex.desktop.Event, now: u64) needs
             if token is .Some(token) { a.errands.push(.ComeForward(token)) }
             let .Some((_, spot)) = a.announced.find { known => known.0 == key } else { return }
             a.close_filter(now)
-            let effects: Vec<rex.client.Effect> = []
-            a.client.show(spot.host, spot.session, .None, .Some(spot.block.clone()), now, mut effects)
-            a.carry_out(move effects, now)
+            a.show(spot.host, spot.session, .None, .Some(spot.block), now)
         }
     }
 }
@@ -32,6 +30,34 @@ pub fn App.on_desktop(mut a: App, move event: rex.desktop.Event, now: u64) needs
 fn App.say(mut a: App, text: str, tone: rex.chrome.Tone, now: u64, offers: Option<rex.keys.Command> = .None) {
     a.notices.add(text, tone, now, offers)
     a.stale = true
+}
+
+fn App.with_client<T>(mut a: App, now: u64, use: |mut rex.client.Client, mut Vec<rex.client.Effect>| -> T) -> T
+    needs { rex.link.Rex, rex.desktop.Desktop }
+{
+    let effects: Vec<rex.client.Effect> = []
+    let result = use(mut a.client, mut effects)
+    a.carry_out(move effects, now)
+    result
+}
+
+fn App.with_panels<T>(mut a: App, now: u64, use: |mut rex.panels.Panels, mut Vec<rex.panels.Does>| -> T) -> T
+    needs { rex.link.Rex, rex.desktop.Desktop }
+{
+    let does: Vec<rex.panels.Does> = []
+    let result = use(mut a.panels, mut does)
+    a.perform(move does, now)
+    result
+}
+
+fn App.with_screen<T>(mut a: App, terminal: u64, now: u64, use: |mut rex.screen.Screen, mut Vec<rex.screen.Act>| -> T) -> T
+    needs { rex.link.Rex, rex.desktop.Desktop }
+{
+    let acts: Vec<rex.screen.Act> = []
+    let pane = a.terminals[terminal].pane
+    let result = use(mut a.terminals[terminal].screen, mut acts)
+    a.act(pane, move acts, now)
+    result
 }
 
 /// Does what the client asks for, in order.
@@ -63,11 +89,7 @@ fn App.carry_out(mut a: App, move effects: Vec<rex.client.Effect>, now: u64) nee
             .AskEnded { host, call_id } => if a.panels.ended(host, call_id) is .Some(title) && host != rex.client.OWN_QUESTION {
                 a.say("“$title” was answered elsewhere, or nobody waits for the answer any more.", .Info, now)
             }
-            .Folder { ask, result } => {
-                let does: Vec<rex.panels.Does> = []
-                a.panels.folder_read(ask, result, mut does)
-                a.perform(move does, now)
-            }
+            .Folder { ask, result } => a.with_panels(now) { mut panels, mut does => panels.folder_read(ask, result, mut does) }
             .Passage { ask, result } => a.on_passage(ask, move result, now),
             .Changed => a.note_kept(),
         }
@@ -145,25 +167,32 @@ fn App.open_link(mut a: App, source: Option<rex.link.PaneId>, address: str, now:
         a.leave_unopened(address, "That link can't be opened.", .Warning, now)
         return
     }
-    if scheme == "http" || scheme == "https" || scheme == "mailto" {
-        a.errands.push(.Open(address.clone()))
-        return
-    }
     if scheme == "file" {
         if source is .Some(pane) && rex.transfer.path_of(address) is .Some(path) { a.open_file(pane, without_line(path), address, now) } else {
             a.leave_unopened(address, "That link can't be opened.", .Warning, now)
         }
         return
     }
-    match a.config.terminal.links_open_apps {
-        .AlwaysOpen => a.errands.push(.Open(address.clone())),
-        .NeverOpen => a.leave_unopened(address, "Links that open other programs are turned off.", .Info, now),
-        .AskFirst => a.panels.confirm(
-            rex.client.Confirm {
-                title: "Open this link in another program?", body: rex.screen.shown_address_in_lines(address, 30, 6), accept: "Open", destructive: false
-            },
-            .OpenUrl(address.clone()),
-        ),
+    if a.opens_unasked(scheme) {
+        a.errands.push(.Open(address.clone()))
+        return
+    }
+    if a.config.terminal.links_open_apps == .NeverOpen {
+        a.leave_unopened(address, "Links that open other programs are turned off.", .Info, now)
+        return
+    }
+    let body = rex.screen.shown_address_in_lines(address, 30, 6)
+    a.panels.confirm(
+        rex.client.Confirm { title: "Open this link in another program?", body, accept: "Open", destructive: false },
+        .OpenUrl(address.clone()),
+    )
+}
+
+fn App.opens_unasked(a: App, scheme: str) -> bool {
+    match scheme {
+        "http" | "https" | "mailto" => true,
+        "file" => a.config.terminal.links_open_files == .AlwaysOpen,
+        _ => a.config.terminal.links_open_apps == .AlwaysOpen,
     }
 }
 
@@ -197,7 +226,7 @@ priv fn App.open_file(mut a: App, pane: rex.link.PaneId, path: str, link: str, n
         a.leave_unopened(link, "Links to files are turned off.", .Info, now)
         return
     }
-    let asks = a.config.terminal.links_open_files == .AskFirst
+    let asks = !a.opens_unasked("file")
     if a.is_here(pane) {
         let .Some(whole) = a.whole_path(pane, path) else {
             a.leave_unopened(link, "$shown can't be found, because this terminal's folder isn't known.", .Warning, now)
@@ -220,7 +249,7 @@ priv fn App.open_file(mut a: App, pane: rex.link.PaneId, path: str, link: str, n
     a.panels.confirm(
         rex.client.Confirm {
             title: "Download this file and open it?"
-            body: "${rex.screen.shown_path_in_lines(path, 30, 120)} is on $host. It is saved in ${a.transfers.folder} first."
+            body: "${rex.screen.shown_path_in_lines(path, 30, 120)} is on $host. It is saved in ${a.info.downloads_folder} first."
             accept: "Download and open"
             destructive: false
         },
@@ -232,7 +261,7 @@ priv fn App.open_file(mut a: App, pane: rex.link.PaneId, path: str, link: str, n
 priv fn App.whole_path(a: App, pane: rex.link.PaneId, path: str) -> Option<str> {
     if path.starts_with("/") { return .Some(path.clone()) }
     let in_home = path == "~" || path.starts_with("~/")
-    let folder = if in_home { a.transfers.home.clone() } else { a.client.cwd_of(pane) }
+    let folder = if in_home { a.info.home.clone() } else { a.client.cwd_of(pane) }
     if !folder.starts_with("/") { return .None }
     let rest: str = if in_home { path[std.num.min(path.len(), 2)..].clone() } else { path.clone() }
     .Some(std.path.join(folder, rest))
