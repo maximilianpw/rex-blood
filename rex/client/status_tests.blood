@@ -210,3 +210,133 @@ test "after a break in the connection nobody knows what a pane runs until it is 
         assert w.client.panes()[0].name == "editor" && w.client.cwd_of(w.pane("a")) == "/srv"
     }
 }
+
+test "a read that comes after an event about another record still tells the rest" {
+    provide { rex.link.Rex.Memory } {
+        let w = world_with(talkative())
+        w.start(0, two_sessions())
+        w.pass(SECOND_NS)
+        w.status("work", "c", .Blocked, "May I?")
+        w.block_event("work", "c", .StatusChanged(rex.wire.StatusRecord { id: "build", state: .Working, app: "make", message: "1 of 9" }))
+        w.disconnect(0)
+        w.servers[0].slow = ["com.superlogical.terminal.program_status"]
+        w.servers[0].answers = [("com.superlogical.terminal.program_status", "{\"records\":[{\"id\":\"build\",\"state\":\"working\",\"msg\":\"1 of 9\"}]}")]
+        w.connect(0)
+        w.pass(SECOND_NS)
+        w.block_event("work", "c", .StatusChanged(rex.wire.StatusRecord { id: "build", state: .Working, app: "make", message: "2 of 9" }))
+        assert w.client.needs_you() == 1
+        w.release(0)
+        w.pass(SECOND_NS)
+        assert w.client.needs_you() == 0
+        assert w.client.hosts()[0].sessions[0].tabs[1].message == "2 of 9"
+    }
+}
+
+test "a status that couldn't be read is asked for again" {
+    provide { rex.link.Rex.Memory } {
+        let w = world_with(talkative())
+        w.start(0, two_sessions())
+        w.pass(SECOND_NS)
+        w.status("work", "c", .Blocked, "May I?")
+        w.disconnect(0)
+        w.servers[0].broken = [("com.superlogical.terminal.program_status", "try later")]
+        w.connect(0)
+        w.pass(SECOND_NS)
+        assert w.client.needs_you() == 1
+        w.servers[0].broken = []
+        w.pass(5 * SECOND_NS)
+        assert w.client.needs_you() == 0
+        w.log = []
+        w.pass(60 * SECOND_NS)
+        assert w.asked("program_status").is_empty()
+    }
+}
+
+test "after events were left out every status is read again" {
+    provide { rex.link.Rex.Memory } {
+        let w = world_with(talkative())
+        w.start(0, two_sessions())
+        w.pass(SECOND_NS)
+        w.status("work", "c", .Blocked, "May I?")
+        w.happen(0, .Dropped { session_id: .Some("work"), event_type: "x" })
+        w.pass(SECOND_NS)
+        assert w.client.needs_you() == 0
+    }
+}
+
+test "a program in a block that closed asks for nothing more" {
+    provide { rex.link.Rex.Memory } {
+        let w = world_with(talkative())
+        w.start(0, two_sessions())
+        w.status("work", "c", .Blocked, "May I?")
+        w.servers[0].slow = ["session.view"]
+        w.happen(0, .Session { session_id: "work", event: .BlockClosed { block_id: "c" } })
+        assert w.client.needs_you() == 0
+    }
+}
+
+/// The panes whose notification was taken back since the last call.
+fn World.withdrawn(mut w: World) -> str {
+    let found: Vec<str> = []
+    for effect in w.effects { if effect is .Withdraw { spot } { found.push(spot.block.clone()) } }
+    w.effects = []
+    std.text.join(found, " ")
+}
+
+test "a notification is taken back once the person looks, the program stops asking or the pane goes" {
+    provide { rex.link.Rex.Memory } {
+        let w = world(two_sessions())
+        w.pass(SECOND_NS)
+        w.status("work", "c", .Blocked, "May I?")
+        assert w.withdrawn() == ""
+        w.go("work", .Some("w2"))
+        assert w.withdrawn() == "c"
+        w.go("work", .Some("w1"))
+        w.pass(3 * SECOND_NS)
+        assert w.withdrawn() == ""
+        w.status("work", "c", .Working, "")
+        w.status("work", "c", .Blocked, "Again?")
+        w.status("work", "c", .Working, "")
+        assert w.withdrawn() == "c"
+        w.pass(3 * SECOND_NS)
+        w.status("work", "c", .Done, "Built")
+        w.status("work", "c", .Idle, "")
+        assert w.withdrawn() == ""
+        w.happen(0, .Session { session_id: "work", event: .BlockClosed { block_id: "c" } })
+        assert w.withdrawn() == "c"
+        w.block_event("notes", "d", .Notification { title: "Lunch", body: "" })
+        w.effects = []
+        w.other(0, rex.wire.ask.close_session("notes", false))
+        assert w.withdrawn() == "d"
+    }
+}
+
+test "a notification stays when its tab moves to another session, and goes with its host" {
+    provide { rex.link.Rex.Memory } {
+        let w = world(two_sessions())
+        w.pass(SECOND_NS)
+        w.status("work", "c", .Blocked, "May I?")
+        w.effects = []
+        w.servers[0].answers = [("com.superlogical.terminal.program_status", "{\"records\":[{\"state\":\"blocked\"}]}")]
+        w.other(0, rex.wire.ask.move_tab_to_session("work", "w2", "notes", false))
+        w.pass(SECOND_NS)
+        assert w.withdrawn() == ""
+        w.client.configure(setup(["forge"]), w.now, mut w.effects)
+        assert w.withdrawn() == "c"
+    }
+}
+
+test "a notification that waited isn't sent once the person has looked" {
+    provide { rex.link.Rex.Memory } {
+        let w = world(two_sessions())
+        w.pass(SECOND_NS)
+        w.status("work", "c", .Blocked, "May I?")
+        w.status("work", "c", .Working, "")
+        w.status("work", "c", .Blocked, "Again?")
+        w.effects = []
+        w.go("work", .Some("w2"))
+        w.go("work", .Some("w1"))
+        w.pass(5 * SECOND_NS)
+        assert w.notified().is_empty()
+    }
+}

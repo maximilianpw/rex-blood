@@ -16,12 +16,20 @@ struct Late {
     state: rex.wire.ProgramState
 }
 
+/// A notification that the desktop may still show.
+struct Out {
+    spot: Spot
+    /// It says that a program waits for the person.
+    asks: bool
+}
+
 struct Notices {
     /// When each of the last minute was sent.
     sent: Vec<u64> = []
     /// The last one of each pane.
     last: Map<str, u64>
     late: Vec<Late> = []
+    out: Vec<Out> = []
     left_out: u64 = 0
     /// Where the last one that was left out came from.
     left_at: Option<Spot> = .None
@@ -79,9 +87,11 @@ priv fn Client.origin(c: Client, i: u64, j: u64, block: str) -> rex.model.Origin
     rex.model.Origin { tab, session: s.name(), host: if c.hosts[i].local { "" } else { c.hosts[i].name.clone() } }
 }
 
+priv fn Notices.forget_late(mut n: Notices, block: str) { n.late.retain { late => late.spot.block != block } }
+
 /// The newest of a pane replaces what waited before.
 priv fn Notices.postpone(mut n: Notices, late: Late) {
-    n.late.retain { held => held.spot.block != late.spot.block }
+    n.forget_late(late.spot.block)
     n.late.push(Late { spot: late.spot.clone(), notice: late.notice.clone(), at: late.at, state: late.state })
 }
 
@@ -99,7 +109,46 @@ priv fn Client.notify(mut c: Client, i: u64, spot: Spot, notice: rex.model.Notic
         return
     }
     c.hosts[i].notices.sent.push(now)
+    c.hosts[i].notices.note_out(spot, notice)
     c.effects.push(.Notify { spot: spot.clone(), notice: notice.clone() })
+}
+
+priv fn Notices.note_out(mut n: Notices, spot: Spot, notice: rex.model.Notice) {
+    n.out.retain { shown => shown.spot.block != spot.block }
+    n.out.push(Out { spot: spot.clone(), asks: notice.word is .Some(word) && word.asks() })
+}
+
+/// Takes back what was told about a pane, and what was about to be.
+fn Client.withdraw(mut c: Client, i: u64, block: str) {
+    c.hosts[i].notices.forget_late(block)
+    let .Some(at) = c.hosts[i].notices.out.find_index { shown => shown.spot.block == block } else { return }
+    if c.hosts[i].notices.out.try_remove(at) is .Some(shown) { c.effects.push(.Withdraw { spot: shown.spot }) }
+}
+
+fn Client.withdraw_all(mut c: Client, i: u64) {
+    c.hosts[i].notices.late.clear()
+    for shown in move std.mem.take(mut c.hosts[i].notices.out) { c.effects.push(.Withdraw { spot: shown.spot }) }
+}
+
+/// Takes back a question that a program no longer asks.
+fn Client.end_answered(mut c: Client, i: u64, j: u64, block: str) {
+    if !c.hosts[i].notices.out.any({ shown => shown.asks && shown.spot.block == block }) { return }
+    if c.hosts[i].sessions[j].status.pane(block).state() != .Blocked { c.withdraw(i, block) }
+}
+
+/// Takes back what is about panes that no session has any more. While a view is on its way, a pane may
+/// have moved there.
+fn Client.withdraw_gone(mut c: Client) {
+    for i in 0..c.hosts.len() {
+        let s = c.hosts[i].sessions
+        if !c.hosts[i].is_online() || c.hosts[i].notices.out.is_empty() || s.any({ session => session.stale || session.asking }) { continue }
+        let gone = [
+            shown.spot.block.clone()
+            for shown in c.hosts[i].notices.out
+            if !s.any({ session => session.view is .Some(view) && find_block(view, shown.spot.block) is .Some(_) })
+        ]
+        for block in gone { c.withdraw(i, block) }
+    }
 }
 
 /// Sends what waited, and says how many were left out once there is room again.
@@ -118,6 +167,7 @@ fn Client.pump_notices(mut c: Client, now: u64) {
         let .Some(spot) = std.mem.replace(mut c.hosts[i].notices.left_at, .None) else { continue }
         c.hosts[i].notices.left_out = 0
         c.hosts[i].notices.sent.push(now)
+        c.hosts[i].notices.note_out(spot, rex.model.Notice { word: .None, summary: "", body: "" })
         let summary = if count == 1 { "1 more notification from ${c.hosts[i].name}" } else { "$count more notifications from ${c.hosts[i].name}" }
         c.effects.push(.Notify { spot, notice: rex.model.Notice { word: .None, summary, body: "They were left out because there were so many at once." } })
     }

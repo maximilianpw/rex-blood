@@ -12,8 +12,10 @@ pub struct Spot {
 pub struct HostSetup {
     pub name: str
     pub endpoint: rex.wire.Endpoint
+    /// This computer's own server. It only counts for one that is reached over a socket file.
     pub local: bool
-    /// Lets other clients of that server run actions in this one.
+    /// Lets other programs on this computer run actions here. Whether those on another host may is in
+    /// the config's list of hosts.
     pub remote_control: bool
 }
 
@@ -67,6 +69,8 @@ pub enum Effect {
     Close(Closing)
     /// A desktop notification about a pane.
     Notify { spot: Spot, notice: rex.model.Notice }
+    /// The notification about this pane no longer matters. The pane may be in another session by now.
+    Withdraw { spot: Spot }
     /// Something to tell the person inside the window. A plain sentence.
     Say { text: str, tone: Tone }
     /// Text a program put on the clipboard. The caller applies the clipboard setting.
@@ -100,6 +104,9 @@ pub struct Client {
     /// Goes up whenever another tab is on show, to tell which panes were shown last.
     priv turn: u64 = 0
     priv on_show: Option<Tabspot> = .None
+    /// The pane that was told last that it has the focus.
+    priv told_focus: Option<Spot> = .None
+    priv sought: Option<Sought> = .None
     priv visits: Visits = Visits {}
     /// The shortcuts for a host whose server hasn't said.
     priv local_keys: rex.keys.Table
@@ -177,6 +184,7 @@ pub fn Client.on_link(mut c: Client, move event: rex.link.Event, now: u64, mut e
 /// Pacing, late answers and everything else that waits. Call it when `deadline` passes, or more often.
 pub fn Client.tick(mut c: Client, now: u64, mut effects: Vec<Effect>) needs { rex.link.Rex } {
     c.expire_awaited(now)
+    c.pace_views(now)
     c.pace_wishes(now)
     c.pace_sizes(now)
     c.notice_slow(now)
@@ -191,6 +199,8 @@ pub fn Client.deadline(c: Client) -> Option<u64> {
     if c.dirty || c.unsettled || !c.effects.is_empty() { return .Some(0) }
     let next: Option<u64> = .None
     if c.awaiting is .Some(awaited) { next = sooner(next, awaited.until) }
+    if c.sought is .Some(sought) { next = sooner(next, sought.until) }
+    next = sooner_of(next, c.views_due())
     next = sooner_of(next, c.wishes_due())
     next = sooner_of(next, c.sizes_due())
     next = sooner_of(next, c.opening_due())
@@ -208,6 +218,8 @@ fn sooner_of(a: Option<u64>, b: Option<u64>) -> Option<u64> { match b { .Some(at
 
 /// Gives every terminal back, for when the window closes. The programs in them keep running.
 pub fn Client.leave(mut c: Client) needs { rex.link.Rex } {
+    c.focused = false
+    c.tell_focus()
     c.disown_all()
     for host in c.hosts { if host.endpoint is .Some(_) { rex.link.Rex.close(host.id) } }
     c.hosts.clear()
@@ -258,6 +270,7 @@ fn Client.finish(mut c: Client, now: u64, mut effects: Vec<Effect>) needs { rex.
 /// Brings what is attached, owned and sized in line with what is on show.
 fn Client.settle(mut c: Client, now: u64) needs { rex.link.Rex } {
     c.now = now
+    c.pursue(now)
     if !c.unsettled { return }
     c.unsettled = false
     c.choose_session()
@@ -268,7 +281,9 @@ fn Client.settle(mut c: Client, now: u64) needs { rex.link.Rex } {
     c.end_holds()
     c.forget_left()
     c.see()
+    c.withdraw_gone()
     c.note_visit()
+    c.tell_focus()
     c.pump_reads(now)
     if c.run_ahead(now) { c.settle(now) }
 }

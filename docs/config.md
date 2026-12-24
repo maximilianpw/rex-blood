@@ -150,7 +150,7 @@ Every setting can be written under its table or in one line: `[font]` and then `
 | Setting | Default | Use | What it does |
 |---|---|---|---|
 | `client.label` | none | text in quotes that isn't empty | What servers call this client. Left out, it is the computer's name. |
-| `client.remote_control` | `false` | true or false | Lets `rex do` and other clients of this computer's own server run actions in this one. |
+| `client.remote_control` | `true` | true or false | Lets `rex do` and other clients of this computer's own server run actions in this one. |
 | `client.local_rex_config` | `true` | true or false | Uses this computer's Rex config in sessions on other hosts too. |
 
 ### Hosts
@@ -183,9 +183,12 @@ remote_control = true
   and use the forwarded one.
 - Two hosts can't have the same address.
 - `remote_control = true` lets that server and its other clients run actions in this one, such as closing a
-  tab. It is off unless you turn it on, because it trusts everyone who can use that server.
+  tab. It is off unless you turn it on, because it trusts everyone who can use that server. While it is off
+  and a program there tries, a message in the window says so.
 - This computer's own server is always there. You don't list it, and `client.remote_control` is the setting
-  for it.
+  for it. It is on, because whoever can use that server's socket can already run programs as you. A server
+  given with `--server` or `REX_SERVER` that isn't a socket file counts as another host: to let its programs
+  in, list its address here with `remote_control = true`.
 
 ## Shortcuts in detail
 

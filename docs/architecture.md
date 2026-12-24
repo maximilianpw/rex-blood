@@ -146,15 +146,22 @@ all of them have said what they have.
 ## Actions, status and notifications
 
 - An action of `init.lua` runs on this computer's server when its config has it, wherever the session is, and
-  otherwise on the session's host. Only this computer's server may reach other hosts through the window.
+  otherwise on the session's host. Only this computer's server may reach other hosts through the window, and it
+  may from a session here too. "This computer's server" is one that is reached over a socket file.
 - What an action asks for afterwards happens in the pane it was started in. When that has gone or the person
   has turned elsewhere, it is left out, and a message says so.
-- Other programs may run actions in the window (`rex -C LABEL do ACTION`) only with `client.remote_control`. The
-  answer comes after a check that the pane and the session they name are there and that the action can run.
+- Other programs may run actions in the window (`rex -C LABEL do ACTION`) when they are clients of this
+  computer's own server ([decision 12](decisions/0012-remote-control.md)), and those of another host only with
+  `remote_control` at that host. Being refused shows in the window, once a minute per host. The answer comes after a check that the pane and the session they name are there and that the action can run.
 - The status of a program comes from events. What happened before a connection is read once per terminal, the
-  session on show first, at most 3 reads at a time per host.
+  session on show first, at most 3 reads at a time per host. A read that fails is tried again, later each time,
+  and after an `event_dropped` everything is read again. An answer never undoes an event that came after the
+  question, record by record.
 - A pane notifies only while the person isn't looking at it: at most once in 2 seconds with the newest text,
-  and 8 times a minute per host. The rest is summed up in one notification.
+  and 8 times a minute per host. The rest is summed up in one notification. It is taken back
+  (`Effect.Withdraw`) when the person looks at the pane, the program stops asking or the pane goes.
+- The program in the focused pane is told that it got or lost the focus (`block.event` focus) when the window, the
+  tab or the pane changes. A panel over the window changes nothing.
 - Only the focused pane of the focused window may set the clipboard.
 
 ## Config and state
