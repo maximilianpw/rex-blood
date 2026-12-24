@@ -1,0 +1,150 @@
+namespace rex.app
+
+priv const TICKET: str = "{\"ticket\":\"AQIDBAUGBwgJCgsMDQ4PEA\"}"
+
+/// What the window gives the carrier.
+fn Desk.orders(mut d: Desk) -> Vec<rex.transfer.Order> {
+    let orders: Vec<rex.transfer.Order> = []
+    let others: Vec<Errand> = []
+    for errand in move std.mem.take(mut d.app.errands) { match move errand { .Carry(order) => orders.push(order), other => others.push(move other) } }
+    d.app.errands = move others
+    orders
+}
+
+/// The server's answer to the newest request.
+fn Desk.answer(mut d: Desk, move result: Result<std.json.Value, rex.link.CallError>) needs { rex.link.Rex, rex.link.RexControl, rex.desktop.Desktop } {
+    rex.link.RexControl.happen(.Answered { host: d.host, id: d.waiting[d.waiting.len() - 1], result })
+    d.run()
+}
+
+fn Desk.notices_told(d: Desk) -> Vec<str> { [notice.text.clone() for notice in d.app.picture.notices] }
+
+fn a_file(name: str, size: u64) -> rex.transfer.Named { rex.transfer.Named { name: name.clone(), size } }
+
+fn the_server() -> rex.wire.Endpoint { .Unix { path: "/run/rex.sock" } }
+
+test "files go up one after another as one batch" {
+    provide { rex.link.Rex.Memory(), rex.desktop.Desktop.Memory() } {
+        let d = desk("")
+        let .Some(pane) = d.app.client.focused_pane() else { assert false; return }
+        d.app.send_files(pane, [.Path("/a/x"), .Path("/a/y")], d.now)
+        assert d.orders() == [.Open { id: 1, files: [.Path("/a/x"), .Path("/a/y")] }]
+        assert d.asked("upload_begin").is_empty()
+        d.app.on_transfer(.Ready { id: 1, files: [a_file("x", 5), a_file("y", 7)] }, d.now)
+        d.run()
+        let first = d.asked("upload_begin")
+        assert first.len() == 1 && first[0].contains("\"session_id\":\"s1\",\"block_id\":\"b1\"") && first[0].contains("\"name\":\"x\",\"size\":5")
+        assert first[0].contains("\"count\":2,\"index\":0")
+        d.answer(.Ok(std.json.Value.parse(TICKET)?))
+        assert d.orders() == [.Send { id: 1, at: 0, endpoint: the_server(), ticket: "AQIDBAUGBwgJCgsMDQ4PEA" }]
+        d.app.on_transfer(.Sent { id: 1, at: 0 }, d.now)
+        d.run()
+        let second = d.asked("upload_begin")
+        assert second.len() == 1 && second[0].contains("\"name\":\"y\",\"size\":7") && second[0].contains("\"count\":2,\"index\":1")
+        let batch = first[0].find("\"batch\":") ?? 0
+        assert second[0].contains(first[0][batch..batch + 46])
+        d.answer(.Ok(std.json.Value.parse(TICKET)?))
+        assert d.orders().len() == 1
+        d.app.on_transfer(.Sent { id: 1, at: 1 }, d.now)
+        d.run()
+        // The files it had open are closed.
+        assert d.orders() == [.Cancel { id: 1 }]
+        assert d.app.transfers.under_way.is_empty() && d.notices_told().is_empty()
+    }
+}
+
+test "a long transfer tells how far it is and can be cancelled, after which nothing more is asked" {
+    provide { rex.link.Rex.Memory(), rex.desktop.Desktop.Memory() } {
+        let d = desk("")
+        let .Some(pane) = d.app.client.focused_pane() else { assert false; return }
+        d.app.send_files(pane, [.Path("/a/x")], d.now)
+        d.app.on_transfer(.Ready { id: 1, files: [a_file("x", 200)] }, d.now)
+        d.run()
+        assert !(d.asked("upload_begin")[0].contains("batch"))
+        d.answer(.Ok(std.json.Value.parse(TICKET)?))
+        d.app.on_transfer(.Moved { id: 1, bytes: 90 }, d.now)
+        d.run()
+        assert d.notices_told().is_empty()
+        assert d.app.deadline(d.now) is .Some(at) && at <= d.now + SECOND
+        d.now += SECOND
+        d.run()
+        let row = d.app.picture.notices[0].clone()
+        assert row.text.starts_with("Sending x to ") && row.text.ends_with(": 45 %") && row.action == "Cancel"
+        let _ = d.orders()
+        d.app.intents.push(.NoticeAction { id: row.id })
+        d.app.on_intents(d.now)
+        d.run()
+        assert d.orders() == [.Cancel { id: 1 }]
+        assert d.notices_told() == ["x: cancelled. Nothing was typed."]
+        d.app.on_transfer(.Sent { id: 1, at: 0 }, d.now)
+        d.app.on_transfer(.Failed { id: 1, why: "No." }, d.now)
+        d.run()
+        assert d.asked("upload_begin").is_empty() && d.orders().is_empty() && d.notices_told().len() == 1
+    }
+}
+
+test "a ticket that comes after the transfer was cancelled carries nothing" {
+    provide { rex.link.Rex.Memory(), rex.desktop.Desktop.Memory() } {
+        let d = desk("")
+        let .Some(pane) = d.app.client.focused_pane() else { assert false; return }
+        d.app.send_files(pane, [.Path("/a/x")], d.now)
+        d.app.on_transfer(.Ready { id: 1, files: [a_file("x", 2)] }, d.now)
+        d.now += SECOND
+        d.run()
+        assert d.app.cancel_transfer(d.app.picture.notices[0].id, d.now)
+        let _ = d.orders()
+        d.answer(.Ok(std.json.Value.parse(TICKET)?))
+        assert d.orders().is_empty()
+    }
+}
+
+test "what can't be sent is said with its reason" {
+    provide { rex.link.Rex.Memory(), rex.desktop.Desktop.Memory() } {
+        let d = desk("")
+        let .Some(pane) = d.app.client.focused_pane() else { assert false; return }
+        d.app.send_files(pane, [.Path("/a/dir")], d.now)
+        d.app.on_transfer(.Failed { id: 1, why: "dir is a folder. Only files can be sent." }, d.now)
+        d.run()
+        assert d.notices_told() == ["Nothing was sent. dir is a folder. Only files can be sent."]
+
+        d.app.send_files(pane, [.Path("/a/x")], d.now)
+        d.app.on_transfer(.Ready { id: 2, files: [a_file("x", 2)] }, d.now)
+        d.run()
+        d.answer(.Err(.Refused(rex.wire.ServerError { code: "too_large", message: "the file is too big", status: 413 })))
+        assert d.notices_told()[1].starts_with("x couldn't be sent to ") && d.notices_told()[1].ends_with(": the file is too big.")
+        assert d.app.transfers.under_way.is_empty()
+
+        let _ = d.orders()
+        d.app.send_files(pane, [.Path("/a/$n") for n in 0u64..17], d.now)
+        d.run()
+        assert !d.orders().any({ order => order is .Send { .. } }) && d.app.transfers.under_way.is_empty()
+        assert d.notices_told()[2] == "Nothing was sent. 16 files can be sent at once, and no more."
+    }
+}
+
+test "a file from another computer is fetched into the folder for downloads and then opened" {
+    provide { rex.link.Rex.Memory(), rex.desktop.Desktop.Memory() } {
+        let d = desk("")
+        d.app.transfers = Transfers.new(1, "/home/someone/Downloads", "/home/someone")
+        let .Some(pane) = d.app.client.focused_pane() else { assert false; return }
+        d.app.fetch_file(pane, "notes/a#1.pdf", d.now)
+        d.run()
+        assert d.asked("download_begin")[0].contains("\"path\":\"notes/a#1.pdf\"")
+        d.answer(.Ok(std.json.Value.parse("{\"ticket\":\"AQIDBAUGBwgJCgsMDQ4PEA\",\"name\":\"a#1.pdf\",\"size\":9}")?))
+        assert d.orders() == [.Receive { id: 1, endpoint: the_server(), ticket: "AQIDBAUGBwgJCgsMDQ4PEA", folder: "/home/someone/Downloads", name: "a#1.pdf" }]
+        d.app.on_transfer(.Received { id: 1, path: "/home/someone/Downloads/a#1 (1).pdf" }, d.now)
+        assert d.app.errands.any({ e => e is .Open(address) && address == "file:///home/someone/Downloads/a%231%20%281%29.pdf" })
+
+        d.app.fetch_file(pane, "/big", d.now)
+        d.run()
+        let _ = d.orders()
+        d.answer(.Ok(std.json.Value.parse("{\"ticket\":\"AQIDBAUGBwgJCgsMDQ4PEA\",\"name\":\"big\",\"size\":2147483649}")?))
+        assert d.orders() == [.Cancel { id: 2 }]
+        assert d.notices_told()[1].ends_with(". It is bigger than 2 GiB.")
+    }
+}
+
+test "the folder for downloads is the desktop's" {
+    assert download_dir_in("# x\nXDG_DESKTOP_DIR=\"$$HOME/Desktop\"\nXDG_DOWNLOAD_DIR=\"$$HOME/Got it\"\n") == "$$HOME/Got it"
+    assert download_dir_in("XDG_DOWNLOAD_DIR=\"") == "" && download_dir_in("") == ""
+}
