@@ -335,6 +335,7 @@ programs.rex-blood.settings.shortcuts.bindings = lib.mkAfter [
 | `{ keys; action = null; }` | `{ keys; }` in `shortcuts.removals` |
 | `recorded_shortcuts = [ { keys; action; remove = true; } ]` | `{ keys; action; }` in `shortcuts.removals` |
 
-rex-blood can also read Rex Rune's own `workspace.json` and `shortcuts.json` once. Settings and shortcuts
-become a `config.toml`, hosts and recent sessions become a `state.toml`, and whatever has no counterpart is
-listed by name.
+`rex-blood import-rune` reads Rex Rune's own `workspace.json` and `shortcuts.json` from `~/.config/rex-rune`, or
+from the directory you name. Settings and shortcuts become a `config.toml`, hosts and recent sessions become a
+`state.toml`, and whatever has no counterpart is listed by name. It never replaces a file. With `--to DIRECTORY`
+it writes both files there, so that you can look at them first or copy from them.
