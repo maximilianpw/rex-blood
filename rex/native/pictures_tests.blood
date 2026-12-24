@@ -1,0 +1,260 @@
+namespace rex.native
+
+/// The cursor, the pictures and the places where they are shown, in an order that does not depend on how
+/// they came.
+priv fn held(term: vt.Terminal) -> Vec<str> {
+    let out: Vec<str> = []
+    for image in term.sink.kitty.images {
+        let line = "${image.width}x${image.height} ${digest(image.root)}"
+        if image.id < FIRST_AUTOMATIC_ID { line.push(" i${image.id}") }
+        if image.number != 0 { line.push(" I${image.number}") }
+        if !image.frames.is_empty() {
+            line.push(" ${image.anim_state} loops ${image.loops} at ${image.current_frame} gap ${image.root_gap_ms}")
+            for frame in image.frames { line.push(" (${digest(frame.data)} gap ${frame.gap_ms})") }
+        }
+        out.push(move line)
+    }
+    for alternate in [false, true] {
+        for p in term.kitty_placements_sorted(alternate) {
+            let place = match p.anchor {
+                .Absolute { abs_row, col, .. } => "row $abs_row col $col"
+                .Virtual => "placeholder"
+                .Relative { parent_image_id, parent_placement_id, offset_col, offset_row } =>
+                    "beside $parent_image_id.$parent_placement_id by $offset_col $offset_row"
+            }
+            let image = if p.image_id < FIRST_AUTOMATIC_ID { "${p.image_id}" } else { "?" }
+            let source = "${p.src_x} ${p.src_y} ${p.src_w}x${p.src_h} offset ${p.cell_x_off} ${p.cell_y_off}"
+            let size = "cells ${p.req_cols}x${p.req_rows} covers ${p.cols}x${p.rows}"
+            out.push("$image.${p.placement_id} $place alternate $alternate z ${p.z_index} from $source $size")
+        }
+    }
+    let cursor = term.cursor()
+    out.push("cursor ${cursor.row} ${cursor.col} waits to wrap ${cursor.pending_wrap} of ${term.total_rows()} rows")
+    out.sort()
+    out
+}
+
+/// The same for a picture with and without an alpha channel, because adding frames gives it one.
+priv fn digest(data: vt.KittyImageData) -> str {
+    let hash = std.hash.Xxh64.new(0)
+    match data {
+        .Rgb(bytes) => {
+            let rgb = bytes.view_of()
+            for i in 0..rgb.len() / 3 {
+                hash.update(rgb[i * 3..i * 3 + 3])
+                hash.update([255u8])
+            }
+        }
+        .Rgba(bytes) => hash.update(bytes.view_of())
+        .Png { .. } => {}
+    }
+    "${hash.finish()}"
+}
+
+/// A terminal that saw all of `input`, and one that was restored from a snapshot after it.
+priv fn both(input: str) -> (vt.Terminal, vt.Terminal) needs { GhosttySys, EncoderSys, Snapshots } fails { Rejected } {
+    let live = client_terminal(40, 6)
+    live.feed_str(input)
+    let r = restored(input)?
+    let back = client_terminal(r.cols, r.rows)
+    back.feed(r.vt)
+    back.feed(r.unfinished)
+    (move live, move back)
+}
+
+/// Whether a restored terminal holds the same as one that was there all along.
+priv fn comes_back(input: str) -> bool needs { GhosttySys, EncoderSys, Snapshots } fails { Rejected } {
+    let (live, back) = both(input)?
+    let (expected, found) = (held(live), held(back))
+    if expected != found { let _ = dbg((input.replace("\u{1b}", "^"), expected.clone(), found.clone())) }
+    expected == found
+}
+
+test "a picture comes back at its cell with its size, layer, offsets, source and IDs" {
+    provide { GhosttySys, EncoderSys, Snapshots.Ghostty } {
+        let (_, back) = both("one\r\ntwo ${picture("a=T,i=5,p=9,c=4,r=2,z=-3,X=2,Y=7,x=1,y=2,w=6,h=9", 10, 20)}")?
+        let placements = back.kitty_placements_sorted(false)
+        assert placements.len() == 1
+        let p = placements[0]
+        assert (p.image_id, p.placement_id, p.z_index) == (5, 9, -3)
+        assert (p.req_cols, p.req_rows) == (4, 2)
+        assert (p.cell_x_off, p.cell_y_off) == (2, 7)
+        assert (p.src_x, p.src_y, p.src_w, p.src_h) == (1, 2, 6, 9)
+        assert match p.anchor { .Absolute { abs_row, col, .. } => abs_row == 1 && col == 4, _ => false }
+    }
+}
+
+test "pictures come back wherever the text around them went" {
+    provide { GhosttySys, EncoderSys, Snapshots.Ghostty } {
+        let scrolled = "\r\nx".repeat(30)
+        let long = "a line that wraps around the forty columns ".repeat(4)
+        for input in [
+            "${picture("a=T,i=1,c=3,r=2", 30, 40)}$scrolled${picture("a=T,i=2,c=3,r=2", 30, 40)}"
+            "$long${picture("a=T,i=1,c=3,r=1,C=1", 30, 20)}$long"
+            "\x1b[1;1H$long\x1b[2;7H${picture("a=T,i=1,c=3,r=1,C=1", 30, 20)}\x1b[6;1H$scrolled"
+            "\x1b[6;40H${picture("a=T,i=1,C=1", 30, 20)}"
+            "\x1b[6;38H${picture("a=T,i=1,c=3", 30, 20)}"
+            "\x1b[1;1H${picture("a=t,i=1", 30, 20)}\x1b_Ga=p,i=1,C=1\x1b\\\x1b[3;9H\x1b_Ga=p,i=1,C=1\x1b\\\x1b[1;1H\x1b_Ga=p,i=1,p=3,C=1\x1b\\"
+            "${picture("a=T", 30, 20)}${picture("a=T", 10, 40)}"
+        ] { assert comes_back(input)? }
+    }
+}
+
+test "programs can go on naming the pictures they sent" {
+    provide { GhosttySys, EncoderSys, Snapshots.Ghostty } {
+        // The lowest free ID was 1, then 2, 3 and again 1.
+        let input = "${picture("a=T,I=7", 5, 5)}${picture("a=T,I=8", 6, 6)}${picture("a=t,I=8", 7, 7)}\x1b_Ga=d,d=I,i=1\x1b\\${picture("a=t,i=9", 8, 8)}"
+        assert comes_back(input)?
+        let (_, back) = both(input)?
+        assert back.kitty_image_count() == 3
+        back.feed_str("\x1b_Ga=p,I=8,p=4,C=1\x1b\\\x1b_Ga=p,i=9,p=4,C=1\x1b\\")
+        assert back.kitty_placements_sorted(false).map({ p => p.image_id }) == [2u32, 3, 9]
+        back.feed_str("\x1b_Ga=t,I=1,f=24,s=1,v=1;AAAA\x1b\\")
+        assert back.sink.kitty.find_by_number(1) == .Some(1u32)
+        let numbered = picture("a=t,I=7", 5, 5)
+        assert comes_back("$numbered$numbered\x1b_Ga=d,d=I,i=1\x1b\\${picture("a=t,i=1", 4, 4)}")?
+    }
+}
+
+test "both screens get their pictures back" {
+    provide { GhosttySys, EncoderSys, Snapshots.Ghostty } {
+        let shell = "shell ${picture("a=T,i=1,p=2", 30, 40)}\r\n${picture("a=T", 5, 5)}"
+        let program = "\x1b[?1049h\x1b[H${picture("a=T,i=3,p=2", 20, 20)}${picture("a=T", 6, 6)}"
+        assert comes_back("$shell$program")?
+        let (_, left) = both("$shell$program\x1b[?1049l")?
+        assert left.kitty_image_count() == 2 && left.kitty_placement_count() == 2
+        // An ID that both screens use can only stay with one of them here.
+        let (_, back) = both("$shell\x1b[?1049h\x1b[H${picture("a=T,i=1", 9, 9)}")?
+        assert back.kitty_placements_sorted(false).len() == 1
+        assert back.kitty_placements_sorted(true).len() == 1
+    }
+}
+
+test "placeholders, pictures beside others and animations come back" {
+    provide { GhosttySys, EncoderSys, Snapshots.Ghostty } {
+        let frame = picture("a=f,i=1,z=90", 5, 5)
+        for input in [
+            "${picture("a=T,U=1,i=1,c=4,r=2", 5, 5)}\x1b[38;5;1m\u{10EEEE}\u{305}\u{305}\u{10EEEE}\u{305}\u{30D}\x1b[0m"
+            "${picture("a=T,i=1,p=1", 5, 5)}${picture("a=t,i=2", 5, 5)}\x1b_Ga=p,i=2,p=5,P=1,Q=1,H=3,V=-1\x1b\\\x1b_Ga=p,i=2,p=4,P=2,Q=5,H=1\x1b\\"
+            "${picture("a=T,i=1", 5, 5)}$frame$frame\x1b_Ga=a,i=1,s=3,v=4,r=1,z=70\x1b\\\x1b_Ga=a,i=1,r=3,z=-1\x1b\\"
+        ] { assert comes_back(input)? }
+    }
+}
+
+/// One that clears the screen writes no long lines: a wrapped one that is cleared in part can come back
+/// with a blank row less in the scrollback.
+priv fn random_program(mut t: std.Tape) -> str {
+    let clears = t.pick(2) == 0
+    let input = ""
+    for _ in 0u64..t.uint_span(1, 14) {
+        input.push(match t.pick(12) {
+            0 => "text "
+            1 => "\r\n"
+            2 => "\x1b[${t.uint_span(1, 6)};${t.uint_span(1, 30)}H"
+            3 => if clears { "\x1b[2J" } else { "a line that is longer than the forty columns this terminal has, so it wraps" }
+            4 => "\x1b[1;4;38;5;200m"
+            5 => "\x1b[0m"
+            6 => "\r\n\r\n\r\n"
+            7 => "\x1b[?6h\x1b[?25l"
+            8 => "\x1b_Ga=p,q=2,i=${t.uint_span(1, 4)}${placement(mut t)}\x1b\\"
+            9 => picture("a=t,q=2,I=${t.uint_span(1, 3)}", t.uint_span(1, 20), 2)
+            _ => picture("a=T,q=2,i=${t.uint_span(1, 4)}${placement(mut t)}", t.uint_span(1, 70), t.uint_span(1, 90))
+        })
+    }
+    input
+}
+
+test "whatever a program did, its pictures and its cursor come back" {
+    provide { GhosttySys, EncoderSys, Snapshots.Ghostty } {
+        verify.property(seed: 8, trials: 600) { mut t => try { comes_back(random_program(mut t))? } catch { Rejected.Damaged | Rejected.NotASnapshot | Rejected.OutOfMemory | Rejected.TooLarge | Rejected.Version { .. } => false } }
+    }
+}
+
+/// Everything a terminal has but its pictures, once it is sent `vt`: rows, cursor, modes, pen, margins.
+priv fn state_after(vt: Vec<u8>) -> str needs { GhosttySys, EncoderSys } fails { Rejected } {
+    let terminal = decode_terminal(snapshot_of([vt.clone()]), true)?
+    defer GhosttySys.terminal_free(terminal)
+    let out: Vec<u8> = Vec.new()
+    format(terminal, EXTRAS_WHOLE, .None, MAX_VT, mut out)?
+    write_cursor_shape(terminal, mut out)?
+    without_ascii(out)
+}
+
+test "the cursor, modes, pen and margins are the same as without pictures" {
+    provide { GhosttySys, EncoderSys, Snapshots.Ghostty } {
+        let pieces = [
+            "hello ", "\r\n", "\x1b[3;7H", "\x1b[6;40Hx", "\x1b[1;4;38;5;200m", "\x1b[44m", "\x1b[0m", "\x1b[?1049h\x1b[H", "\x1b[?1049l", "\x1b(0", "\x0e", "\x1b7",
+            "wide 漢字 é ", "\x1b[?2004h", "\x1b[?25l", "\x1b[2;5r", "\x1b[?6h", "\x1b[>1u", "\x1b[1\"q", "\x1b[3g", "\x1b[?7l"
+            "\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\", "\x1b[3 q", "a line that is longer than the forty columns this terminal has, so it wraps", "\r\n\r\n\r\n",
+        ]
+        verify.property(seed: 13, trials: 600) { mut t =>
+            let (with, without) = ("", "")
+            for _ in 0u64..t.uint_span(1, 20) {
+                if t.pick(3) == 0 {
+                    with.push(picture("a=T,q=2,C=1,i=${t.uint_span(1, 4)}${placement(mut t)}", t.uint_span(1, 70), t.uint_span(1, 90)))
+                } else {
+                    let piece = pieces[t.pick(pieces.len())]
+                    with.push(piece)
+                    without.push(piece)
+                }
+            }
+            try {
+                let (expected, found) = (state_after(restored(without)?.vt)?, state_after(restored(with)?.vt)?)
+                if expected != found { let _ = dbg((with, expected.replace("\x1b", "^"), found.replace("\x1b", "^"))) }
+                expected == found
+            } catch {
+                Rejected.Damaged | Rejected.NotASnapshot | Rejected.OutOfMemory | Rejected.TooLarge | Rejected.Version { .. } => false
+            }
+        }
+    }
+}
+
+priv fn image(id: u32, bytes: u64) -> Image {
+    let (width, height) = ((bytes / 4).to_u32(), 1u32)
+    Image { id, number: 0, automatic: false, width, height, format: FORMAT_RGBA, pixels: Span { at: 0, len: bytes }, animation: Animation {} }
+}
+
+priv fn at_row(image: u32, below: u64) -> Placement {
+    Placement {
+        image, id: .Automatic { id: 0 }, place: .Cell { below, col: 0 }, z: 0
+        offset_x: 0, offset_y: 0, source_x: 0, source_y: 0, source_width: 0, source_height: 0, cols: 0, rows: 0
+    }
+}
+
+test "of too many pictures the newest are kept, and of too many places the lowest" {
+    let shown = Shown { images: [image(1, 400), image(2, 40), image(3, 800), image(4, 100), image(5, 100)], anchored: [], floating: [] }
+    for i in 0u64..3000 { shown.anchored.push(at_row(5, i)) }
+    shown.anchored.push(at_row(3, 0))
+    let (room, slots) = (300u64, 10u64)
+    shown.keep_newest(mut room, mut slots)
+    assert shown.images.map({ image => image.id }) == [2u32, 4, 5]
+    assert (room, slots) == (60, 7)
+    assert shown.anchored.len() == MAX_PLACEMENTS
+    assert shown.anchored[0].below() == MAX_PLACEMENTS - 1 && shown.anchored[MAX_PLACEMENTS - 1].below() == 0
+
+    let many = Shown { images: Vec.from_fn<Image>(300, { i => image(i.to_u32() + 1, 4) }), anchored: [], floating: [] }
+    let (room, slots) = (MAX_PICTURE_BYTES, MAX_PICTURES)
+    many.keep_newest(mut room, mut slots)
+    assert many.images.len() == MAX_PICTURES && many.images[0].id == 45
+}
+
+test "damaged picture records do no harm" {
+    provide { GhosttySys, EncoderSys } {
+        let animated = "${picture("a=T,i=1,p=2", 5, 5)}${picture("a=f,i=1,z=90", 5, 5)}\x1b_Ga=p,i=1,p=3,P=1,Q=2\x1b\\\x1b_Ga=p,i=1,U=1\x1b\\"
+        let good = snapshot_of([std.bytes.of_str("$animated${"\r\n".repeat(20)}${picture("a=T,I=4", 9, 9)}\x1b[?1049h$animated")])
+        assert read_pictures(good, true).alternate.floating.len() == 2
+        verify.property(seed: 3, trials: 3000) { mut t =>
+            let bad = good.clone()
+            for _ in 0u64..t.uint_span(1, 6) {
+                let at = t.pick(bad.len())
+                if t.pick(3) == 0 { bad[at] = 0xFF } else { bad[at] = t.pick(256).to_u8() }
+            }
+            if t.pick(4) == 0 { bad.truncate(t.pick(bad.len())) }
+            let found = read_pictures(bad, true)
+            let out: Vec<u8> = Vec.new()
+            found.send(bad, mut out)
+            found.alternate.show_floating(mut out)
+            out.len() < 100_000
+        }
+    }
+}

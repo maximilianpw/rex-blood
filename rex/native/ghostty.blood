@@ -1,6 +1,6 @@
 namespace rex.native
 
-/// A terminal as VT that recreates it in an empty terminal of the same size.
+/// A terminal as VT that recreates it in an empty terminal of the same size, with its pictures.
 @derive(Eq, Show)
 pub struct Restored {
     cols: u16
@@ -12,7 +12,8 @@ pub struct Restored {
     whole: bool
 }
 
-/// About the longest VT that is handed on. 100,000 full lines of 80 columns take an eighth of it.
+/// About the longest VT that is handed on, not counting pictures, which have their own limits. 100,000
+/// full lines of 80 columns take an eighth of it.
 pub const MAX_VT: u64 = 67_108_864
 
 @derive(Copy, Eq, Show)
@@ -45,12 +46,16 @@ pub shareable extern service GhosttySys {
     priv fn terminal_get_u64(terminal: u64, data: i32, mut out: u64) -> i32 = "ghostty_terminal_get";
     priv fn terminal_get_bytes(terminal: u64, data: i32, @ptr mut out: [u8]) -> i32 = "ghostty_terminal_get";
     priv fn terminal_set_bytes(terminal: u64, option: i32, @ptr value: [u8]) -> i32 = "ghostty_terminal_set";
+    priv fn terminal_grid_ref(terminal: u64, move point: GridPoint, mut out: GridRef) -> i32 = "ghostty_terminal_grid_ref";
+    priv fn grid_ref_row(at: GridRef, mut row: u64) -> i32 = "ghostty_grid_ref_row";
+    priv fn row_get_bool(row: u64, data: i32, mut out: u8) -> i32 = "ghostty_row_get";
     priv fn terminal_vt_write(terminal: u64, bytes: [u8]) = "ghostty_terminal_vt_write";
     priv fn terminal_continuation(terminal: u64, mut into: [u8], mut written: u64) -> i32 = "ghostty_terminal_continuation_buf";
     priv fn terminal_free(terminal: u64) = "ghostty_terminal_free";
     priv fn formatter_new(allocator: u64, mut out: u64, terminal: u64) -> i32 = "ghostty_formatter_terminal_new";
     priv fn formatter_set_i32(formatter: u64, option: i32, mut value: i32) -> i32 = "ghostty_formatter_set";
     priv fn formatter_set_bool(formatter: u64, option: i32, mut value: u8) -> i32 = "ghostty_formatter_set";
+    priv fn formatter_set_selection(formatter: u64, option: i32, value: Selection) -> i32 = "ghostty_formatter_set";
     priv fn formatter_format(formatter: u64, mut into: [u8], mut written: u64) -> i32 = "ghostty_formatter_format_buf";
     priv fn formatter_free(formatter: u64) = "ghostty_formatter_free";
     priv fn render_new(allocator: u64, mut out: u64) -> i32 = "ghostty_render_state_new";
@@ -59,6 +64,21 @@ pub shareable extern service GhosttySys {
     priv fn render_get_bool(state: u64, data: i32, mut out: u8) -> i32 = "ghostty_render_state_get";
     priv fn render_free(state: u64) = "ghostty_render_state_free";
 }
+
+/// `GhosttyPoint`.
+@repr(C)
+@derive(Copy)
+priv struct GridPoint { tag: i32, before_union: u32 = 0, x: u16, before_y: u16 = 0, y: u32, unused: u64 = 0 }
+
+/// `GhosttyGridRef`: a cell, until the terminal changes.
+@repr(C)
+@derive(Copy)
+priv struct GridRef { page: u64 = 0, x: u16 = 0, y: u16 = 0, end: u32 = 0 }
+
+/// `GhosttySelection`.
+@repr(C)
+@derive(Copy)
+priv struct Selection { first: GridRef, last: GridRef, rectangle: u8 = 0, end: [u8; 7] = [0u8; 7] }
 
 // Values from the 1.0.2 headers. They moved between releases, so check them when the library changes.
 priv const OUT_OF_MEMORY: i32 = -1
@@ -83,7 +103,11 @@ priv const TERMINAL_GET_MODE: i32 = 37
 priv const FORMATTER_EMIT: i32 = 1
 priv const FORMATTER_UNWRAP: i32 = 2
 priv const FORMATTER_TRIM: i32 = 3
+priv const FORMATTER_SELECTION: i32 = 4
 priv const FORMATTER_EXTRAS: i32 = 5
+priv const POINT_SCREEN: i32 = 2
+priv const ROW_WRAPS: i32 = 1
+priv const ROW_CONTINUES: i32 = 2
 priv const ALTERNATE_MODES: [u16; 3] = [1049, 1047, 47]
 priv const EMIT_VT: i32 = 1
 priv const RENDER_CURSOR_STYLE: i32 = 10
@@ -93,6 +117,8 @@ priv const RENDER_CURSOR_BLINKING: i32 = 12
 priv const EXTRAS_WHOLE: i32 = 0xFEE
 /// The state each screen keeps for itself: cursor, style, link, protection, Kitty keys, charsets.
 priv const EXTRAS_SCREEN: i32 = 0xFC0
+/// The part of the extras that is written before the text: modes and tab stops.
+priv const EXTRAS_BEFORE_TEXT: i32 = 0xA
 
 pub layer Snapshots.Ghostty: Snapshots needs { GhosttySys } {
     fn decode(snapshot: [u8]) -> Restored fails { Rejected } {
@@ -157,22 +183,29 @@ priv fn rewrite(snapshot: [u8], whole: bool, limit: u64) -> Restored needs { Gho
     // A synchronized update that was open would keep the receiving terminal from drawing.
     set_mode(terminal, 2026, false)?
 
-    let out: Vec<u8> = Vec.new()
     let screen = 0i32
     check(GhosttySys.terminal_get_i32(terminal, TERMINAL_ACTIVE_SCREEN, mut screen))?
+    let pictures = read_pictures(snapshot, screen == 1)
+    let out: Vec<u8> = Vec.new()
+    pictures.send(snapshot, mut out)
+    let text_limit = limit + out.len()
     if screen == 1 {
         // The formatter writes the active screen only, so the primary one comes from a second copy.
         let mode = alternate_mode(terminal)?
         let primary = decode_terminal(snapshot, whole)?
         defer GhosttySys.terminal_free(primary)
         GhosttySys.terminal_vt_write(primary, std.bytes.of_str("\x18\x1b[?${mode}l"))
-        format(primary, EXTRAS_SCREEN, limit, mut out)?
+        format_screen(primary, EXTRAS_SCREEN, pictures.primary, text_limit, mut out)?
         // The formatter expects a plain pen, and the primary screen's is still in place here.
         out.push_str("\x1b[?${mode}h\x1b[0m\x1b[0\"q\x1b]8;;\x1b\\\x1b(B\x1b)B\x0f")
     }
     // One of these can still be on after another one left the alternate screen.
     for mode in ALTERNATE_MODES { set_mode(terminal, mode, false)? }
-    format(terminal, EXTRAS_WHOLE, limit, mut out)?
+    // Off before the text, it would cut off the lines that wrapped while it was on.
+    let wraps = has_mode(terminal, 7)?
+    set_mode(terminal, 7, true)?
+    format_screen(terminal, EXTRAS_WHOLE, if screen == 1 { pictures.alternate } else { pictures.primary }, text_limit, mut out)?
+    if !wraps { out.push_str("\x1b[?7l") }
     write_colors(terminal, mut out)?
     write_cursor_shape(terminal, mut out)?
 
@@ -185,12 +218,14 @@ priv fn rewrite(snapshot: [u8], whole: bool, limit: u64) -> Restored needs { Gho
 
 /// Which of the three modes that show the alternate screen is on.
 priv fn alternate_mode(terminal: u64) -> u16 needs { GhosttySys } fails { Rejected } {
-    for mode in ALTERNATE_MODES {
-        let query = mode_config(mode, false)
-        check(GhosttySys.terminal_get_bytes(terminal, TERMINAL_GET_MODE, mut query[..]))?
-        if query[2] != 0 { return mode }
-    }
+    for mode in ALTERNATE_MODES { if has_mode(terminal, mode)? { return mode } }
     1049
+}
+
+priv fn has_mode(terminal: u64, mode: u16) -> bool needs { GhosttySys } fails { Rejected } {
+    let query = mode_config(mode, false)
+    check(GhosttySys.terminal_get_bytes(terminal, TERMINAL_GET_MODE, mut query[..]))?
+    query[2] != 0
 }
 
 priv fn set_mode(terminal: u64, mode: u16, on: bool) needs { GhosttySys } fails { Rejected } {
@@ -220,14 +255,125 @@ priv fn decode_terminal(snapshot: [u8], whole: bool) -> u64 needs { GhosttySys }
 priv fn configure(decoder: u64) needs { GhosttySys } fails { Rejected } {
     let retain = 1u8
     let compress = 1u8
-    // The formatter leaves images out, so there is no point in restoring them.
+    // The formatter leaves images out, so they are read from the snapshot itself.
     let image_bytes = 0u64
     check(GhosttySys.decoder_set_bool(decoder, DECODER_RETAIN_CONTINUATION, mut retain))?
     check(GhosttySys.decoder_set_bool(decoder, DECODER_COMPRESS_HISTORY, mut compress))?
     check(GhosttySys.decoder_set_u64(decoder, DECODER_IMAGE_BYTES, mut image_bytes))?
 }
 
-priv fn format(terminal: u64, extras: i32, limit: u64, mut out: Vec<u8>) needs { GhosttySys } fails { Rejected } {
+/// Writes a screen in one piece, unless its text has to be cut to show a picture or to keep its rows.
+priv fn format_screen(
+    terminal: u64, extras: i32, pictures: Shown, limit: u64, mut out: Vec<u8>,
+) needs { GhosttySys } fails { Rejected } {
+    let rows = 0u16
+    let total = 0u64
+    check(GhosttySys.terminal_get_u16(terminal, TERMINAL_ROWS, mut rows))?
+    check(GhosttySys.terminal_get_u64(terminal, TERMINAL_TOTAL_ROWS, mut total))?
+    let ends = misleading_rows(terminal, rows.to_u64(), total)?
+    if ends.is_empty() && pictures.anchored.is_empty() && pictures.floating.is_empty() {
+        format(terminal, extras, .None, limit, mut out)?
+        return
+    }
+
+    let text = Text { terminal, before: extras & EXTRAS_BEFORE_TEXT, ends: move ends, next: 0 }
+    // A picture goes right after the line it is on, because that line can be out of reach later.
+    for placement in pictures.anchored {
+        if placement.below() >= total { continue }
+        let row = total - 1 - placement.below()
+        let .Some(end) = line_end(terminal, row, rows.to_u64(), total)? else { continue }
+        text.write_to(end, limit, mut out)?
+        show_above(placement, end - row, mut out)
+    }
+    text.write_to(total - 1, limit, mut out)?
+    pictures.show_floating(mut out)
+    format_extras(terminal, extras, total - 1, limit, mut out)?
+}
+
+/// Text that is written piece by piece.
+priv struct Text {
+    terminal: u64
+    /// The extras of the first piece.
+    before: i32
+    /// Rows after which the formatter has to be made to start a new line.
+    ends: Vec<u64>
+    /// The first row that is not written.
+    next: u64
+}
+
+/// Writes the rows up to `last`, unless they are written already.
+priv fn Text.write_to(mut t: Text, last: u64, limit: u64, mut out: Vec<u8>) needs { GhosttySys } fails { Rejected } {
+    while t.next <= last {
+        let end = last
+        if t.ends.find_index({ row => row >= t.next && row < last }) is .Some(i) { end = t.ends[i] }
+        if t.next > 0 { out.push_str("\r\n") }
+        format(t.terminal, if t.next == 0 { t.before } else { 0 }, .Some((t.next, end)), limit, mut out)?
+        t.next = end + 1
+    }
+}
+
+/// The rows that wrapped onto one that was erased later, or that end before one that a line wrapped onto.
+/// The formatter joins such rows or indents the second one, which would move the text on the screen. Rows
+/// that scrolled off it cannot do that any more, so they are not looked at.
+priv fn misleading_rows(terminal: u64, rows: u64, total: u64) -> Vec<u64> needs { GhosttySys } fails { Rejected } {
+    let ends: Vec<u64> = []
+    for row in total.saturating_sub(rows + 1)..total - 1 {
+        if row_flag(terminal, row, ROW_WRAPS)? != row_flag(terminal, row + 1, ROW_CONTINUES)? { ends.push(row) }
+    }
+    ends
+}
+
+priv fn row_flag(terminal: u64, row: u64, flag: i32) -> bool needs { GhosttySys } fails { Rejected } {
+    let at = grid_ref(terminal, 0, row)?
+    let (content, on) = (0u64, 0u8)
+    check(GhosttySys.grid_ref_row(at, mut content))?
+    check(GhosttySys.row_get_bool(content, flag, mut on))?
+    on != 0
+}
+
+priv fn grid_ref(terminal: u64, col: u16, row: u64) -> GridRef needs { GhosttySys } fails { Rejected } {
+    let at = GridRef {}
+    check(GhosttySys.terminal_grid_ref(terminal, GridPoint { tag: POINT_SCREEN, x: col, y: row.to_u32() }, mut at))?
+    at
+}
+
+/// The last row of the line of text that `row` is part of. None if `row` has left the screen by the time
+/// that all of the line is written.
+priv fn line_end(terminal: u64, row: u64, rows: u64, total: u64) -> Option<u64> needs { GhosttySys } fails { Rejected } {
+    for end in row..std.num.min(row + rows, total) {
+        if end == total - 1 || !row_flag(terminal, end, ROW_WRAPS)? || !row_flag(terminal, end + 1, ROW_CONTINUES)? {
+            return .Some(end)
+        }
+    }
+    .None
+}
+
+/// Shows a picture `up` rows above the cursor, and puts the cursor at the start of its row.
+priv fn show_above(placement: Placement, up: u64, mut out: Vec<u8>) {
+    let .Cell { col, .. } = placement.place else { return }
+    out.push_str("\r")
+    if up > 0 { out.push_str("\x1b[${up}A") }
+    if col > 0 { out.push_str("\x1b[${col}C") }
+    placement.show(mut out)
+    if up > 0 { out.push_str("\x1b[${up}B") }
+}
+
+/// Writes what comes after the text. The formatter writes no extras alone, so this takes them from the end
+/// of a last row that is written twice.
+priv fn format_extras(terminal: u64, extras: i32, last: u64, limit: u64, mut out: Vec<u8>) needs { GhosttySys } fails { Rejected } {
+    let start = out.len()
+    format(terminal, extras & EXTRAS_BEFORE_TEXT, .Some((last, last)), limit, mut out)?
+    let text = out.len() - start
+    out.truncate(start)
+    format(terminal, extras, .Some((last, last)), limit, mut out)?
+    out.copy_within(start, start + text, out.len() - start - text)
+    out.truncate(out.len() - text)
+}
+
+/// Writes all rows, or those from the first to the last of `rows`.
+priv fn format(
+    terminal: u64, extras: i32, rows: Option<(u64, u64)>, limit: u64, mut out: Vec<u8>,
+) needs { GhosttySys } fails { Rejected } {
     let formatter = 0u64
     check(GhosttySys.formatter_new(0, mut formatter, terminal))?
     defer GhosttySys.formatter_free(formatter)
@@ -239,6 +385,12 @@ priv fn format(terminal: u64, extras: i32, limit: u64, mut out: Vec<u8>) needs {
     check(GhosttySys.formatter_set_bool(formatter, FORMATTER_UNWRAP, mut unwrap))?
     check(GhosttySys.formatter_set_bool(formatter, FORMATTER_TRIM, mut trim))?
     check(GhosttySys.formatter_set_i32(formatter, FORMATTER_EXTRAS, mut wanted))?
+    if rows is .Some(range) {
+        let cols = 0u16
+        check(GhosttySys.terminal_get_u16(terminal, TERMINAL_COLS, mut cols))?
+        let (first, last) = (grid_ref(terminal, 0, range.0)?, grid_ref(terminal, cols - 1, range.1)?)
+        check(GhosttySys.formatter_set_selection(formatter, FORMATTER_SELECTION, Selection { first, last }))?
+    }
 
     let size = 0u64
     let measured = GhosttySys.formatter_format(formatter, mut out[out.len()..], mut size)
