@@ -45,8 +45,6 @@
       packages.${system} = {
         default = rex-blood;
         inherit rex-blood blood;
-        # Blood's own terminal: the window toolkit without any of our code.
-        bterm = pkgs.callPackage ./nix/bterm.nix { inherit blood blood-cc; };
       };
 
       apps.${system}.vendor = {
@@ -69,10 +67,5 @@
       };
 
       homeModules.default = import ./nix/home-module.nix self;
-
-      # Always this flake's own build, because rex.native fits one version of libghostty-vt.
-      overlays.default = final: _: {
-        inherit (self.packages.${final.stdenv.hostPlatform.system}) rex-blood;
-      };
     };
 }
