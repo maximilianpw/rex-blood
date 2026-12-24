@@ -144,6 +144,8 @@ Every setting can be written under its table or in one line: `[font]` and then `
 |---|---|---|---|
 | `terminal.cursor_style` | `"block"` | "block", "bar" or "underline" | The cursor's shape, unless a program sets one. |
 | `terminal.cursor_blink` | `"off"` | "off", "slow", "normal" or "fast" | How fast the cursor blinks. |
+| `terminal.cursor_force` | `false` | true or false | Keeps the shape of `terminal.cursor_style`, whatever a program asks for. |
+| `terminal.cursor_thickness` | none | a number from 0.5 to 3 | In pixels, for a bar, an underline and the outline of a block that doesn't have the keyboard. Left out, it is 2, and 1.5 for the outline. |
 | `terminal.scroll_multiplier` | `1.0` | a number from 0.25 to 5 | 2 scrolls twice as far. |
 | `terminal.links_open_apps` | `"ask_first"` | "ask_first", "always_open" or "never_open" | What a link that opens another app does. Web and mail links always open. |
 | `terminal.images` | `true` | true or false | Shows images that programs draw. Without it their room stays empty. |
@@ -363,6 +365,7 @@ args = { increase = 2 }
 | `terminal.colors.bold_bright` | `terminal.bold_is_bright` | `off`, `always` |
 | `terminal.cursor.blink` | `terminal.cursor_blink` | `off`, `slow`, `normal`, `fast` |
 | `terminal.cursor.style` | `terminal.cursor_style` | `block`, `bar`, `underline` |
+| `terminal.cursor.force` | `terminal.cursor_force` | true or false |
 | `terminal.keyboard.sequence_hints` | `shortcuts.show_hints` | true or false |
 | `terminal.selection.copy_on_select` | `clipboard.copy_on_select` | true or false |
 | `terminal.links.custom_schemes` | `terminal.links_open_apps` | `ask`, `always`, `never` |
