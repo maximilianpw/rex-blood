@@ -4,20 +4,20 @@ Delete this file after the merge. The branch passes the gate by itself: every ne
 to change for it to build. What makes the new parts show anything lies in files that this branch doesn't own, and is in
 patches in `/tmp/rb-chrome3-shots`. Take one of the two ways, not both.
 
-**On this branch alone:** `git apply --3way /tmp/rb-chrome3-shots/integrate.patch`.
+**On `wt-core`, which has the client's and the panels' second round already:**
 
-**Together with the others:**
+1. Merge `wt-chrome3`. Only the fields of `Window` in `rex/app/window.blood` conflict, and both sides stay.
+2. `git apply --3way /tmp/rb-chrome3-shots/integrate-core.patch`.
 
-1. Merge `wt-panels3` and `wt-client3` with panels3's two patches, as its `INTEGRATE.md` says.
-2. Merge `wt-chrome3`, then `wt-host2`. Only `INTEGRATE.md` conflicts.
-3. `git apply --3way /tmp/rb-chrome3-shots/integrate-merged.patch`. It does what `integrate.patch` does, on client3's
-   `says`, `app`, `since`, `unread`, `muted`, `HostRow.word` and `Client.minimized()` instead of fields of its own, and
-   does the points 1, 2, 3, 5 and 6 of client3's list for the picture.
-4. `git apply --3way /tmp/rb-chrome3-shots/see-through.patch`. These are host2's edits of `rex/app` and `rex/screen`. Leave
-   out its hunks for `rex/chrome`: this branch draws that now, and differently.
-5. client3's own patch is separate from all of this. Without it the button "Try again" does nothing while a host connects.
+Tried on 8a6d736. The result passes the gate and is the clone `/tmp/rb-chrome3-try`. The patch also has:
 
-The result of steps 1 to 4 is the clone `/tmp/rb-chrome3-fresh`, and it passes the gate.
+- what is left of panels3's `after-merge.patch`, so don't apply that one;
+- host2's part for a see-through window: `Look.opacity`, `PaneState.bg_alpha`, and `set_transparent` in `Window.look` instead of
+  in `run_errands`, because the pictures need to know whether it worked. Leave out host2's hunks for `rex/chrome`. This branch
+  draws that differently;
+- client3's list for the picture, except that nothing draws `says` and `since` of a single pane.
+
+**On this branch alone:** `git apply --3way /tmp/rb-chrome3-shots/integrate.patch`. It doesn't have those three.
 
 ## What changed for callers
 
@@ -64,13 +64,14 @@ tips, notices and capsules stay solid.
   floating layer can be pulled, a header can be dragged, and a tab can be dropped on a session. The app keeps the text of an
   input method in `App.composing`.
 - `rex/app/activity.blood` is new: the rows of the activity view, by priority or by session.
-- `rex/app/commands.blood`: the chip goes to a pane that waits, and from there to the next.
+- `rex/app/commands.blood`: the chip goes to a pane that waits, and from there to the next. On `wt-core` it skips the tab on
+  show, which the number there doesn't count either.
 - `rex/client`: `Client.needy()` lists the panes that wait. `TabRow.doing` is what a tab does whatever the settings let it show.
 - `rex/config`: `panes.headers = "hover"`, with its row in the settings, and Rune's `on_hover` is imported as that.
 - `rex/desktop`: `Event.MotionChanged { reduced }`, from the desktop portal's `reduced-motion`.
 - `rex/panels`: "Put Back in the Layout" instead of "Float Pane" on a floating pane (`Facts.floating`).
-- Only in `integrate.patch`, because panels3 has it already: the second line, the ending, the icon and the host in the
-  question of a script.
+- `rex/panels` again: the second line, the ending, the icon and the host in the question of a script. On `wt-core` that is
+  panels3's version.
 
 ## Decided here, and easy to change
 
