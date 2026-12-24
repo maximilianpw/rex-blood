@@ -52,6 +52,8 @@ You don't need to touch this file, and rex-blood keeps it safe:
 
 ## Settings
 
+The field above the pages of the Settings finds a setting by its title, its description or its name in this file.
+
 Font sizes are in points, which are 1/72 inch. There are 96 pixels to the inch, so 14.5 points are about 19.3
 pixels. The sizes of the window's own parts are in pixels. Both grow with the scale of your display.
 
