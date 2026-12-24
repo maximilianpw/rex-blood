@@ -1,0 +1,133 @@
+namespace rex.app
+
+/// What something is that the terminal around `attach` sent.
+@derive(Copy, Eq, Show)
+enum Sent {
+    /// Keys, and whatever isn't one of the others.
+    Typed
+    /// A mouse button went down.
+    Press
+    /// The mouse moved, let go of a button or turned its wheel.
+    Pointer
+    /// The terminal got the keyboard or lost it.
+    Focus
+    /// The answer to a question that nobody here asked.
+    Answer
+    PasteStart
+    Pasted
+    PasteEnd
+    Leave
+}
+
+const PASTE_END: str = "\x1b[201~"
+/// Ctrl+], as in telnet.
+const LEAVE_KEY: u8 = 0x1D
+priv const ESCAPE: u8 = 0x1B
+/// No key or mouse report is longer.
+priv const MAX_SEQUENCE: u64 = 64
+priv const MAX_ANSWER: u64 = 4096
+
+/// The first part of `bytes` that is one thing, and its length. `.None` when only what comes next can tell.
+fn first_part(bytes: [u8], pasting: bool) -> Option<(Sent, u64)> {
+    if bytes.len == 0 { return .None }
+    if bytes[0] == ESCAPE {
+        if !pasting { return escape_part(bytes) }
+        let end = std.bytes.of_str(PASTE_END)
+        if std.bytes.starts_with(bytes, end) { return .Some((.PasteEnd, end.len())) }
+        return if std.bytes.starts_with(end, bytes) { .None } else { .Some((.Pasted, 1)) }
+    }
+    if !pasting && bytes[0] == LEAVE_KEY { return .Some((.Leave, 1)) }
+    let end = std.bytes.find_byte(bytes, 0, bytes.len, ESCAPE)
+    if !pasting { end = std.bytes.find_byte(bytes, 0, end, LEAVE_KEY) }
+    // A character that an escape sequence breaks off stays broken.
+    let whole = if end == bytes.len { complete_len(bytes) } else { end }
+    if whole == 0 { .None } else { .Some((if pasting { .Pasted } else { .Typed }, whole)) }
+}
+
+/// Alt with a key sends the key after an Escape, so what looks like the start of a longer sequence can be a key too.
+priv fn escape_part(bytes: [u8]) -> Option<(Sent, u64)> {
+    if bytes.len < 2 { return .None }
+    match bytes[1] {
+        '[' => control_part(bytes),
+        'O' => if bytes.len < 3 { .None } else { .Some((.Typed, if bytes[2] < 0x20 || bytes[2] >= 0x80 { 2 } else { 3 })) },
+        ']' => answer_part(bytes, "0123456789"),
+        'P' => answer_part(bytes, "0123456789>!"),
+        '_' => answer_part(bytes, "G"),
+        _ => .Some((.Typed, 1)),
+    }
+}
+
+/// An answer that is a string: `ESC ]` and the like, one of `starts`, and text up to its terminator.
+priv fn answer_part(bytes: [u8], starts: str) -> Option<(Sent, u64)> {
+    if bytes.len < 3 { return .None }
+    let known = std.bytes.of_str(starts)
+    if std.bytes.find_byte(known, 0, known.len(), bytes[2]) == known.len() { return .Some((.Typed, 2)) }
+    for i in 3u64..bytes.len {
+        if bytes[i] == 0x07 { return .Some((.Answer, i + 1)) }
+        if bytes[i] == ESCAPE {
+            if i + 1 == bytes.len { return .None }
+            return if bytes[i + 1] == '\\' { .Some((.Answer, i + 2)) } else { .Some((.Typed, 2)) }
+        }
+        if bytes[i] < 0x20 || i > MAX_ANSWER { return .Some((.Typed, 2)) }
+    }
+    .None
+}
+
+/// `ESC [`, parameters and a last byte that says what it is.
+priv fn control_part(bytes: [u8]) -> Option<(Sent, u64)> {
+    let at = 2u64
+    while at < bytes.len && bytes[at] >= 0x20 && bytes[at] < 0x40 { at += 1 }
+    if at > MAX_SEQUENCE { return .Some((.Typed, at)) }
+    if at == bytes.len { return .None }
+    let last = bytes[at]
+    if last < 0x40 || last > 0x7E { return .Some((.Typed, at)) }
+    let len = at + 1
+    let parameters = str.from_utf8_lossy(bytes[2..at])
+    if last == 'M' && parameters.is_empty() {
+        // The old reports carry the button, column and row in three more bytes.
+        if bytes.len < len + 3 { return .None }
+        let button = bytes[len]
+        return .Some((if button >= 0x20 && button & 0x60 == 0x20 && button & 3 != 3 { .Press } else { .Pointer }, len + 3))
+    }
+    let sent: Sent = match last {
+        'M' | 'm' => if parameters.starts_with("<") { if last == 'M' && is_press(parameters) { .Press } else { .Pointer } } else { .Typed },
+        'I' | 'O' => if parameters.is_empty() { .Focus } else { .Typed },
+        '~' => if parameters == "200" { .PasteStart } else if parameters == "201" { .PasteEnd } else { .Typed },
+        'R' => if is_place(parameters) { .Answer } else { .Typed },
+        'n' | 't' | 'y' => if parameters.is_empty() { .Typed } else { .Answer },
+        _ => .Typed,
+    }
+    let is_private = parameters.starts_with("?") || parameters.starts_with(">") || parameters.starts_with("=")
+    .Some((if is_private { .Answer } else { sent }, len))
+}
+
+/// Whether the report with these parameters, `<BUTTON;COLUMN;ROW`, is about a button and not the wheel or a movement.
+priv fn is_press(parameters: str) -> bool {
+    let button = 0u64
+    for byte in std.bytes.of_str(parameters)[1..] {
+        if byte < '0' || byte > '9' || button > 1000 { break }
+        button = button * 10 + (byte - '0').to_u64()
+    }
+    button & 0x60 == 0
+}
+
+/// Whether `ROW;COLUMN` can only say where the cursor is. F3 with Shift, Ctrl or Alt looks like the first row's
+/// columns 2 to 16.
+priv fn is_place(parameters: str) -> bool {
+    let cut = parameters.find(";") catch { std.NotFound { .. } => return false }
+    let column = parameters[cut + 1..].clone()
+    if parameters[..cut] != "1" { return true }
+    let is_modifier = column.len() == 1 && column != "1" || column.len() == 2 && column.starts_with("1") && column <= "16"
+    !is_modifier
+}
+
+/// How much of `bytes` ends on a whole UTF-8 character. Bytes that can't become one count as whole.
+fn complete_len(bytes: [u8]) -> u64 {
+    for back in 1u64..std.num.min(bytes.len, 3) + 1 {
+        let byte = bytes[bytes.len - back]
+        if byte & 0xC0 == 0x80 { continue }
+        let needed: u64 = if byte >= 0xF0 { 4 } else if byte >= 0xE0 { 3 } else if byte >= 0xC0 { 2 } else { 1 }
+        return if needed > back { bytes.len - back } else { bytes.len }
+    }
+    bytes.len
+}

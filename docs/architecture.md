@@ -152,6 +152,25 @@ before an unusual link. The host that will be asked is always in it, and what st
 it is a plain user name. The questions before a file is opened or fetched show its path through
 `shown_path_in_lines`, which keeps the end of the file's name.
 
+## `rex-blood attach`
+
+One terminal of a session in the terminal that the person is in. `Attach` is a state machine like the others, and
+`attach_run.blood` gives it the real terminal.
+
+- It draws cell by cell from a `vt.Terminal`, so none of the program's margins, wrapping or character sets reach the
+  terminal around it. What `draw` can turn on, `LEAVE` turns off. Leaving, a signal, an error and the end of the
+  program all go the same way back.
+- What the person types goes to the program as it is, because the terminal around it was told the program's modes.
+  `first_part` tells keys, clicks, pastes, focus reports and answers apart, and only by as much as that takes. An
+  answer that looks like a key, such as the one for the cursor in the first row, goes to the program.
+- Looking at a terminal takes it only when nobody has it (`own_block` with `request`). A key, a paste or a press
+  takes it from another client. Until then a larger one is cut to the rows around its cursor, and clicks aren't
+  sent while these aren't the first ones.
+- Ctrl+] in a paste belongs to it. After a second of silence it leaves all the same. A paste that the connection cut
+  isn't gone on with, or its lines could run as commands. The program gets the end of it instead.
+- The end waits for the answer to `disown_block`, for a second at most. The next client in line gets the terminal and
+  sets its size.
+
 ## What is on show
 
 `rex.client.Client` is the application without its window. The window tells it what a person did and what
