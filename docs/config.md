@@ -111,6 +111,7 @@ Every setting can be written under its table or in one line: `[font]` and then `
 | `panes.padding_vertical` | none | a number from 0 to 32 | Space above and below, when it differs from `panes.padding`. |
 | `panes.fill_padding` | `true` | true or false | Gives the padding the background that a program gave the cells next to it. |
 | `panes.fade_inactive` | `true` | true or false | Dims the terminals that don't have the keyboard. |
+| `panes.inactive_opacity` | none | a number from 0.2 to 1 | How much of those terminals stays. Left out, it is 0.6 in a dark theme and 0.92 in a light one. |
 | `panes.fade_inactive_headers` | `true` | true or false | Dims their headers. |
 | `panes.fade_headers_in_inactive_window` | `true` | true or false | Dims every header while another window is in front. |
 | `panes.highlight_active` | `false` | true or false | Outlines the pane that has the keyboard. |
@@ -354,6 +355,7 @@ args = { increase = 2 }
 | `interface.pane_padding.color` | `panes.fill_padding` | `off`, `automatic` |
 | `interface.active_panes.active_border` | `panes.highlight_active` | true or false |
 | `interface.active_panes.active_border_color` | `panes.highlight_color` | `accent`, `red`, `blue`, `green`, `yellow`, `cyan`, `magenta`, `text` |
+| `interface.inactive_panes.content_opacity` | `panes.inactive_opacity` | 0.2 to 1, in steps of 0.05 |
 | `interface.splits_focus.autobalance` | `panes.autobalance` | true or false |
 | `interface.splits_focus.focus_follows_mouse` | `panes.focus_follows_mouse` | true or false |
 | `themes.light.palette` | `appearance.light_theme` | text |
