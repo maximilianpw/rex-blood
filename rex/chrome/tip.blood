@@ -26,7 +26,8 @@ priv fn hover_deadline(hover: Hover) -> Option<u64> {
 priv fn follow_hover(mut hover: Hover, scene: Scene, w: ui.Scene<Intent>, now: u64) -> Option<Tip> {
     if hover.tip is .Shown { .. } { hover.warm = now + TIP_WARM }
     let over = w.hovered()
-    let said: Option<Said> = if now == 0 || over.is_none() { .None } else { said_of(scene, over) }
+    let place = w.rect_of(over) ?? ui.Rect.zero()
+    let said: Option<Said> = if now == 0 || over.is_none() { .None } else { said_of(scene, over, place.w) }
     let Some(said) = said else {
         hover.over = ui.Id.none()
         hover.tip = .None
@@ -42,7 +43,16 @@ priv fn follow_hover(mut hover: Hover, scene: Scene, w: ui.Scene<Intent>, now: u
     if hover.tip is .Shown { until } && now >= until { hover.tip = .None }
     if !(hover.tip is .Shown { .. }) { return .None }
     let area = w.rect_of(over)?
-    .Some(Tip { text: said.text, button: rex.model.Area { x: area.x, y: area.y, w: area.w, h: area.h }, details: said.details, beside: said.beside })
+    .Some(Tip { text: said.text, button: rex.model.Area { x: area.x, y: area.y, w: area.w, h: area.h }, details: said.details, beside: said.beside, keys: said.keys, name: said.name })
+}
+
+/// A key was pressed, so the person is busy with something else and the tip goes. It comes back when the
+/// pointer goes to another button.
+pub fn Memory.hush(mut memory: Memory, mut scene: Scene, mut w: ui.Scene<Intent>) {
+    memory.hover.tip = .None
+    if scene.tip is .None { return }
+    scene.tip = .None
+    w.invalidate()
 }
 
 priv const NEW_TAB: str = "New tab"
@@ -56,30 +66,37 @@ priv const FOLD: str = "Fold its tabs away"
 priv const UNFOLD: str = "Show its tabs"
 
 /// What a tip says, without its place.
-priv struct Said { text: str, details: Vec<str> = [], beside: bool = false }
+priv struct Said { text: str, details: Vec<str> = [], beside: bool = false, keys: str = "", name: Option<NameThere> = .None }
 
-/// What a button that is nothing but an icon does, or what the program in a row says.
-priv fn said_of(scene: Scene, id: ui.Id) -> Option<Said> {
+priv fn keys_of(scene: Scene, act: Act) -> str {
+    for (known, keys) in scene.shortcuts.acts { if known == act { return keys.clone() } }
+    ""
+}
+
+/// What a button that is nothing but an icon does, or what the program in a row says. The button is `w` wide.
+priv fn said_of(scene: Scene, id: ui.Id, w: f32) -> Option<Said> {
     if !(scene.overlay is .None) { return .None }
     let bar = root_id().child("bar").child("row")
-    for (key, text) in [("sidebar", SHOW_SIDEBAR), ("palette", COMMANDS), ("new", NEW_TAB), ("settings", SETTINGS)] {
-        if bar.child(key).child("hit") == id { return .Some(Said { text: text.clone() }) }
+    let buttons: [(str, str, Act); 4] = [("sidebar", SHOW_SIDEBAR, .ToggleSidebar), ("palette", COMMANDS, .OpenPalette), ("new", NEW_TAB, .NewTab), ("settings", SETTINGS, .OpenSettings)]
+    for (key, text, act) in buttons {
+        if bar.child(key).child("hit") == id { return .Some(Said { text: text.clone(), keys: keys_of(scene, act) }) }
     }
     if scene.bar is .Some(top) {
-        if bar.child("needy").child("hit") == id { return .Some(Said { text: needy_text(top.needs_you), details: needy_lines(top.needy) }) }
+        if bar.child("needy").child("hit") == id { return .Some(Said { text: needy_text(top.needs_you), details: needy_lines(top.needy), keys: keys_of(scene, .NextNeedy) }) }
         if top.tabs is .Some(tabs) {
-            for tab in tabs { if strip_id().index(tab.id).child("tab") == id { return said_by_tab(tab, false) } }
+            for tab in tabs { if strip_id().index(tab.id).child("tab") == id { return said_by_tab(tab, false, tab_name_there(scene, tab, strip_room(scene, w))) } }
         }
     }
     let side = root_id().child("sidebar")
-    for (key, text) in [("hide", HIDE_SIDEBAR), ("filter", FILTER), ("new", NEW_SESSION)] {
-        if side.child(key).child("hit") == id { return .Some(Said { text: text.clone() }) }
+    let side_buttons: [(str, str, Act); 3] = [("hide", HIDE_SIDEBAR, .ToggleSidebar), ("filter", FILTER, .Filter), ("new", NEW_SESSION, .NewSession)]
+    for (key, text, act) in side_buttons {
+        if side.child(key).child("hit") == id { return .Some(Said { text: text.clone(), keys: keys_of(scene, act) }) }
     }
-    if session_with_new_tab(scene) is .Some(session) && side_list_id().index(session).child("new").child("hit") == id { return .Some(Said { text: NEW_TAB }) }
+    if session_with_new_tab(scene) is .Some(session) && side_list_id().index(session).child("new").child("hit") == id { return .Some(Said { text: NEW_TAB, keys: keys_of(scene, .NewTab) }) }
     if scene.sidebar is .Some(sidebar) {
-        if side.child("activity").child("hit") == id { return .Some(Said { text: activity_tip(sidebar) }) }
+        if side.child("activity").child("hit") == id { return .Some(Said { text: activity_tip(sidebar), keys: scene.shortcuts.activity.clone() }) }
         for row in side_rows(sidebar) {
-            if side_row_id(sidebar, row) is .Some(number) && side_list_id().index(number) == id { return said_by_row(sidebar, row) }
+            if side_row_id(sidebar, row) is .Some(number) && side_list_id().index(number) == id { return said_by_row(scene, sidebar, row, w) }
             let .Session { host, session } = row else { continue }
             let it = sidebar.hosts[host].sessions[session]
             if it.folded is .Some(folded) && side_list_id().index(it.id).child("fold").child("hit") == id { return .Some(Said { text: fold_text(folded) }) }
@@ -89,7 +106,15 @@ priv fn said_of(scene: Scene, id: ui.Id) -> Option<Said> {
         let Some(header) = pane.header else { continue }
         let strip = root_id().child("pane").index(pane.id).child("card").child("header").child("strip")
         let acts = header_acts(pane, header, scene.metrics.header.buttons(pane.area.w))
-        for i in 0..acts.len() { if strip.child("act$i").child("hit") == id { return .Some(Said { text: acts[i].2.clone() }) } }
+        for i in 0..acts.len() {
+            if strip.child("act$i").child("hit") != id { continue }
+            let keys = scene.shortcuts.pane_acts.find { known => known.0 == acts[i].0 }
+            return .Some(Said { text: acts[i].2.clone(), keys: match keys { .Some(known) => known.1, .None => "" } })
+        }
+    }
+    for pane in scene.minimized {
+        if root_id().child("capsule").index(pane.id).child("hit") != id { continue }
+        return said_of_state(State { word: pane.word, working: pane.working }, pane.message, false, .Some(capsule_name(scene, pane, w)))
     }
     .None
 }
@@ -105,38 +130,72 @@ priv fn needy_lines(names: [str]) -> Vec<str> {
     lines
 }
 
-priv fn said_by_row(bar: Sidebar, row: SideRow) -> Option<Said> {
+priv fn said_by_row(scene: Scene, bar: Sidebar, row: SideRow, w: f32) -> Option<Said> {
     match row {
         .Host { host: i } if bar.hosts[i].folded => said_of_state(State { word: bar.hosts[i].word, working: bar.hosts[i].working }, "", true)
         .Session { host, session } => {
             let it = bar.hosts[host].sessions[session]
-            if !it.tabs.is_empty() { return .None }
-            said_of_state(State { word: it.word, working: it.working }, it.message, true)
+            let name: Option<NameThere> = .Some(session_name_there(scene, it, w))
+            if !it.tabs.is_empty() { return .Some(Said { text: "", beside: true, name }) }
+            said_of_state(State { word: it.word, working: it.working }, it.message, true, name)
         }
-        .Tab { host, session, tab } => said_by_tab(bar.hosts[host].sessions[session].tabs[tab], true)
+        .Tab { host, session, tab } => {
+            let it = bar.hosts[host].sessions[session].tabs[tab]
+            said_by_tab(it, true, tab_name_there(scene, it, nested_room(scene, w - scene.metrics.sidebar.tab_indent)))
+        }
         .Doing { group, row: i } => {
             let it = bar.activity?.groups[group].rows[i]
-            said_of_state(State { word: it.word, working: it.working }, it.message, true)
+            said_of_state(State { word: it.word, working: it.working }, it.message, true, .Some(doing_name_there(scene, it, w)))
         }
         _ => .None
     }
 }
 
-priv fn said_by_tab(tab: Tab, beside: bool) -> Option<Said> {
-    if tab.muted { return .Some(Said { text: "Muted", beside }) }
-    let said = said_of_state(State { word: tab.word, working: tab.working }, tab.message, beside)
+priv fn said_by_tab(tab: Tab, beside: bool, there: NameThere) -> Option<Said> {
+    let name: Option<NameThere> = .Some(there.clone())
+    if tab.muted { return .Some(Said { text: "Muted", beside, name }) }
+    let said = said_of_state(State { word: tab.word, working: tab.working }, tab.message, beside, name)
     if tab.progress is .Some(progress) && progress.percent is .Some(percent) && progress.stage == .Running {
-        return .Some(Said { text: "Working, $percent%", details: match said { .Some(more) => more.details, .None => [] }, beside })
+        return .Some(Said { text: "Working, $percent%", details: match said { .Some(more) => more.details, .None => [] }, beside, name })
     }
-    if said is .None && tab.unread { return .Some(Said { text: "Something new", beside }) }
+    if said is .Some(plain) && plain.text.is_empty() && tab.unread { return .Some(Said { text: "Something new", beside, name }) }
     said
 }
 
-priv fn said_of_state(state: State, message: str, beside: bool) -> Option<Said> {
+/// A name alone is said too, for when its button cuts it off.
+priv fn said_of_state(state: State, message: str, beside: bool, name: Option<NameThere> = .None) -> Option<Said> {
     let details: Vec<str> = if message.is_empty() { [] } else { [message.clone()] }
-    if state.word is .Some(word) { return .Some(Said { text: word.text(), details, beside }) }
-    if state.working { return .Some(Said { text: rex.model.Word.Working.text(), details, beside }) }
-    if message.is_empty() { .None } else { .Some(Said { text: message.clone(), beside }) }
+    if state.word is .Some(word) { return .Some(Said { text: word.text(), details, beside, name: name.clone() }) }
+    if state.working { return .Some(Said { text: rex.model.Word.Working.text(), details, beside, name: name.clone() }) }
+    if message.is_empty() && name is .None { .None } else { .Some(Said { text: message.clone(), beside, name: name.clone() }) }
+}
+
+/// Whether a button had to cut the name on it.
+priv fn is_cut(mut v: ui.View<Intent>, scene: Scene, there: NameThere) -> bool {
+    let more = if there.more.is_empty() { 0.0 } else { PLACE_GAP + width_of(mut v, scene, there.more, scene.metrics.text.sidebar_count) }
+    width_of(mut v, scene, there.name, there.style) + more > there.room + 0.5
+}
+
+priv fn session_name_there(scene: Scene, session: Session, w: f32) -> NameThere {
+    let m = scene.metrics.sidebar
+    let end = if offers_new_tab(scene, session) { m.row_button + m.gap } else { 0.0 }
+    // The sign or the number at the end keeps its place however long the name is.
+    if session.tabs.is_empty() && (session.word is .Some(_) || session.working || session.tab_count > 1) { end += SPINNER + m.gap }
+    let style = if session.current { scene.metrics.text.sidebar_row_current } else { scene.metrics.text.sidebar_row }
+    NameThere { name: session.name.clone(), style, room: w - side_text_x(m) - m.row_padding - end }
+}
+
+priv fn doing_name_there(scene: Scene, row: Doing, w: f32) -> NameThere {
+    let m = scene.metrics.sidebar
+    let style = if row.current { scene.metrics.text.sidebar_row_current } else { scene.metrics.text.sidebar_row }
+    let ago = if row.ago.is_empty() { 0.0 } else { estimated_width(row.ago, scene.metrics.text.sidebar_status.size, scene.faces) + m.gap }
+    NameThere { name: row.name.clone(), style, more: row.place.clone(), room: w - side_text_x(m) - m.row_padding - ago }
+}
+
+priv fn capsule_name(scene: Scene, pane: Minimized, w: f32) -> NameThere {
+    let state = State { word: pane.word, working: pane.working }
+    let end = if state.spins() { SPINNER + CAPSULE_STATE_GAP } else if pane.word is .Some(_) { DOT + CAPSULE_STATE_GAP } else { 0.0 }
+    NameThere { name: pane.name.clone(), style: scene.metrics.text.pane_name, room: w - CAPSULE_LEFT - CAPSULE_RIGHT - end }
 }
 
 priv const TIP_WIDTH: f32 = 300.0
@@ -149,15 +208,29 @@ priv fn draw_tip(scene: Scene, tip: Tip, mut v: ui.View<Intent>) {
     let style = scene.metrics.text.help
     let room = std.num.min(TIP_WIDTH, scene.width - 32.0)
     let line = line_height(style)
-    let widest = width_of(mut v, scene, tip.text, style)
-    let lines: u64 = 0
-    for detail in tip.details {
+    let title = tip.text.clone()
+    let details = tip.details.clone()
+    if tip.name is .Some(there) && is_cut(mut v, scene, there) {
+        if !title.is_empty() {
+            details = [move title]
+            details.append_move(tip.details.clone())
+        }
+        title = if there.more.is_empty() { there.name.clone() } else { "${there.name} in ${there.more}" }
+    }
+    if title.is_empty() { return }
+    let caps: Vec<str> = if tip.keys.is_empty() { [] } else { [tip.keys.clone()] }
+    let caps_w = if caps.is_empty() { 0.0 } else { keycaps_width(mut v, scene, caps) + KEYS_GAP }
+    let strong = if details.is_empty() { style } else { rex.look.TextStyle { weight: rex.look.MEDIUM, ..style } }
+    let widest = width_of(mut v, scene, title, strong) + caps_w
+    let title_lines = std.num.min(lines_of(mut v, scene, title, strong, room - caps_w).len(), DETAIL_LINES)
+    let lines = title_lines
+    for detail in details {
         widest = std.num.max(widest, width_of(mut v, scene, detail, style))
         lines += std.num.min(lines_of(mut v, scene, detail, style, room).len(), DETAIL_LINES)
     }
     let inner = std.num.min(widest, room)
     let w = inner + 16.0
-    let h = if lines == 0 { 24.0 } else { 14.0 + line * (lines + 1).to_f32() + 2.0 }
+    let h = if lines == 1 { 24.0 } else { 14.0 + line * lines.to_f32() + (if details.is_empty() { 0.0 } else { 4.0 }) }
     let edge = 4.0
     let x = if tip.beside { tip.button.right() + 6.0 } else { tip.button.x + (tip.button.w - w) / 2.0 }
     let below = if tip.beside { tip.button.y } else { tip.button.bottom() + 6.0 }
@@ -167,16 +240,17 @@ priv fn draw_tip(scene: Scene, tip: Tip, mut v: ui.View<Intent>) {
         let frame = v.style(ui.Style { blocks_input: false, fade_enter: false, radius: 7.0, shadow_blur: 12.0, shadow_dy: 4.0, ..popover_style(scene) })
         v.stack("words", fixed(w, h, frame)) { mut v =>
             v.decorative()
-            if lines == 0 {
-                write_aligned(mut v, scene, tip.text, rect(0.0, 0.0, w, h), style, p.ink, .Center)
-                return
-            }
-            write(mut v, scene, tip.text, rect(8.0, 7.0, inner + 1.0, line), rex.look.TextStyle { weight: rex.look.MEDIUM, ..style }, p.ink)
-            let top = 7.0 + line + 2.0
-            for detail in tip.details {
+            let top = if lines == 1 { middle(h, line) } else { 7.0 }
+            keycaps(mut v, scene, caps, 8.0 + inner - caps_w + KEYS_GAP, top + line / 2.0, p.keycap, popover_fill(scene))
+            write_lines(mut v, scene, title, rect(8.0, top, inner - caps_w + 1.0, line), DETAIL_LINES, strong, p.ink)
+            top += line * title_lines.to_f32() + 2.0
+            for detail in details {
                 write_lines(mut v, scene, detail, rect(8.0, top, inner + 1.0, line), DETAIL_LINES, style, p.popover.muted)
                 top += line * std.num.min(lines_of(mut v, scene, detail, style, room).len(), DETAIL_LINES).to_f32()
             }
         }
     }
 }
+
+/// Between what a button does and its shortcut.
+priv const KEYS_GAP: f32 = 10.0
