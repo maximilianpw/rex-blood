@@ -296,6 +296,68 @@ When keys are bound in several places, the first of these wins:
   `when = "searching"` come before all others.
 - A removal in `config.toml` takes the keys from all the others.
 
+### Changing a setting with a shortcut
+
+The official actions called `client.setting` change a setting from a shortcut, the command palette, `rex do` or
+Lua, for every setting that has a counterpart here. They change it for good, as Settings does. One that
+`config.toml` sets stays as it is, and rex-blood says so.
+
+```toml
+[[shortcuts.bindings]]
+keys = "ctrl+alt+l"
+action = "client.setting.interface.toolbar.layout"
+
+[[shortcuts.bindings]]
+keys = "ctrl+alt+]"
+action = "client.setting.interface.pane_padding.horizontal"
+args = { increase = 2 }
+```
+
+- `value` is the new value. Without it a switch turns and a choice goes on to the next one.
+- A number takes `value`, `increase`, `decrease` or `reset = true`, and stays in its range.
+- A status takes `notifications` for its desktop notification, `value` for all it has, and `working` also `tabs`.
+
+| Action, after `client.setting.` | Setting | Values |
+|---|---|---|
+| `notifications.activity.tab_activity` | `notifications.show_in_tabs` | true or false |
+| `notifications.activity.idle_in_activity` | `sidebar.idle_in_activity` | true or false |
+| `notifications.activity.system_notifications` | `notifications.desktop` | true or false |
+| `notifications.activity.status_working` | `notifications.working` | `value`, `notifications` or `tabs` |
+| `notifications.activity.status_blocked` | `notifications.blocked` | `value`, `notifications` |
+| `notifications.activity.status_error` | `notifications.error` | `value`, `notifications` |
+| `notifications.activity.status_done` | `notifications.done` | `value`, `notifications` |
+| `notifications.macos.terminal_notifications` | `notifications.program_messages` | true or false |
+| `interface.appearance.scheme` | `appearance.mode` | `auto`, `light`, `dark` |
+| `interface.toolbar.layout` | `tabs.position` | `above`, `left` |
+| `interface.tab_behavior.fill` | `tabs.fill_width` | true or false |
+| `interface.tab_closing.last_tab` | `tabs.closing_last` | `close_session`, `keep_session` |
+| `interface.undo_close.confirm` | `closing.confirm` | `never`, `automatic`, `always` |
+| `interface.tabs.color` | `tabs.icon_color` | `always`, `never` |
+| `interface.tabs.count` | `tabs.icon_count` | 0 to 5, in steps of 1 |
+| `interface.panes.density` | `panes.density` | `comfortable`, `compact` |
+| `interface.panes.headers` | `panes.headers` | `always_show`, `on_hover`, `hidden` |
+| `interface.pane_padding.horizontal` | `panes.padding` | 0 to 32, in steps of 1 |
+| `interface.pane_padding.vertical` | `panes.padding_vertical` | 0 to 32, in steps of 1 |
+| `interface.pane_padding.color` | `panes.fill_padding` | `off`, `automatic` |
+| `interface.active_panes.active_border` | `panes.highlight_active` | true or false |
+| `interface.splits_focus.autobalance` | `panes.autobalance` | true or false |
+| `interface.splits_focus.focus_follows_mouse` | `panes.focus_follows_mouse` | true or false |
+| `themes.light.palette` | `appearance.light_theme` | text |
+| `themes.dark.palette` | `appearance.dark_theme` | text |
+| `terminal.typography.font` | `font.family` | text |
+| `terminal.typography.size` | `font.size` | 8 to 48, in steps of 0.5 |
+| `terminal.typography.line_height` | `font.line_height` | 0.8 to 2, in steps of 0.05 |
+| `terminal.advanced_fonts.ligatures` | `font.ligatures` | true or false |
+| `terminal.advanced_fonts.fallback_fonts` | `font.fallbacks` | text, with commas between the fonts |
+| `terminal.colors.contrast` | `appearance.improve_contrast` | true or false |
+| `terminal.colors.bold_bright` | `terminal.bold_is_bright` | `off`, `always` |
+| `terminal.cursor.blink` | `terminal.cursor_blink` | `off`, `slow`, `normal`, `fast` |
+| `terminal.cursor.style` | `terminal.cursor_style` | `block`, `bar`, `underline` |
+| `terminal.keyboard.sequence_hints` | `shortcuts.show_hints` | true or false |
+| `terminal.selection.copy_on_select` | `clipboard.copy_on_select` | true or false |
+| `terminal.links.custom_schemes` | `terminal.links_open_apps` | `ask`, `always`, `never` |
+| `terminal.titles.prefer_generated` | `tabs.prefer_generated_titles` | true or false |
+
 ### rex-blood's own shortcuts
 
 You can write the keys in `config.toml` as they are here, or in lower case. Only the plus key is different:
