@@ -1,0 +1,891 @@
+Linux: one complete event for every key press and release. Ctrl+Q and F11 reach the program, Alt and
+Ctrl+Shift chords name their key, dead keys and Compose work, and each event says which physical key it
+was, what it types with and without Shift, and which modifiers the layout used. ui.engine.KeyFacts reads it.
+
+diff --git a/pkg/ui/linux/shell_linux.c b/pkg/ui/linux/shell_linux.c
+index a5e15a5..128927a 100644
+--- a/pkg/ui/linux/shell_linux.c
++++ b/pkg/ui/linux/shell_linux.c
+@@ -437,10 +437,8 @@ UI_LINUX_INTERNAL void shell_die(LinuxShell *s) {
+     pthread_mutex_unlock(&s->mu);
+ }
+ 
+-// The HostEvent key code of a named key (pkg/ui/shell_core.blood's mac_key reads the same table):
+-// Tab 9, Enter 13, Escape 27, Backspace 127, Space 32, arrows 0xF700..0xF703, function keys
+-// 0xF704..0xF70F (F1..F12), and navigation/edit keys 0xF728..0xF72D (Delete, Home, End, PageUp,
+-// PageDown); 0 for any other key.
++// The HostEvent key code of a named key (pkg/ui/window/core.blood's mac_key reads the same table),
++// or 0 for any other key.
+ static int32_t named_key_code(xkb_keysym_t sym) {
+     switch (sym) {
+         case XKB_KEY_Tab: case XKB_KEY_ISO_Left_Tab: return 9;
+@@ -448,10 +446,16 @@ static int32_t named_key_code(xkb_keysym_t sym) {
+         case XKB_KEY_Escape: return 27;
+         case XKB_KEY_BackSpace: return 127;
+         case XKB_KEY_space: return 32;
++        case XKB_KEY_KP_Tab: return 9;
++        case XKB_KEY_KP_Space: return 32;
+         case XKB_KEY_Up: return 0xF700;
+         case XKB_KEY_Down: return 0xF701;
+         case XKB_KEY_Left: return 0xF702;
+         case XKB_KEY_Right: return 0xF703;
++        case XKB_KEY_KP_Up: return UI_KEY_UP;
++        case XKB_KEY_KP_Down: return UI_KEY_DOWN;
++        case XKB_KEY_KP_Left: return UI_KEY_LEFT;
++        case XKB_KEY_KP_Right: return UI_KEY_RIGHT;
+         case XKB_KEY_F1:  return UI_KEY_F1;
+         case XKB_KEY_F2:  return UI_KEY_F2;
+         case XKB_KEY_F3:  return UI_KEY_F3;
+@@ -469,8 +473,16 @@ static int32_t named_key_code(xkb_keysym_t sym) {
+         case XKB_KEY_End: case XKB_KEY_KP_End: return 0xF72B;
+         case XKB_KEY_Page_Up: case XKB_KEY_KP_Page_Up: return 0xF72C;
+         case XKB_KEY_Page_Down: case XKB_KEY_KP_Page_Down: return 0xF72D;
+-        default: return 0;
+-    }
++        case XKB_KEY_Insert: case XKB_KEY_KP_Insert: return UI_KEY_INSERT;
++        case XKB_KEY_Begin: case XKB_KEY_KP_Begin: return UI_KEY_BEGIN;
++        case XKB_KEY_Print: case XKB_KEY_Sys_Req: return UI_KEY_PRINT;
++        case XKB_KEY_Scroll_Lock: return UI_KEY_SCROLL_LOCK;
++        case XKB_KEY_Pause: case XKB_KEY_Break: return UI_KEY_PAUSE;
++        case XKB_KEY_Menu: return UI_KEY_MENU;
++        default: break;
++    }
++    if (sym >= XKB_KEY_F13 && sym <= XKB_KEY_F24) return UI_KEY_F13 + (int32_t)(sym - XKB_KEY_F13);
++    return 0;
+ }
+ 
+ UI_LINUX_INTERNAL uint32_t xkb_mods(struct xkb_state *st) {
+@@ -482,47 +494,202 @@ UI_LINUX_INTERNAL uint32_t xkb_mods(struct xkb_state *st) {
+     return m;
+ }
+ 
+-static uint64_t toggle_fullscreen(LinuxShell *s);
++#define XKB_EVDEV_OFFSET 8u
++#define EVDEV_KEY_F13    183u
++#define EVDEV_KEY_F24    194u
++
++// One key as the current layout reads it. Characters are Unicode scalars, or 0 for none.
++typedef struct LinuxKey {
++    uint32_t code;
++    int32_t  named;
++    uint32_t typed;
++    uint32_t unshifted;
++    uint32_t used_mods;
++    uint32_t flags;
++} LinuxKey;
++
++static uint32_t printable_or_zero(uint32_t ch) {
++    bool printable = ch >= 32u && (ch < 127u || ch > 159u) && (ch < 0xD800u || ch > 0xDFFFu)
++                  && (ch < 0xF700u || ch > 0xF8FFu) && ch <= 0x10FFFFu;
++    return printable ? ch : 0u;
++}
++
++static bool xkb_mod_used(struct xkb_state *st, uint32_t key, const char *name) {
++    xkb_mod_index_t i = xkb_keymap_mod_get_index(xkb_state_get_keymap(st), name);
++    return i != XKB_MOD_INVALID && xkb_state_mod_index_is_active(st, i, XKB_STATE_MODS_EFFECTIVE) > 0
++        && xkb_state_mod_index_is_consumed2(st, key, i, XKB_CONSUMED_MODE_GTK) > 0;
++}
++
++static LinuxKey read_key(const LinuxShell *s, uint32_t key, xkb_keysym_t sym) {
++    struct xkb_state *st = s->xkb_st;
++    LinuxKey k = { .code = key - XKB_EVDEV_OFFSET, .named = named_key_code(sym) };
++    k.typed = printable_or_zero(xkb_keysym_to_utf32(sym));
++    // xkeyboard-config gives F13 and up to media keys such as Tools and Launch.
++    if (k.named == 0 && k.typed == 0u && k.code >= EVDEV_KEY_F13 && k.code <= EVDEV_KEY_F24) {
++        k.named = UI_KEY_F13 + (int32_t)(k.code - EVDEV_KEY_F13);
++    }
++    const xkb_keysym_t *syms = NULL;
++    xkb_layout_index_t layout = xkb_state_key_get_layout(st, key);
++    if (layout != XKB_LAYOUT_INVALID && xkb_keymap_key_get_syms_by_level(xkb_state_get_keymap(st), key, layout, 0u, &syms) == 1) {
++        k.unshifted = printable_or_zero(xkb_keysym_to_utf32(syms[0]));
++    }
++    if (k.unshifted == 0u) k.unshifted = k.typed;
++    if (k.typed != 0u) {
++        if (xkb_mod_used(st, key, XKB_MOD_NAME_CTRL)) k.used_mods |= MOD_PRIMARY;
++        if (xkb_mod_used(st, key, XKB_MOD_NAME_SHIFT)) k.used_mods |= MOD_SHIFT;
++        if (xkb_mod_used(st, key, XKB_MOD_NAME_ALT)) k.used_mods |= MOD_ALT;
++        if (xkb_mod_used(st, key, XKB_MOD_NAME_LOGO)) k.used_mods |= MOD_SUPER;
++    }
++    if (sym >= XKB_KEY_KP_Space && sym <= XKB_KEY_KP_Equal) k.flags |= UI_KEY_KEYPAD;
++    if (xkb_state_mod_name_is_active(st, XKB_MOD_NAME_CAPS, XKB_STATE_MODS_EFFECTIVE) > 0) k.flags |= UI_KEY_CAPS_LOCK;
++    if (xkb_state_mod_name_is_active(st, XKB_MOD_NAME_NUM, XKB_STATE_MODS_EFFECTIVE) > 0) k.flags |= UI_KEY_NUM_LOCK;
++    return k;
++}
++
++typedef enum ComposeStep { COMPOSE_PASS, COMPOSE_WAIT, COMPOSE_TYPED } ComposeStep;
++
++static bool compose_start(LinuxShell *s) {
++    if (s->compose) return true;
++    if (!s->xkb_ctx) return false;
++    const char *locale = getenv("LC_ALL");
++    if (!locale || !locale[0]) locale = getenv("LC_CTYPE");
++    if (!locale || !locale[0]) locale = getenv("LANG");
++    if (locale && locale[0]) {
++        s->compose_table = xkb_compose_table_new_from_locale(s->xkb_ctx, locale, XKB_COMPOSE_COMPILE_NO_FLAGS);
++    }
++    if (!s->compose_table) {
++        s->compose_table = xkb_compose_table_new_from_locale(s->xkb_ctx, "en_US.UTF-8", XKB_COMPOSE_COMPILE_NO_FLAGS);
++    }
++    if (s->compose_table) s->compose = xkb_compose_state_new(s->compose_table, XKB_COMPOSE_STATE_NO_FLAGS);
++    return s->compose != NULL;
++}
++
++// Runs a press through the dead-key and Compose sequences. COMPOSE_TYPED leaves their text in `out`.
++static ComposeStep compose_feed(LinuxShell *s, xkb_keysym_t sym, char *out, size_t cap) {
++    if (!compose_start(s)) return COMPOSE_PASS;
++    if (xkb_compose_state_feed(s->compose, sym) == XKB_COMPOSE_FEED_IGNORED) return COMPOSE_PASS;
++    switch (xkb_compose_state_get_status(s->compose)) {
++        case XKB_COMPOSE_COMPOSING: return COMPOSE_WAIT;
++        case XKB_COMPOSE_CANCELLED: xkb_compose_state_reset(s->compose); return COMPOSE_WAIT;
++        case XKB_COMPOSE_COMPOSED: {
++            int n = xkb_compose_state_get_utf8(s->compose, out, cap);
++            xkb_compose_state_reset(s->compose);
++            return n > 0 && (size_t)n < cap ? COMPOSE_TYPED : COMPOSE_WAIT;
++        }
++        case XKB_COMPOSE_NOTHING: break;
++    }
++    return COMPOSE_PASS;
++}
++
++UI_LINUX_INTERNAL void compose_cancel(LinuxShell *s) {
++    if (s->compose) xkb_compose_state_reset(s->compose);
++}
++
++static void release_compose(LinuxShell *s) {
++    if (s->compose) xkb_compose_state_unref(s->compose);
++    if (s->compose_table) xkb_compose_table_unref(s->compose_table);
++    s->compose = NULL;
++    s->compose_table = NULL;
++}
+ 
+ static inline uint32_t linux_key_event_mods(uint32_t mods, bool is_repeat) {
+     return is_repeat ? (mods | MOD_REPEAT) : mods;
+ }
+ 
+-// One resolved keysym (with its Unicode scalar for plain text, or 0) as a HostEvent.
+-UI_LINUX_INTERNAL void key_down_sym_repeat(LinuxShell *s, xkb_keysym_t sym, uint32_t text_ch, bool is_repeat) {
++static void push_held_key_up(LinuxShell *s, LinuxHeldKey held) {
++    uint32_t mods = s->xkb_st ? xkb_mods(s->xkb_st) : 0u;
++    push(s, (HostEvent){ .kind = UI_EV_KEY_UP, .mods = mods | held.mods, .a = held.a, .t_ns = mono_ns() });
++}
++
++static bool key_is_held(const LinuxShell *s, uint32_t code) {
++    for (uint32_t i = 0u; i < s->held_n; i++) if (s->held[i].code == code) return true;
++    return false;
++}
++
++static void hold_key(LinuxShell *s, LinuxHeldKey key) {
++    if (key_is_held(s, key.code)) return;
++    if (s->held_n == HELD_KEY_CAP) {
++        push_held_key_up(s, s->held[0]);
++        s->held_n--;
++        memmove(&s->held[0], &s->held[1], s->held_n * sizeof(s->held[0]));
++    }
++    s->held[s->held_n++] = key;
++}
++
++UI_LINUX_INTERNAL void key_up(LinuxShell *s, uint32_t key) {
++    for (uint32_t i = 0u; i < s->held_n; i++) {
++        if (s->held[i].code + XKB_EVDEV_OFFSET != key) continue;
++        LinuxHeldKey held = s->held[i];
++        s->held_n--;
++        memmove(&s->held[i], &s->held[i + 1u], (s->held_n - i) * sizeof(s->held[0]));
++        push_held_key_up(s, held);
++        return;
++    }
++}
++
++UI_LINUX_INTERNAL void key_up_all(LinuxShell *s) {
++    while (s->held_n > 0u) push_held_key_up(s, s->held[--s->held_n]);
++}
++
++static bool is_chord(const LinuxKey *k, uint32_t mods) {
++    return (mods & ~k->used_mods & (MOD_PRIMARY | MOD_ALT | MOD_SUPER)) != 0u;
++}
++
++// The one event of a key press: EV_TEXT for a key that types, EV_KEY for a named key or a chord.
++static HostEvent key_event(const LinuxKey *k, uint32_t mods, bool is_repeat) {
++    uint32_t ev_mods = linux_key_event_mods(mods, is_repeat);
++    ev_mods |= k->flags | (k->used_mods << UI_KEY_USED_SHIFT) | (k->code << UI_KEY_CODE_SHIFT);
++    bool text = k->named == 0 && k->typed != 0u && !is_chord(k, mods);
++    return (HostEvent){
++        .kind = text ? EV_TEXT : EV_KEY,
++        .mods = ev_mods,
++        .a = k->named != 0 ? k->named : (int32_t)k->unshifted,
++        .b = (int32_t)k->typed,
++        .t_ns = mono_ns(),
++    };
++}
++
++static void push_composed(LinuxShell *s, HostEvent ev, const char *text) {
++    const uint8_t *utf8 = (const uint8_t *)text;
++    size_t len = strlen(text);
++    ev.kind = EV_TEXT;
++    for (size_t i = 0u; i < len; i++) {
++        if ((utf8[i] & 0xC0u) == 0x80u) continue;
++        ev.b = (int32_t)ui_utf8_first_scalar(utf8 + i, len - i);
++        push(s, ev);
++        ev.a = 0;
++    }
++}
++
++UI_LINUX_INTERNAL void key_down_sym_repeat(LinuxShell *s, uint32_t key, xkb_keysym_t sym, bool is_repeat) {
+     if (!s->xkb_st) return;
+     uint32_t mods = xkb_mods(s->xkb_st);
+-    uint32_t ev_mods = linux_key_event_mods(mods, is_repeat);
+-    uint64_t ts = mono_ns();
+-    int32_t named = named_key_code(sym);
+-    // The chords the shell owns, as the Mac's menu bar owns Quit and Enter Full Screen, run here
+-    // and nowhere else.
+-    bool primary = (mods & MOD_PRIMARY) != 0;
+-    if (primary && (mods & MOD_SUPER) == 0 && (sym == XKB_KEY_q || sym == XKB_KEY_Q)) {
+-        push(s, (HostEvent){ .kind = EV_QUIT, .t_ns = ts });
+-    } else if ((sym == XKB_KEY_F11 && mods == 0u) || ((mods & (MOD_PRIMARY | MOD_SUPER)) == (MOD_PRIMARY | MOD_SUPER) && (sym == XKB_KEY_f || sym == XKB_KEY_F))) {
+-        (void)toggle_fullscreen(s);
+-    } else if (named != 0) {
+-        push(s, (HostEvent){ .kind = EV_KEY, .mods = ev_mods, .a = named, .t_ns = ts });
+-    } else if ((mods & (MOD_PRIMARY | MOD_SUPER)) != 0) {
+-        // Ctrl or Super chords name the key as pressed, lowercase, so Ctrl+K is 'k' with or without Shift.
+-        uint32_t ch = xkb_keysym_to_utf32(sym);
+-        if (ch >= 'A' && ch <= 'Z') ch += 32u;
+-        if (ch >= 32u && ch < 0xF700u) push(s, (HostEvent){ .kind = EV_KEY, .mods = ev_mods, .a = (int32_t)ch, .t_ns = ts });
+-    } else {
+-        // Typed text: the character with Shift and Alt applied; a key that types nothing is not text.
+-        uint32_t ch = text_ch;
+-        if (ch >= 32u && ch != 127u && (ch < 0xD800u || ch > 0xDFFFu) && (ch < 0xF700u || ch > 0xF8FFu) && ch <= 0x10FFFFu) {
+-            push(s, (HostEvent){ .kind = EV_TEXT, .mods = ev_mods, .b = (int32_t)ch, .t_ns = ts });
+-        }
++    LinuxKey k = read_key(s, key, sym);
++    HostEvent ev = key_event(&k, mods, is_repeat);
++    // Only Wayland tells a release from the pause between two repeats.
++    bool tracks_release = s->wl_kbd != NULL;
++    if (is_repeat) {
++        if (!tracks_release || key_is_held(s, k.code)) push(s, ev);
++        return;
++    }
++    char text[64];
++    ComposeStep step = COMPOSE_PASS;
++    if (is_chord(&k, mods)) compose_cancel(s);
++    else step = compose_feed(s, sym, text, sizeof(text));
++    if (step == COMPOSE_WAIT) return;
++    if (step == COMPOSE_TYPED) push_composed(s, ev, text);
++    else push(s, ev);
++    if (tracks_release) {
++        hold_key(s, (LinuxHeldKey){
++            .code = k.code, .mods = (k.flags & UI_KEY_KEYPAD) | (k.code << UI_KEY_CODE_SHIFT), .a = ev.a,
++        });
+     }
+ }
+ 
+-// One pressed key (an xkb keycode) as the HostEvent the Mac host would send for it.
++// One pressed key (an xkb keycode) as the HostEvent of what it means under the current layout.
+ UI_LINUX_INTERNAL void key_down_repeat(LinuxShell *s, uint32_t key, bool is_repeat) {
+     if (!s->xkb_st) return;
+-    xkb_keysym_t sym = xkb_state_key_get_one_sym(s->xkb_st, key);
+-    key_down_sym_repeat(s, sym, xkb_state_key_get_utf32(s->xkb_st, key), is_repeat);
++    key_down_sym_repeat(s, key, xkb_state_key_get_one_sym(s->xkb_st, key), is_repeat);
+ }
+ 
+ UI_LINUX_INTERNAL void key_down(LinuxShell *s, uint32_t key) {
+@@ -865,6 +1032,8 @@ uint64_t blood_linux_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, ui
+         }
+     } else {
+         drain_wake(s);
++        // Events that already wait must not hide a key release: the key would go on repeating.
++        if (!s->dead && s->kind == UI_SURFACE_WAYLAND && !wayland_wait(s, 0)) shell_die(s);
+     }
+     if (!s->dead) {
+         if (s->kind == UI_SURFACE_WAYLAND) {
+@@ -880,7 +1049,8 @@ uint64_t blood_linux_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, ui
+             s->rep_active = false;
+         } else {
+             key_down_repeat(s, s->rep_key, true);
+-            s->rep_next_ns = now + 1000000000uLL / (uint64_t)s->rep_rate;
++            uint64_t step_ns = 1000000000uLL / (uint64_t)s->rep_rate;
++            s->rep_next_ns = s->rep_next_ns + step_ns > now ? s->rep_next_ns + step_ns : now + step_ns;
+         }
+     }
+     if (drive_ticks && now >= s->next_tick_ns) {
+@@ -1093,6 +1263,7 @@ static void destroy_shell(LinuxShell *s, bool save_png) {
+     ui_gpu_destroy(s->gpu);
+     teardown_wayland(s);
+     teardown_x11(s);
++    release_compose(s);
+     if (s->xkb_ctx) xkb_context_unref(s->xkb_ctx);
+     if (s->wake_fds[0] >= 0) close(s->wake_fds[0]);
+     if (s->wake_fds[1] >= 0) close(s->wake_fds[1]);
+diff --git a/pkg/ui/linux/shell_linux.h b/pkg/ui/linux/shell_linux.h
+index 32490e5..6922061 100644
+--- a/pkg/ui/linux/shell_linux.h
++++ b/pkg/ui/linux/shell_linux.h
+@@ -43,6 +43,7 @@
+ #  define UI_LINUX_HAS_XRANDR 0
+ #endif
+ #include <xkbcommon/xkbcommon.h>
++#include <xkbcommon/xkbcommon-compose.h>
+ #include <xkbcommon/xkbcommon-keysyms.h>
+ 
+ #ifndef UI_LINUX_A11Y_ENABLED
+@@ -85,6 +86,15 @@
+ #define MOD_REPEAT  16u
+ _Static_assert(MOD_REPEAT == UI_MOD_REPEAT, "MOD_REPEAT must match UI_MOD_REPEAT");
+ 
++// A key press the program was told about, so that its release names the same key.
++typedef struct LinuxHeldKey {
++    uint32_t code;
++    uint32_t mods;
++    int32_t  a;
++} LinuxHeldKey;
++
++#define HELD_KEY_CAP 16u
++
+ typedef struct LinuxShell {
+     UiSurfaceKind kind;
+     UiGpu        *gpu;
+@@ -166,6 +176,10 @@ typedef struct LinuxShell {
+     struct xkb_context   *xkb_ctx;
+     struct xkb_keymap    *xkb_map;
+     struct xkb_state     *xkb_st;
++    struct xkb_compose_table *compose_table;
++    struct xkb_compose_state *compose;
++    LinuxHeldKey          held[HELD_KEY_CAP];
++    uint32_t              held_n;
+     int32_t               rep_rate;
+     int32_t               rep_delay_ms;
+     bool                  rep_active;
+@@ -259,8 +273,11 @@ UI_LINUX_INTERNAL void     set_size(LinuxShell *s, uint32_t w, uint32_t h);
+ UI_LINUX_INTERNAL void     shell_die(LinuxShell *s);
+ UI_LINUX_INTERNAL uint32_t xkb_mods(struct xkb_state *st);
+ UI_LINUX_INTERNAL void     key_down(LinuxShell *s, uint32_t key);
+-UI_LINUX_INTERNAL void     key_down_sym_repeat(LinuxShell *s, xkb_keysym_t sym, uint32_t text_ch, bool is_repeat);
++UI_LINUX_INTERNAL void     key_down_sym_repeat(LinuxShell *s, uint32_t key, xkb_keysym_t sym, bool is_repeat);
+ UI_LINUX_INTERNAL void     key_down_repeat(LinuxShell *s, uint32_t key, bool is_repeat);
++UI_LINUX_INTERNAL void     key_up(LinuxShell *s, uint32_t key);
++UI_LINUX_INTERNAL void     key_up_all(LinuxShell *s);
++UI_LINUX_INTERNAL void     compose_cancel(LinuxShell *s);
+ #if UI_LINUX_HAS_TEXT_INPUT
+ UI_LINUX_INTERNAL void     ui_linux_ime_queue_commit_locked(LinuxShell *s, const uint8_t *bytes, uint32_t len, bool composed, uint64_t ts);
+ #endif
+diff --git a/pkg/ui/linux/wayland_linux.c b/pkg/ui/linux/wayland_linux.c
+index 13b292b..f81fb0d 100644
+--- a/pkg/ui/linux/wayland_linux.c
++++ b/pkg/ui/linux/wayland_linux.c
+@@ -399,8 +399,15 @@ static void kbd_enter(void *d, struct wl_keyboard *k, uint32_t ser, struct wl_su
+ }
+ static void kbd_leave(void *d, struct wl_keyboard *k, uint32_t ser, struct wl_surface *sf) {
+     (void)k; (void)ser; (void)sf;
+-    ((LinuxShell *)d)->rep_active = false;
+-    set_focus((LinuxShell *)d, false);
++    LinuxShell *s = d;
++    s->rep_active = false;
++    compose_cancel(s);
++    if (s->xkb_st && s->focused) {
++        xkb_state_update_mask(s->xkb_st, 0, 0, 0, 0, 0, 0);
++        key_up_all(s);
++        ui_linux_push(s, (HostEvent){ .kind = EV_MODS, .t_ns = mono_ns() });
++    }
++    set_focus(s, false);
+ }
+ static void kbd_key(void *d, struct wl_keyboard *k, uint32_t ser, uint32_t t, uint32_t key, uint32_t state) {
+     (void)k; (void)t;
+@@ -415,8 +422,9 @@ static void kbd_key(void *d, struct wl_keyboard *k, uint32_t ser, uint32_t t, ui
+             s->rep_key = kc;
+             s->rep_next_ns = mono_ns() + (uint64_t)s->rep_delay_ms * 1000000uLL;
+         }
+-    } else if (s->rep_active && s->rep_key == kc) {
+-        s->rep_active = false;
++    } else {
++        if (s->rep_active && s->rep_key == kc) s->rep_active = false;
++        key_up(s, kc);
+     }
+ }
+ static void kbd_mods(void *d, struct wl_keyboard *k, uint32_t ser, uint32_t dep, uint32_t lat, uint32_t lock, uint32_t grp) {
+@@ -493,6 +501,7 @@ static void release_wl_keyboard(LinuxShell *s) {
+     else wl_keyboard_destroy(s->wl_kbd);
+     s->wl_kbd = NULL;
+     s->rep_active = false;
++    s->held_n = 0u;
+ }
+ 
+ static void release_wl_pointer(LinuxShell *s) {
+diff --git a/pkg/ui/linux/x11_linux.c b/pkg/ui/linux/x11_linux.c
+index f9b36dd..b8854d6 100644
+--- a/pkg/ui/linux/x11_linux.c
++++ b/pkg/ui/linux/x11_linux.c
+@@ -1111,7 +1111,7 @@ UI_LINUX_INTERNAL void pump_x11(LinuxShell *s) {
+                 xkb_keysym_t core_sym = x11_lookup_core_keysym(s, kp->detail, kp->state, xkb_sym, &core_override);
+                 if (core_override) {
+                     if (core_sym != XKB_KEY_NoSymbol) {
+-                        key_down_sym_repeat(s, core_sym, xkb_keysym_to_utf32(core_sym), is_rep);
++                        key_down_sym_repeat(s, kp->detail, core_sym, is_rep);
+                     }
+                 } else {
+                     key_down_repeat(s, kp->detail, is_rep);
+diff --git a/pkg/ui/linux_shell_tests.blood b/pkg/ui/linux_shell_tests.blood
+index 7776954..332d2cc 100644
+--- a/pkg/ui/linux_shell_tests.blood
++++ b/pkg/ui/linux_shell_tests.blood
+@@ -1322,10 +1322,14 @@ test "X11 and Linux key repeat classification helpers match UI_MOD_REPEAT contra
+         assert xc_ix > 0 && xr_ix > xc_ix && xe_end > xr_ix
+         let x11_helpers: str = x11[xc_ix..xe_end].clone()
+ 
++        let lk_ix = c.find("typedef struct LinuxKey {") ?? 0
++        let lk_end = c.find("static uint32_t printable_or_zero(") ?? 0
+         let lm_ix = c.find("static inline uint32_t linux_key_event_mods(") ?? 0
+         let kd_ix = c.find("UI_LINUX_INTERNAL void key_down_repeat(") ?? 0
+         let kn_end = c.find("#ifdef UI_LINUX_SHELL_UNITY") ?? 0
+         assert lm_ix > 0 && kd_ix > lm_ix && kn_end > kd_ix
++        assert lk_ix > 0 && lk_end > lk_ix
++        let linux_key: str = c[lk_ix..lk_end].clone()
+         let linux_helpers: str = c[lm_ix..kn_end].clone()
+ 
+         let td = std.r#test.TempDir.with_prefix("ui_linux_repeat")?
+@@ -1336,7 +1340,9 @@ test "X11 and Linux key repeat classification helpers match UI_MOD_REPEAT contra
+         let c_src: str = r##"#include <stdbool.h>
+ #include <stdint.h>
+ #include <stdio.h>
++#include <string.h>
+ #include "pkg/ui/ui_host_abi.h"
++#include "pkg/ui/ui_ime.h"
+ 
+ #define UI_LINUX_INTERNAL static
+ #define MOD_PRIMARY 1u
+@@ -1350,37 +1356,40 @@ test "X11 and Linux key repeat classification helpers match UI_MOD_REPEAT contra
+ _Static_assert(MOD_REPEAT == UI_MOD_REPEAT, "MOD_REPEAT must match UI_MOD_REPEAT");
+ 
+ typedef uint32_t xkb_keysym_t;
+-#define XKB_KEY_q 0x71u
+-#define XKB_KEY_Q 0x51u
+-#define XKB_KEY_f 0x66u
+-#define XKB_KEY_F 0x46u
+-#define XKB_KEY_F11 0xFFBEu
++#define XKB_KEY_F11 0xFFC8u
+ #define XKB_KEY_Return 0xFF0Du
++#define XKB_KEY_dead_acute 0xFE51u
++#define XKB_EVDEV_OFFSET 8u
++#define HELD_KEY_CAP 16u
+ 
+ struct xkb_state {
+     xkb_keysym_t sym;
+     uint32_t mods;
+     uint32_t utf32;
++    uint32_t unshifted;
++    uint32_t used_mods;
+ };
+ 
++typedef struct LinuxHeldKey {
++    uint32_t code;
++    uint32_t mods;
++    int32_t  a;
++} LinuxHeldKey;
++
+ typedef struct LinuxShell {
+     struct xkb_state *xkb_st;
++    void             *wl_kbd;
++    LinuxHeldKey      held[HELD_KEY_CAP];
++    uint32_t          held_n;
++    bool              composing;
+ } LinuxShell;
+ 
+ static xkb_keysym_t xkb_state_key_get_one_sym(struct xkb_state *st, uint32_t key) {
+     (void)key;
+     return st ? st->sym : 0u;
+ }
+-static uint32_t xkb_state_key_get_utf32(struct xkb_state *st, uint32_t key) {
+-    (void)key;
+-    return st ? st->utf32 : 0u;
+-}
+-static uint32_t xkb_keysym_to_utf32(xkb_keysym_t sym) { return (uint32_t)sym; }
+ static uint32_t xkb_mods(struct xkb_state *st) { return st ? st->mods : 0u; }
+-static int32_t named_key_code(xkb_keysym_t sym) { return sym == XKB_KEY_Return ? 13 : 0; }
+ static uint64_t mono_ns(void) { return 1uLL; }
+-static int g_fs_toggles = 0;
+-static uint64_t toggle_fullscreen(LinuxShell *s) { (void)s; g_fs_toggles++; return 0u; }
+ static HostEvent g_events[8];
+ static int g_event_count = 0;
+ static void push(LinuxShell *s, HostEvent ev) {
+@@ -1389,16 +1398,35 @@ static void push(LinuxShell *s, HostEvent ev) {
+ }
+ static void reset_events(void) {
+     g_event_count = 0;
+-    g_fs_toggles = 0;
+     for (int i = 0; i < 8; i++) g_events[i] = (HostEvent){ 0 };
+ }
+ static void set_key(struct xkb_state *st, xkb_keysym_t sym, uint32_t utf32, uint32_t mods) {
+     st->sym = sym;
+     st->utf32 = utf32;
+     st->mods = mods;
++    st->unshifted = utf32;
++    st->used_mods = 0u;
+ }
+ 
+ "##
++        c_src.push(linux_key)
++        c_src.push(r##"
++static LinuxKey read_key(const LinuxShell *s, uint32_t key, xkb_keysym_t sym) {
++    int32_t named = sym == XKB_KEY_Return ? 13 : (sym == XKB_KEY_F11 ? UI_KEY_F11 : 0);
++    return (LinuxKey){ .code = key - XKB_EVDEV_OFFSET, .named = named, .typed = s->xkb_st->utf32,
++                       .unshifted = s->xkb_st->unshifted, .used_mods = s->xkb_st->used_mods };
++}
++typedef enum ComposeStep { COMPOSE_PASS, COMPOSE_WAIT, COMPOSE_TYPED } ComposeStep;
++static ComposeStep compose_feed(LinuxShell *s, xkb_keysym_t sym, char *out, size_t cap) {
++    if (sym == XKB_KEY_dead_acute) { s->composing = true; return COMPOSE_WAIT; }
++    if (!s->composing) return COMPOSE_PASS;
++    s->composing = false;
++    snprintf(out, cap, "%s", "\xC3\xA9!");
++    return COMPOSE_TYPED;
++}
++static void compose_cancel(LinuxShell *s) { s->composing = false; }
++#define KEY_BITS(key) (((key) - 8u) << UI_KEY_CODE_SHIFT)
++"##)
+         c_src.push(x11_helpers)
+         c_src.push("\n")
+         c_src.push(linux_helpers)
+@@ -1420,45 +1448,75 @@ int main(void) {
+     // Named key fresh vs repeat.
+     set_key(&st, XKB_KEY_Return, 0u, MOD_SHIFT);
+     key_down_repeat(&s, 36u, false);
+-    if (g_event_count != 1 || g_events[0].kind != EV_KEY || g_events[0].mods != MOD_SHIFT || g_events[0].a != 13) return 6;
++    if (g_event_count != 1 || g_events[0].kind != EV_KEY || g_events[0].mods != (MOD_SHIFT | KEY_BITS(36u)) || g_events[0].a != 13) return 6;
+     reset_events();
+     key_down_repeat(&s, 36u, true);
+-    if (g_event_count != 1 || g_events[0].kind != EV_KEY || g_events[0].mods != (MOD_SHIFT | UI_MOD_REPEAT) || g_events[0].a != 13) return 7;
++    if (g_event_count != 1 || g_events[0].kind != EV_KEY || g_events[0].mods != (MOD_SHIFT | UI_MOD_REPEAT | KEY_BITS(36u)) || g_events[0].a != 13) return 7;
+     reset_events();
+ 
+-    // Ctrl+K chord fresh vs repeat.
+-    set_key(&st, 'k', 'k', MOD_PRIMARY);
+-    key_down_repeat(&s, 45u, false);
+-    if (g_event_count != 1 || g_events[0].kind != EV_KEY || g_events[0].mods != MOD_PRIMARY || g_events[0].a != 'k') return 8;
++    // Ctrl+Shift+2 and Alt+K are chords that name the key and the character Shift would type.
++    set_key(&st, '@', '@', MOD_PRIMARY | MOD_SHIFT);
++    st.unshifted = '2';
++    st.used_mods = MOD_SHIFT;
++    key_down_repeat(&s, 11u, false);
++    if (g_event_count != 1 || g_events[0].kind != EV_KEY || g_events[0].a != '2' || g_events[0].b != '@') return 8;
++    if (g_events[0].mods != (MOD_PRIMARY | MOD_SHIFT | (MOD_SHIFT << UI_KEY_USED_SHIFT) | KEY_BITS(11u))) return 9;
+     reset_events();
++    set_key(&st, 'k', 'k', MOD_ALT);
+     key_down_repeat(&s, 45u, true);
+-    if (g_event_count != 1 || g_events[0].kind != EV_KEY || g_events[0].mods != (MOD_PRIMARY | UI_MOD_REPEAT) || g_events[0].a != 'k') return 9;
++    if (g_event_count != 1 || g_events[0].kind != EV_KEY || g_events[0].mods != (MOD_ALT | UI_MOD_REPEAT | KEY_BITS(45u)) || g_events[0].a != 'k') return 10;
+     reset_events();
+ 
+-    // Typed 'a' fresh vs repeat; key_down forwards is_repeat = false.
+-    set_key(&st, 'a', 'a', 0u);
+-    key_down_repeat(&s, 38u, false);
+-    if (g_event_count != 1 || g_events[0].kind != EV_TEXT || g_events[0].mods != 0u || g_events[0].b != 'a') return 10;
++    // A character the layout makes with Alt is text; so is a plain key, fresh and repeated.
++    set_key(&st, '{', '{', MOD_ALT);
++    st.unshifted = '7';
++    st.used_mods = MOD_ALT;
++    key_down(&s, 16u);
++    if (g_event_count != 1 || g_events[0].kind != EV_TEXT || g_events[0].a != '7' || g_events[0].b != '{') return 11;
+     reset_events();
++    set_key(&st, 'a', 'a', 0u);
++    key_down(&s, 38u);
+     key_down_repeat(&s, 38u, true);
+-    if (g_event_count != 1 || g_events[0].kind != EV_TEXT || g_events[0].mods != UI_MOD_REPEAT || g_events[0].b != 'a') return 11;
++    if (g_event_count != 2 || g_events[0].kind != EV_TEXT || g_events[0].mods != KEY_BITS(38u) || g_events[0].b != 'a') return 12;
++    if (g_events[1].kind != EV_TEXT || g_events[1].mods != (UI_MOD_REPEAT | KEY_BITS(38u)) || g_events[1].b != 'a') return 13;
+     reset_events();
+-    key_down(&s, 38u);
+-    if (g_event_count != 1 || g_events[0].kind != EV_TEXT || g_events[0].mods != 0u || g_events[0].b != 'a') return 12;
++
++    // Ctrl+Q and F11 are keys like any other.
++    set_key(&st, 'q', 'q', MOD_PRIMARY);
++    key_down(&s, 24u);
++    if (g_event_count != 1 || g_events[0].kind != EV_KEY || g_events[0].a != 'q') return 14;
+     reset_events();
+-    set_key(&st, XKB_KEY_Return, 0u, MOD_SHIFT);
+-    key_down(&s, 36u);
+-    if (g_event_count != 1 || g_events[0].kind != EV_KEY || g_events[0].mods != MOD_SHIFT || g_events[0].a != 13) return 13;
++    set_key(&st, XKB_KEY_F11, 0u, 0u);
++    key_down(&s, 95u);
++    if (g_event_count != 1 || g_events[0].kind != EV_KEY || g_events[0].a != UI_KEY_F11) return 15;
+     reset_events();
+ 
+-    // Ctrl+Q quits even on a repeat and never carries UI_MOD_REPEAT; F11 toggles fullscreen with no event.
+-    set_key(&st, XKB_KEY_q, 'q', MOD_PRIMARY);
+-    key_down_repeat(&s, 24u, true);
+-    if (g_event_count != 1 || g_events[0].kind != EV_QUIT || g_events[0].mods != 0u) return 14;
++    // Where releases are known, each reported press gets one release that names the same key.
++    s.wl_kbd = &s;
++    set_key(&st, 'A', 'A', MOD_SHIFT);
++    st.unshifted = 'a';
++    key_down(&s, 38u);
++    set_key(&st, 'a', 'a', 0u);
++    key_up(&s, 38u);
++    key_up(&s, 38u);
++    if (g_event_count != 2 || g_events[1].kind != UI_EV_KEY_UP || g_events[1].a != 'a' || g_events[1].mods != KEY_BITS(38u)) return 16;
++    reset_events();
++    key_down_repeat(&s, 38u, true);
++    if (g_event_count != 0) return 17;
++
++    // A dead key reports nothing; the next key types the composed text, each character once.
++    set_key(&st, XKB_KEY_dead_acute, 0u, 0u);
++    key_down(&s, 21u);
++    key_up(&s, 21u);
++    if (g_event_count != 0) return 18;
++    set_key(&st, 'e', 'e', 0u);
++    key_down(&s, 26u);
++    if (g_event_count != 2 || g_events[0].a != 'e' || g_events[0].b != 0xE9 || g_events[1].a != 0 || g_events[1].b != '!') return 19;
++    key_down(&s, 27u);
++    reset_events();
++    key_up_all(&s);
++    if (g_event_count != 2 || s.held_n != 0u || g_events[0].kind != UI_EV_KEY_UP) return 42;
+     reset_events();
+-    set_key(&st, XKB_KEY_F11, 0u, 0u);
+-    key_down_repeat(&s, 95u, true);
+-    if (g_event_count != 0 || g_fs_toggles != 1) return 15;
+ 
+     // X11: same detail+time release->press repeats, and consuming the press clears has_rel.
+     bool has_rel = false;
+@@ -2511,70 +2569,48 @@ int main(void) {
+         let ran = run([bpath])?
+         assert ran.status is std.sys.Exit.Code { code: 0 }
+ 
+-        // Executable check of `key_down_sym_repeat` Unicode scalar filtering and chord routing.
+-        let ks_start = sh_c.find("UI_LINUX_INTERNAL void key_down_sym_repeat(") ?? 0
+-        let ks_stop = sh_c.find("UI_LINUX_INTERNAL void key_down_repeat(") ?? 0
+-        assert ks_start > 0 && ks_stop > ks_start
++        // Executable check of `key_event` Unicode scalar filtering and chord routing.
++        let kt_start = sh_c.find("typedef struct LinuxKey {") ?? 0
++        let kt_stop = sh_c.find("static bool xkb_mod_used(") ?? 0
++        let ks_start = sh_c.find("static bool is_chord(") ?? 0
++        let ks_stop = sh_c.find("static void push_composed(") ?? 0
++        assert kt_start > 0 && kt_stop > kt_start && ks_start > kt_stop && ks_stop > ks_start
+         let kpath: str = td.join("kdsym.c")?
+         let kbin: str = td.join(bin_name("kdsym"))?
+         let ksrc: str = r##"#include <stdbool.h>
+ #include <stdint.h>
+ #include "pkg/ui/ui_host_abi.h"
+-#define UI_LINUX_INTERNAL static
+ #define MOD_PRIMARY 1u
+-#define MOD_SHIFT 2u
+ #define MOD_ALT 4u
+ #define MOD_SUPER 8u
+ #define MOD_REPEAT 16u
+ #define EV_KEY 7u
+ #define EV_TEXT 8u
+-#define EV_QUIT 10u
+-typedef uint32_t xkb_keysym_t;
+-#define XKB_KEY_q 0x71u
+-#define XKB_KEY_Q 0x51u
+-#define XKB_KEY_f 0x66u
+-#define XKB_KEY_F 0x46u
+-#define XKB_KEY_F11 0xFFBEu
+-#define XKB_KEY_space 0x20u
+-struct xkb_state { uint32_t mods; };
+-typedef struct LinuxShell { struct xkb_state *xkb_st; } LinuxShell;
+-static uint32_t xkb_mods(struct xkb_state *st) { return st ? st->mods : 0u; }
+ static uint32_t linux_key_event_mods(uint32_t m, bool r) { return r ? (m | MOD_REPEAT) : m; }
+ static uint64_t mono_ns(void) { return 1uLL; }
+-static int32_t named_key_code(xkb_keysym_t sym) { return sym == XKB_KEY_space ? 32 : 0; }
+-static uint32_t xkb_keysym_to_utf32(xkb_keysym_t sym) { return sym; }
+-static uint64_t toggle_fullscreen(LinuxShell *s) { (void)s; return 0u; }
+-static HostEvent g_ev[16];
+-static int g_n = 0;
+-static void push(LinuxShell *s, HostEvent ev) { (void)s; if (g_n < 16) g_ev[g_n++] = ev; }
+ "##
++        ksrc.push(sh_c[kt_start..kt_stop])
+         ksrc.push(sh_c[ks_start..ks_stop])
+         ksrc.push(r##"
+ int main(void) {
+-    struct xkb_state st = { 0u };
+-    LinuxShell s = { &st };
+-    key_down_sym_repeat(&s, 0xE9u, 0xE9u, false);
+-    key_down_sym_repeat(&s, 0x10065E5u, 0x65E5u, false);
+-    key_down_sym_repeat(&s, 0x101F600u, 0x1F600u, false);
+-    key_down_sym_repeat(&s, 0u, 0xD800u, false);
+-    key_down_sym_repeat(&s, 0u, 0xDFFFu, false);
+-    key_down_sym_repeat(&s, 0u, 0x110000u, false);
+-    key_down_sym_repeat(&s, 0u, 0xF700u, false);
+-    key_down_sym_repeat(&s, 0u, 0xF8FFu, false);
+-    key_down_sym_repeat(&s, 0u, 127u, false);
+-    key_down_sym_repeat(&s, 0u, 31u, false);
+-    key_down_sym_repeat(&s, 0u, 0u, false);
+-    key_down_sym_repeat(&s, XKB_KEY_space, 32u, false);
+-    st.mods = MOD_PRIMARY;
+-    key_down_sym_repeat(&s, 'C', 'C', true);
+-    key_down_sym_repeat(&s, XKB_KEY_Q, 'Q', false);
+-    if (g_n != 6) return 1;
+-    if (g_ev[0].kind != EV_TEXT || g_ev[0].b != 0xE9) return 2;
+-    if (g_ev[1].kind != EV_TEXT || g_ev[1].b != 0x65E5) return 3;
+-    if (g_ev[2].kind != EV_TEXT || g_ev[2].b != 0x1F600) return 4;
+-    if (g_ev[3].kind != EV_KEY || g_ev[3].a != 32) return 5;
+-    if (g_ev[4].kind != EV_KEY || g_ev[4].a != 'c' || g_ev[4].mods != (MOD_PRIMARY | MOD_REPEAT)) return 6;
+-    if (g_ev[5].kind != EV_QUIT) return 7;
++    const uint32_t text[3] = { 0xE9u, 0x65E5u, 0x1F600u };
++    for (int i = 0; i < 3; i++) if (printable_or_zero(text[i]) != text[i]) return 1;
++    const uint32_t silent[9] = { 0xD800u, 0xDFFFu, 0x110000u, 0xF700u, 0xF8FFu, 127u, 0x9Fu, 31u, 0u };
++    for (int i = 0; i < 9; i++) if (printable_or_zero(silent[i]) != 0u) return 2;
++    LinuxKey k = { .typed = 0xE9u, .unshifted = 0xE9u };
++    HostEvent ev = key_event(&k, 0u, false);
++    if (ev.kind != EV_TEXT || ev.b != 0xE9) return 3;
++    ev = key_event(&k, MOD_SUPER, false);
++    if (ev.kind != EV_KEY || ev.a != 0xE9) return 4;
++    k = (LinuxKey){ .named = 32, .typed = 32u, .unshifted = 32u };
++    ev = key_event(&k, 0u, false);
++    if (ev.kind != EV_KEY || ev.a != 32 || ev.b != 32) return 5;
++    k = (LinuxKey){ .typed = 'C', .unshifted = 'c' };
++    ev = key_event(&k, MOD_PRIMARY, true);
++    if (ev.kind != EV_KEY || ev.a != 'c' || ev.b != 'C' || ev.mods != (MOD_PRIMARY | MOD_REPEAT)) return 6;
++    k = (LinuxKey){ .code = 97u };
++    ev = key_event(&k, 0u, false);
++    if (ev.kind != EV_KEY || ev.a != 0 || (ev.mods >> UI_KEY_CODE_SHIFT) != 97u) return 7;
+     return 0;
+ }
+ "##)
+diff --git a/pkg/ui/ui_host_abi.h b/pkg/ui/ui_host_abi.h
+index 9d167a3..88c5874 100644
+--- a/pkg/ui/ui_host_abi.h
++++ b/pkg/ui/ui_host_abi.h
+@@ -101,11 +101,19 @@
+ #define UI_KEY_F10        0xF70D
+ #define UI_KEY_F11        0xF70E
+ #define UI_KEY_F12        0xF70F
++#define UI_KEY_F13        0xF710
++#define UI_KEY_F24        0xF71B
++#define UI_KEY_INSERT     0xF727
+ #define UI_KEY_DELETE     0xF728
+ #define UI_KEY_HOME       0xF729
+ #define UI_KEY_END        0xF72B
+ #define UI_KEY_PAGE_UP    0xF72C
+ #define UI_KEY_PAGE_DOWN  0xF72D
++#define UI_KEY_BEGIN      0xF72A
++#define UI_KEY_PRINT      0xF72E
++#define UI_KEY_SCROLL_LOCK 0xF72F
++#define UI_KEY_PAUSE      0xF730
++#define UI_KEY_MENU       0xF735
+ 
+ // UI_EV_A11Y_ACTION mods values (pkg/ui/shell_core.blood's A11Y_ACT_*).
+ #define UI_A11Y_ACT_PRESS 1u
+@@ -149,6 +157,14 @@
+ // (kind == 16) events generated by OS key auto-repeat (never on UI_EV_MODS, UI_EV_KEY_UP,
+ // EV_SCROLL (kind == 6), composed UI_EV_COMMIT, or blood_ui_register_hotkey).
+ #define UI_MOD_REPEAT 16u
++// What the Linux host adds to the mods of EV_KEY, EV_TEXT and UI_EV_KEY_UP: the lock keys, whether
++// the key is on the keypad, the modifiers the layout used to make the typed character (the UI_MOD_*
++// bits shifted up by UI_KEY_USED_SHIFT) and the key's evdev code from bit UI_KEY_CODE_SHIFT up.
++#define UI_KEY_CAPS_LOCK  0x20u
++#define UI_KEY_NUM_LOCK   0x40u
++#define UI_KEY_KEYPAD     0x80u
++#define UI_KEY_USED_SHIFT 8u
++#define UI_KEY_CODE_SHIFT 16u
+ // Non-zero return code from `blood_ui_close` (`0` = closed, deferred, or already closed/unknown).
+ // Enforced by macOS (windowed surfaces closed off the main thread) and Windows (windowed surfaces
+ // closed off their owning UI thread; Windows also sets ERROR_ACCESS_DENIED): both return
+diff --git a/pkg/ui/window/core.blood b/pkg/ui/window/core.blood
+index a97863c..3efa699 100644
+--- a/pkg/ui/window/core.blood
++++ b/pkg/ui/window/core.blood
+@@ -111,11 +111,47 @@ pub const HOST_KEY_F9: i32 = 63244
+ pub const HOST_KEY_F10: i32 = 63245
+ pub const HOST_KEY_F11: i32 = 63246
+ pub const HOST_KEY_F12: i32 = 63247
++pub const HOST_KEY_F13: i32 = 63248
++pub const HOST_KEY_F24: i32 = 63259
++pub const HOST_KEY_INSERT: i32 = 63271
+ pub const HOST_KEY_DELETE: i32 = 63272
+ pub const HOST_KEY_HOME: i32 = 63273
+ pub const HOST_KEY_END: i32 = 63275
+ pub const HOST_KEY_PAGE_UP: i32 = 63276
+ pub const HOST_KEY_PAGE_DOWN: i32 = 63277
++pub const HOST_KEY_BEGIN: i32 = 63274
++pub const HOST_KEY_PRINT: i32 = 63278
++pub const HOST_KEY_SCROLL_LOCK: i32 = 63279
++pub const HOST_KEY_PAUSE: i32 = 63280
++pub const HOST_KEY_MENU: i32 = 63285
++
++/// What the Linux host adds to `mods` of `EV_KEY`, `EV_TEXT` and `EV_KEY_UP` (`UI_KEY_*` in `ui_host_abi.h`).
++pub const KEY_CAPS_LOCK: u32 = 32u32
++pub const KEY_NUM_LOCK: u32 = 64u32
++pub const KEY_KEYPAD: u32 = 128u32
++pub const KEY_USED_SHIFT: u32 = 8u32
++pub const KEY_CODE_SHIFT: u32 = 16u32
++
++/// What one key event of the Linux host says. The other hosts leave `code` and `used` empty.
++@derive(Eq, Show, Copy)
++pub struct KeyFacts {
++    /// The evdev code of the physical key, or 0.
++    pub code: u32 = 0u32
++    /// A `HOST_KEY_*` code, or 0 for a key that names a character.
++    pub named: i32 = 0
++    /// The character the key types after the layout and Compose, or 0. A release has none.
++    pub typed: u32 = 0u32
++    /// The character the key types without Shift, or 0.
++    pub unshifted: u32 = 0u32
++    pub mods: ui.Mods = ui.Mods {}
++    /// The modifiers the layout used up to make `typed`.
++    pub used: ui.Mods = ui.Mods {}
++    pub caps_lock: bool = false
++    pub num_lock: bool = false
++    pub keypad: bool = false
++    pub repeat: bool = false
++    pub released: bool = false
++}
+ 
+ /// Reconstructs the 64-bit `ui.Id` packed into `EV_A11Y_ACTION`'s `(a, b)` low/high 32-bit halves.
+ @budget(max_heap_allocs: 0)
+@@ -499,7 +535,9 @@ pub fn HostEvent.input(ev: ui.engine.HostEvent, pointer_x: f32, pointer_y: f32)
+             }
+         }
+     } else if ev.kind == ui.engine.EV_KEY && ev.a > 0 {
+-        Option<ui.Input>.Some { value: ui.Input.Key { key: ui.engine.mac_key(ev.a), mods: ui.engine.mac_mods(ev.mods) } }
++        let key = ui.engine.mac_key(ui.engine.chord_code(ev))
++        if key is ui.KeyIn.Char { ch } && ch >= 0xF700u32 && ch <= 0xF8FFu32 { return .None }
++        Option<ui.Input>.Some { value: ui.Input.Key { key, mods: ui.engine.mac_mods(ev.mods) } }
+     } else if ev.kind == ui.engine.EV_TEXT && ev.b > 0 {
+         Option<ui.Input>.Some { value: ui.Input.Key { key: ui.engine.mac_key(ev.b), mods: ui.engine.mac_mods(ev.mods) } }
+     } else if ev.kind == ui.engine.EV_HOTKEY {
+@@ -1177,7 +1215,7 @@ namespace ui.engine
+ /// 0xF728..0xF72D (Delete, Home, End, PageUp, PageDown — macOS, Linux, and Windows map to the same
+ /// wire codes), and any other code the character itself.
+ pub fn mac_key(code: i32) -> ui.KeyIn {
+-    if code >= HOST_KEY_F1 && code <= HOST_KEY_F12 {
++    if code >= HOST_KEY_F1 && code <= HOST_KEY_F24 {
+         return ui.KeyIn.F { n: (code - HOST_KEY_F1 + 1).to_u8() }
+     }
+     match code {
+@@ -1199,6 +1237,40 @@ pub fn mac_mods(bits: u32) -> ui.Mods {
+     ui.Mods { cmd: (bits & 1u32) != 0u32, shift: (bits & 2u32) != 0u32, opt: (bits & 4u32) != 0u32, ctrl: (bits & 8u32) != 0u32 }
+ }
+ 
++priv fn names_key(code: i32) -> bool {
++    code == HOST_KEY_TAB || code == HOST_KEY_ENTER || code == HOST_KEY_ESCAPE || code == HOST_KEY_SPACE
++        || code == HOST_KEY_BACKSPACE || (code >= 0xF700 && code <= 0xF8FF)
++}
++
++/// The code a shortcut table compares: a character key with Shift applied, in lowercase.
++@budget(max_heap_allocs: 0)
++priv fn chord_code(ev: HostEvent) -> i32 {
++    if ev.b <= 0 || names_key(ev.a) { return ev.a }
++    if ev.b >= 'A' && ev.b <= 'Z' { ev.b + 32 } else { ev.b }
++}
++
++/// Reads an `EV_KEY`, `EV_TEXT` or `EV_KEY_UP`; any other event has no key.
++@budget(max_heap_allocs: 0)
++pub fn HostEvent.key_facts(ev: HostEvent) -> Option<KeyFacts> {
++    let released = ev.kind == EV_KEY_UP
++    if ev.kind != EV_KEY && ev.kind != EV_TEXT && !released { return .None }
++    let named = if ev.kind != EV_TEXT && names_key(ev.a) { ev.a } else { 0 }
++    let typed = if released || ev.b <= 0 { 0u32 } else { ev.b.to_u32() }
++    .Some(KeyFacts {
++        code: ev.mods >> KEY_CODE_SHIFT
++        named
++        typed
++        unshifted: if named == 0 && ev.a > 0 { ev.a.to_u32() } else { 0u32 }
++        mods: mac_mods(ev.mods)
++        used: mac_mods(ev.mods >> KEY_USED_SHIFT)
++        caps_lock: (ev.mods & KEY_CAPS_LOCK) != 0u32
++        num_lock: (ev.mods & KEY_NUM_LOCK) != 0u32
++        keypad: (ev.mods & KEY_KEYPAD) != 0u32
++        repeat: (ev.mods & MOD_REPEAT) != 0u32
++        released
++    })
++}
++
+ /// `mac_mods` backwards: the `HostEvent.mods` bits of `m`.
+ pub fn mac_mod_bits(m: ui.Mods) -> u32 {
+     (if m.cmd { 1u32 } else { 0u32 }) | (if m.shift { 2u32 } else { 0u32 }) | (if m.opt { 4u32 } else { 0u32 }) | (if m.ctrl { 8u32 } else { 0u32 })

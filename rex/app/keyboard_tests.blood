@@ -1,0 +1,142 @@
+namespace rex.app
+
+priv const CTRL: u32 = 1
+priv const SHIFT: u32 = 2
+priv const ALT: u32 = 4
+priv const SUPER: u32 = 8
+
+/// A key event as the Linux host sends it: what the key types, what it types without Shift, its evdev
+/// code, the modifiers held and those the layout used.
+fn typing(typed: u32, unshifted: u32, code: u32, mods: u32 = 0, used: u32 = 0) -> ui.engine.HostEvent {
+    let chord = (mods & (CTRL | ALT | SUPER) & (used ^ 15)) != 0
+    ui.engine.HostEvent {
+        kind: if chord { ui.engine.EV_KEY } else { ui.engine.EV_TEXT }
+        mods: mods | used << ui.engine.KEY_USED_SHIFT | code << ui.engine.KEY_CODE_SHIFT
+        a: unshifted.to_i32()
+        b: typed.to_i32()
+        t_ns: 0
+    }
+}
+
+fn named(key: i32, code: u32, mods: u32 = 0) -> ui.engine.HostEvent {
+    ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: mods | code << ui.engine.KEY_CODE_SHIFT, a: key, b: 0, t_ns: 0 }
+}
+
+fn wire(ev: ui.engine.HostEvent) -> rex.wire.KeyPress {
+    match press_of(ev) { .Some(press) => press.to_wire(), .None => rex.wire.KeyPress { key: "" } }
+}
+
+fn chord(ev: ui.engine.HostEvent) -> str {
+    match press_of(ev) { .Some(press) => press.chord().format(), .None => "" }
+}
+
+test "letters carry their text and what Shift did" {
+    assert wire(typing('a', 'a', 30)) == rex.wire.KeyPress { key: "key_a", text: "a", unshifted_codepoint: 'a' }
+    assert wire(typing('A', 'a', 30, SHIFT, SHIFT)) == rex.wire.KeyPress {
+        key: "key_a", mods: "shift", consumed_mods: "shift", text: "A", unshifted_codepoint: 'a',
+    }
+    assert chord(typing('A', 'a', 30, SHIFT, SHIFT)) == "shift+a"
+}
+
+test "a Ctrl chord carries the plain character and leaves Shift alone" {
+    assert wire(typing('c', 'c', 46, CTRL)) == rex.wire.KeyPress { key: "key_c", mods: "ctrl", text: "c", unshifted_codepoint: 'c' }
+    let shifted = typing('C', 'c', 46, CTRL | SHIFT, SHIFT)
+    assert wire(shifted) == rex.wire.KeyPress { key: "key_c", mods: "shift+ctrl", text: "C", unshifted_codepoint: 'c' }
+    assert chord(shifted) == "ctrl+shift+c"
+    let two = typing('@', '2', 3, CTRL | SHIFT, SHIFT)
+    assert wire(two).text == "@"
+    assert chord(two) == "ctrl+shift+2"
+    // Caps Lock types a capital, but Ctrl+C is still Ctrl+C.
+    assert wire(typing('C', 'c', 46, CTRL | ui.engine.KEY_CAPS_LOCK)).text == "c"
+}
+
+test "Alt stays a modifier unless the layout typed with it" {
+    let word = typing('b', 'b', 48, ALT)
+    assert wire(word) == rex.wire.KeyPress { key: "key_b", mods: "alt", text: "b", unshifted_codepoint: 'b' }
+    assert chord(word) == "alt+b"
+    assert wire(typing('{', '7', 8, ALT, ALT)).consumed_mods == "alt"
+}
+
+test "Super reaches a chord and types nothing" {
+    let press = wire(typing('k', 'k', 37, SUPER))
+    assert press.mods == "super"
+    assert press.text == ""
+    assert chord(typing('k', 'k', 37, SUPER)) == "cmd+k"
+}
+
+test "a layout in another script keeps its text and gives shortcuts the US key" {
+    let cyrillic = typing(1089, 1089, 46, CTRL)
+    assert chord(cyrillic) == "ctrl+c"
+    assert wire(cyrillic) == rex.wire.KeyPress { key: "key_c", mods: "ctrl", unshifted_codepoint: 1089 }
+    assert wire(typing(1089, 1089, 46)).text == "с"
+    // A Latin letter outside ASCII is a key of its own.
+    assert chord(typing(248, 248, 39, CTRL)) == "ctrl+ø"
+}
+
+test "a dead key types nothing and still makes a chord" {
+    let dead = ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: CTRL | 27 << ui.engine.KEY_CODE_SHIFT, a: 0, b: 0, t_ns: 0 }
+    assert chord(dead) == "ctrl+]"
+    assert wire(dead) == rex.wire.KeyPress { key: "bracket_right", mods: "ctrl" }
+}
+
+test "composed text goes with the key that finished it" {
+    assert wire(typing(233, 'e', 18)) == rex.wire.KeyPress { key: "key_e", text: "é", unshifted_codepoint: 'e' }
+    assert wire(typing('!', 0, 18)).text == "!"
+    let quote = typing('"', ' ', 57)
+    assert wire(quote) == rex.wire.KeyPress { key: "space", text: "\"", unshifted_codepoint: 32 }
+    assert chord(quote) == "\""
+}
+
+test "named keys" {
+    let host = ui.engine.HOST_KEY_F1
+    assert wire(named(host + 10, 87)) == rex.wire.KeyPress { key: "f11" }
+    assert wire(named(ui.engine.HOST_KEY_F13, 183)).key == "f13"
+    assert wire(named(ui.engine.HOST_KEY_F24, 194)).key == "f24"
+    assert chord(named(ui.engine.HOST_KEY_F24, 194, SHIFT)) == "shift+[F24]"
+    for (code, name) in [
+        (ui.engine.HOST_KEY_INSERT, "insert"), (ui.engine.HOST_KEY_MENU, "context_menu"), (ui.engine.HOST_KEY_PAUSE, "pause"),
+        (ui.engine.HOST_KEY_PRINT, "print_screen"), (ui.engine.HOST_KEY_SCROLL_LOCK, "scroll_lock"), (ui.engine.HOST_KEY_LEFT, "arrow_left"),
+        (ui.engine.HOST_KEY_BACKSPACE, "backspace"), (ui.engine.HOST_KEY_PAGE_DOWN, "page_down"), (ui.engine.HOST_KEY_BEGIN, "numpad_begin"),
+    ] {
+        assert wire(named(code, 1)).key == name
+        assert wire(named(code, 1)).text == ""
+    }
+    assert wire(named(ui.engine.HOST_KEY_ENTER, 28)).text == "\n"
+    assert wire(named(ui.engine.HOST_KEY_TAB, 15, SHIFT)) == rex.wire.KeyPress { key: "tab", mods: "shift", text: "\t" }
+    let space = ui.engine.HostEvent { b: 32, ..named(ui.engine.HOST_KEY_SPACE, 57) }
+    assert wire(space) == rex.wire.KeyPress { key: "space", text: " ", unshifted_codepoint: 32 }
+    assert wire(ui.engine.HostEvent { mods: space.mods | CTRL, ..space }).text == ""
+}
+
+test "the keypad is told apart from its twins" {
+    let pad = ui.engine.KEY_KEYPAD
+    let seven = typing('7', '7', 71, pad | ui.engine.KEY_NUM_LOCK)
+    assert wire(seven) == rex.wire.KeyPress { key: "numpad_7", text: "7", unshifted_codepoint: '7' }
+    assert chord(seven) == "7"
+    assert wire(named(ui.engine.HOST_KEY_HOME, 71, pad)).key == "numpad_home"
+    assert wire(named(ui.engine.HOST_KEY_LEFT, 75, pad)).key == "numpad_left"
+    assert chord(named(ui.engine.HOST_KEY_LEFT, 75, pad)) == "left"
+    assert wire(named(ui.engine.HOST_KEY_ENTER, 96, pad)) == rex.wire.KeyPress { key: "numpad_enter", text: "\n" }
+    assert chord(typing('+', '+', 78, pad | CTRL)) == "ctrl++"
+}
+
+test "repeats and releases" {
+    let down = typing('a', 'a', 30)
+    assert wire(ui.engine.HostEvent { mods: down.mods | ui.engine.MOD_REPEAT, ..down }).motion == .Repeat
+    let up = ui.engine.HostEvent { kind: ui.engine.EV_KEY_UP, b: 0, ..down }
+    assert wire(up) == rex.wire.KeyPress { key: "key_a", unshifted_codepoint: 'a', motion: .Release }
+    assert wire(ui.engine.HostEvent { kind: ui.engine.EV_KEY_UP, ..named(ui.engine.HOST_KEY_ENTER, 28) }).text == ""
+}
+
+test "what is no key to a terminal" {
+    let shift = ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 42 << ui.engine.KEY_CODE_SHIFT, a: 0, b: 0, t_ns: 0 }
+    assert press_of(shift) is .None
+    let volume = ui.engine.HostEvent { mods: 115 << ui.engine.KEY_CODE_SHIFT, ..shift }
+    assert press_of(volume) is .None
+    assert press_of(ui.engine.HostEvent { kind: ui.engine.EV_FOCUS, ..shift }) is .None
+}
+
+test "every character key has a name that a US keyboard knows, but for four" {
+    let strangers = [name.clone() for (_, name) in CHARACTER_KEYS if rex.keys.us_character(name).is_none()]
+    assert std.text.join(strangers, " ") == "space intl_backslash intl_ro intl_yen"
+}
