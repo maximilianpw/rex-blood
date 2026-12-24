@@ -202,6 +202,10 @@ remote_control = true
   for it. It is on, because whoever can use that server's socket can already run programs as you. A server
   given with `--server` or `REX_SERVER` that isn't a socket file counts as another host: to let its programs
   in, list its address here with `remote_control = true`.
+- A host that you added in the app isn't in this file. You can give it another name or address and move it up
+  and down on the Hosts page of the settings and in the host's own menu. With another address it keeps its name,
+  its place and its recent tabs. rex-blood keeps all of that in `state.toml`. For a host that is listed here,
+  both places say that it is set in `config.toml`.
 
 ## Themes of your own
 
