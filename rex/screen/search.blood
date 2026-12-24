@@ -240,6 +240,10 @@ priv fn Screen.show_match(mut s: Screen) {
     let rows = s.pane.term.rows()
     let top = s.top_row()
     if row < top || row >= top + rows { s.show_from(row.saturating_sub(rows / 2)) }
+    // A terminal can be so low that the bar hides the middle of it wherever it is. The oldest lines can only go up.
+    for first in [row.saturating_sub(rows - 1), row] {
+        if s.find.open && s.current_is_under(s.find_ground(false)) && s.current_is_under(s.find_ground(true)) { s.show_from(first) }
+    }
 }
 
 /// Part of a match in one row of the screen.
@@ -307,34 +311,66 @@ priv fn Screen.add_spans(s: Screen, from: u64, to: u64, current: bool, mut spans
     }
 }
 
-/// Where the parts of the find bar are.
+/// Where the parts of the find bar are. `ground` hides the text that the bar would cut through.
 @derive(Eq, Show)
-struct FindPlaces { bar: rex.model.Area, field: rex.model.Area, count: rex.model.Area, older: rex.model.Area, newer: rex.model.Area, close: rex.model.Area }
+struct FindPlaces { ground: rex.model.Area, bar: rex.model.Area, field: rex.model.Area, count: rex.model.Area, line: rex.model.Area, older: rex.model.Area, newer: rex.model.Area, close: rex.model.Area }
 
 priv const FIND: rex.look.FindMetrics = rex.look.FindMetrics {}
 priv const FIND_PADDING: f32 = 4.0
 const FIND_BUTTON: f32 = 28.0
 const FIND_ICON: f32 = 14.0
 priv const COUNT_WIDTH: f32 = 76.0
+priv const LINE_HIGH: f32 = 16.0
+/// On both sides of the line before the buttons.
+priv const LINE_GAP: f32 = 6.0
+
+priv fn Screen.find_width(s: Screen) -> f32 { std.f32.max(std.f32.min(FIND.width, s.body_size().0 - 2.0 * FIND.inset), 0.0) }
+
+/// How many rows of this height the bar needs.
+priv fn rows_for_bar(cell_h: f32) -> f32 { std.f32.ceil((FIND.height + 2.0 * FIND.clear) / cell_h) }
+
+/// The whole rows and columns that the bar takes at the top, or at the bottom when it is `low`, to the edges of the pane.
+priv fn Screen.find_ground(s: Screen, low: bool) -> rex.model.Area {
+    let (width, height) = s.body_size()
+    let m = s.pane.metrics
+    let left = std.f32.floor((width - s.find_width() - FIND.inset - FIND.clear - m.pad_x) / m.cell_w)
+    let x = if left < 0.0 { 0.0 } else { m.pad_x + left * m.cell_w }
+    let taken = rows_for_bar(m.cell_h)
+    let y = if low { m.pad_y + std.f32.max(s.whole_rows() - taken, 0.0) * m.cell_h } else { 0.0 }
+    let bottom = if low { height } else { std.f32.min(m.pad_y + taken * m.cell_h, height) }
+    rex.model.Area { x, y, w: width - x, h: std.f32.max(bottom - y, 0.0) }
+}
+
+/// How many rows have room, which are fewer than the terminal has until it hears of a new size.
+priv fn Screen.whole_rows(s: Screen) -> f32 {
+    let m = s.pane.metrics
+    std.f32.min(s.pane.term.rows().to_f32(), std.f32.floor((s.body_size().1 - m.pad_y) / m.cell_h))
+}
 
 /// The bar is in the top right corner, or in the bottom one when it would hide the current match.
 fn Screen.find_places(s: Screen) -> FindPlaces {
     let (width, height) = s.body_size()
-    let w = std.f32.max(std.f32.min(FIND.width, width - 2.0 * FIND.inset), 0.0)
-    let x = std.f32.max(width - w - FIND.inset, 0.0)
-    let above = rex.model.Area { x, y: FIND.inset, w, h: FIND.height }
-    let below = rex.model.Area { y: std.f32.max(height - FIND.height - FIND.inset, 0.0), ..above }
-    let bar = if s.current_is_under(above) && !s.current_is_under(below) { below } else { above }
-    let button = rex.model.Area { x: x + w - FIND_PADDING - FIND_BUTTON, y: bar.y + (FIND.height - FIND_BUTTON) / 2.0, w: FIND_BUTTON, h: FIND_BUTTON }
+    let m = s.pane.metrics
+    let w = s.find_width()
+    let (above, below) = (s.find_ground(false), s.find_ground(true))
+    let low = s.current_is_under(above) && !s.current_is_under(below)
+    let ground = if low { below } else { above }
+    let first_row = if low { below.y } else { m.pad_y }
+    let y = std.f32.max(std.f32.min(first_row + (rows_for_bar(m.cell_h) * m.cell_h - FIND.height) / 2.0, height - FIND.height), 0.0)
+    let bar = rex.model.Area { x: std.f32.max(width - w - FIND.inset, 0.0), y, w, h: FIND.height }
+    let button = rex.model.Area { x: bar.x + w - FIND_PADDING - FIND_BUTTON, y: bar.y + (FIND.height - FIND_BUTTON) / 2.0, w: FIND_BUTTON, h: FIND_BUTTON }
     let newer = rex.model.Area { x: button.x - FIND_BUTTON, ..button }
     let older = rex.model.Area { x: newer.x - FIND_BUTTON, ..button }
-    let field_x = x + FIND_PADDING + 8.0 + FIND_ICON + 8.0
-    let room = std.f32.max(older.x - 6.0 - field_x, 0.0)
+    let line = rex.model.Area { x: older.x - LINE_GAP, y: bar.y + (FIND.height - LINE_HIGH) / 2.0, w: 1.0, h: LINE_HIGH }
+    let field_x = bar.x + FIND_PADDING + 8.0 + FIND_ICON + 8.0
+    let room = std.f32.max(line.x - LINE_GAP - field_x, 0.0)
     let count_w = std.f32.min(COUNT_WIDTH, room / 2.0)
     FindPlaces {
+        ground
         bar
         field: rex.model.Area { x: field_x, y: bar.y, w: std.f32.max(room - count_w - 6.0, 0.0), h: FIND.height }
         count: rex.model.Area { x: field_x + room - count_w, y: bar.y, w: count_w, h: FIND.height }
+        line
         older
         newer
         close: button
@@ -347,6 +383,9 @@ priv fn Screen.current_is_under(s: Screen, area: rex.model.Area) -> bool {
         at.x + at.w > area.x && at.x < area.x + area.w && at.y + at.h > area.y && at.y < area.y + area.h
     }
 }
+
+/// Whether the bar hides what the terminal has there.
+fn Screen.is_under_find(s: Screen, x: f32, y: f32) -> bool { s.find.open && s.find_places().ground.holds(x, y) }
 
 fn Screen.find_part_at(s: Screen, x: f32, y: f32) -> Option<FindPart> {
     if !s.find.open { return .None }
