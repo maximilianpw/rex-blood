@@ -20,3 +20,8 @@ keeps the network out, and an address in the config would sooner or later be `0.
 port is comes each time one is made. Threads would need a limit too and more care when a host goes; with bounded
 buffers and a limit for each turn, a download at full speed leaves the terminals their time. A mark in the
 sidebar would be there all day for something that is looked up twice.
+
+**Clicks that a server reports.** A program that follows the mouse hands a click on a link to its server, which sends
+`url_clicked`. That counts as the person's click only once for each press in that very pane, and for 2 seconds. Any other
+one asks first with the whole address, at most every 10 seconds, and nothing is forwarded before the answer. Otherwise a
+server could open pages and listeners on this computer whenever it liked.

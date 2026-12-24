@@ -5,6 +5,10 @@ layer LinkBell(host: u64): rex.link.Doorbell needs { rex.native.WindowWakeSys } 
 layer TransferBell(host: u64): rex.transfer.Bell needs { rex.native.WindowWakeSys } { fn ring() { rex.native.wake_window(host) } }
 layer DeskBell(host: u64): rex.desktop.Bell needs { rex.native.WindowWakeSys } { fn ring() { rex.native.wake_window(host) } }
 
+layer LinkAddresses(links: rex.link.Bridge): rex.transfer.Addresses {
+    fn address_of(endpoint: rex.wire.Endpoint) -> Option<std.sys.SocketAddr> { links.address_of(endpoint) }
+}
+
 /// How often to look whether the config file changed.
 priv const FILE_CHECK: u64 = 1_000_000_000
 /// How long the first frame waits for the desktop to say whether it is light or dark.
@@ -38,7 +42,7 @@ pub fn run_window(server: Option<rex.wire.Endpoint>, paths: Paths, app_id: str, 
     let caller = std.perf.thread_id()
     let name = client_name(rex.config.apply(files.parsed.config, files.parsed.set, files.state))
     let identity = rex.link.Identity { name: "rex-blood", version: VERSION, label: move name }
-    provide { LinkBell(window.host.host_handle()), DeskBell(window.host.host_handle()), TransferBell(window.host.host_handle()) } {
+    provide { LinkBell(window.host.host_handle()), DeskBell(window.host.host_handle()), TransferBell(window.host.host_handle()), LinkAddresses(links) } {
         scope {
             let worker = fork { rex.link.work(links.share(), identity, caller) }
             let first = fork { rex.link.help(links.share(), caller) }
@@ -54,6 +58,7 @@ pub fn run_window(server: Option<rex.wire.Endpoint>, paths: Paths, app_id: str, 
             let _ = desktop.join()
             let patience = std.sys.Clock.now() + CARRIER_WAIT
             while !carrier.has_left() && std.sys.Clock.now() < patience { std.sys.Clock.sleep(std.time.millis(1)) }
+            if !carrier.has_left() { carrier.remove_unfinished() }
             // Nothing can interrupt a look-up, so waiting for one could take minutes.
             if links.is_busy() || !carrier.has_left() { std.os.exit(0) }
             let _ = transfers.join()
@@ -157,6 +162,7 @@ fn Window.run_errands(mut w: Window, mut app: App, mut files: Files, now: u64)
                 .Fetch { pane, path } => app.fetch_file(pane, path, now),
                 .TakeDrop { pane, files: listed } => app.dropped(pane, w.host.take_drop() ?? "", listed, now),
                 .Open(address) => w.open_address(address, now),
+                .OpenFetched(path) => if holds_program(path) { app.say_unopened(path, now) } else { w.open_address(rex.transfer.address_of(path), now) }
                 .OpenWindow => {
                     // The new window reads the state file to show what this one does, at the same size.
                     if files.keep(app, w.plain) is .Some(why) { app.say(why, .Warning, now) }
@@ -183,9 +189,8 @@ priv fn Window.paste(mut w: Window, mut app: App, now: u64) needs { ui.WindowHos
         let list = w.host.clipboard_files() ?? ""
         // File managers add the files' names as text. Those mean something only on this computer.
         let as_text = !text.is_empty() && app.is_here(pane) && rex.transfer.listed_files(text) != rex.transfer.listed_files(list)
-        let spot = app.client.spot_of(pane)
-        if !as_text && app.send_listed(spot, list, now) { return }
-        if text.is_empty() && w.host.clipboard_image() is .Some(fd) { app.send_files(pane, [.Pipe { fd, name: "pasted-image.png" }], now); return }
+        if !as_text && app.paste_files(pane, list, now) { return }
+        if text.is_empty() && w.host.clipboard_image() is .Some(fd) { app.paste_image(pane, fd, now); return }
     }
     app.pasted(text, now)
 }
