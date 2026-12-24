@@ -33,8 +33,8 @@ priv fn draw_tabs(mut v: ui.View<Intent>, scene: Scene, tabs: [Tab], area: ui.Re
     for i in 0..tabs.len() {
         let tab = tabs[i]
         if tab.current { current = i }
-        let icons = if tab.icons.is_empty() { 0.0 } else { m.icon + m.inner_gap }
-        let word = match tab.word { .Some(_) => DOT + m.inner_gap, .None => 0.0 }
+        let icons = if tab.icons.is_empty() { 0.0 } else { icons_width(std.num.min(tab.icons.len(), TOP_ICONS), m.icon - 1.0) + m.inner_gap }
+        let word = if tab.word is .Some(_) || tab.working || tab.unread || tab.muted { SPINNER + m.inner_gap } else { 0.0 }
         let name = width_of(mut v, scene, tab.name, scene.metrics.text.tab_active)
         wanted = std.num.max(wanted, name + icons + word + 2.0 * m.padding)
     }
@@ -100,7 +100,7 @@ priv fn draw_tab(mut v: ui.View<Intent>, scene: Scene, tab: Tab, area: ui.Rect, 
         v.stack("tab", fixed(area.w, area.h, ui.StyleId.none())) { mut v =>
             v.on_click(.Pick { id: tab.id })
             v.on_drag { ev => drop_of(scene, tab.id, ev) }
-            v.describe(if tab.current { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, spoken(tab.name, tab.word))
+            v.describe(if tab.current { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, spoken(tab.name, tab.word, tab.working))
             let here = v.scope_id()
             let hovered = v.hover_within(here) && !(scene.dragged is .Some(_))
             let fill = if tab.current { p.active } else if hovered { p.hover } else { p.track }
@@ -121,6 +121,7 @@ priv fn draw_tab(mut v: ui.View<Intent>, scene: Scene, tab: Tab, area: ui.Rect, 
                 right: padding
                 gap: if tight { 6.0 } else { m.inner_gap }
                 icon: m.icon - 1.0
+                most_icons: TOP_ICONS
                 hovered
                 ink
                 muted: p.muted
@@ -128,6 +129,7 @@ priv fn draw_tab(mut v: ui.View<Intent>, scene: Scene, tab: Tab, area: ui.Rect, 
                 name: if tab.current { scene.metrics.text.tab_active } else { scene.metrics.text.tab }
                 word: scene.metrics.text.tab_status
                 status: p.status
+                hues: p.hues
             })
         }
         v.on_input { move ev => tab_input(ev, tab, area.w) }
@@ -142,6 +144,7 @@ priv struct TabPlace {
     right: f32
     gap: f32
     icon: f32
+    most_icons: u64
     hovered: bool
     ink: rex.look.Rgb
     muted: rex.look.Rgb
@@ -149,39 +152,78 @@ priv struct TabPlace {
     name: rex.look.TextStyle
     word: rex.look.TextStyle
     status: rex.look.Status
+    hues: [rex.look.Rgb; 8]
 }
 
 priv const CLOSE: f32 = 18.0
+priv const TOP_ICONS: u64 = 5
+priv const SIDE_ICONS: u64 = 3
+priv const ICON_GAP: f32 = 5.0
+/// Beside the first icon, others only show while the name has at least this much room.
+priv const NAME_LEAST: f32 = 40.0
+
+priv fn icons_width(count: u64, size: f32) -> f32 {
+    if count == 0 { 0.0 } else { count.to_f32() * (size + ICON_GAP) - ICON_GAP }
+}
+
+priv fn icons_shown(tab: Tab, place: TabPlace) -> u64 {
+    let count = std.num.min(tab.icons.len(), place.most_icons)
+    let room = place.w - place.left - place.right - place.gap - NAME_LEAST
+    while count > 1 && icons_width(count, place.icon) > room { count -= 1 }
+    count
+}
 
 priv fn draw_tab_content(mut v: ui.View<Intent>, scene: Scene, tab: Tab, place: TabPlace) {
+    let icons = icons_shown(tab, place)
     let x = place.left
-    let icon: Icon = if tab.icons.is_empty() { .None } else { tab.icons[0] }
-    if icon != .None { x += place.icon + place.gap }
+    if icons > 0 { x += icons_width(icons, place.icon) + place.gap }
     if tab.editing is .Some(field) {
         draw_field(mut v, scene, field, rect(x - 5.0, 4.0, place.w - x + 1.0, place.h - 8.0), place.name)
-        v.canvas_static(ART, ui.Size { w: place.w, h: place.h }) { mut c =>
-            draw_icon(mut c, icon, place.left, middle(place.h, place.icon), place.icon, place.ink)
-        }
+        draw_tab_icons(mut v, scene, tab, place, icons, false)
         return
     }
     let right = place.w - place.right
+    let ink = if tab.unread && !tab.muted { scene.palette.ink } else { place.ink }
+    let silenced = tab.muted && !place.hovered
     if place.hovered {
         right = place.w - CLOSE - 8.0
-    } else if tab.word is .Some(word) {
+    } else if tab.muted {
+        right -= MUTED_ICON + place.gap
+    } else {
         let room = right - x - place.gap - width_of(mut v, scene, tab.name, place.name)
-        right = write_status(mut v, scene, word, right, place.h, room, place.word, place.name, word_ink(word, place.status, place.muted)) - place.gap
+        // A bar that fills up moves by itself.
+        let working = tab.working && !(tab.progress is .Some(progress) && progress.percent is .Some(_))
+        let left = write_state(mut v, scene, State { word: tab.word, working }, right, place.h, room, place.word, place.name, place.status, place.muted)
+        if left < right {
+            right = left - place.gap
+        } else if tab.unread {
+            block(mut v, rect(right - DOT, middle(place.h, DOT), DOT, DOT), solid(place.status.accent), DOT / 2.0)
+            right -= DOT + place.gap
+        }
     }
-    write(mut v, scene, tab.name, rect(x, 0.0, right - x, place.h), place.name, place.ink)
+    write(mut v, scene, tab.name, rect(x, 0.0, right - x, place.h), place.name, ink)
     if tab.progress is .Some(progress) {
         let h = scene.metrics.tabs.progress_height
         write_progress(mut v, scene, progress, rect(place.left, place.h - h - 1.0, place.w - 2.0 * place.left, h), place.under)
     }
-    v.canvas_static(ART, ui.Size { w: place.w, h: place.h }) { mut c =>
-        draw_icon(mut c, icon, place.left, middle(place.h, place.icon), place.icon, place.ink)
-    }
+    draw_tab_icons(mut v, scene, tab, place, icons, silenced)
     if place.hovered {
         let look = ButtonLook { icon: 12.0, radius: 5.0, ink: place.muted, hover: solid(scene.palette.button.hover.on(place.under)), pressed: solid(scene.palette.button.pressed.on(place.under)) }
         icon_button(mut v, "close", rect(place.w - CLOSE - 5.0, middle(place.h, CLOSE), CLOSE, CLOSE), look, .Close, "Close ${tab.name}", .Close { id: tab.id })
+    }
+}
+
+priv const MUTED_ICON: f32 = 12.0
+
+/// The icons of a tab's programs, and at its end the sign that it is muted.
+priv fn draw_tab_icons(mut v: ui.View<Intent>, scene: Scene, tab: Tab, place: TabPlace, count: u64, silenced: bool) {
+    v.canvas_static(ART, ui.Size { w: place.w, h: place.h }) { mut c =>
+        for i in 0..count {
+            let icon = tab.icons[i]
+            let ink = if is_dragged(scene, tab.id) { place.ink } else { program_ink(scene, icon, place.hues, place.ink) }
+            draw_icon(mut c, icon, place.left + i.to_f32() * (place.icon + ICON_GAP), middle(place.h, place.icon), place.icon, ink)
+        }
+        if silenced { draw_icon(mut c, .BellOff, place.w - place.right - MUTED_ICON, middle(place.h, MUTED_ICON), MUTED_ICON, place.muted) }
     }
 }
 
@@ -203,6 +245,9 @@ priv fn drop_of(scene: Scene, id: u64, ev: ui.DragEvent) -> Option<Intent> {
         _ => .None
     }
 }
+
+/// Whether letting go now moves the dragged tab to this session.
+priv fn lands_in(scene: Scene, session: u64) -> bool { scene.dragged is .Some(d) && d.before == session }
 
 priv fn lands_before(scene: Scene, id: u64) -> bool { scene.dragged is .Some(d) && d.before == id && d.id != id }
 

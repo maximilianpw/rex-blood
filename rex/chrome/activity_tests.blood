@@ -1,0 +1,205 @@
+namespace rex.chrome
+
+priv fn a_doing(id: u64, name: str) -> Doing {
+    Doing { id, name: name.clone(), place: "atlas", icon: .Agent, message: "", word: .None, working: true, ago: "2m", current: false }
+}
+
+priv fn activity_scene(move groups: Vec<Group>) -> Scene {
+    let scene = full_scene()
+    let orders: Vec<Order> = [Order { id: 901, name: "By priority", chosen: true }, Order { id: 902, name: "By session", chosen: false }]
+    scene.sidebar = .Some(Sidebar { width: 236.0, hosts: [], filter: .None, reveal: .None, activity_button: 900, activity: .Some(Activity { orders, groups, empty: "Programs appear here." }) })
+    scene
+}
+
+test "the activity of all hosts has a row for each tab, a choice of orders and the button that turns it off" {
+    provide { ui.WindowHost } {
+        let waiting = Doing { word: .Some(.NeedsApproval), message: "Go ahead?", ..a_doing(601, "cache") }
+        let rig = Rig.new(activity_scene([Group { title: "Needs you", rows: [waiting] }, Group { title: "Working", rows: [a_doing(602, "tests")] }]))
+        assert rig.click(row_id(601)) == [.Pick { id: 601 }]
+        assert rig.click(row_id(602)) == [.Pick { id: 602 }]
+        let place = rig.place(row_id(601))
+        assert rig.click(row_id(601), .Right) == [.OpenMenu { id: 601, x: place.x + place.w / 2.0, y: place.y + place.h / 2.0 }]
+        assert rig.click(root_id().child("sidebar").child("orders").child("order").index(902).child("hit")) == [.Pick { id: 902 }]
+        assert rig.click(side_id("activity")) == [.Pick { id: 900 }]
+        assert doing_text(Doing { message: "Go ahead?", ..a_doing(1, "x") }) == "Go ahead?" && doing_text(a_doing(1, "x")) == "Working"
+    }
+}
+
+test "the sidebar has no button for activity unless it is told what it stands for" {
+    provide { ui.WindowHost } {
+        let rig = Rig.new(full_scene())
+        assert rig.place(side_id("activity")).w == 0.0
+        rig.app.scene.sidebar = .Some(Sidebar { width: 200.0, hosts: [], filter: .None, reveal: .None, activity_button: 900 })
+        rig.show()
+        assert rig.click(side_id("activity")) == [.Pick { id: 900 }]
+        assert rig.place(side_id("activity")).x >= 100.0
+        assert rig.place(side_id("activity")).right() <= rig.place(side_id("filter")).x
+    }
+}
+
+/// A window whose first tab works.
+priv fn working_scene() -> Scene {
+    let scene = full_scene()
+    scene.minimized = []
+    if scene.sidebar is .Some(bar) {
+        let bar = bar.clone()
+        bar.hosts[0].sessions[0].tabs[0].working = true
+        scene.sidebar = .Some(bar)
+    }
+    scene
+}
+
+test "a spinner takes ten steps a second as long as one is in sight" {
+    provide { ui.WindowHost } {
+        let rig = Rig.new(working_scene())
+        let at = rig.memory.deadline() ?? 0
+        assert at > rig.now && at <= rig.now + TURN_TIME
+        let turn = rig.app.scene.turn
+        rig.now = at
+        settle(mut rig.memory, mut rig.app.scene, mut rig.view, rig.now)
+        assert rig.app.scene.turn == (turn + 1) % TURNS && rig.view.wants_frame()
+        assert rig.memory.deadline() == .Some(at + TURN_TIME)
+        rig.memory.put_off(at + 9 * TURN_TIME)
+        assert rig.memory.deadline() == .Some(at + 9 * TURN_TIME)
+    }
+}
+
+test "nothing wakes the window for a spinner that isn't in sight or that stands still" {
+    provide { ui.WindowHost } {
+        assert Rig.new(full_scene()).memory.deadline() is .None
+        assert Rig.new(Scene { still: true, ..working_scene() }).memory.deadline() is .None
+        assert Rig.new(Scene { sidebar: .None, ..working_scene() }).memory.deadline() is .None
+        let far = working_scene()
+        far.height = 240.0
+        if far.sidebar is .Some(bar) {
+            let bar = bar.clone()
+            bar.hosts[0].sessions[0].tabs[0].working = false
+            bar.hosts[0].sessions[1].working = true
+            far.sidebar = .Some(bar)
+        }
+        assert Rig.new(far.clone()).memory.deadline() is .None
+        far.height = 800.0
+        assert Rig.new(far).memory.deadline().is_some()
+    }
+}
+
+test "a more pressing word takes the place of the spinner, and a muted tab has none" {
+    assert turns_for(.None, true) && turns_for(.Some(.Working), false)
+    assert !turns_for(.Some(.NeedsApproval), true) && !turns_for(.None, false)
+    let tabs: Vec<Tab> = [Tab { working: true, muted: true, ..a_tab(600, "a") }]
+    let scene = scene_with_tabs(1)
+    scene.minimized = []
+    scene.bar = .Some(Bar { session: "", host: "", link: .Online, tabs: .Some(tabs), title: "", needs_you: 0, sidebar_open: false })
+    provide { ui.WindowHost } { assert Rig.new(scene).memory.deadline() is .None }
+}
+
+priv fn Rig.tip_over(mut rig: Rig, id: ui.Id) -> Option<Tip> needs { ui.WindowHost } {
+    let area = rig.place(id)
+    rig.move_to(area.x + 30.0, area.y + area.h / 2.0)
+    rig.now += TIP_DELAY
+    settle(mut rig.memory, mut rig.app.scene, mut rig.view, rig.now)
+    rig.app.scene.tip.clone()
+}
+
+priv fn no_tip() -> Tip { Tip { text: "", button: rex.model.Area { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } } }
+
+test "a tip says what a program says, and which tabs need you" {
+    provide { ui.WindowHost } {
+        let scene = full_scene()
+        if scene.sidebar is .Some(bar) {
+            let bar = bar.clone()
+            bar.hosts[0].sessions[0].tabs[1].word = .Some(.Question)
+            bar.hosts[0].sessions[0].tabs[1].message = "Which port?"
+            bar.hosts[0].sessions[0].tabs[2].muted = true
+            scene.sidebar = .Some(bar)
+        }
+        if scene.bar is .Some(bar) { scene.bar = .Some(Bar { needy: ["editor in atlas", "shell in dotfiles"], ..bar.clone() }) }
+        let rig = Rig.new(scene)
+        let tip = rig.tip_over(row_id(101)) ?? no_tip()
+        assert tip.text == "Question" && tip.details == ["Which port?"] && tip.beside
+        assert rig.tip_over(row_id(102)) is .Some(muted) && muted.text == "Muted"
+        assert rig.tip_over(row_id(103)) is .None
+        let needy = rig.tip_over(bar_id("needy")) ?? no_tip()
+        assert needy.text == "2 need you" && needy.details == ["editor in atlas", "shell in dotfiles"] && !needy.beside
+    }
+    assert needy_lines(["a", "b", "c", "d", "e", "f", "g", "h"]) == ["a", "b", "c", "d", "e", "and 3 more"]
+}
+
+test "the count of tabs that need you stays in a narrow window" {
+    provide { ui.WindowHost } {
+        let rig = Rig.new(full_scene())
+        let wide = rig.place(bar_id("needy")).w
+        rig.app.scene.width = 600.0
+        rig.show()
+        let narrow = rig.place(bar_id("needy")).w
+        assert narrow >= 28.0 && narrow < wide / 2.0
+        assert rig.click(bar_id("needy")) == [.Act(.NextNeedy)]
+    }
+}
+
+test "a tab dragged onto another session moves there, but only where that is possible" {
+    provide { ui.WindowHost } {
+        let rig = Rig.new(full_scene())
+        let from = rig.place(row_id(101))
+        let to = rig.place(row_id(11))
+        for takes in [false, true] {
+            if rig.app.scene.sidebar is .Some(bar) {
+                let bar = bar.clone()
+                bar.hosts[0].sessions[1].takes_tabs = takes
+                rig.app.scene.sidebar = .Some(bar)
+            }
+            rig.now += 1_000_000_000
+            rig.show()
+            rig.move_to(from.x + 60.0, from.y + 10.0)
+            rig.press(.Left, from.x + 60.0, from.y + 10.0)
+            rig.move_to(to.x + 60.0, to.y + 10.0)
+            let before: u64 = if takes { 11 } else { 0 }
+            assert rig.app.scene.dragged == .Some(Dragged { id: 101, before })
+            assert pointer(rig.app.scene, rig.view, to.x + 60.0, to.y + 10.0) == .Pointer
+            let _ = rig.heard()
+            rig.release(.Left, to.x + 60.0, to.y + 10.0)
+            assert rig.heard() == [.Reorder { id: 101, before }]
+        }
+    }
+}
+
+test "a tab from the top can be dropped on a session in the sidebar" {
+    provide { ui.WindowHost } {
+        let scene = full_scene()
+        let tabs: Vec<Tab> = [a_tab(600, "one"), a_tab(601, "two")]
+        scene.bar = .Some(Bar { session: "atlas", host: "", link: .Online, tabs: .Some(tabs), title: "", needs_you: 0, sidebar_open: true })
+        if scene.sidebar is .Some(bar) {
+            let bar = bar.clone()
+            bar.hosts[0].sessions[0].tabs = []
+            for i in 0u64..2 { bar.hosts[0].sessions[i].takes_tabs = true }
+            scene.sidebar = .Some(bar)
+        }
+        let rig = Rig.new(scene)
+        let from = rig.place(strip_id().index(601).child("tab"))
+        rig.move_to(from.x + 20.0, from.y + 10.0)
+        rig.press(.Left, from.x + 20.0, from.y + 10.0)
+        let to = rig.place(row_id(11))
+        rig.move_to(to.x + 60.0, to.y + 10.0)
+        assert rig.app.scene.dragged == .Some(Dragged { id: 601, before: 11 })
+        // Its own session is no other place.
+        let own = rig.place(row_id(10))
+        rig.move_to(own.x + 60.0, own.y + 10.0)
+        assert !(rig.app.scene.dragged is .Some(d) && d.before == 10)
+    }
+}
+
+priv fn icons_in(w: f32, most: u64) -> u64 {
+    let p = rex.look.Palette.new(rex.look.default_theme(true))
+    let text = comfortable().text.tab
+    let place = TabPlace {
+        w, h: 28.0, left: 10.0, right: 10.0, gap: 8.0, icon: 14.0, most_icons: most, hovered: false, ink: p.ink, muted: p.ink, under: p.ink, name: text, word: text
+        status: p.tabs.status, hues: p.tabs.hues
+    }
+    icons_shown(Tab { icons: [.Agent, .Editor, .Git, .Logs, .Folder, .Remote], ..a_tab(1, "x") }, place)
+}
+
+test "a tab shows as many of its icons as leave room for its name" {
+    assert icons_width(1, 14.0) == 14.0 && icons_width(3, 14.0) == 52.0 && icons_width(0, 14.0) == 0.0
+    assert icons_in(228.0, TOP_ICONS) == 5 && icons_in(194.0, SIDE_ICONS) == 3
+    assert icons_in(130.0, TOP_ICONS) == 3 && icons_in(96.0, TOP_ICONS) == 1 && icons_in(20.0, TOP_ICONS) == 1
+}
