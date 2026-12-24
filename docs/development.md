@@ -78,9 +78,9 @@ nix flake check -L
 ```
 
 It builds the package, runs `blood check`, `blood lint` and `blood test` on `rex`, compares what `rex/native` says
-about C with the headers of libghostty-vt and Lua, and tries the Home Manager module. The tests have no display, no
-network and an empty home directory there. They have fonts and a software GPU, so they can draw a window that is
-never shown. Tangled runs the same command for pushes to `main` and for pull requests.
+about C with the headers of libghostty-vt and Lua, follows the links in the docs, and tries the Home Manager module.
+The tests have no display, no network and an empty home directory there. They have fonts and a software GPU, so they
+can draw a window that is never shown. Tangled runs the same command for pushes to `main` and for pull requests.
 
 `nix/checks.nix` has the checks. This runs one of them: `nix build .#checks.x86_64-linux.test -L`.
 
@@ -101,6 +101,8 @@ up for the tests, and `rex/desktop/fake_session_bus_tests.blood` a D-Bus session
 A new setting needs a field in `Config`, a line in a `walk_` function in `rex/config/settings.blood`, a row in
 [config.md](config.md) and a line in both files of `docs/examples`. The tests say what is missing. It works in TOML
 and in Lua then, because one piece of code reads both.
+
+A new default shortcut, and a new setting that a shortcut can change, need a row in [shortcuts.md](shortcuts.md).
 
 The functions that a config in Lua can call are in `rex/native/lua_prelude.blood`, and what their calls mean is in
 `rex/config/lua_calls.blood`. `rex/config` calls no C, so a test that runs Lua belongs in `rex/native` or in

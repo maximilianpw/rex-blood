@@ -267,7 +267,7 @@ Doesn't apply:
 | Feature | State | Remarks |
 |---|---|---|
 | Opening Rex at login | missing | The autostart of your desktop does it. |
-| Settings as actions: `client.setting` | partial | 43 of the 88 work: from a shortcut, `rex do` or Lua, and from the palette if they need no number or text. [config.md](config.md#changing-a-setting-with-a-shortcut) lists them. |
+| Settings as actions: `client.setting` | partial | 43 of the 88 work: from a shortcut, `rex do` or Lua, and from the palette if they need no number or text. [shortcuts.md](shortcuts.md#changing-a-setting-with-a-shortcut) lists them. |
 | Previews of the font, the cursor and the selection | partial | The settings show no sample, but each change shows at once in the terminals behind them. Looked at. |
 | Diagnostics: `client.diagnostics` | partial | Alt+Shift+comma shows the problems with configs, shortcuts and connections. Versions and hosts are on the Hosts page and in the report that you can copy. There are no logs. |
 | Settings in the app and in a file: `client.settings` | done | Alt+comma or Ctrl+comma opens them. A setting in `config.toml`, or in rex-blood's own `init.lua`, wins and is marked Managed. |

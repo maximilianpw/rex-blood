@@ -43,7 +43,7 @@ With Home Manager, add the flake as an input and import its module:
 }
 ```
 
-The same repository is on [GitHub](https://github.com/maximilianpw/rex-blood) as a mirror.
+[docs/nix.md](docs/nix.md) has more examples. The same repository is on [GitHub](https://github.com/maximilianpw/rex-blood) as a mirror.
 
 ## Use
 
