@@ -249,12 +249,15 @@ You can write the keys in `config.toml` as they are here, or in lower case. Only
 | `Ctrl+Shift+P`, `Alt+Shift+P`, `Alt+P` | Command Palette… | `client.palette.toggle` |
 | `Ctrl+,`, `Alt+,` | Settings… | `client.settings` |
 | `Ctrl+Alt+F` | Toggle Full Screen | `client.window.fullscreen.toggle` |
+| `Alt+Shift+W` | Close Window | `client.window.close` |
+| `Alt+Shift+.` | Dismiss Notice | `client.notice.dismiss` |
 | `Ctrl+Shift+W`, `Alt+W` | Close | `client.close` |
 | `Ctrl+Shift+B`, `Alt+/` | Toggle Sidebar | `client.sidebar.toggle` |
 | `Alt+.` | Toggle Activity | `client.sidebar.activity.toggle` |
 | `Ctrl+Alt+T` | Toggle Toolbar | `client.toolbar.toggle` |
 | `Ctrl+Alt+Shift+T` | Toggle Pane Headers | `client.pane_headers.toggle` |
 | `Ctrl+Shift+N`, `Alt+N` | New Session | `session.new` |
+| `Ctrl+Alt+N` | New Session on Host… | `session.new.on_host` |
 | `Ctrl+Shift+K`, `Alt+K` | Change Session… | `session.switch` |
 | `Alt+R` | Refresh Sessions | `session.refresh` |
 | `Alt+Shift+T` | Undo Close | `session.undo_close` |
@@ -264,6 +267,7 @@ You can write the keys in `config.toml` as they are here, or in lower case. Only
 | `Ctrl+PageUp`, `Alt+Shift+[`, `Ctrl+Shift+Tab` | Previous Tab | `client.tab.previous` |
 | `Ctrl+Shift+Up` | Move Tab Backward | `client.tab.move.backward` |
 | `Ctrl+Shift+Down` | Move Tab Forward | `client.tab.move.forward` |
+| `Ctrl+Alt+U` | Mark Tab as Unread | `client.tab.unread` |
 | `Ctrl+Alt+[` | Go Back | `client.navigate.back` |
 | `Ctrl+Alt+]` | Go Forward | `client.navigate.forward` |
 | `Alt+Shift+Left` | Split Pane Left | `pane.split.left` |
@@ -283,6 +287,7 @@ You can write the keys in `config.toml` as they are here, or in lower case. Only
 | `Ctrl+Alt+Shift+Down` | Move Pane Down | `pane.move.down` |
 | `Ctrl+Alt+Enter` | Float Pane | `pane.float` |
 | `Ctrl+Alt+M` | Minimise Floating Pane | `pane.minimize_floating` |
+| `Ctrl+Alt+Shift+Enter` | Minimise All Floating Panes | `pane.minimize_all_floating` |
 | `Alt+Shift+Enter` | Zoom Pane | `pane.zoom` |
 | `Alt+A` | Select All | `pane.select_all` |
 | `Alt+C`, `Ctrl+Shift+C` | Copy | `pane.copy` |

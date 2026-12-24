@@ -1,0 +1,75 @@
+namespace rex.client
+
+/// The hosts that the window was asked to let the person choose from, and the question's ID.
+fn World.offered(mut w: World) -> (str, Vec<str>) {
+    let last = ("", Vec<str>.new())
+    for effect in w.effects {
+        if effect is .Ask { prompt, .. } && prompt.kind is .Pick { items, .. } { last = (prompt.call_id.clone(), [item.title.clone() for item in items]) }
+    }
+    w.effects = []
+    last
+}
+
+fn World.choose(mut w: World, call_id: str, at: u64) needs { rex.link.Rex, rex.link.RexControl } {
+    w.client.answer(call_id, .Chosen(["${w.client.hosts()[at].host.raw}"]), w.now)
+    w.run()
+}
+
+test "a new session goes to the host that the person chooses, and without a question when there is one" {
+    provide { rex.link.Rex.Memory } {
+        let w = world_with(setup(["desk", "forge", "attic"]))
+        assert !w.client.can(.NewSessionOnHost)
+        w.start(0, two_panes())
+        w.log = []
+        w.run_command(.NewSessionOnHost)
+        assert w.asked("session.create").len() == 1
+        w.start(1, [a_session("build", [a_tab("w9", leaf("z"))])])
+        let _ = w.offered()
+        w.run_command(.NewSessionOnHost)
+        let (first, names) = w.offered()
+        assert names == ["desk", "forge"]
+        // Asking again replaces the question.
+        w.run_command(.NewSessionOnHost)
+        assert w.effects.contains(.AskEnded { call_id: first.clone() })
+        let (call, _) = w.offered()
+        w.log = []
+        w.choose(first, 1)
+        assert w.asked("session.create").is_empty()
+        w.choose(call, 1)
+        assert w.asked("session.create").len() == 1 && w.asked("client.reply").is_empty()
+        assert w.client.shown() is .Session { host, .. } && host == w.client.hosts()[1].host
+        w.run_command(.NewSessionOnHost)
+        let (left, _) = w.offered()
+        w.client.answer(left, .Cancelled, w.now)
+        w.run()
+        assert w.asked("session.create").is_empty()
+    }
+}
+
+test "a host that the person disconnects is left alone until they connect it again" {
+    provide { rex.link.Rex.Memory } {
+        let w = world_with(setup(["desk", "forge"]))
+        w.start(0, two_panes())
+        w.start(1, [a_session("build", [a_tab("w9", leaf("z"))])])
+        w.go("build", .None)
+        w.run_command(.DisconnectHost { host: .None })
+        let (call, names) = w.offered()
+        assert names == ["desk", "forge"]
+        w.choose(call, 1)
+        assert w.servers.len() == 1
+        assert w.client.hosts()[1].phase == .Unsupported { why: "You disconnected this host." } && w.client.hosts()[1].sessions.is_empty()
+        assert w.client.shown() is .Session { session: "work", .. }
+        // Neither the config nor "reconnect all" brings it back.
+        w.client.configure(setup(["desk", "forge"]), w.now, mut w.effects)
+        w.run_command(.ReconnectHost { host: .None })
+        assert w.servers.len() == 1
+        w.effects = []
+        w.run_command(.DisconnectHost { host: .Some("forge") })
+        w.run_command(.DisconnectHost { host: .Some("attic") })
+        assert w.said() == ["forge is disconnected already.", "There is no host called attic."]
+        w.run_command(.ReconnectHost { host: .Some("forge") })
+        assert w.servers.len() == 2 && w.client.hosts()[1].phase is .Connecting
+        w.start(1, [a_session("build", [a_tab("w9", leaf("z"))])])
+        assert w.client.hosts()[1].phase is .Online && w.client.hosts()[1].sessions.len() == 1
+    }
+}

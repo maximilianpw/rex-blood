@@ -1,0 +1,78 @@
+namespace rex.client
+
+/// The tab with this ID, or the one that has this block, or else the one on show.
+priv fn Client.find_tab(c: Client, window: Option<str>, block: Option<str>) -> Option<(u64, u64, u64)> {
+    if window is .None && block is .None { return c.tab_on_show() }
+    for i in 0..c.hosts.len() {
+        for j in 0..c.hosts[i].sessions.len() {
+            let .Some(view) = c.shown_view(i, j) else { continue }
+            let at: Option<u64> = .None
+            if window is .Some(id) { at = tab_index(view, id) } else if block is .Some(id) && find_block(view, id) is .Some((k, _, _)) { at = .Some(k) }
+            if at is .Some(k) { return .Some((i, j, k)) }
+        }
+    }
+    .None
+}
+
+/// Whether there is a tab for `client.tab.unread` and `client.tab.mute` to act on.
+fn Client.has_tab(c: Client, window: Option<str>, block: Option<str>) -> bool { c.find_tab(window, block) is .Some(_) }
+
+/// Marks a tab as unread, or as read. The mark on the tab on show stays until another tab has been on show.
+fn Client.mark_unread(mut c: Client, window: Option<str>, block: Option<str>, unread: Option<bool>) {
+    let .Some((i, j, k)) = c.find_tab(window, block) else { return }
+    let .Some(view) = c.shown_view(i, j) else { return }
+    let tab = view.tabs[k].clone()
+    let spot = Tabspot { host: c.hosts[i].id, session: view.session_id.clone(), window: tab.window_id.clone() }
+    c.dirty = true
+    if unread ?? !c.hosts[i].sessions[j].status.tab(tab, false).unread {
+        c.hosts[i].sessions[j].status.mark_unread(tab, block)
+        if c.on_show == .Some(spot.clone()) { c.left_unread = .Some(move spot) }
+        return
+    }
+    if c.left_unread == .Some(move spot) { c.left_unread = .None }
+    c.hosts[i].sessions[j].status.seen(tab)
+    for block_id in rex.model.blocks_of(tab) { c.withdraw(i, block_id) }
+}
+
+/// A muted tab doesn't notify, and nothing in it waits for the person. It lasts as long as the tab does.
+fn Client.mute_tab(mut c: Client, window: Option<str>, muted: Option<bool>) {
+    let .Some((i, j, k)) = c.find_tab(window, .None) else { return }
+    let .Some(view) = c.shown_view(i, j) else { return }
+    let tab = view.tabs[k].clone()
+    let was = c.hosts[i].is_muted(tab.window_id)
+    let on = muted ?? !was
+    c.dirty = true
+    if on == was { return }
+    if !on {
+        c.hosts[i].unmute(tab.window_id)
+        return
+    }
+    c.hosts[i].muted.push(tab.window_id.clone())
+    for block in rex.model.blocks_of(tab) { c.withdraw(i, block) }
+}
+
+priv fn Host.unmute(mut host: Host, window: str) { host.muted.retain { id => id != window } }
+
+fn Host.is_muted(host: Host, window: str) -> bool { host.muted.contains(window) }
+
+/// What goes on in each tab of a session.
+fn Host.activities(host: Host, j: u64) -> Vec<rex.model.Activity> {
+    let .Some(view) = host.sessions[j].shown else { return [] }
+    [host.activity(j, tab) for tab in view.tabs]
+}
+
+fn Host.activity(host: Host, j: u64, tab: rex.wire.Tab) -> rex.model.Activity {
+    host.sessions[j].status.tab(tab, host.is_muted(tab.window_id))
+}
+
+/// What the person has on show in the focused window counts as seen.
+fn Client.see(mut c: Client) {
+    if c.left_unread is .Some(_) && c.left_unread != c.on_show { c.left_unread = .None }
+    if !c.focused { return }
+    let .Some((i, j, k)) = c.tab_on_show() else { return }
+    let .Some(view) = c.shown_view(i, j) else { return }
+    let tab = view.tabs[k].clone()
+    c.hosts[i].sessions[j].status.seen(tab)
+    if c.left_unread is .Some(_) { c.hosts[i].sessions[j].status.mark_unread(tab, .None) }
+    for block in rex.model.blocks_of(tab) { c.withdraw(i, block) }
+}

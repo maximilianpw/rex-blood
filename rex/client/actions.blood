@@ -127,7 +127,7 @@ fn Client.on_action(
 
 priv fn Client.closing_from(c: Client, from: Option<Here>, command: rex.keys.Command) -> Option<Closing> {
     let .Some(here) = from else { return .None }
-    let what = here.closing(command)?
+    let what = c.closing_at(here, command)?
     if c.place_of(what) is .Some(_) { .Some(what) } else { .None }
 }
 
@@ -150,8 +150,8 @@ priv fn Client.action_title(c: Client, i: u64, action: str) -> str {
     rex.model.clean_text(action, 80)
 }
 
-/// Another program asks this window to run one of its actions, as `rex do` does. Everything it names is
-/// looked up before it hears that the action ran.
+/// Another program asks this window to run one of its actions, as `rex do` does. It hears at once why that
+/// can't be, or else what came of it, once that is known.
 fn Client.on_perform(mut c: Client, i: u64, perform: rex.wire.Perform, now: u64) needs { rex.link.Rex } {
     if !c.hosts[i].remote_control { c.say_uninvited(i, perform.action, now) }
     let refused = c.refusal(i, perform)
@@ -159,17 +159,22 @@ fn Client.on_perform(mut c: Client, i: u64, perform: rex.wire.Perform, now: u64)
         let _ = c.ask(i, .Nothing, rex.wire.ask.reply_error(perform.call_id, code, why))
         return
     }
-    let done = try { rex.wire.ask.reply_result(perform.call_id, "null")? } catch { std.json.Bad { .. } => return }
-    let _ = c.ask(i, .Nothing, move done)
     let .Some(command) = rex.keys.Command.parse(perform.action, perform.args) else { return }
-    if !is_about_window(perform.action) && c.target_of(i, perform) is .Ok(.Some(target)) {
-        if is_closing(command) {
-            if target.closing(command) is .Some(what) { c.effects.push(.Close(what)) }
-            return
-        }
-        c.go_to(target.host, target.session, .None, perform.block_id, now)
+    let target: Option<Here> = if is_about_window(perform.action) { .None } else { match c.target_of(i, perform) { .Ok(found) => found, .Err(_) => .None } }
+    if is_closing(command) && c.closing_at(target ?? c.here() ?? return, command) is .Some(what) {
+        c.close_for(i, perform.call_id, what, now)
+        return
     }
-    if c.waits(command) { let _ = c.keep_ahead(.Command(command)) } else { c.perform(command, now) }
+    match (command, target) {
+        // Nobody has to see the tab for these.
+        (.MarkTabUnread { window_id: .None, block_id: .None, unread }, .Some(there)) => {
+            command = .MarkTabUnread { window_id: there.window.clone(), block_id: perform.block_id.clone(), unread }
+        }
+        (.MuteTab { window_id: .None, muted }, .Some(there)) => command = .MuteTab { window_id: there.window.clone(), muted }
+        (_, .Some(there)) => c.go_to(there.host, there.session, .None, perform.block_id, now)
+        (_, .None) => {}
+    }
+    c.perform_for(i, perform.call_id, move command, now)
 }
 
 /// Tells the person that a program wanted in, and how to let it, or they'd never learn why it doesn't work.
@@ -244,9 +249,11 @@ priv fn Client.missing(c: Client, command: rex.keys.Command) -> Option<str> {
             if there { .None } else { .Some("There is no tab with the ID ${rex.model.clean_text(window, 100)} in that session.") }
         }
         .EnterMode { name, .. } => if c.has_mode(name) { .None } else { .Some("There is no key mode called ${rex.model.clean_text(name, 40)}.") }
-        .ReconnectHost { host: .Some(name) } => {
-            if c.hosts.any({ host => host.name == name || host.address() == name }) { .None } else { .Some("There is no host called ${rex.model.clean_text(name, 64)}.") }
+        .ReconnectHost { host: .Some(name) } | .DisconnectHost { host: .Some(name) } => {
+            if c.hosts.any({ host => host.is_called(name) }) { .None } else { .Some("There is no host called ${rex.model.clean_text(name, 64)}.") }
         }
+        .MarkTabUnread { window_id, block_id, .. } => if c.has_tab(window_id, block_id) { .None } else { .Some("There is no such tab.") }
+        .MuteTab { window_id, .. } => if c.has_tab(window_id, .None) { .None } else { .Some("There is no such tab.") }
         _ => .None
     }
 }
@@ -345,6 +352,7 @@ fn Client.end_prompts(mut c: Client, host: rex.link.HostId) {
 
 /// Answers the question with this `call_id`. One that has ended since is let go.
 pub fn Client.answer(mut c: Client, call_id: str, answer: Answer, now: u64) needs { rex.link.Rex } {
+    if c.choose_host(call_id, answer, now) { return }
     let .Some(at) = c.prompts.find_index { prompt => prompt.0 == call_id } else { return }
     let .Some((_, host)) = c.prompts.try_remove(at) else { return }
     let .Some(i) = c.host_at(host) else { return }

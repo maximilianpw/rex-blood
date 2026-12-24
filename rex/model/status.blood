@@ -90,6 +90,8 @@ pub struct PaneStatus {
     priv program: str = ""
     priv bell: bool = false
     priv unseen_done: bool = false
+    /// Something happened that is news to the person, whatever has become of it since, or they marked it so.
+    priv unread: bool = false
     /// Whether an event, not a read, last changed the state.
     priv changed_live: bool = false
     priv clock: u64 = 0
@@ -152,6 +154,7 @@ pub fn PaneStatus.replace(mut status: PaneStatus, records: Vec<rex.wire.StatusRe
 pub fn PaneStatus.seen(mut status: PaneStatus) {
     status.bell = false
     status.unseen_done = false
+    status.unread = false
 }
 
 priv fn PaneStatus.hold(mut status: PaneStatus, record: rex.wire.StatusRecord, live: bool) {
@@ -184,6 +187,7 @@ priv fn PaneStatus.settle(mut status: PaneStatus, before: rex.wire.ProgramState,
     let now = status.state()
     if now == before { return }
     status.changed_live = live
+    if news(before, status) is .Some(.Blocked | .Error | .Done) { status.unread = true }
     if now is .Working | .Blocked {
         status.unseen_done = false
     } else if news(before, status) is .Some(.Done) {
@@ -232,6 +236,8 @@ pub struct Activity {
     pub progress: Option<Progress> = .None
     pub bell: bool = false
     pub unseen_done: bool = false
+    /// Something happened that the person hasn't looked at, or they marked it so.
+    pub unread: bool = false
     /// The person asked not to hear about this tab.
     pub muted: bool = false
 }
@@ -283,13 +289,22 @@ pub fn StatusBook.seen(mut book: StatusBook, tab: rex.wire.Tab) {
     }
 }
 
-pub fn StatusBook.tab(book: StatusBook, tab: rex.wire.Tab, muted: bool) -> Activity {
+/// Marks the tab as one to come back to, on this block of it or else on the focused one.
+pub fn StatusBook.mark_unread(mut book: StatusBook, tab: rex.wire.Tab, block_id: Option<str>) {
+    let i = book.panes.ensure_str(block_id ?? focused_block(tab), PaneStatus.new())
+    book.panes.with_value_mut(i) { mut status => status.unread = true }
+}
+
+priv fn focused_block(tab: rex.wire.Tab) -> str {
     let blocks = blocks_of(tab)
-    let focused = match tab.focused_block_id {
+    match tab.focused_block_id {
         .Some(id) if blocks.contains(id) => id.clone()
         .Some(_) | .None => blocks.get_cloned(0) ?? ""
     }
-    fold(book, blocks, focused, muted)
+}
+
+pub fn StatusBook.tab(book: StatusBook, tab: rex.wire.Tab, muted: bool) -> Activity {
+    fold(book, blocks_of(tab), focused_block(tab), muted)
 }
 
 pub fn StatusBook.block(book: StatusBook, block_id: str) -> Activity { fold(book, [block_id.clone()], block_id, false) }
@@ -305,6 +320,7 @@ priv fn fold(book: StatusBook, blocks: Vec<str>, focused: str, muted: bool) -> A
         }
         out.bell = out.bell || status.bell
         out.unseen_done = out.unseen_done || status.unseen_done
+        out.unread = out.unread || status.unread
         if block_id == focused { out.program = status.program.clone() }
     }
     if top is .Some(held) {
@@ -368,7 +384,7 @@ priv fn need_of(tab: Activity) -> Option<Need> {
     if tab.muted { return .None }
     if tab.state == .Blocked { return .Some(.Answer) }
     if tab.state == .Error || tab.progress is .Some(progress) && progress.stage == .Failed { return .Some(.Repair) }
-    if tab.unseen_done { .Some(.Look) } else { .None }
+    if tab.unseen_done || tab.unread { .Some(.Look) } else { .None }
 }
 
 /// How many tabs wait for the person.
@@ -378,7 +394,7 @@ pub fn needs_you(tabs: Vec<Activity>) -> u64 { tabs.count { tab => need_of(tab) 
 pub fn errors(tabs: Vec<Activity>) -> u64 { tabs.count { tab => need_of(tab) == .Some(.Repair) } }
 
 /// The tab to go to next, looking onward from `current` and round again: first those that wait for
-/// the person, then failed ones, then finished ones nobody has seen. Never `current` itself.
+/// the person, then failed ones, then unread ones. Never `current` itself.
 pub fn next_needing(tabs: Vec<Activity>, current: Option<u64>) -> Option<u64> {
     let count = tabs.len()
     let start = match current { .Some(i) if i < count => i + 1, .Some(_) | .None => 0 }

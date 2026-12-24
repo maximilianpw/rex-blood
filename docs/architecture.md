@@ -93,10 +93,11 @@ break stay on show too, but what is decided from them counts them as unknown unt
 
 ## Closing
 
-A pane, a tab and a session all close one way. `Client.closing(command)` says what a command means now, with its
+A pane, a tab, a session and several panes or tabs all close one way. `Client.closing(command)` says what a command means now, with its
 IDs: a `Closing`. `Client.question(what)` says what to ask first, if anything, and `Client.close(what)` closes
 exactly that, wherever the focus is by then. A close that comes from a shortcut, a custom action or another
-program goes back to the window as `Effect.Close(what)`, so nothing gets around the question.
+program goes back to the window as `Effect.Close(what)`, so nothing gets around the question. Another program hears
+that it is done once the server has closed it, and after 9 seconds that nobody has agreed.
 
 The server keeps for undo only what a client closes in a session it is attached to, and only for that
 connection. A tab or a session in the background is therefore attached to first and closed once that is
