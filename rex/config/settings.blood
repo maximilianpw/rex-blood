@@ -1,22 +1,101 @@
 namespace rex.config
 
-/// `config.toml` as read. A setting with a problem keeps its default.
+/// `config.toml` as read. `Parsed {}` is rex-blood without a file.
 @derive(Eq, Show)
 pub struct Parsed {
-    pub config: Config
-    /// The settings the file gives, such as `font.size` and `hosts`, right or wrong.
-    pub set: Vec<str>
+    pub config: Config = Config {}
+    /// The settings the file gives, such as `font.size` and `hosts`, right or wrong. Also a table's
+    /// name, such as `font`, when the file has something else there.
+    pub set: Vec<str> = []
     /// In the order of the file.
-    pub problems: Vec<Problem>
+    pub problems: Vec<Problem> = []
+    pub theme_places: ThemePlaces = ThemePlaces {}
 }
 
-pub fn parse(text: str) -> Parsed fails { SyntaxError } {
+/// Where the file names its themes, for whoever knows which themes there are. `.None` when it
+/// doesn't, or not in a way that can be read.
+@derive(Eq, Show)
+pub struct ThemePlaces {
+    pub dark: Option<Place> = .None
+    pub light: Option<Place> = .None
+    pub terminal: Option<Place> = .None
+}
+
+pub fn parse(text: str) -> Parsed fails { SyntaxError } { read_over(Parsed {}, text)? }
+
+/// Reads a file that has changed. `last` is what is in use, from `parse` or an earlier `reload`.
+/// A setting with a mistake keeps its value from `last`. While a host or a shortcut has a mistake,
+/// those in `last` stay. Text that isn't TOML changes nothing, and is a problem without a path.
+pub fn reload(last: Parsed, text: str) -> Parsed {
+    try { read_over(last, text)? } catch {
+        SyntaxError { line, column, message } => {
+            let kept = last.clone()
+            kept.problems = [Problem { line, column, path: "", message }]
+            kept
+        }
+    }
+}
+
+priv fn read_over(last: Parsed, text: str) -> Parsed fails { SyntaxError } {
     let w = open_walk(text)?
     let config = Config {}
     walk_config(mut w, mut config)
     report_unknown(mut w)
+    keep_former(mut w, mut config, last.config.clone())
+    let theme_places = ThemePlaces {
+        dark: place_of(w, "appearance.dark_theme"),
+        light: place_of(w, "appearance.light_theme"),
+        terminal: place_of(w, "appearance.terminal_theme"),
+    }
     let problems = sorted_problems(w)
-    Parsed { config, set: w.set, problems }
+    Parsed { config, set: w.set, problems, theme_places }
+}
+
+priv fn keep_former(mut w: Walk, mut config: Config, move former: Config) {
+    let before = idle_walk()
+    walk_config(mut before, mut former)
+    before.values.retain { valued => has_mistake(w, valued.path) }
+    put_values(mut config, before.values)
+    keep_rows(w, "hosts", mut config.hosts, std.mem.take(mut former.hosts)) { a, b => a.address == b.address }
+    let Shortcuts { bindings, removals, replace_defaults } = std.mem.replace(mut former.shortcuts, Shortcuts {})
+    for shortcut in mut bindings {
+        shortcut.binding.source = "config.toml"
+        shortcut.place = .None
+    }
+    keep_rows(w, "shortcuts.bindings", mut config.shortcuts.bindings, move bindings) { a, b =>
+        a.when == b.when && a.binding.mode == b.binding.mode && same_keys(a.binding.keys, b.binding.keys)
+    }
+    keep_rows(w, "shortcuts.removals", mut config.shortcuts.removals, move removals) { a, b => a == b }
+    hold_replace_defaults(mut w, mut config.shortcuts, replace_defaults)
+}
+
+priv fn put_values(mut config: Config, values: Vec<Valued>) {
+    let entries: Vec<toml.Entry> = []
+    for valued in values { put_at(mut entries, valued.path, valued.value.clone()) }
+    let w = walk_over(.Table(entries))
+    walk_config(mut w, mut config)
+}
+
+/// Keeps what was there before while the list has a mistake, because the entry with the mistake can
+/// be any of them. They go first, where a shortcut gives way to those after it.
+priv fn keep_rows<T: std.Storable>(w: Walk, path: str, mut rows: Vec<T>, move before: Vec<T>, same: (T, T) -> bool from {}) {
+    if !has_mistake(w, path) { return }
+    before.retain { row => !rows.any({ other => same(row, other) }) }
+    before.append_move(std.mem.take(mut rows))
+    rows = before
+}
+
+/// A shortcut that was left out must not take rex-blood's own with it.
+priv fn hold_replace_defaults(mut w: Walk, mut shortcuts: Shortcuts, before: bool) {
+    let path = "shortcuts.replace_defaults"
+    if !shortcuts.replace_defaults || place_of(w, path) is .None { return }
+    let shortcut_missing = w.problems.any { problem =>
+        problem.path.starts_with("shortcuts.") && !problem.path.starts_with("shortcuts.removals")
+    }
+    if shortcut_missing {
+        shortcuts.replace_defaults = before
+        report(mut w, path, path, .Value, "This is ignored while there is a mistake in the shortcuts, so that it can't leave you without keys.")
+    }
 }
 
 /// Every setting of `config.toml`, in the order of the reference.
@@ -27,10 +106,14 @@ pub fn settings() -> Vec<Setting> {
     w.settings
 }
 
-/// Whether the file gives `path`, or anything below it, so the app can't change it.
+/// Whether the file gives `path`, anything below it or something in place of the table it is in, so
+/// the app can't change it.
 pub fn is_managed(set: Vec<str>, path: str) -> bool {
     let below = "$path."
-    set.any { given => given == path || given.starts_with(below) }
+    set.any { given =>
+        let inside = "$given."
+        given == path || given.starts_with(below) || path.starts_with(inside)
+    }
 }
 
 /// The settings that differ from the defaults, as `config.toml`.
@@ -56,7 +139,7 @@ priv fn walk_config(mut w: Walk, mut config: Config) {
     walk_terminal(mut w, mut config.terminal)
     walk_closing(mut w, mut config.closing)
     walk_client(mut w, mut config.client)
-    rows(mut w, "hosts", mut config.hosts, "Rex servers on other computers. Each has a `name` and an `address`.", { mut row => read_host(mut row) }, { host => host_text(host) })
+    rows(mut w, "hosts", mut config.hosts, "Rex servers on other computers. Each has a `name` and an `address`, and may have `remote_control`.", { mut row, others => read_host(mut row, others) }, { host => host_text(host) })
     walk_shortcuts(mut w, mut config.shortcuts)
 }
 
@@ -71,7 +154,7 @@ priv const SCROLL: Limits = .Between { least: 0.25, most: 5.0 }
 
 priv fn walk_font(mut w: Walk, mut font: Font) {
     setting(mut w, "font.family", mut font.family, .Any, "The terminal font.")
-    setting(mut w, "font.size", mut font.size, FONT_SIZE, "In points.")
+    setting(mut w, "font.size", mut font.size, FONT_SIZE, "In points, which are 1/72 inch.")
     setting(mut w, "font.weight", mut font.weight, WEIGHT, "400 is regular, 500 medium, 700 bold.")
     setting(mut w, "font.bold_weight", mut font.bold_weight, WEIGHT, "The weight of bold text. Left out, it is 300 more than `font.weight`, up to 900.")
     setting(mut w, "font.fallbacks", mut font.fallbacks, .Any, "Fonts to try, in order, for characters the font lacks.")
@@ -88,7 +171,7 @@ priv fn walk_appearance(mut w: Walk, mut appearance: Appearance) {
 
 priv fn walk_sidebar(mut w: Walk, mut sidebar: Sidebar) {
     setting(mut w, "sidebar.open", mut sidebar.open, .Any, "Whether the sidebar is open.")
-    setting(mut w, "sidebar.width", mut sidebar.width, SIDEBAR_WIDTH, "In points.")
+    setting(mut w, "sidebar.width", mut sidebar.width, SIDEBAR_WIDTH, "In pixels.")
 }
 
 priv fn walk_tabs(mut w: Walk, mut tabs: Tabs) {
@@ -101,7 +184,7 @@ priv fn walk_tabs(mut w: Walk, mut tabs: Tabs) {
 priv fn walk_panes(mut w: Walk, mut panes: Panes) {
     choice(mut w, "panes.density", mut panes.density, "Panes edge to edge, or with space around them.")
     choice(mut w, "panes.headers", mut panes.headers, "`auto` shows a header on comfortable panes and none on compact ones.")
-    setting(mut w, "panes.padding", mut panes.padding, PADDING, "Space around the terminal, in points.")
+    setting(mut w, "panes.padding", mut panes.padding, PADDING, "Space around the terminal, in pixels.")
     setting(mut w, "panes.padding_vertical", mut panes.padding_vertical, PADDING, "Space above and below, when it differs from `panes.padding`.")
     setting(mut w, "panes.fade_inactive", mut panes.fade_inactive, .Any, "Dims the terminals that don't have the keyboard.")
     setting(mut w, "panes.fade_inactive_headers", mut panes.fade_inactive_headers, .Any, "Dims their headers.")
@@ -113,7 +196,7 @@ priv fn walk_panes(mut w: Walk, mut panes: Panes) {
 priv fn walk_notifications(mut w: Walk, mut notifications: Notifications) {
     setting(mut w, "notifications.show_in_tabs", mut notifications.show_in_tabs, .Any, "Shows on each tab what its agents and programs are doing.")
     setting(mut w, "notifications.show_working_in_tabs", mut notifications.show_working_in_tabs, .Any, "Also says when one is working. Needs `show_in_tabs`.")
-    setting(mut w, "notifications.system_notifications", mut notifications.system_notifications, .Any, "Desktop notifications. Off turns off all of those below.")
+    setting(mut w, "notifications.desktop", mut notifications.desktop, .Any, "Desktop notifications. Off turns off all of those below.")
     setting(mut w, "notifications.blocked", mut notifications.blocked, .Any, "Notifies when an agent needs you.")
     setting(mut w, "notifications.error", mut notifications.error, .Any, "Notifies when an agent or program fails.")
     setting(mut w, "notifications.done", mut notifications.done, .Any, "Notifies when one finishes.")
@@ -136,17 +219,17 @@ priv fn walk_terminal(mut w: Walk, mut terminal: Terminal) {
 
 priv fn walk_closing(mut w: Walk, mut closing: Closing) {
     choice(mut w, "closing.confirm", mut closing.confirm, "Asks before closing. `if_program` asks only while a program runs.")
-    choice(mut w, "closing.undo", mut closing.undo, "How long something closed can be brought back.")
+    setting(mut w, "closing.undo", mut closing.undo, .Any, "How long something closed can be brought back. Rex servers older than 1.0.2 always keep it for about a minute.")
 }
 
 priv fn walk_client(mut w: Walk, mut client: Client) {
     setting(mut w, "client.label", mut client.label, .Any, "What servers call this client. Left out, it is the computer's name.")
-    setting(mut w, "client.remote_control", mut client.remote_control, .Any, "Lets other clients and `rex do` run actions in this one.")
+    setting(mut w, "client.remote_control", mut client.remote_control, .Any, "Lets `rex do` and other clients of this computer's own server run actions in this one.")
     setting(mut w, "client.local_rex_config", mut client.local_rex_config, .Any, "Uses this computer's Rex config in sessions on other hosts too.")
 }
 
 priv fn walk_shortcuts(mut w: Walk, mut shortcuts: Shortcuts) {
     setting(mut w, "shortcuts.replace_defaults", mut shortcuts.replace_defaults, .Any, "Starts without rex-blood's own shortcuts.")
-    rows(mut w, "shortcuts.bindings", mut shortcuts.bindings, "Shortcuts to add. Each has `keys` and an `action`, and may have `args`, `when` and `mode`.", { mut row => read_shortcut(mut row) }, { shortcut => shortcut_text(shortcut) })
-    rows(mut w, "shortcuts.removals", mut shortcuts.removals, "Keys to free. Each has `keys`, and may have an `action` and a `mode`.", { mut row => read_removal(mut row) }, { removal => removal_text(removal) })
+    rows(mut w, "shortcuts.bindings", mut shortcuts.bindings, "Shortcuts to add. Each has `keys` and an `action`, and may have `args`, `when` and `mode`.", { mut row, _others => read_shortcut(mut row) }, { shortcut => shortcut_text(shortcut) })
+    rows(mut w, "shortcuts.removals", mut shortcuts.removals, "Keys to free. Each has `keys`, and may have an `action` and a `mode`.", { mut row, _others => read_removal(mut row) }, { removal => removal_text(removal) })
 }

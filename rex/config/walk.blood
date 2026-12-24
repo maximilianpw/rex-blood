@@ -29,8 +29,9 @@ pub struct Setting {
     pub about: str
 }
 
+/// Where a key and its value start, in bytes.
 @derive(Copy)
-priv struct Place { key: u64, value: u64 }
+priv struct Offsets { key: u64, value: u64 }
 
 @derive(Copy)
 priv enum Side { Key, Value }
@@ -50,11 +51,12 @@ priv struct Valued { path: str, value: toml.Value }
 priv struct Walk {
     source: str
     root: toml.Value
-    places: Map<str, Place>
+    places: Map<str, Offsets>
     settings: Vec<Setting> = []
     shown: Vec<Shown> = []
     /// The values it came with, leaving out lists of tables.
     values: Vec<Valued> = []
+    /// Also a table that has a value of another kind.
     set: Vec<str> = []
     problems: Vec<Problem> = []
 }
@@ -62,7 +64,7 @@ priv struct Walk {
 priv fn idle_walk() -> Walk { walk_over(.Table([])) }
 
 priv fn walk_over(move root: toml.Value) -> Walk {
-    Walk { source: "", root, places: Map.new<str, Place>() }
+    Walk { source: "", root, places: Map.new<str, Offsets>() }
 }
 
 priv fn open_walk(text: str) -> Walk fails { SyntaxError } {
@@ -126,13 +128,13 @@ priv fn begin(
 }
 
 /// A list of tables, one `[[path]]` each. An entry with a mistake is left out whole, because half
-/// a shortcut can do something else than was meant.
+/// a shortcut can do something else than was meant. `read` also gets the entries before it.
 priv fn rows<T>(
     mut w: Walk,
     path: str,
     mut held: Vec<T>,
     about: str,
-    read: (mut Row) -> T from {},
+    read: (mut Row, Vec<T>) -> T from {},
     written: T -> str from {},
 ) {
     let accepts = "a list of tables, each under [[$path]]"
@@ -147,13 +149,14 @@ priv fn rows<T>(
     held.clear()
     for i in 0..items.len() {
         let base = "$path[$i]"
-        let line = position(w, base, .Key).0
+        let line = position(w, base, .Key).line
         if !(items[i] is .Table(_)) {
             report(mut w, base, base, .Value, "Use $accepts.")
             continue
         }
-        let row = Row { base, table: items[i].clone(), line, faults: [] }
-        let item = read(mut row)
+        let keys_place = position(w, "$base.keys", .Value)
+        let row = Row { base, table: items[i].clone(), line, keys_place, faults: [] }
+        let item = read(mut row, held)
         if row.faults.is_empty() { held.push(item) }
         for fault in row.faults { report(mut w, fault.at, fault.path, fault.side, fault.message) }
     }
@@ -175,6 +178,7 @@ priv fn report_unknown_in(mut w: Walk, base: str, table: toml.Value) {
             if entry.value is .Table(_) {
                 report_unknown_in(mut w, path, entry.value)
             } else {
+                w.set.push(path.clone())
                 report(mut w, path, path, .Value, "This is a table. Write [$path] and its settings below it.")
             }
             continue
@@ -182,9 +186,8 @@ priv fn report_unknown_in(mut w: Walk, base: str, table: toml.Value) {
         let known: Vec<str> = []
         for setting in w.settings {
             known.push(setting.path.clone())
-            if (try std.text.rsplit_once(setting.path, ".")) is .Ok(parts) && !known.contains(parts.before) {
-                known.push(parts.before.clone())
-            }
+            let around = table_of(setting.path)
+            if !around.is_empty() && around != base && !known.contains(around) { known.push(around) }
         }
         let what = if entry.value is .Table(_) { "table" } else { "setting" }
         report(mut w, path, path, .Key, "There is no such $what.${suggestion(path, known)}")
@@ -192,25 +195,39 @@ priv fn report_unknown_in(mut w: Walk, base: str, table: toml.Value) {
 }
 
 priv fn report(mut w: Walk, at: str, path: str, side: Side, message: str) {
-    let (line, column) = position(w, at, side)
-    w.problems.push(Problem { line, column, path: path.clone(), message: message.clone() })
+    let place = position(w, at, side)
+    w.problems.push(Problem { line: place.line, column: place.column, path: path.clone(), message: message.clone() })
 }
 
-priv fn position(w: Walk, at: str, side: Side) -> (u64, u64) {
-    let .Some(place) = w.places.get_view(at) else { return (1, 1) }
-    let end = match side { .Key => place.key, .Value => place.value }
-    let line: u64 = 1
-    let column: u64 = 1
+priv fn position(w: Walk, at: str, side: Side) -> Place {
+    let place = Place { line: 1, column: 1 }
+    let .Some(offsets) = w.places.get_view(at) else { return place }
+    let end = match side { .Key => offsets.key, .Value => offsets.value }
     for i in 0..std.num.min(end, w.source.len()) {
         let byte = w.source.byte(i)
         if byte == '\n' {
-            line += 1
-            column = 1
+            place.line += 1
+            place.column = 1
         } else if byte & 0xC0 != 0x80 {
-            column += 1
+            place.column += 1
         }
     }
-    (line, column)
+    place
+}
+
+/// Whether `path`, something in it or a table around it has a mistake.
+priv fn has_mistake(w: Walk, path: str) -> bool {
+    let inside = "$path["
+    w.problems.any { problem =>
+        let below = "${problem.path}."
+        problem.path == path || problem.path.starts_with(inside) || path.starts_with(below)
+    }
+}
+
+/// Where the file gives a value that could be read.
+priv fn place_of(w: Walk, path: str) -> Option<Place> {
+    if !w.set.contains(path) || has_mistake(w, path) { return .None }
+    .Some(position(w, path, .Value))
 }
 
 priv fn sorted_problems(w: Walk) -> Vec<Problem> {
@@ -247,18 +264,18 @@ priv fn joined(base: str, key: str) -> str {
 }
 
 /// Where each key and value starts, by its path. A list's items are `path[0]`, `path[1]`.
-priv fn places_in(document: toml.CstDoc) -> Map<str, Place> {
-    let places = Map.new<str, Place>()
+priv fn places_in(document: toml.CstDoc) -> Map<str, Offsets> {
+    let places = Map.new<str, Offsets>()
     for section in document.sections {
         let base = ""
         for i in 0..section.addr.len() {
             let start = section.header_keys[i].span.start
             base = joined(base, section.addr[i].key)
-            note_place(mut places, base, Place { key: start, value: start })
+            note_place(mut places, base, Offsets { key: start, value: start })
             if section.addr[i].aot_index is .Some(index) {
                 base = "$base[$index]"
                 let header = section.header_indent_span.end
-                note_place(mut places, base, Place { key: header, value: header })
+                note_place(mut places, base, Offsets { key: header, value: header })
             }
         }
         for item in section.items {
@@ -270,23 +287,23 @@ priv fn places_in(document: toml.CstDoc) -> Map<str, Place> {
     places
 }
 
-priv fn note_entry(mut places: Map<str, Place>, base: str, keys: Vec<toml.KeySegment>, at: u64, value: toml.CstValue) {
+priv fn note_entry(mut places: Map<str, Offsets>, base: str, keys: Vec<toml.KeySegment>, at: u64, value: toml.CstValue) {
     let path = base.clone()
     for i in 0..keys.len() {
         path = joined(path, keys[i].name)
         let start = keys[i].span.start
-        note_place(mut places, path, Place { key: start, value: if i + 1 == keys.len() { at } else { start } })
+        note_place(mut places, path, Offsets { key: start, value: if i + 1 == keys.len() { at } else { start } })
     }
     note_inside(mut places, path, value)
 }
 
-priv fn note_inside(mut places: Map<str, Place>, path: str, value: toml.CstValue) {
+priv fn note_inside(mut places: Map<str, Offsets>, path: str, value: toml.CstValue) {
     match value {
         .Scalar(_) => (),
         .Array(array) => for i in 0..array.items.len() {
             let start = array.items[i].value_span.start
             let item = "$path[$i]"
-            note_place(mut places, item, Place { key: start, value: start })
+            note_place(mut places, item, Offsets { key: start, value: start })
             note_inside(mut places, item, array.items[i].value)
         },
         .InlineTable(table) => for entry in table.entries {
@@ -296,8 +313,8 @@ priv fn note_inside(mut places: Map<str, Place>, path: str, value: toml.CstValue
 }
 
 /// The first mention counts: `[a.b]` then `[a.c]` puts `a` at the first header.
-priv fn note_place(mut places: Map<str, Place>, path: str, place: Place) {
-    if !places.contains(path) { places.insert(path.clone(), place) }
+priv fn note_place(mut places: Map<str, Offsets>, path: str, offsets: Offsets) {
+    if !places.contains(path) { places.insert(path.clone(), offsets) }
 }
 
 priv fn file_text(shown: Vec<Shown>) -> str {

@@ -6,6 +6,7 @@ priv struct Row {
     base: str
     table: toml.Value
     line: u64
+    keys_place: Place
     faults: Vec<Fault>
 }
 
@@ -35,24 +36,55 @@ priv fn needed_text(mut row: Row, key: str) -> str {
     row_text(mut row, key) ?? ""
 }
 
+/// One spelling for each server.
+priv fn needed_address(mut row: Row, key: str) -> str {
+    let text = needed_text(mut row, key)
+    if text.is_empty() { return text }
+    try { rex.wire.Endpoint.parse(text)?.format() } catch {
+        rex.wire.BadEndpoint { why } => {
+            row_fault(mut row, key, .Value, why)
+            ""
+        }
+    }
+}
+
 priv fn missing_key(mut row: Row, key: str) {
     row.faults.push(Fault { at: row.base.clone(), path: joined(row.base, key), side: .Key, message: "Add $key." })
 }
 
-priv fn read_host(mut row: Row) -> Host {
-    allow_keys(mut row, ["name", "address"])
-    Host { name: needed_text(mut row, "name"), address: needed_text(mut row, "address") }
+priv fn read_host(mut row: Row, others: Vec<Host>) -> Host {
+    allow_keys(mut row, ["name", "address", "remote_control"])
+    let name = needed_text(mut row, "name")
+    let address = needed_address(mut row, "address")
+    if others.any({ other => other.address == address }) {
+        row_fault(mut row, "address", .Value, "Another host has this address already.")
+    }
+    let remote_control = false
+    if row.table.get("remote_control") is .Some(value) {
+        match Held.read<bool>(value, .Any) {
+            .Some(allowed) => remote_control = allowed,
+            .None => row_fault(mut row, "remote_control", .Value, "Use ${Held.accepts<bool>(.Any)}."),
+        }
+    }
+    Host { name, address, remote_control }
 }
 
-priv fn host_text(host: Host) -> str { "name = ${quoted(host.name)}\naddress = ${quoted(host.address)}\n" }
+priv fn host_text(host: Host) -> str {
+    let text = "name = ${quoted(host.name)}\naddress = ${quoted(host.address)}\n"
+    if host.remote_control { text.push("remote_control = true\n") }
+    text
+}
 
 priv fn read_shortcut(mut row: Row) -> Shortcut {
     allow_keys(mut row, ["keys", "action", "args", "when", "mode"])
     let keys = row_keys(mut row)
     let action = needed_text(mut row, "action")
     let when = When.Always
-    if row_text(mut row, "when") is .Some(word) {
-        if word == "searching" { when = .Searching } else { row_fault(mut row, "when", .Value, "Use \"searching\", or leave it out.") }
+    if row.table.get("when") is .Some(value) {
+        match read_word<When>(value) {
+            .Some(word) => when = word,
+            .None => row_fault(mut row, "when", .Value, "Use ${either([Word.word(word) for word in Word.all<When>()])}."),
+        }
     }
     let args: Vec<toml.Entry> = []
     if row.table.get("args") is .Some(value) {
@@ -73,12 +105,12 @@ priv fn read_shortcut(mut row: Row) -> Shortcut {
         mode: row_text(mut row, "mode"),
         source: "config.toml:${row.line}",
     }
-    Shortcut { binding, when }
+    Shortcut { binding, when, place: .Some(row.keys_place) }
 }
 
-/// Rex Rune's spelling of `when = "searching"` is an argument of its Find actions.
+/// Rex Rune's spelling of `when = "searching"` is an argument, which only these two actions have.
 priv fn takes_when_as_argument(action: str, args: Vec<toml.Entry>) -> bool {
-    action.starts_with("client.find.")
+    (action == "client.find.next" || action == "client.find.previous")
         && args.any { entry => entry.key == "when" && entry.value is .Str(word) && word == "searching" }
 }
 
@@ -94,9 +126,21 @@ priv fn row_keys(mut row: Row) -> Vec<str> {
     }
     let keys: Option<Vec<str>> = if value is .Str(text) { split_keys(text) } else { Held.read<Vec<str>>(value, .Any) }
     let chords = keys ?? []
-    if !chords.is_empty() { return chords }
-    row_fault(mut row, "keys", .Value, "Use a shortcut such as \"alt+t\" or \"ctrl+b > c\", or a list of its steps.")
-    []
+    if chords.is_empty() {
+        row_fault(mut row, "keys", .Value, "Use a shortcut such as \"alt+t\" or \"ctrl+b > c\", or a list of its steps.")
+    }
+    if unusable_chord(chords) is .Some(why) { row_fault(mut row, "keys", .Value, why) }
+    chords
+}
+
+/// A sentence about the first chord that isn't a key, or `.None` when all of them are.
+priv fn unusable_chord(chords: Vec<str>) -> Option<str> {
+    for chord in chords {
+        if (try rex.keys.Chord.parse(chord)) is .Err(error) {
+            return .Some("\"$chord\" can't be used, because ${error.message()}.")
+        }
+    }
+    .None
 }
 
 /// The chords of `ctrl+b > c`. `.None` when one is missing.
