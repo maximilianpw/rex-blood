@@ -29,6 +29,7 @@ Two fonts under the SIL Open Font License 1.1, unchanged and from their own rele
 
 ## Loaded when it starts
 
-libghostty-vt, wgpu-native, wayland, libxcb, libxkbcommon, HarfBuzz, Fontconfig, FreeType, D-Bus and the
+libghostty-vt, Lua, wgpu-native, wayland, libxcb, libxkbcommon, HarfBuzz, Fontconfig, FreeType, D-Bus and the
 Vulkan loader are separate libraries. No part of them is in this repository or in the program, and each
-comes with its own licence.
+comes with its own licence. That of Lua 5.1 (MIT, © 1994-2012 Lua.org, PUC-Rio) is installed with rex-blood, because
+nixpkgs' library comes without it.

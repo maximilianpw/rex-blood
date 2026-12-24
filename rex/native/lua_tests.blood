@@ -1,0 +1,265 @@
+namespace rex.native
+
+/// The report of a config with these files, the first of which is the config itself.
+priv fn report_of(files: Vec<(str, str)>) -> str needs { LuaSys } {
+    let given = [LuaFile { path: path.clone(), text: .Ok(text.clone()) } for (path, text) in files]
+    match run_lua_config(given) { .Ok(report) => report, .Err(why) => "no report: $why" }
+}
+
+priv fn report(text: str) -> str needs { LuaSys } { report_of([("/c/init.lua", text.clone())]) }
+
+priv fn call(name: str, line: u64, rest: str) -> str {
+    "{\"name\":\"$name\",\"file\":\"/c/init.lua\",\"line\":$line,$rest}"
+}
+
+priv fn whole(calls: Vec<str>) -> str { "{\"calls\":[${std.text.join(calls, ",\n")}]}" }
+
+priv fn failed(file: str, line: u64, message: str) -> str {
+    "{\"calls\":[],\"error\":{\"file\":\"$file\",\"line\":$line,\"message\":\"$message\"}}"
+}
+
+priv fn wants(path: str) -> str { "{\"wanted\":\"$path\"}" }
+
+priv fn no_file(path: str) -> LuaFile { LuaFile { path: path.clone(), text: .Err("no file '$path'") } }
+
+test "each call is written down with what it was given and its line" {
+    provide { LuaSys } {
+        let text = r#"
+rex.set("font.size", 13.5)
+rex.set { font = { fallbacks = { "Ä", "b\n" }, ligatures = false } }
+rex.bind("alt+t", "client.tab.new")
+rex.bind("resize/left", "pane.resize", { direction = "left", amount = 15 }, { when = "searching" })
+rex.unbind("ctrl+k")
+rex.unbind("ctrl+k", "session.switch")
+rex.unbind { mode = "resize" }
+rex.mode("resize", { exclusive = true })
+rex.mode("plain")
+rex.host { label = "Garden", endpoints = { "https://garden.example", "http://garden.example:7297" } }
+"#
+        assert report(text) == whole([
+            call("rex.set", 2, r#""path":"font.size","value":13.5"#)
+            call("rex.set", 3, r#""path":"","value":{"font":{"fallbacks":["Ä","b\u000a"],"ligatures":false}}"#)
+            call("rex.bind", 4, r#""key":"alt+t","action":"client.tab.new","args":{},"options":{}"#)
+            call("rex.bind", 5, r#""key":"resize/left","action":"pane.resize","args":{"amount":15,"direction":"left"},"options":{"when":"searching"}"#)
+            call("rex.unbind", 6, r#""key":"ctrl+k""#)
+            call("rex.unbind", 7, r#""key":"ctrl+k","action":"session.switch""#)
+            call("rex.unbind", 8, r#""mode":"resize""#)
+            call("rex.mode", 9, r#""mode":"resize","options":{"exclusive":true}"#)
+            call("rex.mode", 10, r#""mode":"plain","options":{}"#)
+            call("rex.host", 11, r#""options":{"endpoints":["https://garden.example","http://garden.example:7297"],"label":"Garden"}"#)
+        ])
+    }
+}
+
+test "a call that can't be read is refused with its line, and the rest of the file runs" {
+    provide { LuaSys } {
+        let text = r#"local loop = {}
+loop.loop = loop
+rex.bind({ "cmd+k" }, "pane.split")
+rex.set(4, 5)
+rex.set("font.size", nil)
+rex.set("font.size", 0 / 0)
+rex.set("font", { size = 1, "x" })
+rex.set("font", loop)
+rex.set("font.fallbacks", { "a", nil, "b" })
+rex.set("font.family", print)
+rex.host("desk")
+rex.bind("alt+a", "pane.zoom", { run = print })
+rex.unbind(nil)
+rex.mode()
+rex.unbind { mode = "resize", key = "left" }
+rex.set({ ["font.size"] = 13, panes = { padding = print } })
+"#
+        let ran = report(text)
+        let refused: Vec<(u64, str)> = [
+            (3, r#""refused":"Use a key in quotes, such as \u0022alt+t\u0022, not a table.""#)
+            (4, "Use the setting's name, such as")
+            (5, r#""refused":"Use a value, not nil.","path":"font.size""#)
+            (6, r#""path":"font.size","refused":"A setting can't be a number that isn't finite.""#)
+            (7, r#""refused":"This table can't have a list beside its settings in it.""#)
+            (8, "a table that contains itself")
+            (9, "a list with gaps")
+            (10, r#""path":"font.family","refused":"A setting can't be a function.""#)
+            (11, "Use a table, such as { label = ")
+            (12, "This table can't have a function in it.")
+            (13, "or only { mode = ")
+            (14, "Use a name in quotes, not nil.")
+            (15, "or only { mode = ")
+            (16, r#""path":"","value":{"font.size":true}"#)
+            (16, r#""path":"panes.padding","refused":"#)
+        ]
+        for (line, words) in refused { assert ran.split(",\n").any { said => said.contains("\"line\":$line,") && said.contains(words) } }
+        assert !ran.contains("\"error\":")
+    }
+}
+
+test "what only a server can do is a warning, and nothing that it is given runs" {
+    provide { LuaSys } {
+        let text = r#"local function never() error("this ran") end
+rex.bind("alt+g", never)
+rex.action { name = "scratch", title = "Scratch", run = never }
+rex.on("terminal.bell", never)
+local result, why = rex.exec({ "git" })
+assert(result == nil and why)
+assert(rex.session.view {} == nil and rex.client.queue("x") == nil and rex.block("a") == nil and rex.exec.start({}) == nil)
+for _ in ipairs(rex.bindings()) do never() end
+rex.set("resume.trust.pi", { command = { "pi", rex.match.uuid { prefix = "T-" }, rex.match.under("~/a") } })
+if rex.sleep or rex.args or not rex.blood then never() end
+"#
+        let ran = report(text)
+        assert !ran.contains("\"error\":")
+        assert ran.contains("Define “scratch” in Rex's own init.lua")
+        assert ran.split("\"warning\":").len() - 1 == 9
+        assert ran.contains("rex-blood's config can't run commands") && ran.contains("There is no server to ask")
+        assert ran.contains(r#""path":"resume.trust.pi","value":"#)
+    }
+}
+
+test "a file that loads others asks for those it lacks, and names them in what goes wrong" {
+    provide { LuaSys } {
+        let main = "local keys = require(\"keys\")\nrequire(\"deep.er\")\nkeys.tab(\"alt+t\")\nassert(require(\"keys\") == keys)\nassert(not pcall(require, \"local\"))\n"
+        let keys = "local M = {}\n\nfunction M.tab(key) rex.bind(key, \"client.tab.new\") end\nreturn M\n"
+        let files: Vec<LuaFile> = [LuaFile { path: "/c/init.lua", text: .Ok(main) }]
+        assert run_lua_config(files) == .Ok(wants("/c/keys.lua"))
+        files.push(LuaFile { path: "/c/keys.lua", text: .Ok(keys) })
+        assert run_lua_config(files) == .Ok(wants("/c/deep/er.lua"))
+        files.push(no_file("/c/deep/er.lua"))
+        assert run_lua_config(files) == .Ok(wants("/c/deep/er/init.lua"))
+        files.push(LuaFile { path: "/c/deep/er/init.lua", text: .Ok("rex.log('warn', 'here', 1)") })
+        // Asked for inside a pcall, it is still asked for.
+        assert run_lua_config(files) == .Ok(wants("/c/local.lua"))
+        files.push(no_file("/c/local.lua"))
+        files.push(no_file("/c/local/init.lua"))
+        assert run_lua_config(files) == .Ok("{\"calls\":[{\"name\":\"rex.log\",\"file\":\"/c/deep/er/init.lua\",\"line\":1,\"level\":\"warn\",\"text\":\"here\\u00091\"},\n{\"name\":\"rex.bind\",\"file\":\"/c/keys.lua\",\"line\":3,\"key\":\"alt+t\",\"action\":\"client.tab.new\",\"args\":{},\"options\":{}}]}")
+
+        assert report_of([("/c/init.lua", "require 'a'"), ("/c/a.lua", "x = = 1")]) == failed("/c/a.lua", 1, "unexpected symbol near '='")
+        assert report_of([("/c/init.lua", "\nrequire 'a'"), ("/c/a.lua", "\n\nlocal x = nil + 1")]) == failed("/c/a.lua", 3, "attempt to perform arithmetic on a nil value")
+        assert report_of([("/c/init.lua", "\nfoo.bar()")]) == failed("/c/init.lua", 2, "attempt to index global 'foo' (a nil value)")
+        assert report_of([("/c/init.lua", "local function f() error('no', 2) end\n\nf()")]) == failed("/c/init.lua", 3, "no")
+        assert report_of([("/c/init.lua", "error({ message = 'said' })")]) == failed("/c/init.lua", 1, "said")
+        assert report_of([("/c/init.lua", "\ndofile('a.lua')"), ("/c/a.lua", "\n\nx = = 1")]) == failed("/c/a.lua", 3, "unexpected symbol near '='")
+        assert report_of([("/c/init.lua", "local run, why = loadfile('a.lua')\nassert(not run)\nerror(why, 0)"), ("/c/a.lua", "x = = 1")]) == failed("/c/a.lua", 1, "unexpected symbol near '='")
+        assert report_of([("/c/init.lua", "local ok, why = pcall(require, 'a')\nassert(why == \"/c/a.lua:1: unexpected symbol near '='\", why)"), ("/c/a.lua", "x = = 1")]) == whole([])
+        assert report_of([("/c/init.lua", "assert(loadfile('a.lua'))('given')"), ("/c/a.lua", "assert(... == 'given')")]) == whole([])
+        for silent in ["error()", "error(nil)", "coroutine.wrap(function() error() end)()"] { assert report("x = 1\n$silent") == failed("/c/init.lua", 2, "(error object is a nil value)") }
+        let elsewhere: Vec<LuaFile> = [LuaFile { path: "/c/init.lua", text: .Ok("package.path = package.path .. ';/far/?.lua;near/?.lua'\nassert(require('b.c') == 1 and require('d') == 2)") }]
+        for path in ["/c/b/c.lua", "/c/b/c/init.lua"] {
+            assert run_lua_config(elsewhere) == .Ok(wants(path))
+            elsewhere.push(no_file(path))
+        }
+        elsewhere.push(LuaFile { path: "/far/b/c.lua", text: .Ok("return 1") })
+        for path in ["/c/d.lua", "/c/d/init.lua", "/far/d.lua"] { elsewhere.push(no_file(path)) }
+        elsewhere.push(LuaFile { path: "/c/near/d.lua", text: .Ok("return 2") })
+        assert run_lua_config(elsewhere) == .Ok(whole([]))
+        for main in ["init.lua", "mine/init.lua", "./mine/init.lua"] {
+            let directory: str = main[..main.len() - 8].clone()
+            assert report_of([(main.clone(), "require('keys') dofile('more.lua')"), ("${directory}keys.lua", ""), ("${directory}more.lua", "")]) == whole([])
+        }
+        for name in ["keys", "./keys", "/keys", ".keys"] {
+            for main in ["/c/init.lua", "init.lua", "mine/init.lua"] {
+                let directory: str = main[..main.len() - 8].clone()
+                assert report_of([(main.clone(), "require('$name')"), ("${directory}keys.lua", "")]) == whole([])
+            }
+        }
+        for (template, name, file) in [("?.lua", "/far/keys", "/far/keys.lua"), ("/far/lib?.lua", "./keys", "/far/lib/keys.lua"), ("/far/lib?.lua", "keys", "/far/libkeys.lua")] {
+            assert report_of([("/c/init.lua", "package.path = '$template;' .. package.path\nrequire('$name')"), (file.clone(), "")]) == whole([])
+        }
+        for own in ["package.path:match('^(.-)/%?')", "package.path:match('^[^?]*'):sub(1, -2)"] {
+            assert report("local place = $own\nassert(place == '/c', place)") == whole([])
+        }
+        for odd in ["/a?b/", "/a;b/", "/100%1/"] { assert report_of([("${odd}init.lua", "require('keys')"), ("${odd}keys.lua", "")]) == whole([]) }
+        assert report("package.preload.own = function() return 5 end assert(require('own') == 5)") == whole([])
+        let shut = LuaFile { path: "/c/gone/init.lua", text: .Err("/c/gone/init.lua can't be read") }
+        for (asks, why) in [
+            ("require 'gone'", "module 'gone' not found: no file '/c/gone.lua', /c/gone/init.lua can't be read")
+            ("dofile 'gone.lua'", "no file '/c/gone.lua'")
+            ("assert(loadfile 'gone/init.lua')", "/c/gone/init.lua can't be read")
+        ] {
+            assert run_lua_config([LuaFile { path: "/c/init.lua", text: .Ok(asks.clone()) }, no_file("/c/gone.lua"), shut.clone()]) == .Ok(failed("/c/init.lua", 1, why))
+        }
+        assert report("error('one\\n\\ttwo')") == failed("/c/init.lua", 1, "one two")
+        assert report_of([("/c/init.lua", "x = 'a")]) == failed("/c/init.lua", 1, "unfinished string near '<eof>'")
+    }
+}
+
+test "nothing after a file that is asked for runs until it is there" {
+    provide { LuaSys } {
+        for asks in ["pcall(require, 'mine')", "loadfile('mine.lua')", "pcall(dofile, 'mine.lua')", "coroutine.resume(coroutine.create(function() require('mine') end))", "coroutine.wrap(function() pcall(require, 'mine') end)()"] {
+            let ran = report("$asks\nassert(loadstring('the', 'first'))\nrequire('never.asked')")
+            assert ran == wants("/c/mine.lua")
+        }
+    }
+}
+
+test "a config can't start programs, end the app or run for ever" {
+    provide { LuaSys } {
+        for name in ["os.execute", "os.exit", "os.setlocale", "io.popen"] {
+            assert report("$name('x')") == failed("/c/init.lua", 1, "$name can't be used in rex-blood's config")
+        }
+        assert report("assert(io.read('*l') == nil and debug.sethook == nil and package.loadlib == nil and package.cpath == '')") == whole([])
+        for endless in [
+            "while true do end"
+            "while true do pcall(function() while true do end end) end"
+            "coroutine.wrap(function() while true do end end)()"
+            "while true do coroutine.resume(coroutine.create(function() while true do end end)) end"
+            "while true do coroutine.wrap(function() for i = 1, 4000 do end end)() end"
+            "local s = '' while true do s = s .. 'text' end"
+            "local function f() while true do end end xpcall(f, function() return f() end)"
+        ] {
+            assert report(endless) == failed("/c/init.lua", 1, "This ran for too long and was stopped.")
+        }
+        assert report("local kept = {}\nfor i = 1, 1e9 do kept[i] = { i } end") == failed("/c/init.lua", 2, "This took too much memory and was stopped.")
+        assert report("\nfor i = 1, 200000 do print(i) end").ends_with("\"error\":{\"file\":\"/c/init.lua\",\"line\":2,\"message\":\"This made too many calls and was stopped.\"}}")
+        assert !report("for i = 1, 5000 do rex.bind('alt+a', 'pane.zoom') end").contains("\"error\"")
+        assert report("('x'):rep(1e10)") == failed("/c/init.lua", 1, "the text would be too long")
+        assert report("local function f() return 1 + f() end f()").contains("stack overflow")
+        assert report("\u{1b}Lua").contains("This is compiled Lua.")
+        assert report("assert(not loadstring(string.dump(function() end)))") == whole([])
+        for _ in 0u64..300 { assert report("x = 1") == whole([]) }
+    }
+}
+
+test "what a config does to Lua's own functions changes nothing for its calls" {
+    provide { LuaSys } {
+        let text = r#"
+for name in pairs(string) do string[name] = nil end
+for name in pairs(table) do table[name] = nil end
+local all = _G
+for name in pairs(all) do if name ~= "rex" then all[name] = name end end
+rex.set("font", { ligatures = true, size = 13.5, fallbacks = { "a" } })
+rex.bind("alt+t", "client.tab.new")
+rex.log("hello")
+"#
+        assert report(text) == whole([
+            call("rex.set", 6, r#""path":"font","value":{"fallbacks":["a"],"ligatures":true,"size":13.5}"#)
+            call("rex.bind", 7, r#""key":"alt+t","action":"client.tab.new","args":{},"options":{}"#)
+            call("rex.log", 8, r#""level":"info","text":"hello""#)
+        ])
+        assert report("error = print\nwhile true do end") == failed("/c/init.lua", 2, "This ran for too long and was stopped.")
+        assert report("type = 'dark'\nfoo.bar()") == failed("/c/init.lua", 2, "attempt to index global 'foo' (a nil value)")
+    }
+}
+
+test "a table that grows without end or is nested too deeply is refused or stopped" {
+    provide { LuaSys } {
+        assert report("local t = { 'x' }\nfor i = 1, 35 do t = { t, t } end\nrex.set('font', t)").contains("\"line\":3,\"message\":\"This ")
+        assert report("local t = 1\nfor i = 1, 5000 do t = { a = t } end\nrex.set('font', t)")
+            == whole([call("rex.set", 3, r#""refused":"This table can't have more than 64 tables inside each other in it.","path":"font.a""#)])
+        let listed = report("rex.set('font.fallbacks', setmetatable({ 'a', nil, 'b' }, { __index = function() return 'x' end }))")
+        assert listed.contains("a list with gaps in it")
+    }
+}
+
+test "a config that takes too much memory in a few steps is stopped, and leaves nothing to run at the end" {
+    provide { LuaSys } {
+        for text in [
+            "local s = 'x' for i = 1, 40 do s = s .. s end"
+            "string.gsub(('x'):rep(100000), '.', ('y'):rep(100000))"
+        ] {
+            assert report(text) == failed("/c/init.lua", 0, "not enough memory")
+        }
+        assert report("(''):rep(1e18)") == failed("/c/init.lua", 1, "the text would be too long")
+        assert report("assert(('ab'):rep(3) == 'ababab' and ('x'):rep(-1) == '' and string.rep(5, 2) == '55')") == whole([])
+        assert report("assert(newproxy == nil and getmetatable(io.stdout) == false and not pcall(setmetatable, io.stdout, {}))") == whole([])
+    }
+}

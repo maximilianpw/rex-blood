@@ -8,6 +8,7 @@
   blood,
   llvmPackages,
   libghostty-vt,
+  lua5_1,
   wayland,
   libxkbcommon,
   libxcb,
@@ -24,6 +25,7 @@ let
   salt = clang.suffixSalt;
   libraries = [
     libghostty-vt
+    lua5_1
     wayland
     libxkbcommon
     libxcb

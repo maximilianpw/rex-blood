@@ -7,6 +7,7 @@
   blood-packages,
   copyDesktopItems,
   inter,
+  lua5_1,
   makeDesktopItem,
   maple-mono,
   versionCheckHook,
@@ -63,6 +64,7 @@ stdenv.mkDerivation {
     install -Dm644 ${blood.src}/{LICENSE,THIRD-PARTY-NOTICES.md,UNICODE-LICENSE.txt} -t $licenses/blood
     install -Dm644 ${inter.src}/LICENSE.txt $licenses/inter/LICENSE.txt
     unzip -p ${maple-mono.NF.src} LICENSE.txt | install -Dm644 /dev/stdin $licenses/maple-mono/LICENSE.txt
+    tar -xOf ${lua5_1.src} lua-${lua5_1.version}/COPYRIGHT | install -Dm644 /dev/stdin $licenses/lua/COPYRIGHT
     find rex -name NOTICE.md -exec install -Dm644 {} $licenses/{} \;
     runHook postInstall
   '';

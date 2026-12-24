@@ -1,0 +1,449 @@
+namespace rex.native
+
+/// Runs before the person's file and gives it Rex's functions. It only writes down what they are called with:
+/// what a call means is for `rex.config`, which reads config.toml by the same rules.
+priv const PRELUDE: str = r##"
+local input = ...
+-- What the person's file does to these names must not change what runs here.
+local error, ipairs, next, rawget, select, setmetatable, tonumber, tostring, type, unpack, xpcall =
+  error, ipairs, next, rawget, select, setmetatable, tonumber, tostring, type, unpack, xpcall
+local find, match, sub, gsub, format, byte, repeated = string.find, string.match, string.sub, string.gsub, string.format, string.byte, string.rep
+local gmatch, clock = string.gmatch, os.clock
+local concat, sort, maxn, floor = table.concat, table.sort, table.maxn, math.floor
+local getinfo, sethook, traceback, memory = debug.getinfo, debug.sethook, debug.traceback, collectgarbage
+local create, resume = coroutine.create, coroutine.resume
+local compile_text = loadstring
+
+local OURS = "=rex-blood"
+local STEP, MOST_STEPS = 10000, 50000000
+local MOST_SECONDS = 3
+local MOST_MEMORY = 128 * 1024 -- KiB
+local MOST_TEXT = 16 * 1024 * 1024
+local MOST_CALLS = 5000
+local MOST_DEPTH = 64
+local THERE = "Rex's own init.lua"
+
+local main
+-- `texts` has false for a file without one, and `reasons` says why there is none.
+local texts, reasons, wanted = {}, {}
+do
+  local at = 1
+  while at <= #input do
+    local _, last, path_size, sign, size = find(input, "^(%d+) (%-?)(%d+)\n", at)
+    local path = sub(input, last + 1, last + path_size)
+    at = last + path_size + size + 1
+    local text = sub(input, at - size, at - 1)
+    texts[path] = sign == "" and text
+    if sign ~= "" then reasons[path] = text end
+    main = main or path
+  end
+end
+
+local function quoted(text)
+  return '"' .. gsub(text, '[%c"\\]', function(c) return format("\\u%04x", byte(c)) end) .. '"'
+end
+
+-- The names in a table, sorted, and how many entries it has in all.
+local function names_of(value)
+  local names, count = {}, 0
+  for key in next, value do
+    count = count + 1
+    if type(key) == "string" then names[#names + 1] = key end
+  end
+  sort(names)
+  return names, count
+end
+
+-- JSON, or nil and what is in the way.
+local function encode(value, around, depth)
+  local kind = type(value)
+  if kind == "string" then return quoted(value) end
+  if kind == "boolean" then return tostring(value) end
+  if kind == "number" then
+    if value ~= value or value - value ~= 0 then return nil, "a number that isn't finite" end
+    if value == floor(value) and value > -2 ^ 53 and value < 2 ^ 53 then return format("%d", value) end
+    return (gsub(format("%.17g", value), ",", "."))
+  end
+  if kind ~= "table" then return nil, "a " .. kind end
+  around, depth = around or {}, (depth or 0) + 1
+  if around[value] then return nil, "a table that contains itself" end
+  if depth > MOST_DEPTH then return nil, "more than " .. MOST_DEPTH .. " tables inside each other" end
+  around[value] = true
+  local names, count = names_of(value)
+  local parts, is_list = {}, count > 0 and #names == 0
+  if #names > 0 and #names < count then return nil, "a table with both names and a list" end
+  for i = 1, count do
+    local item = rawget(value, is_list and i or names[i])
+    if item == nil then return nil, "a list with gaps" end
+    local text, why = encode(item, around, depth)
+    if not text then return nil, why end
+    parts[i] = is_list and text or quoted(names[i]) .. ":" .. text
+  end
+  around[value] = nil
+  if is_list then return "[" .. concat(parts, ",") .. "]" end
+  return "{" .. concat(parts, ",") .. "}"
+end
+
+local function nearest_file(level)
+  while true do
+    level = level + 1
+    local info = getinfo(level, "Sl")
+    if not info then return main, 0 end
+    if sub(info.source, 1, 1) == "@" and info.currentline > 0 then return sub(info.source, 2), info.currentline end
+  end
+end
+
+local calls = {}
+
+local function note(name, fields)
+  local file, line = nearest_file(2)
+  local parts = { '{"name":', quoted(name), ',"file":', quoted(file), ',"line":', line }
+  for i = 1, #fields, 2 do parts[#parts + 1] = "," .. quoted(fields[i]) .. ":" .. fields[i + 1] end
+  calls[#calls + 1] = concat(parts) .. "}"
+end
+
+local function warn(name, message) note(name, { "warning", quoted(message) }) end
+
+local function refuse(name, expected, value, path)
+  local fields = { "refused", quoted("Use " .. expected .. ", not " .. (value == nil and "nil" or type(value) == "table" and "a table" or type(value) == "string" and "text" or "a " .. type(value)) .. ".") }
+  if path then fields[3], fields[4] = "path", quoted(path) end
+  note(name, fields)
+end
+
+local function cannot(name, holds, why, path)
+  local fields = { "refused", quoted(holds .. " can't have " .. why .. " in it.") }
+  if path then fields[3], fields[4] = "path", quoted(path) end
+  note(name, fields)
+end
+
+rex = { blood = true }
+
+-- Of a table that can't be taken as it is, each setting counts by itself, so that only what is at fault is left out.
+local function set(path, value)
+  local text, why = encode(value)
+  if text then return note("rex.set", { "path", quoted(path), "value", text }) end
+  if type(value) ~= "table" then return note("rex.set", { "path", quoted(path), "refused", quoted("A setting can't be " .. why .. ".") }) end
+  local names, count = names_of(value)
+  if #names == 0 or find(path, ".", 1, true) then return cannot("rex.set", "This table", why, path) end
+  for _, name in ipairs(names) do
+    if find(name, ".", 1, true) then
+      -- No setting is named like this in a table, whatever it holds.
+      note("rex.set", { "path", quoted(path), "value", encode { [name] = true } })
+    else
+      set((path == "" and "" or path .. ".") .. name, rawget(value, name))
+    end
+  end
+  if #names < count then cannot("rex.set", "This table", "a list beside its settings", path) end
+end
+
+function rex.set(path, value)
+  if type(path) == "table" and value == nil then path, value = "", path end
+  if type(path) ~= "string" then return refuse("rex.set", "the setting's name, such as \"font.size\"", path) end
+  if value == nil then return refuse("rex.set", "a value", value, path) end
+  set(path, value)
+end
+
+local FUNCTION = "rex-blood can't run a function. Define it with rex.action in " .. THERE .. ", and use its name here."
+
+function rex.bind(key, action, args, options)
+  if type(key) ~= "string" then return refuse("rex.bind", "a key in quotes, such as \"alt+t\"", key) end
+  if type(action) == "function" then return warn("rex.bind", FUNCTION) end
+  if type(action) ~= "string" then return refuse("rex.bind", "the name of an action", action) end
+  if args ~= nil and type(args) ~= "table" then return refuse("rex.bind", "a table for the arguments", args) end
+  if options ~= nil and type(options) ~= "table" then return refuse("rex.bind", "a table, such as { when = \"searching\" }", options) end
+  local fields = { "key", quoted(key), "action", quoted(action) }
+  for _, given in ipairs { { "args", args or {} }, { "options", options or {} } } do
+    local text, why = encode(given[2])
+    if not text then return cannot("rex.bind", "This table", why) end
+    fields[#fields + 1], fields[#fields + 2] = given[1], text
+  end
+  note("rex.bind", fields)
+end
+
+function rex.unbind(key, action)
+  if type(key) == "table" and type(key.mode) == "string" and next(key, next(key)) == nil then return note("rex.unbind", { "mode", quoted(key.mode) }) end
+  if type(key) ~= "string" then return refuse("rex.unbind", "a key in quotes, such as \"resize/left\", or only { mode = \"name\" }", key) end
+  if type(action) == "function" then return warn("rex.unbind", FUNCTION) end
+  if action ~= nil and type(action) ~= "string" then return refuse("rex.unbind", "the name of an action", action) end
+  note("rex.unbind", { "key", quoted(key), action and "action", action and quoted(action) })
+end
+
+local function takes_table(name, first, example)
+  return function(...)
+    local value, options = ...
+    if first then
+      if type(value) ~= "string" then return refuse(name, "a name in quotes", value) end
+      if options == nil then options = {} end
+    else
+      options = value
+    end
+    if type(options) ~= "table" then return refuse(name, "a table, such as " .. example, options) end
+    local text, why = encode(options)
+    if not text then return cannot(name, "This table", why) end
+    note(name, first and { first, quoted(value), "options", text } or { "options", text })
+  end
+end
+
+rex.mode = takes_table("rex.mode", "mode", "{ exclusive = true }")
+rex.host = takes_table("rex.host", nil, "{ label = \"desk\", endpoint = \"http://desk:7297\" }")
+
+function rex.action(given)
+  local name = type(given) == "table" and type(given.name) == "string" and " “" .. given.name .. "”" or ""
+  warn("rex.action", "rex-blood can't run an action. Define" .. name .. " in " .. THERE .. ", and it works here too.")
+end
+
+function rex.on() warn("rex.on", "Events work in scripts for `rex do` only.") end
+
+local function fails(name, why)
+  return function()
+    warn(name, why)
+    return nil, why
+  end
+end
+
+local function family(name, why, call)
+  return setmetatable({}, {
+    __index = function(_, key) return fails(name .. "." .. tostring(key), why) end,
+    __call = call and fails(name, why),
+  })
+end
+
+local NO_SERVER = "There is no server to ask while this file is read, so this does nothing."
+for _, name in ipairs { "session", "client", "ui" } do rex[name] = family("rex." .. name, NO_SERVER) end
+for _, name in ipairs { "call", "invoke", "server" } do rex[name] = fails("rex." .. name, NO_SERVER) end
+rex.block = family("rex.block", NO_SERVER, true)
+rex.exec = family("rex.exec", "rex-blood's config can't run commands, so this does nothing.", true)
+for _, name in ipairs { "profile", "json" } do rex[name] = family("rex." .. name, "rex-blood doesn't have this, so it does nothing.") end
+for _, name in ipairs { "bindings", "modes", "servers" } do
+  rex[name] = function()
+    warn("rex." .. name, "rex-blood has no list of these, so it is empty.")
+    return {}
+  end
+end
+
+rex.layout = setmetatable({}, { __index = function() return function(...) return { ... } end end })
+
+local function matcher() return setmetatable({}, { __call = function(self) return self end }) end
+rex.match = { uuid = matcher(), id = matcher(), name = matcher(), any = matcher(), under = matcher }
+
+local LEVELS = { debug = true, info = true, warn = true, error = true }
+
+local function log(level, ...)
+  local parts = { ... }
+  for i = 1, select("#", ...) do parts[i] = tostring((select(i, ...))) end
+  note("rex.log", { "level", quoted(level), "text", quoted(concat(parts, "\t")) })
+end
+
+function rex.log(first, ...)
+  if LEVELS[first] and select("#", ...) > 0 then return log(first, ...) end
+  log("info", first, ...)
+end
+
+function print(...) log("info", ...) end
+
+local function compile(text, name)
+  if byte(text) == 27 then return nil, name .. ":1: This is compiled Lua. Only its source can be read." end
+  return compile_text(text, name)
+end
+
+local steps, begun, stopped = 0, clock()
+
+-- Once it is over, every step of the person's code fails, so that a pcall in a loop can't go on.
+local function guard()
+  steps = steps + STEP
+  if not stopped then
+    local too_much = memory("count") > MOST_MEMORY and "took too much memory" or #calls > MOST_CALLS and "made too many calls" or (steps >= MOST_STEPS or clock() - begun > MOST_SECONDS) and "ran for too long"
+    if not too_much then return end
+    local file, line = nearest_file(2)
+    stopped = { file = file, line = line, message = "This " .. too_much .. " and was stopped." }
+  end
+  sethook(guard, "", 1)
+  local running = getinfo(2, "S")
+  if running.source ~= OURS or running.what ~= "main" then error(stopped, 0) end
+end
+
+local function halt()
+  sethook(guard, "", 1)
+  error(stopped, 0)
+end
+
+-- What is wrong with the last file that isn't Lua. `text` is how Lua says it.
+local broken
+
+local function load_text(path)
+  local run, message = compile(texts[path], "@" .. path)
+  if run then return run end
+  local line, what = match(message, ":(%d+): (.*)$")
+  broken = { file = path, line = tonumber(line) or 0, message = what or message, text = message }
+  return nil, message
+end
+
+-- Ends this run when nobody has looked for the file yet. The person's code mustn't take it for one that is missing.
+local function text_at(path)
+  if texts[path] == nil then
+    wanted, stopped = path, {}
+    halt()
+  end
+  return texts[path], reasons[path]
+end
+
+local directory = match(main, "^(.*/)") or ""
+
+local function whole_path(path) return sub(path, 1, 1) == "/" and path or directory .. path end
+
+local package = package
+
+-- `directory`, but empty when its name can't stand in a list of templates. `whole_path` adds it then.
+local listed = match(directory, "^/[^?;]*$") or ""
+
+-- A module's name can begin with slashes, as that of "./keys" does.
+local function filled(template, name)
+  return (gsub(template, "(/?)%?", function(slash)
+    if slash == "" and listed ~= "" then return (gsub(name, "^/+", "/")) end
+    return slash .. gsub(name, "^/+", "")
+  end))
+end
+
+local function load_module(name)
+  local inside = gsub(name, "%.", "/")
+  local missing, found = {}
+  for template in gmatch(tostring(package.path), "[^;]+") do
+    local path = whole_path(filled(template, inside))
+    local text, why = text_at(path)
+    if text then
+      found = path
+      break
+    end
+    missing[#missing + 1] = why
+  end
+  if not found then return " " .. concat(missing, ", ") end
+  local run, why = load_text(found)
+  if not run then error(why, 0) end
+  return run
+end
+
+local preload = package.preload
+package.loaders = { function(name) return preload[name] end, load_module }
+package.path, package.cpath, package.loadlib = listed .. "?.lua;" .. listed .. "?/init.lua", "", nil
+
+function loadfile(path)
+  if type(path) ~= "string" then return nil, "a file's name is missing" end
+  path = whole_path(path)
+  local text, why = text_at(path)
+  if not text then return nil, why end
+  return load_text(path)
+end
+
+local load_file = loadfile
+
+function dofile(path)
+  local run, why = load_file(path)
+  if not run then error(why, broken and why == broken.text and 0 or 2) end
+  return run()
+end
+
+function loadstring(text, name) return compile(text, name or text) end
+
+function load(read, name)
+  local pieces = {}
+  while true do
+    local piece = read()
+    if piece == nil or piece == "" then return compile(concat(pieces), name or "=(load)") end
+    pieces[#pieces + 1] = piece
+  end
+end
+
+local function forbid(library, name)
+  _G[library][name] = function() error(library .. "." .. name .. " can't be used in rex-blood's config", 2) end
+end
+forbid("os", "execute")
+forbid("os", "exit")
+forbid("os", "setlocale")
+forbid("io", "popen")
+
+-- It counts up to a huge number even for an empty text, where the guard can't see it.
+function string.rep(text, count)
+  if (tonumber(count) or 0) * (#tostring(text) + 1) > MOST_TEXT then error("the text would be too long", 2) end
+  return repeated(text, count)
+end
+
+local nothing = io.open("/dev/null")
+if nothing then io.input(nothing) end
+
+-- A `__gc` would run when all is over, without the guard.
+newproxy = nil
+getmetatable(io.stdout).__metatable = false
+
+local function guarded(run)
+  local made = create(run)
+  sethook(made, guard, "", STEP)
+  return made
+end
+local function resumed(...)
+  if stopped then halt() end
+  return ...
+end
+coroutine.create = guarded
+function coroutine.resume(...) return resumed(resume(...)) end
+function coroutine.wrap(run)
+  local made = guarded(run)
+  return function(...)
+    local results = { resumed(resume(made, ...)) }
+    if not results[1] then error(results[2], 0) end
+    return unpack(results, 2, maxn(results))
+  end
+end
+
+-- Lua calls the handler for an error in the guard without the guard.
+function _G.xpcall(run, handler)
+  return xpcall(run, function(problem)
+    if stopped then return problem end
+    return handler(problem)
+  end)
+end
+
+debug = { getinfo = getinfo, traceback = traceback }
+package.loaded.debug = debug
+
+local function failure(problem)
+  if stopped and problem == stopped then return stopped end
+  if broken and problem == broken.text then return broken end
+  local text = problem
+  if type(problem) == "table" then text = rawget(problem, "message") end
+  if type(text) ~= "string" then text = "(error object is a " .. type(problem) .. " value)" end
+  local first
+  local level = 1
+  while true do
+    level = level + 1
+    local info = getinfo(level, "Sl")
+    if not info then break end
+    if sub(info.source, 1, 1) == "@" and info.currentline > 0 then
+      local place = info.short_src .. ":" .. info.currentline .. ": "
+      local here = { file = sub(info.source, 2), line = info.currentline, message = text }
+      if sub(text, 1, #place) == place then
+        here.message = sub(text, #place + 1)
+        return here
+      end
+      first = first or here
+    end
+  end
+  return first or { file = main, line = 0, message = text }
+end
+
+local run = load_text(main)
+local problem = broken
+if run then
+  sethook(guard, "", STEP)
+  local is_done, why = xpcall(run, failure)
+  sethook()
+  problem = stopped or not is_done and why
+  -- An error for which there was no memory, or a second one in `failure`.
+  if type(problem) == "string" then problem = { file = main, line = 0, message = problem } end
+end
+if wanted then return '{"wanted":' .. quoted(wanted) .. "}" end
+local ending = ""
+if problem then
+  ending = ',"error":{"file":' .. quoted(problem.file) .. ',"line":' .. problem.line .. ',"message":' .. quoted((gsub(problem.message, "%c+", " "))) .. "}"
+end
+return '{"calls":[' .. concat(calls, ",\n") .. "]" .. ending .. "}"
+"##

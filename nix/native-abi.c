@@ -1,7 +1,12 @@
 // What rex/native says about the libraries it calls, against their headers. nix/checks.nix makes a macro
 // REX_NAME of every `priv const NAME: i32` there.
 #include <ghostty/vt.h>
+#include <lauxlib.h>
+#include <lua.h>
+#include <lualib.h>
 #include <stddef.h>
+#include <stdlib.h>
+#include <string.h>
 #include <termios.h>
 #include "ui_host_abi_gen.h"
 
@@ -56,6 +61,21 @@ _Static_assert(sizeof(GhosttySelection) == 40 && offsetof(GhosttySelection, end)
     && offsetof(GhosttySelection, rectangle) == 32, "Selection");
 _Static_assert(sizeof(GhosttyTerminalModeConfig) == 4 && offsetof(GhosttyTerminalModeConfig, value) == 2, "ModeConfig");
 _Static_assert(sizeof(GhosttyColorRgb) == 3 && sizeof(size_t) == 8 && sizeof(GhosttyRow) == 8, "sizes");
+_Static_assert(LUA_VERSION_NUM == 501, "rex/native/lua_prelude.blood is written for Lua 5.1");
 
-// As rex/native/wake.blood declares it. The compiler refuses it if the header says something else.
+// As rex/native/wake.blood and lua.blood declare them. The compiler refuses them if a header says something else.
+// A pointer to a Lua state is a `u64` there, and a `[u8]` is an address and a length.
 uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods, int64_t a, int64_t b);
+lua_State *lua_newstate(lua_Alloc alloc, void *used);
+void *rex_lua_alloc(void *used, void *at, size_t had, size_t wanted);
+_Static_assert(__builtin_types_compatible_p(lua_Alloc, __typeof__(&rex_lua_alloc)), "rex_lua_alloc");
+void luaL_openlibs(lua_State *lua);
+int luaL_loadbuffer(lua_State *lua, const char *code, size_t len, const char *name);
+void lua_pushlstring(lua_State *lua, const char *text, size_t len);
+int lua_pcall(lua_State *lua, int arguments, int results, int handler);
+const char *lua_tolstring(lua_State *lua, int index, size_t *len);
+void lua_close(lua_State *lua);
+void *memcpy(void *into, const void *from, size_t count);
+void *calloc(size_t count, size_t size);
+void *realloc(void *at, size_t size);
+void free(void *at);

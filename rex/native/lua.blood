@@ -1,0 +1,79 @@
+namespace rex.native
+
+pub shareable extern service LuaSys {
+    priv fn new_state(alloc: std.ffi.CFn<fn(u64, u64, u64, u64) -> u64>, used: u64) -> u64 = "lua_newstate";
+    @c_symbol("rex_lua_alloc") priv fn alloc() -> std.ffi.CFn<fn(u64, u64, u64, u64) -> u64>;
+    priv fn open_libs(lua: u64) = "luaL_openlibs";
+    priv fn load(lua: u64, code: [u8], name: std.ffi.CStr) -> i32 = "luaL_loadbuffer";
+    priv fn push(lua: u64, text: [u8]) = "lua_pushlstring";
+    priv fn call(lua: u64, arguments: i32, results: i32, handler: i32) -> i32 = "lua_pcall";
+    priv fn text_at(lua: u64, index: i32, mut len: u64) -> u64 = "lua_tolstring";
+    priv fn close(lua: u64) = "lua_close";
+    priv fn copy(@ptr mut into: [u8], from: u64, count: u64) -> u64 = "memcpy";
+    priv fn zeroed(count: u64, size: u64) -> u64 = "calloc";
+    priv fn resize(at: u64, size: u64) -> u64 = "realloc";
+    priv fn free(at: u64) = "free";
+}
+
+/// What a config can have at once. The prelude stops most of them at half of this, where it can say in which line.
+priv const MOST_MEMORY: u64 = 256 * 1024 * 1024
+
+/// Lua's `lua_Alloc`. `used` is the address of the count of the bytes in use.
+@c_fn("rex_lua_alloc")
+priv fn lua_alloc(used: u64, at: u64, had: u64, wanted: u64) -> u64 {
+    provide { LuaSys, std.Unsafe } {
+        let count = std.ffi.MutPtr.from_raw<u64>(used)
+        let others = count.read() - if at == 0 { 0 } else { had }
+        if wanted > MOST_MEMORY || others + wanted > MOST_MEMORY { return 0 }
+        let new = if wanted == 0 { 0 } else { LuaSys.resize(at, wanted) }
+        if wanted == 0 { LuaSys.free(at) }
+        if wanted == 0 || new != 0 { count.write(others + wanted) }
+        new
+    }
+}
+
+/// A file for `run_lua_config`.
+pub struct LuaFile {
+    pub path: str
+    /// Or why there is none, for a message such as "module 'keys' not found: no file '/c/keys.lua'".
+    pub text: Result<str, str>
+}
+
+/// Runs a config that is written in Lua, the first of `files`, and answers with a report in JSON:
+///
+/// - `{"wanted": path}`: it loads a file that isn't in `files`. Run it again with that too.
+/// - `{"calls": [call]}`: each call of one of Rex's functions, in order, with its `name`, `file` and
+///   `line`. A call that can't mean anything here has `refused` or `warning`, a full sentence. The others have
+///   what they were given.
+/// - `{"calls": [call], "error": {"file", "line", "message"}}`: it isn't Lua or stopped half way.
+///
+/// `rex.config` reads it. The file can read other files with Lua's `io`, but can't start programs, and is stopped when
+/// it runs for too long. `.Err` when even the report couldn't be made.
+pub fn run_lua_config(files: Vec<LuaFile>) -> Result<str, str> needs { LuaSys } {
+    let input = ""
+    for file in files {
+        match file.text {
+            .Ok(text) => input.push("${file.path.len()} ${text.len()}\n${file.path}$text"),
+            .Err(why) => input.push("${file.path.len()} -${why.len()}\n${file.path}$why"),
+        }
+    }
+    let used = LuaSys.zeroed(1, 8)
+    if used == 0 { return .Err("There isn't enough memory to run Lua.") }
+    defer LuaSys.free(used)
+    let lua = LuaSys.new_state(LuaSys.alloc(), used)
+    if lua == 0 { return .Err("There isn't enough memory to run Lua.") }
+    defer LuaSys.close(lua)
+    LuaSys.open_libs(lua)
+    if LuaSys.load(lua, std.bytes.of_str(PRELUDE), c"=rex-blood") != 0 { return .Err(top_text(lua)) }
+    LuaSys.push(lua, std.bytes.of_str(input))
+    if LuaSys.call(lua, 1, 1, 0) != 0 { return .Err(top_text(lua)) }
+    .Ok(top_text(lua))
+}
+
+priv fn top_text(lua: u64) -> str needs { LuaSys } {
+    let len = 0u64
+    let at = LuaSys.text_at(lua, -1, mut len)
+    let out = Vec.filled<u8>(len, 0)
+    if at != 0 && len > 0 { let _ = LuaSys.copy(mut out, at, len) }
+    std.text.from_utf8_lossy(out)
+}
