@@ -49,6 +49,7 @@ enum CopyStep {
 
 priv const END: u64 = std.u64.MAX
 priv const MAX_NUMBER: u64 = 9999
+priv const LEAVE: rex.keys.Chord = rex.keys.Chord { mods: rex.keys.Mods { ctrl: true }, key: .Char('c') }
 
 fn CopyMode.start<L: Lines>(at: Place, top: u64, lines: L) -> CopyMode {
     let m = CopyMode { cursor: at, top }
@@ -128,9 +129,11 @@ priv fn CopyMode.page<L: Lines>(mut m: CopyMode, rows: i64, lines: L) {
 
 /// One key. With Shift, the arrows and their neighbours select as they do in a text field.
 fn CopyMode.key<L: Lines>(mut m: CopyMode, press: rex.keys.Press, lines: L) -> CopyStep {
+    if press.repeat && counts_once(press) { return .Moved }
     let waiting = std.mem.replace(mut m.waiting, Waiting.Nothing)
-    if press.key == .Escape || (press.mods.ctrl && press.key == .Char('c')) { return m.step_back(waiting) }
-    if waiting is .Letter { forward, short } {
+    let chorded = press.mods.cmd || press.mods.ctrl || press.mods.alt
+    if (press.key == .Escape && !chorded) || press.chord() == LEAVE { return m.step_back(waiting) }
+    if waiting is .Letter { forward, short } && !chorded {
         let .Some(letter) = letter_of(press) else { return .Moved }
         m.find_letter(LetterFind { letter, forward, short }, false, lines)
         return .Moved
@@ -138,10 +141,10 @@ fn CopyMode.key<L: Lines>(mut m: CopyMode, press: rex.keys.Press, lines: L) -> C
     if m.takes_digit(press) { return .Moved }
     let typed = m.number
     m.number = 0
-    if waiting == .Yank && letter_of(press) == .Some('y') { return m.whole_lines(std.num.max(typed, 1), lines) }
-    if press.mods.cmd || press.mods.ctrl || press.mods.alt { return m.chord(press, typed, lines) }
+    if chorded { return m.chord(press, typed, lines) }
+    if waiting == .Yank && command_of(press) == .Some('y') { return m.whole_lines(std.num.max(typed, 1), lines) }
     match press.key {
-        .Char(_) => match letter_of(press) { .Some(letter) => m.letter(letter, typed, lines), .None => .Unused },
+        .Char(_) => match command_of(press) { .Some(letter) => m.letter(letter, typed, lines), .None => .Unused },
         .Enter => m.take(lines),
         _ => m.named(press, typed, lines),
     }
@@ -163,6 +166,22 @@ priv fn letter_of(press: rex.keys.Press) -> Option<u32> {
         .Char(c) => .Some(if press.mods.shift && c >= 'a' && c <= 'z' { c - 32 } else { c }),
         .Space => .Some(' '),
         _ => .None,
+    }
+}
+
+/// The letter that a key stands for as a command. A layout in another script counts as a US keyboard.
+priv fn command_of(press: rex.keys.Press) -> Option<u32> {
+    let letter = letter_of(press)?
+    if letter < 0x250 { .Some(letter) } else { letter_of(rex.keys.Press.from_chord(press.chord())) }
+}
+
+/// Whether holding the key down does it only once, as for everything that isn't a motion.
+priv fn counts_once(press: rex.keys.Press) -> bool {
+    if press.key is .Escape | .Enter { return true }
+    if press.mods.ctrl { return press.chord() == LEAVE || press.chord().key == .Char('v') }
+    match command_of(press) ?? 0 {
+        'v' | 'V' | 'o' | 'y' | 'Y' | 'D' | '/' | '?' | 'q' => true,
+        _ => false,
     }
 }
 
@@ -246,11 +265,13 @@ priv fn CopyMode.named<L: Lines>(mut m: CopyMode, press: rex.keys.Press, typed: 
     .Moved
 }
 
+/// `up` and `down` with Alt are the Mac client's with Command: Alt stands for that key here, and Option
+/// has no use for them.
 priv fn CopyMode.chord<L: Lines>(mut m: CopyMode, press: rex.keys.Press, typed: u64, lines: L) -> CopyStep {
     let times = std.num.max(typed, 1)
     let mods = press.mods
     if mods.ctrl && !mods.alt && !mods.cmd && !mods.shift {
-        let .Char(c) = press.key else { return .Unused }
+        let .Char(c) = press.chord().key else { return .Unused }
         let half = std.num.max(lines.height() / 2, 1)
         match c {
             'u' => m.page(0 - (half * times).to_i64(), lines),
@@ -269,6 +290,8 @@ priv fn CopyMode.chord<L: Lines>(mut m: CopyMode, press: rex.keys.Press, typed: 
         match press.key {
             .Left => m.extend(true, lines) { mut m => m.repeat(times, lines) { p => word_back(lines, p, false) } },
             .Right => m.extend(true, lines) { mut m => m.repeat(times, lines) { p => word_end(lines, p, false) } },
+            .Up => m.extend(true, lines) { mut m => m.to_start(lines) },
+            .Down => m.extend(true, lines) { mut m => m.to_end(lines) },
             _ => return .Unused,
         }
         return .Moved
@@ -277,14 +300,18 @@ priv fn CopyMode.chord<L: Lines>(mut m: CopyMode, press: rex.keys.Press, typed: 
     match press.key {
         .Left => m.extend(true, lines) { mut m => m.go(Place { row: m.cursor.row, col: 0 }, lines) },
         .Right => m.extend(true, lines) { mut m => m.to_line_end(1, lines) },
-        .Up => m.extend(true, lines) { mut m => m.go(Place { row: 0, col: 0 }, lines) },
-        .Down => m.extend(true, lines) { mut m =>
-            let last = lines.row_count() - 1
-            m.go(Place { row: last, col: last_col(lines, last) }, lines)
-        },
+        .Up => m.extend(true, lines) { mut m => m.to_start(lines) },
+        .Down => m.extend(true, lines) { mut m => m.to_end(lines) },
         _ => return .Unused,
     }
     .Moved
+}
+
+priv fn CopyMode.to_start<L: Lines>(mut m: CopyMode, lines: L) { m.go(Place { row: 0, col: 0 }, lines) }
+
+priv fn CopyMode.to_end<L: Lines>(mut m: CopyMode, lines: L) {
+    let last = lines.row_count() - 1
+    m.go(Place { row: last, col: last_col(lines, last) }, lines)
 }
 
 /// As vi does, two rows of the last page stay in sight.

@@ -1,0 +1,121 @@
+namespace rex.app
+
+/// 30 numbered rows, one of them empty, of which the last 20 are on the screen.
+priv fn numbered_rows() -> Vec<u8> {
+    let out = "\u{1b}[H\u{1b}[2J"
+    for i in 0..30u64 {
+        if i > 0 { out.push("\r\n") }
+        if i != 20 { out.push("r$i (ab) cd.ef $i") }
+    }
+    std.bytes.of_str(out)
+}
+
+priv fn Desk.fill(mut d: Desk, bytes: Vec<u8>) needs { rex.link.Rex, rex.link.RexControl, rex.desktop.Desktop } {
+    let pane = d.app.client.focused_pane() ?? rex.link.PaneId { raw: 999 }
+    rex.link.RexControl.happen(.Pane { pane, event: .Output(bytes.clone()) })
+    d.run()
+}
+
+/// The event of a US keyboard for a key written as in the documentation, such as `shift+5`.
+priv fn pressed(written: str) -> ui.engine.HostEvent fails { rex.keys.ChordError } {
+    let chord = rex.keys.Chord.parse(written)?
+    let press = rex.keys.Press.from_chord(chord)
+    let held = if chord.mods.ctrl { CTRL } else { 0 } | if chord.mods.shift { SHIFT } else { 0 } | if chord.mods.alt { ALT } else { 0 } | if chord.mods.cmd { SUPER } else { 0 }
+    if press.key is .Char(typed) && chord.key is .Char(plain) { return typing(typed, plain, 0, held, held & SHIFT) }
+    let key = match chord.key {
+        .Left => ui.engine.HOST_KEY_LEFT, .Right => ui.engine.HOST_KEY_RIGHT, .Up => ui.engine.HOST_KEY_UP, .Down => ui.engine.HOST_KEY_DOWN
+        .Home => ui.engine.HOST_KEY_HOME, .End => ui.engine.HOST_KEY_END
+        .PageUp => ui.engine.HOST_KEY_PAGE_UP, .PageDown => ui.engine.HOST_KEY_PAGE_DOWN
+        .Escape => ui.engine.HOST_KEY_ESCAPE, .Enter => ui.engine.HOST_KEY_ENTER
+        _ => 0,
+    }
+    named(key, 0, held)
+}
+
+priv fn Desk.keys(mut d: Desk, written: str) needs { rex.link.Rex, rex.link.RexControl, rex.desktop.Desktop } fails { rex.keys.ChordError } {
+    for key in written.split(" ") { d.tap(pressed(key)?) }
+}
+
+/// The first and the last line.
+priv fn ends_of(text: str) -> str {
+    let lines = text.lines()
+    if lines.len() < 3 { text.clone() } else { "${lines[0]} ... ${lines[lines.len() - 1]}" }
+}
+
+test "every documented key of copy mode is its own, before any shortcut" {
+    provide { rex.link.Rex.Memory(), rex.desktop.Desktop.Memory() } {
+        let d = desk("")
+        d.fill(numbered_rows())
+        let _ = d.asked("")
+        // From the `a` in row 26. A motion is followed by `v`, `$` and `y`, to say where it went.
+        let motions: [(str, str)] = [
+            ("h", "(ab) cd.ef 26"), ("left", "(ab) cd.ef 26"), ("l", "b) cd.ef 26"), ("right", "b) cd.ef 26")
+            ("k", "ab) cd.ef 25"), ("up", "ab) cd.ef 25"), ("j", "ab) cd.ef 27"), ("down", "ab) cd.ef 27")
+            ("w", ") cd.ef 26"), ("b", "(ab) cd.ef 26"), ("e", "b) cd.ef 26"), ("shift+w", "cd.ef 26"), ("shift+b", "(ab) cd.ef 26"), ("shift+e", ") cd.ef 26")
+            ("0", "r26 (ab) cd.ef 26"), ("home", "r26 (ab) cd.ef 26"), ("shift+6", "r26 (ab) cd.ef 26"), ("shift+4", "6"), ("end", "6")
+            ("shift+h", "ab) cd.ef 10"), ("shift+m", "ab) cd.ef 19"), ("shift+l", "ab) cd.ef 29"), ("ctrl+u", "ab) cd.ef 16"), ("ctrl+d", "ab) cd.ef 29")
+            ("ctrl+b", "b) cd.ef 8"), ("pageup", "b) cd.ef 8"), ("ctrl+f", "ab) cd.ef 29"), ("pagedown", "ab) cd.ef 29"), ("ctrl+y", "ab) cd.ef 26"), ("ctrl+e", "ab) cd.ef 26")
+            ("g", "r0 (ab) cd.ef 0"), ("shift+g", "r29 (ab) cd.ef 29"), ("shift+[", ""), ("shift+]", "9"), ("shift+5", "(ab) cd.ef 26")
+            ("f e", "ef 26"), ("shift+f r", "r26 (ab) cd.ef 26"), ("t e", ".ef 26"), ("shift+t r", "26 (ab) cd.ef 26"), ("0 f 6 ;", "6"), ("f 2 ,", "26 (ab) cd.ef 26"), ("3 l", " cd.ef 26"), ("1 2 k", "ab) cd.ef 14")
+            ("/ e f enter n", "ef 27"), ("shift+/ e f enter shift+n", "ef 26"), ("escape", ""), ("q", "")
+        ]
+        // These copy by themselves, or are followed by `y`.
+        let selections: [(str, str)] = [
+            ("shift+left y", "(a"), ("shift+right y", "ab"), ("shift+up y", "ab) cd.ef 25\nr26 (a"), ("shift+down y", "ab) cd.ef 26\nr27 (a")
+            ("alt+shift+left y", "(a"), ("alt+shift+right y", "ab"), ("shift+cmd+left y", "r26 (a"), ("shift+cmd+right y", "ab) cd.ef 26")
+            ("shift+home y", "r26 (a"), ("shift+end y", "ab) cd.ef 26"), ("shift+pageup y", "b) cd.ef 8 ... r26 (a"), ("shift+pagedown y", "ab) cd.ef 26 ... r29 (a")
+            ("shift+cmd+up y", "r0 (ab) cd.ef 0 ... r26 (a"), ("shift+cmd+down y", "ab) cd.ef 26 ... r29 (ab) cd.ef 29")
+            ("alt+shift+up y", "r0 (ab) cd.ef 0 ... r26 (a"), ("alt+shift+down y", "ab) cd.ef 26 ... r29 (ab) cd.ef 29")
+            ("v y", "a"), ("shift+v enter", "r26 (ab) cd.ef 26"), ("ctrl+v j l y", "ab\nab"), ("v l o h y", "(ab"), ("shift+d", "ab) cd.ef 26"), ("y y", "r26 (ab) cd.ef 26")
+        ]
+        let wrong: Vec<str> = []
+        let focused = d.app.focused_terminal() ?? 99
+        for (keys, wanted) in motions {
+            d.keys("alt+shift+c 2 7 shift+g w l $keys v shift+4 y")?
+            let got = d.copied() ?? ""
+            if got != wanted { wrong.push("$keys went to \"$got\", not \"$wanted\"") }
+            if keys == "escape" || keys == "q" {
+                // Copy mode was over, so the rest was typed.
+                if d.asked("client.key").is_empty() { wrong.push("$keys didn't end copy mode") }
+            }
+            if d.app.terminals[focused].screen.is_copying() { d.keys("escape escape escape")? }
+            if d.app.terminals[focused].screen.is_copying() { d.keys("q")? }
+            for line in d.asked("") { wrong.push("$keys sent $line") }
+        }
+        for (keys, wanted) in selections {
+            d.keys("alt+shift+c 2 7 shift+g w l $keys")?
+            let got = ends_of(d.copied() ?? "")
+            if got != wanted { wrong.push("$keys copied \"$got\", not \"$wanted\"") }
+            if d.app.terminals[focused].screen.is_copying() { wrong.push("$keys didn't end copy mode") }
+            for line in d.asked("") { wrong.push("$keys sent $line") }
+        }
+        assert std.text.join(wrong, "\n") == ""
+    }
+}
+
+test "a shortcut that copy mode has no use for still runs" {
+    provide { rex.link.Rex.Memory(), rex.desktop.Desktop.Memory() } {
+        let d = desk("")
+        d.keys("alt+shift+c")?
+        let _ = d.asked("")
+        d.keys("alt+t")?
+        assert d.asked("session.new_window").len() == 1
+    }
+}
+
+test "holding the key that ends copy mode types nothing" {
+    provide { rex.link.Rex.Memory(), rex.desktop.Desktop.Memory() } {
+        let d = desk("")
+        d.keys("alt+shift+c")?
+        let _ = d.asked("")
+        let _ = d.hear(pressed("q")?)
+        let held = pressed("q")?
+        held.mods |= ui.engine.MOD_REPEAT
+        let _ = d.hear(held)
+        let _ = d.hear(held)
+        assert d.asked("client.key") == []
+        let _ = d.hear(ui.engine.HostEvent { kind: ui.engine.EV_KEY_UP, ..held })
+        d.keys("q")?
+        assert d.asked("client.key").len() >= 1
+    }
+}
