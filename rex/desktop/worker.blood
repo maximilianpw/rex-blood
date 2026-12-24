@@ -11,9 +11,11 @@ priv struct Desk {
     left: bool,
     addresses: Vec<Address>,
     poller: Option<std.sys.Poller>,
+    /// For the programs that open something. Only the thread that starts everything can read it.
+    environment: Vec<str>,
 }
 
-priv enum Order { Notify(Note), Withdraw { key: str }, Open { target: str } }
+priv enum Order { Notify(Note), Withdraw { key: str }, Open { target: str, token: Option<str> } }
 
 /// Joins `Desktop.Live` to the thread behind it, `work`.
 // Its parts are linear, so it is too. Saying so would stop it from crossing to another thread (Blood 0.0.19).
@@ -29,16 +31,16 @@ priv const READ_TURN: u64 = 262_144
 
 /// Finds out where the session's bus is, but doesn't call it yet.
 pub fn Bridge.open() -> Bridge needs { std.sys.Env, std.sys.Poll } fails { std.sys.IoError } {
-    Bridge.to(session_addresses())?
+    Bridge.to(session_addresses(), environment())?
 }
 
-fn Bridge.to(move addresses: Vec<Address>) -> Bridge needs { std.sys.Poll } fails { std.sys.IoError } {
+fn Bridge.to(move addresses: Vec<Address>, move environment: Vec<str>) -> Bridge needs { std.sys.Poll } fails { std.sys.IoError } {
     let poller = std.sys.Poll.open()?
     let waker = poller.waker(WAKE)?
     let desks: Vec<Desk> = Vec.with_capacity(1)
     desks.push(Desk {
         orders: Vec.new(), events: Vec.new(), scheme: .None, rung: false, closing: false, left: false
-        addresses: move addresses, poller: .Some(move poller)
+        addresses: move addresses, poller: .Some(move poller), environment: move environment
     })
     Bridge { desk: std.sync.Shared.new_mutex(move desks), waker: move waker }
 }
@@ -71,7 +73,7 @@ priv fn Bridge.order(b: Bridge, move order: Order) {
 pub layer Desktop.Live(bridge: Bridge): Desktop {
     fn notify(move note: Note) { bridge.order(.Notify(move note)) }
     fn withdraw(key: str) { bridge.order(.Withdraw { key: key.clone() }) }
-    fn open(target: str) { bridge.order(.Open { target: target.clone() }) }
+    fn open(target: str, token: Option<str>) { bridge.order(.Open { target: target.clone(), token: token.clone() }) }
     fn scheme() -> Option<Scheme> { std.sync.Shared.with_mutex(bridge.desk) { mut d => d[0].scheme } }
     fn drain(mut events: Vec<Event>) {
         std.sync.Shared.with_mutex(bridge.desk) { mut d =>
@@ -100,8 +102,8 @@ pub fn work(move bridge: Bridge, caller: u64) -> bool
 {
     defer Bridge.release(move bridge)
     if std.perf.thread_id() == caller { return false }
-    let (taken, addresses) = std.sync.Shared.with_mutex(bridge.desk) { mut d =>
-        (std.mem.replace(mut d[0].poller, .None), std.mem.replace(mut d[0].addresses, Vec.new()))
+    let (taken, addresses, environment) = std.sync.Shared.with_mutex(bridge.desk) { mut d =>
+        (std.mem.replace(mut d[0].poller, .None), std.mem.replace(mut d[0].addresses, Vec.new()), std.mem.replace(mut d[0].environment, Vec.new()))
     }
     let .Some(poller) = move taken else { return false }
     let machine = Machine.new(std.os.current_euid() ?? 0, !addresses.is_empty())
@@ -119,7 +121,7 @@ pub fn work(move bridge: Bridge, caller: u64) -> bool
             match move order {
                 .Notify(note) => machine.notify(note, now),
                 .Withdraw { key } => machine.withdraw(key, now),
-                .Open { target } => match Opener.start(OPENER, target, now) {
+                .Open { target, token } => match Opener.start(OPENER, target, environment, token, now) {
                     .Ok(opener) => openers.push(move opener),
                     .Err(why) => machine.events.push(.Failed { why }),
                 },

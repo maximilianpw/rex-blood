@@ -24,6 +24,7 @@ pub fn run_window(server: Option<rex.wire.Endpoint>, paths: Paths) -> u8
         return 1
     }
     defer window.close()
+    if std.sys.Env.var_non_empty("XDG_ACTIVATION_TOKEN") is .Some(token) { let _ = window.host.activate(token) }
     let links = rex.link.Bridge.open()?
     defer links.release()
     let desk = rex.desktop.Bridge.open()?
@@ -69,8 +70,10 @@ priv fn live(mut window: Window, mut files: Files, server: Option<rex.wire.Endpo
     let from_desktop: Vec<rex.desktop.Event> = []
     while app.open {
         let until = earliest(.Some(next_check), earliest(window.next_frame(app), earliest(window.scrolled.deadline(), app.deadline(std.sys.Clock.now())))) ?? next_check
-        window.listen(mut app, mut files, until)
+        let opens_at: Option<u64> = if window.opening is .Some((_, at)) { .Some(at) } else { .None }
+        window.listen(mut app, mut files, earliest(.Some(until), opens_at) ?? until)
         let now = std.sys.Clock.now()
+        window.finish_opening(now)
         rex.link.Rex.drain(mut from_links)
         for event in move std.mem.replace(mut from_links, Vec.new()) { app.on_link(move event, now) }
         rex.desktop.Desktop.drain(mut from_desktop)
@@ -118,7 +121,34 @@ fn Window.run_errands(mut w: Window, mut app: App, mut files: Files, now: u64)
                 .Release(screen) => screen.release(mut w.host),
                 .SaveState => if files.save(app.state) is .Some(why) { app.say(why, .Warning, now) }
                 .ReadConfig => files.check(mut app, true, now),
+                .Open(address) => w.open_address(address, now),
+                .ComeForward(token) => { let _ = w.host.activate(token) }
             }
         }
     }
+    let see_through = app.config.appearance.background_opacity < 1.0
+    if see_through != w.see_through {
+        let _ = w.host.set_transparent(see_through)
+        w.see_through = see_through
+    }
+}
+
+/// How long an address waits for a token.
+priv const TOKEN_WAIT: u64 = 200_000_000
+
+priv fn Window.open_address(mut w: Window, address: str, now: u64) needs { ui.LinuxHost, rex.desktop.Desktop } {
+    if w.opening is .Some((earlier, _)) { rex.desktop.Desktop.open(earlier, .None) }
+    if w.host.request_token() { w.opening = .Some((address.clone(), now + TOKEN_WAIT)) } else {
+        w.opening = .None
+        rex.desktop.Desktop.open(address, .None)
+    }
+}
+
+/// Opens the address that waits, once its token is there or has taken too long.
+priv fn Window.finish_opening(mut w: Window, now: u64) needs { ui.LinuxHost, rex.desktop.Desktop } {
+    let .Some((address, until)) = w.opening else { return }
+    let token = w.host.take_token()
+    if token is .None && now < until { return }
+    rex.desktop.Desktop.open(address, token)
+    w.opening = .None
 }
