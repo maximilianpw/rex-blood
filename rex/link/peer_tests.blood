@@ -118,6 +118,17 @@ pub fn Peer.close_with(mut p: Peer, i: u64, code: u16, reason: str) {
     p.frame(i, 8, payload)
 }
 
+/// The server, or whoever sits in between, sends what makes no sense.
+pub fn Peer.babble(mut p: Peer, i: u64, kind: u64) {
+    match kind {
+        0 => p.sockets[i].to_client.push_bytes([0xF1u8, 3, 7, 7, 7]),
+        1 => p.sockets[i].to_client.push_bytes([0x82u8, 0x85, 1, 2, 3, 4, 5, 6, 7, 8, 9]),
+        2 => p.frame(i, 0, b"the rest of nothing"),
+        3 => if p.sockets[i].is_control { p.frame(i, 1, b"{\"type\":") } else { p.close_with(i, 1011, "broken") },
+        _ => p.close_with(i, 1001, "keepalive timeout"),
+    }
+}
+
 pub fn Peer.event(mut p: Peer, event: str) {
     p.seq += 1
     for i in 0u64..p.sockets.len() {
@@ -339,13 +350,15 @@ pub struct World {
     /// The window reads nothing, and each byte counts as this many.
     byte_weight: Option<u64>,
     next_call: u64,
+    /// Nobody listens where the server was.
+    is_down: bool,
 }
 
 pub fn world(move peer: Peer) -> World {
     let identity = Identity { name: "rex-blood", version: "test", label: "" }
     World {
         machine: Machine.new(HostId { raw: 1 }, "localhost", identity, .None, 7), peer: move peer, now: SECOND, online: false
-        shown: Vec.new(), log: Vec.new(), busy: false, undecoded: Vec.new(), byte_weight: .None, next_call: 1
+        shown: Vec.new(), log: Vec.new(), busy: false, undecoded: Vec.new(), byte_weight: .None, next_call: 1, is_down: false
     }
 }
 
@@ -431,12 +444,18 @@ pub fn World.advance(mut w: World, elapsed: u64, most: u64) needs { rex.native.S
     for s in w.shown { unread.push((s.id, s.unread * (w.byte_weight ?? 1))) }
     w.machine.on_unread(unread, w.now)
     w.machine.on_tick(w.now)
+    // A dropped stream is taken up again at once, which makes a second round.
+    if w.machine.deadline() == .Some(w.now) { w.machine.on_tick(w.now) }
     let due = w.machine.deadline() ?? std.u64.MAX
-    assert due >= w.now
+    assert due > w.now
     w.machine.good.clear()
     w.machine.bad.clear()
     w.machine.resets.clear()
     for id in std.mem.replace(mut w.machine.dials, Vec.new()) {
+        if w.is_down {
+            w.machine.on_closed(id, "The host can't be reached.", w.now)
+            continue
+        }
         w.peer.sockets.push(PeerSocket.new(id))
         w.machine.on_open(id, w.now)
     }
@@ -541,6 +560,16 @@ pub fn World.is_complete(w: World) -> bool {
 pub fn World.is_right(w: World) -> bool {
     for s in w.shown { if s.state != "live" || str.from_utf8_lossy(s.text) != w.peer.text_of(s.block) { return false } }
     true
+}
+
+/// Whether every pane shows a beginning of what its terminal held on one run of the server: nothing twice,
+/// nothing left out and nothing in another order. One that takes input shows the run it goes to.
+pub fn World.is_in_order(w: World) -> bool {
+    w.shown.all({ s =>
+        let text = str.from_utf8_lossy(s.text)
+        let is_past = w.peer.past.any({ b => b.id == s.block && b.text.starts_with(text) })
+        w.peer.text_of(s.block).starts_with(text) || is_past && !(w.online && s.state == "live")
+    })
 }
 
 /// Whether each open socket still belongs to something.
