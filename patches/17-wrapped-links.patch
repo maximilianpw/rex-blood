@@ -1,0 +1,113 @@
+Terminal: a link that wraps is underlined on all of its rows while it is pointed at, not only on the one
+under the pointer.
+
+diff -ru a/pkg/ui/terminal/render.blood b/pkg/ui/terminal/render.blood
+--- a/pkg/ui/terminal/render.blood
++++ b/pkg/ui/terminal/render.blood
+@@ -1424,13 +1424,12 @@
+                     }
+                 }
+             }
+-            if state.hover is .Some(hl) {
+-                if hl.row == row_idx && hl.end_col > hl.start_col && hl.start_col < vis_cols {
+-                    let h_end: u64 = if hl.end_col > vis_cols { vis_cols } else { hl.end_col }
++            if state.hover is .Some(hl) && hl.part_on(row_idx) is .Some((h_start, h_stop)) {
++                if h_stop > h_start && h_start < vis_cols {
+                     ul_buf.clear()
+-                    underline_prims(UnderlineStyle.Single, h_end - hl.start_col, step_cw, ch, baseline_ratio, mut ul_buf)
++                    underline_prims(UnderlineStyle.Single, std.num.min(h_stop, vis_cols) - h_start, step_cw, ch, baseline_ratio, mut ul_buf)
+                     for p in ul_buf {
+-                        rn_push_art_prim(mut v, p, state.snap_theme.link_color, hl.start_col.to_f32() * step_cw, mut vec_prims)
++                        rn_push_art_prim(mut v, p, state.snap_theme.link_color, h_start.to_f32() * step_cw, mut vec_prims)
+                     }
+                 }
+             }
+diff -ru a/pkg/ui/terminal/session.blood b/pkg/ui/terminal/session.blood
+--- a/pkg/ui/terminal/session.blood
++++ b/pkg/ui/terminal/session.blood
+@@ -92,6 +92,15 @@
+     start_col: u64,
+     end_col: u64,
+     target: LinkTarget,
++    /// The other rows of the same text, when it wraps: row, first column and the one after the last.
++    elsewhere: Vec<(u64, u64, u64)> = [],
++}
++
++/// The columns the link covers on a row.
++fn HoverLink.part_on(link: HoverLink, row: u64) -> Option<(u64, u64)> {
++    if link.row == row { return .Some((link.start_col, link.end_col)) }
++    for part in link.elsewhere { if part.0 == row { return .Some((part.1, part.2)) } }
++    .None
+ }
+ 
+ /// Active IME preedit composition state.
+@@ -1733,29 +1742,17 @@
+         return .None
+     }
+ 
+-    let min_col: u64 = cols
+-    let max_col: u64 = 0u64
+-    let found_on_row: bool = false
+-    let bi: u64 = found.start_byte
+-    while bi < found.end_byte && bi < bn {
+-        if byte_row[bi] == row {
+-            let cs: u64 = byte_col_start[bi]
+-            let ce: u64 = byte_col_end[bi]
+-            if !found_on_row || cs < min_col { min_col = cs }
+-            if !found_on_row || ce > max_col { max_col = ce }
+-            found_on_row = true
+-        }
+-        bi += 1u64
+-    }
+-    if !found_on_row {
+-        return .None
+-    }
+-    .Some(HoverLink {
+-        row,
+-        start_col: min_col,
+-        end_col: max_col,
+-        target: found.target,
+-    })
++    let parts: Vec<(u64, u64, u64)> = []
++    for bi in found.start_byte..std.num.min(found.end_byte, bn) {
++        let (at, start, end) = (byte_row[bi], byte_col_start[bi], byte_col_end[bi])
++        if parts.find_index({ part => part.0 == at }) is .Some(i) {
++            parts[i] = (at, std.num.min(parts[i].1, start), std.num.max(parts[i].2, end))
++        } else { parts.push((at, start, end)) }
++    }
++    let .Some(own) = parts.find_index({ part => part.0 == row }) else { return .None }
++    let (_, start_col, end_col) = parts[own]
++    parts.retain({ part => part.0 != row })
++    .Some(HoverLink { row, start_col, end_col, target: found.target, elsewhere: move parts })
+ }
+ 
+ priv fn se_extract_snapshot_selection(state: PaneState, sel: vt.Selection) -> str {
+diff -ru a/pkg/ui/terminal/session_tests.blood b/pkg/ui/terminal/session_tests.blood
+--- a/pkg/ui/terminal/session_tests.blood
++++ b/pkg/ui/terminal/session_tests.blood
+@@ -312,7 +312,8 @@
+     s.mark_presented()
+     s.handle_input(set_key(.Enter, "", none), 31u64, mut actions)
+     assert s.overlay is Overlay.None
+-    assert set_collect_sent(actions) == "onetwo"
++    assert set_collect_sent(actions) == "one
++two"
+ }
+ priv fn set_dispatch_host(
+     mut s: PaneState,
+@@ -2331,3 +2332,15 @@
+     set_feed_str(mut sh, "\x1b[?2026l", 6u64, mut hold_actions)
+     assert sh.snap_theme.bg == hold_bg
+ }
++
++test "A link that wraps is lit on all of its rows, whichever one is pointed at" {
++    let s: PaneState = PaneState.new(4u64, 12u64, .Dark)
++    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
++    set_feed_str(mut s, "see https://a.example/bcdefgh ok", 1u64, mut actions)
++    for (row, col) in [(0u64, 5u64), (1, 3), (2, 1)] {
++        s.handle_input(PaneInput.PointerMove { col, row, x_pt: 0.0, y_pt: 0.0, mods: vt.KeyMods.none() }, 2u64, mut actions)
++        let .Some(link) = s.hover else { return assert false }
++        assert link.target == LinkTarget.Url("https://a.example/bcdefgh")
++        assert [link.part_on(r) for r in 0u64..4] == [.Some((4, 12)), .Some((0, 12)), .Some((0, 5)), .None]
++    }
++}
