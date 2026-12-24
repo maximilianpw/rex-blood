@@ -1,0 +1,235 @@
+namespace rex.client
+
+/// How long a server may take over the shortcuts.
+priv const KEYMAP_TIMEOUT: u64 = 8_000_000_000
+/// The layer with the shortcuts of rex-blood's own config, as the server names it in problems.
+priv const OWN_LAYER: str = "rex-blood"
+
+/// The shortcuts for the sessions of one host. See docs/decisions/0003-keymap-precedence.md.
+struct Keys {
+    table: Option<rex.keys.Table> = .None
+    keymap: Option<rex.wire.Keymap> = .None
+    /// What the host itself made of them, before this computer's server did.
+    base: Option<rex.wire.Keymap> = .None
+    call: Option<u64> = .None
+    asked_at: u64 = 0
+    /// Nobody answered in time, and the person has been told.
+    alone: bool = false
+}
+
+@derive(Copy, Eq, Show)
+enum Step {
+    /// The server that has the sessions.
+    Host
+    /// This computer's, for sessions elsewhere.
+    Local
+}
+
+priv fn default_layers(config: rex.config.Config) -> Vec<rex.wire.KeyLayer> {
+    if config.shortcuts.replace_defaults { [] } else { [rex.keys.linux_defaults()] }
+}
+
+priv fn own_layers(config: rex.config.Config) -> Vec<rex.wire.KeyLayer> {
+    if config.shortcuts.bindings.is_empty() && config.shortcuts.removals.is_empty() { return [] }
+    let bindings: Vec<rex.wire.Binding> = []
+    for shortcut in config.shortcuts.bindings {
+        let binding = shortcut.binding.clone()
+        if shortcut.when == .Searching { binding.args = while_searching(binding.args) }
+        bindings.push(move binding)
+    }
+    [rex.wire.KeyLayer { name: OWN_LAYER, bindings, removals: config.shortcuts.removals.clone() }]
+}
+
+/// Adds what `rex.keys` reads as "only while Find is open".
+priv fn while_searching(args: str) -> str {
+    let value = std.json.Value.parse(args) catch { std.json.Bad { .. } => return args.clone() }
+    let inner = value.encode()
+    let more = "\"when\":\"searching\""
+    if value.is_object() && value.len() > 0 { "${inner[0..inner.len() - 1]},$more}" } else { "{$more}" }
+}
+
+fn local_table(config: rex.config.Config) -> rex.keys.Table {
+    rex.keys.Table.build(rex.keys.resolve_locally(default_layers(config)[..], own_layers(config)[..]))
+}
+
+/// The shortcuts in force for the host on show.
+fn Client.table(c: Client) -> view rex.keys.Table from { c } {
+    if c.current is .Some(id) && c.host_at(id) is .Some(i) && c.hosts[i].keys.table is .Some(table) { return table }
+    c.local_keys
+}
+
+/// Asks for the shortcuts anew: from the host, and then from this computer's server for what its config says.
+fn Client.want_keymap(mut c: Client, i: u64, now: u64) needs { rex.link.Rex } {
+    if !c.hosts[i].is_online() { return }
+    c.ask_keymap(i, i, .Host, default_layers(c.config), now)
+}
+
+priv fn Client.ask_keymap(
+    mut c: Client,
+    i: u64,
+    server: u64,
+    step: Step,
+    defaults: Vec<rex.wire.KeyLayer>,
+    now: u64,
+) needs { rex.link.Rex } {
+    let request = try { rex.wire.ask.keymap(rex.keys.catalogue(), defaults, own_layers(c.config))? } catch {
+        std.json.Bad { .. } => {
+            c.say(.Error, "A shortcut in the config has arguments that can't be read.")
+            return
+        }
+    }
+    let call = c.ask(server, .Keymap { for_host: c.hosts[i].id, step }, move request, now)
+    c.hosts[i].keys.call = .Some(call)
+    c.hosts[i].keys.asked_at = now
+}
+
+/// This computer's server, when its config counts in sessions on the host at `i` too.
+priv fn Client.local_server_for(c: Client, i: u64) -> Option<u64> {
+    if c.hosts[i].local || !c.config.client.local_rex_config { return .None }
+    c.hosts.find_index { host => host.local && host.is_online() }
+}
+
+fn Client.on_keymap(
+    mut c: Client,
+    host: rex.link.HostId,
+    step: Step,
+    call: u64,
+    result: Result<std.json.Value, rex.link.CallError>,
+    now: u64,
+) needs { rex.link.Rex } {
+    let .Some(i) = c.host_at(host) else { return }
+    if c.hosts[i].keys.call != .Some(call) { return }
+    c.hosts[i].keys.call = .None
+    let keymap = match result {
+        .Ok(answer) => try { rex.wire.read_keymap(answer)? } catch {
+            rex.wire.Malformed { .. } => {
+                c.go_alone(i)
+                return
+            }
+        }
+        .Err(.Lost) | .Err(.NotSent) => return
+        .Err(.Refused(_)) | .Err(.TooLong) => {
+            c.go_alone(i)
+            return
+        }
+    }
+    c.hosts[i].keys.alone = false
+    if step == .Host {
+        c.hosts[i].keys.base = .Some(keymap.clone())
+        if c.local_server_for(i) is .Some(local) {
+            c.ask_keymap(i, local, .Local, [rex.keys.as_layer(keymap, "host")], now)
+            if c.hosts[i].keys.table is .None { c.use_keymap(i, keymap) }
+            return
+        }
+    } else if c.hosts[i].keys.base is .Some(base) { add_what_layers_lose(mut keymap, base) }
+    c.use_keymap(i, keymap)
+}
+
+/// A layer can't say that a mode is exclusive, and an answer lists only the answering server's
+/// own actions.
+priv fn add_what_layers_lose(mut keymap: rex.wire.Keymap, base: rex.wire.Keymap) {
+    for mode in base.modes {
+        if !mode.exclusive { continue }
+        if keymap.modes.find_index({ held => held.name == mode.name }) is .Some(m) { keymap.modes[m].exclusive = true }
+    }
+    for action in base.actions {
+        if !keymap.actions.any({ held => held.name == action.name }) { keymap.actions.push(action.clone()) }
+    }
+    for diagnostic in base.diagnostics { if !keymap.diagnostics.contains(diagnostic) { keymap.diagnostics.push(diagnostic.clone()) } }
+}
+
+priv fn Client.use_keymap(mut c: Client, i: u64, keymap: rex.wire.Keymap) {
+    if c.hosts[i].keys.keymap is .Some(held) && held == keymap { return }
+    // A mode may be gone, and half a sequence means nothing in another keymap.
+    if c.current == .Some(c.hosts[i].id) { c.matcher.reset() }
+    c.hosts[i].keys.table = .Some(rex.keys.Table.build(keymap))
+    c.hosts[i].keys.keymap = .Some(keymap.clone())
+    c.dirty = true
+}
+
+/// Without an answer the shortcuts are rex-blood's own.
+priv fn Client.go_alone(mut c: Client, i: u64) {
+    if c.hosts[i].keys.alone || c.hosts[i].keys.table is .Some(_) { return }
+    c.hosts[i].keys.alone = true
+    c.say(.Warning, "${c.hosts[i].name} didn't say which shortcuts its Rex config has. Only rex-blood's own work there.")
+}
+
+fn Client.expire_keymaps(mut c: Client, now: u64) {
+    for i in 0..c.hosts.len() {
+        if c.hosts[i].keys.call is .Some(_) && now >= c.hosts[i].keys.asked_at + KEYMAP_TIMEOUT {
+            // A late answer still counts.
+            c.hosts[i].keys.asked_at = std.u64.MAX - KEYMAP_TIMEOUT
+            c.go_alone(i)
+        }
+    }
+}
+
+fn Client.keymaps_due(c: Client) -> Option<u64> {
+    let next: Option<u64> = .None
+    for host in c.hosts {
+        if host.keys.call is .Some(_) && host.keys.asked_at < std.u64.MAX - KEYMAP_TIMEOUT { next = sooner(next, host.keys.asked_at + KEYMAP_TIMEOUT) }
+    }
+    next
+}
+
+/// A server read its config again. This computer's counts everywhere.
+fn Client.on_keymap_changed(mut c: Client, i: u64, hash: str, now: u64) needs { rex.link.Rex } {
+    let same = c.hosts[i].keys.base is .Some(base) && base.config_hash == hash && !hash.is_empty()
+    if same { return }
+    if !c.hosts[i].local {
+        c.want_keymap(i, now)
+        return
+    }
+    c.want_keymaps(now)
+}
+
+fn Client.want_keymaps(mut c: Client, now: u64) needs { rex.link.Rex } {
+    for i in 0..c.hosts.len() { c.want_keymap(i, now) }
+}
+
+/// The mode and the keys typed so far.
+@derive(Eq, Show)
+pub struct KeyState {
+    pub mode: Option<str>
+    pub typed: Vec<str>
+    /// What can follow.
+    pub hints: Vec<rex.keys.Hint>
+}
+
+/// `.None` when no mode is active and no sequence has begun.
+pub fn Client.key_state(c: Client) -> Option<KeyState> {
+    let mode = c.matcher.active_mode()
+    let typed = c.matcher.pending_keys()
+    if mode is .None && typed.is_empty() { return .None }
+    .Some(KeyState { mode, typed, hints: c.matcher.hints(c.table()) })
+}
+
+/// Problems with shortcuts and with the servers' configs, each with where it comes from.
+pub fn Client.diagnostics(c: Client) -> Vec<rex.wire.Diagnostic> {
+    let found: Vec<rex.wire.Diagnostic> = []
+    for host in c.hosts {
+        if host.keys.keymap is .Some(keymap) { for problem in keymap.diagnostics { add_problem(mut found, host, problem) } }
+        if host.keys.table is .Some(table) { for problem in table.diagnostics { add_problem(mut found, host, problem) } }
+    }
+    if found.is_empty() { found = c.local_keys.diagnostics.clone() }
+    found
+}
+
+/// A file on another computer is named with that computer.
+priv fn add_problem(mut found: Vec<rex.wire.Diagnostic>, host: Host, problem: rex.wire.Diagnostic) {
+    let source = rex.model.clean_text(problem.source, 200)
+    let named = rex.wire.Diagnostic {
+        severity: problem.severity
+        message: rex.model.clean_text(problem.message, 400)
+        source: if source.is_empty() || host.local || source.starts_with("config.toml") || source == OWN_LAYER { source } else { "${host.name} $source" }
+        key: rex.model.clean_text(problem.key, 60)
+    }
+    if !found.contains(named) { found.push(named) }
+}
+
+/// The configuration file of the server on show, or empty until it has said.
+pub fn Client.config_path(c: Client) -> str {
+    let .Some(id) = c.current else { return "" }
+    let .Some(i) = c.host_at(id) else { return "" }
+    match c.hosts[i].keys.base { .Some(keymap) => rex.model.clean_text(keymap.config_path, 1000), .None => "" }
+}

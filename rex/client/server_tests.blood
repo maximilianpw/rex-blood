@@ -1,0 +1,512 @@
+namespace rex.client
+
+// What the server in support_tests.blood does with each request, as Rex 0.31 does it.
+
+fn Server.reply(s: Server, id: u64, result: Result<str, rex.link.CallError>) needs { rex.link.RexControl } {
+    let answer: Result<std.json.Value, rex.link.CallError> = match result {
+        .Ok(text) => .Ok(parsed(text))
+        .Err(error) => .Err(error.clone())
+    }
+    rex.link.RexControl.happen(.Answered { host: s.host, id, result: move answer })
+}
+
+fn parsed(text: str) -> std.json.Value { std.json.Value.parse(text) catch { std.json.Bad { .. } => .Null } }
+
+fn Server.answer(mut s: Server, id: u64, request: rex.wire.Request) needs { rex.link.RexControl } {
+    if s.broken.find_index({ rule => rule.0 == request.method }) is .Some(at) {
+        s.reply(id, .Err(.Refused(rex.wire.ServerError { code: "bad_request", message: s.broken[at].1.clone(), status: 400u32 })))
+        return
+    }
+    match s.perform(request) {
+        .Ok(text) => s.reply(id, .Ok(text))
+        .Err(why) => s.reply(id, .Err(.Refused(rex.wire.ServerError { code: "not_found", message: why, status: 404u32 })))
+    }
+}
+
+fn Server.announce(s: Server, session: str, event: rex.wire.SessionEvent) needs { rex.link.RexControl } {
+    rex.link.RexControl.happen(.Server { host: s.host, event: .Session { session_id: session.clone(), event: event.clone() } })
+}
+
+/// The answer as JSON, after the events that announce the change.
+fn Server.perform(mut s: Server, request: rex.wire.Request) -> Result<str, str> needs { rex.link.RexControl } {
+    if s.answers.find_index({ rule => rule.0 == request.method }) is .Some(at) { return .Ok(s.answers[at].1.clone()) }
+    let p = parsed(request.payload)
+    if request.method == "session.create" { return s.create(p) }
+    if request.method == "client.undo_close" { return s.undo() }
+    if request.method == "client.keymap" { return .Ok(keymap_json(s.keymap)) }
+    if request.method == "session.list" {
+        let names = ["{\"session_id\":\"${view.session_id}\",\"label\":\"${view.label}\"}" for view in s.sessions]
+        return .Ok("{\"sessions\":[${std.text.join(names, ",")}]}")
+    }
+    let session = text(p, "session_id")
+    let .Some(at) = s.sessions.find_index { view => view.session_id == session } else {
+        return if session.is_empty() { .Ok("{}") } else { .Err("session not found") }
+    }
+    match request.method {
+        "session.view" => .Ok(view_json(s.sessions[at]))
+        "session.attach" => {
+            if !s.attached.contains(session) { s.attached.push(session.clone()) }
+            .Ok("{\"view\":${view_json(s.sessions[at])}}")
+        }
+        "session.own_block" => {
+            assert s.attached.contains(session)
+            s.own(at, texts(p, "block_ids"), .Some(s.client.clone()))
+        }
+        "session.disown_block" => s.own(at, texts(p, "block_ids"), .None)
+        "session.destroy" => {
+            if s.sessions.try_remove(at) is .Some(view) { s.closed.push(view) }
+            rex.link.RexControl.happen(.Server { host: s.host, event: .SessionDestroyed { session_id: session } })
+            .Ok("{}")
+        }
+        "session.set_label" => {
+            s.sessions[at].label = text(p, "label")
+            rex.link.RexControl.happen(.Server { host: s.host, event: .SessionRenamed { session_id: session, label: text(p, "label") } })
+            s.changed(at)
+        }
+        _ => s.rearrange(at, request.method, p)
+    }
+}
+
+/// Every change of what is where. The answer says which revision has it.
+priv fn Server.rearrange(mut s: Server, at: u64, method: str, p: std.json.Value) -> Result<str, str> needs { rex.link.RexControl } {
+    let block = text(p, "block_id")
+    let window = text(p, "window_id")
+    let known = block.is_empty() || find_block(s.sessions[at], block) is .Some(_)
+    if !known { return .Err("block not found") }
+    if !window.is_empty() && tab_index(s.sessions[at], window) is .None { return .Err("window not found") }
+    match method {
+        "session.focus_window" => s.sessions[at].active_window_id = .Some(window)
+        "session.focus_block" => grant(mut s.sessions[at], .Focus { block })
+        "session.zoom_block" => {
+            let on = find_block(s.sessions[at], block) is .Some((t, _, _)) && s.sessions[at].tabs[t].zoomed_block_id != .Some(block.clone())
+            grant(mut s.sessions[at], .Zoom { block, on: flag(p, "zoom") ?? on })
+        }
+        "session.new_window" => return s.new_window(at, p)
+        "session.new_split" => return s.new_split(at, p)
+        "session.new_layer" => return s.new_layer(at, p)
+        "session.float_block" => {
+            take_out(mut s.sessions[at], block)
+            let t = active_tab(s.sessions[at]) ?? 0
+            s.sessions[at].tabs[t].layers.push(a_layer(s.name("layer"), .Floating, bounds_of(p), leaf(block)))
+            grant(mut s.sessions[at], .Focus { block })
+        }
+        "session.move_block" => {
+            take_out(mut s.sessions[at], block)
+            put_beside(mut s.sessions[at], text(p, "anchor_block_id"), block, p)
+            grant(mut s.sessions[at], .Focus { block })
+        }
+        "session.swap_blocks" => swap(mut s.sessions[at], block, text(p, "other_block_id"))
+        "session.resize_pane" => s.divide(at, p)
+        "session.resize_layer" => grant(mut s.sessions[at], .Place { layer: text(p, "layer_id"), bounds: bounds_of(p) })
+        "session.set_layer_state" => {
+            if text(p, "state") == "normal" { grant(mut s.sessions[at], .Restore { layer: text(p, "layer_id") }) } else { s.minimize(at, text(p, "layer_id")) }
+        }
+        "session.set_window_label" => s.sessions[at].tabs[tab_index(s.sessions[at], window) ?? 0].label = text(p, "label")
+        "session.set_block_label" => if find_block(s.sessions[at], block) is .Some((t, l, b)) { s.sessions[at].tabs[t].layers[l].blocks[b].label = text(p, "label") }
+        "session.move_window" => move_window(mut s.sessions[at], window, text(p, "before_window_id"))
+        "session.transfer_window" => return s.transfer(at, window, text(p, "to_session_id"), flag(p, "focus") ?? false)
+        "block.close" => {
+            s.closed.push(s.sessions[at].clone())
+            take_out(mut s.sessions[at], block)
+            s.announce(s.sessions[at].session_id, .BlockClosed { block_id: block })
+        }
+        "session.close_window" => {
+            s.closed.push(s.sessions[at].clone())
+            close_window(mut s.sessions[at], window)
+        }
+        _ => return .Ok("{}")
+    }
+    s.changed(at)
+}
+
+fn Server.changed(mut s: Server, at: u64) -> Result<str, str> needs { rex.link.RexControl } {
+    s.sessions[at].revision += 1
+    let revision = s.sessions[at].revision
+    s.announce(s.sessions[at].session_id, .ViewChanged { revision })
+    .Ok("{\"revision\":$revision}")
+}
+
+fn Server.name(mut s: Server, kind: str) -> str {
+    let n = s.next
+    s.next += 1
+    "$kind-new-$n"
+}
+
+priv fn Server.own(mut s: Server, at: u64, blocks: Vec<str>, owner: Option<str>) -> Result<str, str> needs { rex.link.RexControl } {
+    let owned: Vec<str> = []
+    for block in blocks {
+        let .Some((t, l, b)) = find_block(s.sessions[at], block) else { return .Err("block not found") }
+        s.sessions[at].tabs[t].layers[l].blocks[b].owner = owner.clone()
+        s.announce(s.sessions[at].session_id, .OwnerChanged { block_id: block.clone(), owner: owner.clone() })
+        owned.push("{\"block_id\":\"$block\",\"owner\":${match owner { .Some(id) => "\"$id\"", .None => "null" }}}")
+    }
+    let _ = s.changed(at)
+    .Ok("{\"blocks\":[${std.text.join(owned, ",")}]}")
+}
+
+/// A block of ours, as whoever makes one owns it.
+priv fn Server.make_block(mut s: Server) -> rex.wire.Block {
+    let made = a_block(s.name("block"))
+    made.owner = .Some(s.client.clone())
+    made
+}
+
+priv fn Server.create(mut s: Server, p: std.json.Value) -> Result<str, str> needs { rex.link.RexControl } {
+    let id = s.name("session")
+    let window = s.name("window")
+    let block = s.name("block")
+    let made = a_session(id, [a_tab(window, leaf(block))])
+    let label = text(p, "label")
+    if !label.is_empty() { made.label = label }
+    let name = rex.wire.SessionName { session_id: id.clone(), label: made.label.clone() }
+    s.sessions.push(move made)
+    rex.link.RexControl.happen(.Server { host: s.host, event: .SessionCreated(name) })
+    .Ok("{\"session_id\":\"$id\",\"initial_windows\":[{\"window_id\":\"$window\",\"block_ids\":[\"$block\"]}]}")
+}
+
+priv fn Server.new_window(mut s: Server, at: u64, p: std.json.Value) -> Result<str, str> needs { rex.link.RexControl } {
+    let window = s.name("window")
+    let made = s.make_block()
+    let block = made.block_id.clone()
+    let tab = a_tab(window, leaf(block))
+    tab.layers[0].blocks[0] = made
+    s.sessions[at].tabs.push(tab)
+    if flag(p, "focus") ?? true { s.sessions[at].active_window_id = .Some(window.clone()) }
+    let _ = s.changed(at)
+    .Ok("{\"window_id\":\"$window\",\"block_ids\":[\"$block\"],\"revision\":${s.sessions[at].revision}}")
+}
+
+priv fn Server.new_split(mut s: Server, at: u64, p: std.json.Value) -> Result<str, str> needs { rex.link.RexControl } {
+    let anchor = text(p, "anchor_id")
+    let .Some((t, l, _)) = find_block(s.sessions[at], anchor) else { return .Err("block not found") }
+    let made = s.make_block()
+    let block = made.block_id.clone()
+    s.sessions[at].tabs[t].layers[l].blocks.push(made)
+    put_node(mut s.sessions[at].tabs[t].layers[l], anchor, block, p)
+    grant(mut s.sessions[at], .Focus { block: block.clone() })
+    let _ = s.changed(at)
+    .Ok("{\"block_ids\":[\"$block\"],\"revision\":${s.sessions[at].revision}}")
+}
+
+priv fn Server.new_layer(mut s: Server, at: u64, p: std.json.Value) -> Result<str, str> needs { rex.link.RexControl } {
+    let made = s.make_block()
+    let block = made.block_id.clone()
+    let layer = a_layer(s.name("layer"), .Floating, bounds_of(p), leaf(block))
+    layer.blocks[0] = made
+    s.sessions[at].tabs[active_tab(s.sessions[at]) ?? 0].layers.push(layer)
+    grant(mut s.sessions[at], .Focus { block: block.clone() })
+    let _ = s.changed(at)
+    .Ok("{\"block_ids\":[\"$block\"],\"revision\":${s.sessions[at].revision}}")
+}
+
+priv fn Server.minimize(mut s: Server, at: u64, layer: str) {
+    let .Some((t, l)) = layer_index(s.sessions[at], layer) else { return }
+    s.sessions[at].tabs[t].layers[l].minimized = true
+    let hidden = s.sessions[at].tabs[t].layers[l].blocks.any({ block => s.sessions[at].tabs[t].focused_block_id == .Some(block.block_id.clone()) })
+    if hidden { s.sessions[at].tabs[t].focused_block_id = .Some(s.sessions[at].tabs[t].layers[0].blocks[0].block_id.clone()) }
+}
+
+priv fn Server.divide(mut s: Server, at: u64, p: std.json.Value) {
+    let before = text(p, "before_block_id")
+    let after = text(p, "after_block_id")
+    let .Some((t, l, _)) = find_block(s.sessions[at], before) else { return }
+    let ratio = p.get_view("ratio").and_then({ move value => value.as_f64() }) ?? 0.5
+    if s.sessions[at].tabs[t].layers[l].layout.clone() is .Some(node) && split_between(node, before, after) is .Some(split_id) {
+        grant(mut s.sessions[at], .Divide { split_id, direction: .Horizontal, before, after, ratio })
+    }
+}
+
+priv fn Server.transfer(mut s: Server, at: u64, window: str, to: str, focus: bool) -> Result<str, str> needs { rex.link.RexControl } {
+    let .Some(other) = s.sessions.find_index { view => view.session_id == to } else { return .Err("session not found") }
+    let .Some(k) = tab_index(s.sessions[at], window) else { return .Err("window not found") }
+    if s.sessions[at].tabs.try_remove(k) is .Some(tab) { s.sessions[other].tabs.push(tab) }
+    if focus { s.sessions[other].active_window_id = .Some(window.clone()) }
+    settle_view(mut s.sessions[at])
+    let _ = s.changed(other)
+    s.changed(at)
+}
+
+priv fn Server.undo(mut s: Server) -> Result<str, str> needs { rex.link.RexControl } {
+    let .Some(view) = s.closed.try_pop() else { return .Err("nothing to undo") }
+    let id = view.session_id.clone()
+    if s.sessions.find_index({ held => held.session_id == id }) is .Some(at) {
+        view.revision = s.sessions[at].revision
+        s.sessions[at] = view
+        let _ = s.changed(at)
+    } else {
+        s.sessions.push(view)
+        rex.link.RexControl.happen(.Server { host: s.host, event: .SessionCreated(rex.wire.SessionName { session_id: id.clone(), label: id.clone() }) })
+    }
+    .Ok("{\"session_id\":\"$id\"}")
+}
+
+// Changing views
+
+/// Focus and the active tab point at something that is there.
+priv fn settle_view(mut view: rex.wire.View) {
+    for tab in mut view.tabs {
+        let blocks = rex.model.blocks_of(tab)
+        if blocks.is_empty() || tab.focused_block_id is .Some(focused) && blocks.contains(focused) { continue }
+        tab.focused_block_id = .Some(blocks[0].clone())
+        tab.zoomed_block_id = .None
+        tab.tiled_zoomed_block_id = .None
+    }
+    let active = active_tab(view)
+    view.active_window_id = match active { .Some(t) => .Some(view.tabs[t].window_id.clone()), .None => .None }
+}
+
+priv fn close_window(mut view: rex.wire.View, window: str) {
+    view.tabs.retain { tab => tab.window_id != window }
+    settle_view(mut view)
+}
+
+priv fn take_out(mut view: rex.wire.View, block: str) {
+    let .Some((t, l, b)) = find_block(view, block) else { return }
+    let _ = view.tabs[t].layers[l].blocks.try_remove(b)
+    let left: Option<rex.wire.Node> = match view.tabs[t].layers[l].layout { .Some(node) => without(node, block), .None => .None }
+    let empty = left.is_none()
+    view.tabs[t].layers[l].layout = left
+    if empty && l > 0 { let _ = view.tabs[t].layers.try_remove(l) }
+    if rex.model.blocks_of(view.tabs[t]).is_empty() { let _ = view.tabs.try_remove(t) }
+    settle_view(mut view)
+}
+
+priv fn without(node: rex.wire.Node, block: str) -> Option<rex.wire.Node> {
+    match node {
+        .Leaf { block_id } => if block_id == block { .None } else { .Some(node.clone()) }
+        .Split { split_id, direction, ratio, before, after } => {
+            let .Some(first) = without(before.view(), block) else { return .Some(after.view().to_owned()) }
+            let .Some(second) = without(after.view(), block) else { return .Some(first) }
+            .Some(.Split { split_id: split_id.clone(), direction, ratio, before: Box.new(first), after: Box.new(second) })
+        }
+    }
+}
+
+priv fn put_node(mut layer: rex.wire.Layer, anchor: str, block: str, p: std.json.Value) {
+    let direction: rex.wire.Direction = if text(p, "direction") == "vertical" { .Vertical } else { .Horizontal }
+    let first = text(p, "side") == "before"
+    if layer.layout.clone() is .Some(node) { layer.layout = .Some(with_new(node, anchor, block, direction, first)) }
+}
+
+priv fn with_new(node: rex.wire.Node, anchor: str, block: str, direction: rex.wire.Direction, first: bool) -> rex.wire.Node {
+    match node {
+        .Leaf { block_id } => if block_id != anchor { node.clone() } else {
+            .Split {
+                split_id: "split-$block"
+                direction
+                ratio: 0.5
+                before: Box.new(leaf(if first { block } else { anchor }))
+                after: Box.new(leaf(if first { anchor } else { block }))
+            }
+        }
+        .Split { split_id, direction: across, ratio, before, after } => .Split {
+            split_id: split_id.clone()
+            direction: across
+            ratio
+            before: Box.new(with_new(before.view(), anchor, block, direction, first))
+            after: Box.new(with_new(after.view(), anchor, block, direction, first))
+        }
+    }
+}
+
+priv fn put_beside(mut view: rex.wire.View, anchor: str, block: str, p: std.json.Value) {
+    let .Some((t, l, _)) = find_block(view, anchor) else { return }
+    view.tabs[t].layers[l].blocks.push(a_block(block))
+    put_node(mut view.tabs[t].layers[l], anchor, block, p)
+}
+
+priv fn swap(mut view: rex.wire.View, a: str, b: str) {
+    let .Some((ta, la, ba)) = find_block(view, a) else { return }
+    let .Some((tb, lb, bb)) = find_block(view, b) else { return }
+    let first = view.tabs[ta].layers[la].blocks[ba].clone()
+    view.tabs[ta].layers[la].blocks[ba] = view.tabs[tb].layers[lb].blocks[bb].clone()
+    view.tabs[tb].layers[lb].blocks[bb] = first
+    if ta == tb && la == lb {
+        view.tabs[ta].layers[la].layout = renamed_in(view.tabs[ta].layers[la].layout, a, b)
+        return
+    }
+    view.tabs[ta].layers[la].layout = renamed_in(view.tabs[ta].layers[la].layout, a, b)
+    view.tabs[tb].layers[lb].layout = renamed_in(view.tabs[tb].layers[lb].layout, a, b)
+}
+
+priv fn renamed_in(layout: Option<rex.wire.Node>, a: str, b: str) -> Option<rex.wire.Node> {
+    match layout { .Some(node) => .Some(exchanged(node, a, b)), .None => .None }
+}
+
+priv fn exchanged(node: rex.wire.Node, a: str, b: str) -> rex.wire.Node {
+    match node {
+        .Leaf { block_id } => leaf(if block_id == a { b } else if block_id == b { a } else { block_id })
+        .Split { split_id, direction, ratio, before, after } => .Split {
+            split_id: split_id.clone()
+            direction
+            ratio
+            before: Box.new(exchanged(before.view(), a, b))
+            after: Box.new(exchanged(after.view(), a, b))
+        }
+    }
+}
+
+priv fn move_window(mut view: rex.wire.View, window: str, before: str) {
+    let .Some(k) = tab_index(view, window) else { return }
+    let .Some(tab) = view.tabs.try_remove(k) else { return }
+    let to = tab_index(view, before) ?? view.tabs.len()
+    view.tabs.insert(to, tab) catch { NotFound { .. } => return }
+}
+
+// JSON
+
+fn text(p: std.json.Value, key: str) -> str {
+    let .Some(value) = p.get_view(key) else { return "" }
+    let .Some(found) = value.as_str() else { return "" }
+    found.clone()
+}
+
+fn texts(p: std.json.Value, key: str) -> Vec<str> {
+    let .Some(list) = p.get_view(key) else { return [] }
+    let found: Vec<str> = []
+    for i in 0..list.len() {
+        let item = list.at(i) catch { NotFound { .. } => continue }
+        if item.as_str() is .Some(word) { found.push(word.clone()) }
+    }
+    found
+}
+
+fn flag(p: std.json.Value, key: str) -> Option<bool> {
+    let .Some(value) = p.get_view(key) else { return .None }
+    value.as_bool()
+}
+
+fn bounds_of(p: std.json.Value) -> rex.wire.Frac {
+    let sides: Vec<f64> = []
+    if p.get_view("bounds") is .Some(list) {
+        for i in 0..list.len() {
+            let side = list.at(i) catch { NotFound { .. } => continue }
+            sides.push(side.as_f64() ?? 0.0)
+        }
+    }
+    if sides.len() < 4 { return rex.wire.Frac {} }
+    rex.wire.Frac { x: sides[0], y: sides[1], w: sides[2], h: sides[3] }
+}
+
+fn keymap_json(keymap: rex.wire.Keymap) -> str {
+    let w = std.json.Writer.new()
+    w.object() { mut w =>
+        w.field_array("bindings") { mut w =>
+            for binding in keymap.bindings {
+                w.object() { mut w =>
+                    w.field("keys", binding.keys)
+                    w.field_str("action", binding.action)
+                    w.field("args", parsed(binding.args))
+                    w.field_opt("mode", binding.mode)
+                    w.field_str("source", binding.source)
+                }
+            }
+        }
+        w.field_array("actions") { mut w =>
+            for action in keymap.actions {
+                w.object() { mut w =>
+                    w.field_str("name", action.name)
+                    w.field_str("title", action.title)
+                    w.field_str("kind", if action.kind == .Lua { "lua" } else { "block" })
+                }
+            }
+        }
+        w.field_array("modes") { mut w =>
+            for mode in keymap.modes {
+                w.object() { mut w =>
+                    w.field_str("name", mode.name)
+                    w.field_bool("exclusive", mode.exclusive)
+                }
+            }
+        }
+        w.field_array("diagnostics") { mut w =>
+            for problem in keymap.diagnostics {
+                w.object() { mut w =>
+                    w.field_str("severity", "warning")
+                    w.field_str("message", problem.message)
+                    w.field_str("source", problem.source)
+                }
+            }
+        }
+        w.field_object("config") { mut w =>
+            w.field_str("path", "/etc/rex/init.lua")
+            w.field_str("hash", keymap.config_hash)
+            w.field_str("instance_id", "server")
+        }
+    }
+    w.finish()
+}
+
+fn view_json(view: rex.wire.View) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("revision", view.revision)
+    w.field_str("session_id", view.session_id)
+    w.field_str("label", view.label)
+    w.field_opt("active_window_id", view.active_window_id)
+    w.key("windows")
+    w.begin_array()
+    for tab in view.tabs { put_tab(mut w, tab) }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+priv fn put_tab(mut w: std.json.Writer, tab: rex.wire.Tab) {
+    w.begin_object()
+    w.field_str("window_id", tab.window_id)
+    w.field_str("label", tab.label)
+    w.field_opt("focused_block_id", tab.focused_block_id)
+    w.field_opt("zoomed_block_id", tab.zoomed_block_id)
+    w.field_opt("tiled_zoomed_block_id", tab.tiled_zoomed_block_id)
+    w.key("layers")
+    w.begin_array()
+    for layer in tab.layers {
+        w.begin_object()
+        w.field_str("layer_id", layer.layer_id)
+        w.field_str("kind", if layer.kind == .Tiled { "tiled" } else { "floating" })
+        if layer.minimized { w.field_str("state", "minimized") }
+        w.key("bounds")
+        w.begin_array()
+        for side in [layer.bounds.x, layer.bounds.y, layer.bounds.w, layer.bounds.h] { w.f64(side) }
+        w.end_array()
+        if layer.layout is .Some(node) {
+            w.key("layout")
+            put_node_json(mut w, node)
+        }
+        w.key("blocks")
+        w.begin_array()
+        for block in layer.blocks {
+            w.begin_object()
+            w.field_str("block_id", block.block_id)
+            w.field_str("label", block.label)
+            w.field_str("creator_name", block.creator_name)
+            w.field_opt("owner", block.owner)
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+}
+
+priv fn put_node_json(mut w: std.json.Writer, node: rex.wire.Node) {
+    w.begin_object()
+    match node {
+        .Leaf { block_id } => w.field_str("block_id", block_id)
+        .Split { split_id, direction, ratio, before, after } => {
+            w.key("split")
+            w.begin_object()
+            w.field_str("split_id", split_id)
+            w.field_str("direction", if direction == .Vertical { "vertical" } else { "horizontal" })
+            w.field_f64("ratio", ratio)
+            w.key("before")
+            put_node_json(mut w, before.view())
+            w.key("after")
+            put_node_json(mut w, after.view())
+            w.end_object()
+        }
+    }
+    w.end_object()
+}

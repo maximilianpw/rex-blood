@@ -1,0 +1,155 @@
+namespace rex.app
+
+/// Something came from a server.
+pub fn App.on_link(mut a: App, move event: rex.link.Event, now: u64) needs { rex.link.Rex, rex.desktop.Desktop } {
+    let effects: Vec<rex.client.Effect> = []
+    a.client.on_link(move event, now, mut effects)
+    a.carry_out(move effects, now)
+}
+
+/// Something came from the desktop.
+pub fn App.on_desktop(mut a: App, move event: rex.desktop.Event, now: u64) needs { rex.link.Rex, rex.desktop.Desktop } {
+    match move event {
+        .SchemeChanged(scheme) => a.set_dark(scheme != .Some(.Light), now),
+        .Failed { why } => a.say(why, .Warning, now),
+        .Clicked { key, .. } => {
+            let .Some((_, spot)) = a.announced.find { known => known.0 == key } else { return }
+            let effects: Vec<rex.client.Effect> = []
+            a.client.show(spot.host, spot.session, .None, .Some(spot.block.clone()), now, mut effects)
+            a.carry_out(move effects, now)
+        }
+    }
+}
+
+fn App.say(mut a: App, text: str, tone: rex.chrome.Tone, now: u64) {
+    a.notices.add(text, tone, now)
+    a.stale = true
+}
+
+/// Does what the client asks for, in order.
+fn App.carry_out(mut a: App, move effects: Vec<rex.client.Effect>, now: u64) needs { rex.link.Rex, rex.desktop.Desktop } {
+    for effect in move effects {
+        // A terminal draws its own output, however much of it there is.
+        if !(effect is .Pane { event: .Output(_), .. }) { a.stale = true }
+        match move effect {
+            .Pane { pane, event } => a.on_pane(pane, move event, now),
+            .Drop { pane } => if a.terminal_at(pane) is .Some(i) {
+                let Terminal { screen, .. } = a.terminals.remove(i) ?? continue
+                a.errands.push(.Release(move screen))
+            }
+            .Window { command, .. } => if !a.own_command(command, now) { let _ = a.asks_first(command) }
+            .Notify { spot, notice } => a.announce(move spot, move notice),
+            .Say { text, tone } => a.say(text, match tone { .Info => .Info, .Success => .Success, .Warning => .Warning, .Error => .Error }, now),
+            .Copy { text, .. } => match a.config.clipboard.write {
+                .Allow => a.errands.push(.SetClipboard(text)),
+                .Deny => {}
+                .Ask => a.panels.confirm(
+                    rex.client.Confirm {
+                        title: "Let a program use the clipboard?"
+                        body: "A program in a terminal wants to replace what is on the clipboard with: ${preview(text)}"
+                        accept: "Allow"
+                        destructive: false
+                    },
+                    .Copy(text),
+                ),
+            }
+            .OpenUrl { url, .. } => a.open_address(url, now),
+            .Ask { prompt, .. } => a.panels.ask(prompt),
+            .AskEnded { call_id } => a.panels.ended(call_id),
+            .Changed => {}
+        }
+    }
+}
+
+/// The start of a longer text, on one line.
+priv fn preview(text: str) -> str {
+    let clean = rex.model.clean_text(text, 80)
+    if clean.len() < text.trim().len() { "$clean…" } else { clean }
+}
+
+priv fn App.on_pane(mut a: App, pane: rex.link.PaneId, move event: rex.link.PaneEvent, now: u64) {
+    match move event {
+        .Restored { cols, rows, vt: contents, .. } => {
+            let size = rex.wire.GridSize { cols, rows, cell_width: 0, cell_height: 0 }
+            if a.terminal_at(pane) is .Some(i) {
+                a.terminals[i].screen.restore(size, contents.view_of(), now)
+                return
+            }
+            let screen = rex.screen.Screen.new(size, a.look, now)
+            screen.restore(size, contents.view_of(), now)
+            a.terminals.push(Terminal { pane, id: 0, screen: move screen })
+        }
+        .Output(bytes) => if a.terminal_at(pane) is .Some(i) { a.terminals[i].screen.feed(bytes.view_of(), now) }
+        .Resized(size) => if a.terminal_at(pane) is .Some(i) { a.terminals[i].screen.resize(size, now) }
+        .Attaching | .Exited { .. } | .Interrupted | .Resumed | .Ended { .. } => {}
+    }
+}
+
+/// How many notifications can still be clicked to get to their pane.
+priv const MOST_ANNOUNCED: u64 = 64
+
+priv fn App.announce(mut a: App, move spot: rex.client.Spot, move notice: rex.model.Notice) needs { rex.desktop.Desktop } {
+    let key = "${spot.host.raw}/${spot.block}"
+    let urgent = match notice.word { .Some(word) => rex.model.Word.urgency(word) != .Calm, .None => false }
+    rex.desktop.Desktop.notify(rex.desktop.Note { key: key.clone(), summary: notice.summary.clone(), body: notice.body.clone(), urgent })
+    a.announced.retain { known => known.0 != key }
+    a.announced.push((key, spot))
+    if a.announced.len() > MOST_ANNOUNCED { let _ = a.announced.try_remove(0) }
+}
+
+/// What a terminal's own part of the window asks for.
+fn App.act(mut a: App, pane: rex.link.PaneId, move acts: Vec<rex.screen.Act>, now: u64) needs { rex.link.Rex, rex.desktop.Desktop } {
+    for act in move acts {
+        a.stale = true
+        match move act {
+            .Mouse { action, col, row, mods } => { let _ = a.client.mouse(pane, action, col, row, mods, now) }
+            .Wheel { col, row, delta_x, delta_y } => { let _ = a.client.wheel(pane, col, row, delta_x, delta_y, now) }
+            .Copy(text) => a.errands.push(.SetClipboard(text)),
+            .Selected(text) => a.errands.push(.SetSelected(text)),
+            .PasteSelected => a.errands.push(.ReadSelected),
+            .Open(.Url(address)) => a.open_address(address, now),
+            .Open(.File { path, .. }) => a.open_file(pane, path, now),
+            .Say(text) => a.say(text, .Info, now),
+        }
+    }
+}
+
+priv fn scheme_of(address: str) -> Option<str> {
+    let end = std.bytes.find_byte_opt(std.bytes.of_str(address), 58u8)?
+    let scheme: str = address[..end].clone()
+    .Some(std.text.ascii_lower_str(scheme))
+}
+
+/// Opens an address from a terminal. Only web and mail addresses open without asking.
+fn App.open_address(mut a: App, address: str, now: u64) needs { rex.desktop.Desktop } {
+    let scheme = scheme_of(address) ?? ""
+    if scheme.is_empty() || address.contains("\n") || address.len() > 8192 {
+        a.say("That link can't be opened.", .Warning, now)
+        return
+    }
+    if scheme == "http" || scheme == "https" || scheme == "mailto" {
+        rex.desktop.Desktop.open(address)
+        return
+    }
+    match a.config.terminal.links_open_apps {
+        .AlwaysOpen => rex.desktop.Desktop.open(address),
+        .NeverOpen => a.say("Links that open other programs are turned off.", .Info, now),
+        .AskFirst => a.panels.confirm(
+            rex.client.Confirm {
+                title: "Open this link in another program?", body: rex.model.clean_text(address, 300), accept: "Open", destructive: false
+            },
+            .OpenUrl(address.clone()),
+        ),
+    }
+}
+
+/// A path only means something here when the terminal is on this computer.
+priv fn App.open_file(mut a: App, pane: rex.link.PaneId, path: str, now: u64) needs { rex.desktop.Desktop } {
+    let .Some(spot) = a.client.spot_of(pane) else { return }
+    let hosts = a.client.hosts()
+    if hosts.any({ h => h.host == spot.host && h.local }) && path.starts_with("/") {
+        rex.desktop.Desktop.open("file://$path")
+    } else {
+        a.say("That file is on another computer.", .Info, now)
+    }
+}

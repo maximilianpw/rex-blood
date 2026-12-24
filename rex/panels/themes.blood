@@ -1,0 +1,112 @@
+namespace rex.panels
+
+@derive(Copy, Eq, Show)
+enum ThemeFor { Dark, Light, Terminal }
+
+struct ThemeRow { id: str, name: str, dark: bool }
+
+struct ThemeChooser {
+    choosing: ThemeFor
+    picker: Picker
+    /// The theme of the setting when the chooser opened.
+    before: str
+    /// The one the window shows instead.
+    tried: Option<str> = .None
+    themes: Vec<ThemeRow>
+}
+
+fn ThemeFor.path(choosing: ThemeFor) -> str {
+    match choosing {
+        .Dark => "appearance.dark_theme",
+        .Light => "appearance.light_theme",
+        .Terminal => "appearance.terminal_theme",
+    }
+}
+
+priv fn standard_id(theme: str) -> str { if rex.look.find(theme) is .Some(known) { known.id } else { theme.clone() } }
+
+fn ThemeChooser.new(choosing: ThemeFor, facts: Facts) -> ThemeChooser {
+    let setting = match choosing {
+        .Dark => facts.config.appearance.dark_theme.clone(),
+        .Light => facts.config.appearance.light_theme.clone(),
+        .Terminal => if facts.config.appearance.terminal_theme is .Named(name) { name.clone() } else { facts.theme.clone() },
+    }
+    let before = standard_id(setting)
+    let themes = [ThemeRow { id: theme.id.clone(), name: theme.name.clone(), dark: theme.dark } for theme in rex.look.themes()]
+    // Those that suit the setting come first.
+    let light_first = choosing == .Light || choosing == .Terminal && !facts.dark
+    themes.sort_by { a, b => (a.dark == light_first).cmp(b.dark == light_first) }
+    let picker = Picker { query: rex.chrome.Field.empty(), key: theme_key(before) }
+    ThemeChooser { choosing, picker, before, themes }
+}
+
+priv fn theme_key(id: str) -> str { "theme:$id" }
+
+priv fn ThemeChooser.items(chooser: ThemeChooser) -> Vec<Item> {
+    [
+        Item {
+            key: theme_key(theme.id),
+            section: if theme.dark { "Dark" } else { "Light" },
+            label: theme.name.clone(),
+            checked: if theme.id == chooser.before { .Some(true) } else { .None },
+            leads: .Theme(theme.id.clone()),
+        }
+        for theme in chooser.themes
+    ]
+}
+
+fn ThemeChooser.overlay(chooser: ThemeChooser, facts: Facts) -> rex.chrome.Overlay {
+    let title = match chooser.choosing {
+        .Dark => "Dark Theme",
+        .Light => "Light Theme",
+        .Terminal => "Terminal Theme",
+    }
+    let hint = if rex.config.is_managed(facts.set, chooser.choosing.path()) {
+        "config.toml sets this theme. Enter copies the line to change there."
+    } else {
+        ""
+    }
+    .List(chooser.picker.list(chooser.items(), Frame { title, heading: true, hint, empty: "There are no themes." }))
+}
+
+fn ThemeChooser.tell(mut chooser: ThemeChooser, input: Input, facts: Facts, mut does: Vec<Does>) -> After {
+    let items = chooser.items()
+    match chooser.picker.tell(input, items, mut does) {
+        .Entered(.Some(item)) | .Clicked(item) => {
+            if item.leads is .Theme(id) { chooser.keep(id, facts, mut does) }
+            if chooser.tried.is_some() { does.push(.TryTheme(.None)) }
+            return .Close
+        },
+        .Entered(.None) | .Tabbed(_) | .Nothing => {},
+    }
+    if chooser.choosing != .Terminal { chooser.try_selected(items, mut does) }
+    .Stay
+}
+
+/// The window's theme follows the selection. A terminal's alone can't be tried.
+priv fn ThemeChooser.try_selected(mut chooser: ThemeChooser, items: Vec<Item>, mut does: Vec<Does>) {
+    let wanted: Option<str> = match chooser.picker.selected_item(items) {
+        .Some(item) => if item.leads is .Theme(id) && id != chooser.before { .Some(id.clone()) } else { .None },
+        .None => .None,
+    }
+    if wanted == chooser.tried { return }
+    chooser.tried = wanted.clone()
+    does.push(.TryTheme(move wanted))
+}
+
+priv fn ThemeChooser.keep(chooser: ThemeChooser, id: str, facts: Facts, mut does: Vec<Does>) {
+    let path = chooser.choosing.path()
+    if rex.config.is_managed(facts.set, path) {
+        let key = path["appearance.".len()..].clone()
+        does.push(.Copy("$key = \"$id\""))
+        return
+    }
+    if id == chooser.before { return }
+    let state = facts.state.clone()
+    match chooser.choosing {
+        .Dark => state.dark_theme = .Some(id.clone()),
+        .Light => state.light_theme = .Some(id.clone()),
+        .Terminal => state.terminal_theme = .Some(.Named(id.clone())),
+    }
+    does.push(.Save(move state))
+}

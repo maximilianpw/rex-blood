@@ -1,0 +1,298 @@
+namespace rex.app
+
+/// Puts together what the window shows now.
+pub fn App.compose(mut a: App, now: u64) {
+    a.sync_focus(now)
+    let hosts = a.client.hosts()
+    let shown = a.client.shown()
+    a.ids = Ids.new()
+    for terminal in mut a.terminals { terminal.id = a.ids.number(.Pane(terminal.pane)) }
+    let on_top = a.config.tabs.position == .Top
+    let sidebar: Option<rex.chrome.Sidebar> = .None
+    if a.sidebar_width() is .Some(width) {
+        sidebar = .Some(rex.chrome.Sidebar { width, hosts: sidebar_hosts(mut a, hosts, now), filter: .None, reveal: current_row(mut a, shown) })
+    }
+    let panes = pane_rows(mut a)
+    let empty: Option<rex.chrome.Empty> = if panes.is_empty() { .Some(empty_stage(hosts, shown, now)) } else { .None }
+    a.picture = rex.chrome.Scene {
+        width: a.width
+        height: a.height
+        active: a.active
+        palette: a.palette.clone()
+        metrics: a.metrics.clone()
+        faces: a.faces
+        bar: if a.bar { .Some(top_bar(mut a, hosts, shown, on_top)) } else { .None }
+        sidebar
+        panes
+        dividers: a.dividers()
+        minimized: minimized_rows(mut a)
+        empty
+        overlay: if a.panels.is_open() { a.panels.overlay(a.facts(hosts, shown)) } else { .None }
+        notices: a.notices.rows()
+        keys: a.key_hints()
+        opacity: a.config.appearance.background_opacity.to_f32()
+    }
+    a.sync_title(hosts, shown)
+    a.stale = false
+}
+
+/// The host and the session on show.
+priv fn current(hosts: Vec<rex.client.HostRow>, shown: rex.client.Shown) -> (Option<rex.client.HostRow>, Option<rex.client.SessionRow>) {
+    let (host, session): (rex.link.HostId, str) = match shown {
+        .NoHosts => return (.None, .None),
+        .NoSession { host } => (host, ""),
+        .Session { host, session, .. } => (host, session.clone()),
+    }
+    let row = hosts.find { h => h.host == host }
+    let found: Option<rex.client.SessionRow> = match row { .Some(h) => h.sessions.find({ s => s.session == session }), .None => .None }
+    (row, found)
+}
+
+priv fn link(phase: rex.client.Phase) -> rex.chrome.Link {
+    match phase { .Connecting => .Connecting, .Online => .Online, .Waiting { .. } => .Offline, .Unsupported { .. } => .Refused }
+}
+
+/// What to say about a host that isn't online.
+priv fn phase_note(phase: rex.client.Phase, now: u64) -> str {
+    match phase {
+        .Online => "",
+        .Connecting => "Connecting",
+        .Unsupported { why } => why.clone(),
+        .Waiting { retry_at, .. } => if retry_at <= now { "Trying again" } else { "Offline, trying again in ${(retry_at - now) / 1_000_000_000 + 1} s" },
+    }
+}
+
+priv fn top_bar(mut a: App, hosts: Vec<rex.client.HostRow>, shown: rex.client.Shown, on_top: bool) -> rex.chrome.Bar {
+    let (host, session) = current(hosts, shown)
+    let tabs: Option<Vec<rex.chrome.Tab>> = .None
+    let title = ""
+    let name = "rex-blood"
+    if host is .Some(h) && session is .Some(s) {
+        name = s.name.clone()
+        if on_top { tabs = .Some(tab_rows(mut a, h.host, s)) }
+        if s.tabs.find({ t => t.current }) is .Some(tab) { title = tab.name.clone() }
+    }
+    rex.chrome.Bar {
+        session: name
+        host: match host { .Some(h) if hosts.len() > 1 => h.name.clone(), _ => "" }
+        link: match host { .Some(h) => link(h.phase), .None => .Offline }
+        tabs
+        title
+        needs_you: a.client.needs_you()
+        sidebar_open: a.config.sidebar.open
+    }
+}
+
+priv fn sidebar_hosts(mut a: App, hosts: Vec<rex.client.HostRow>, now: u64) -> Vec<rex.chrome.Host> {
+    let out: Vec<rex.chrome.Host> = []
+    let on_top = a.config.tabs.position == .Top
+    for i in 0..hosts.len() {
+        let host = hosts[i].clone()
+        let sessions: Vec<rex.chrome.Session> = []
+        for s in host.sessions {
+            if a.activity && s.word is .None { continue }
+            let tabs: Vec<rex.chrome.Tab> = if a.activity {
+                tab_rows(mut a, host.host, rex.client.SessionRow { tabs: s.tabs.filter({ t => t.word is .Some(_) }), ..s.clone() })
+            } else if s.current && !on_top { tab_rows(mut a, host.host, s) } else { [] }
+            sessions.push(rex.chrome.Session {
+                id: a.ids.number(.Session { host: host.host, session: s.session.clone() })
+                name: s.name.clone()
+                current: s.current
+                word: s.word
+                tab_count: s.tabs.len()
+                tabs
+            })
+        }
+        out.push(rex.chrome.Host {
+            id: a.ids.number(.Host(host.host))
+            name: host.name.clone()
+            link: link(host.phase)
+            note: phase_note(host.phase, now)
+            folded: a.folded.contains(host.host)
+            hue: i % 8
+            sessions
+            titled: hosts.len() > 1 || !(host.phase is .Online)
+        })
+    }
+    out
+}
+
+priv fn tab_rows(mut a: App, host: rex.link.HostId, session: rex.client.SessionRow) -> Vec<rex.chrome.Tab> {
+    let status = a.config.notifications.show_in_tabs
+    let out: Vec<rex.chrome.Tab> = []
+    for tab in session.tabs {
+        out.push(rex.chrome.Tab {
+            id: a.ids.number(.Tab { host, session: session.session.clone(), window: tab.window.clone() })
+            name: tab.name.clone()
+            current: tab.current
+            word: if status { tab.word } else { .None }
+            progress: tab.progress
+            icons: icons_for(tab.programs, a.config.tabs.icon_count.to_u64())
+        })
+    }
+    out
+}
+
+priv fn current_row(mut a: App, shown: rex.client.Shown) -> Option<u64> {
+    match shown {
+        .Session { host, session, window: .Some(window) } if a.config.tabs.position == .Sidebar => {
+            .Some(a.ids.number(.Tab { host, session: session.clone(), window: window.clone() }))
+        }
+        .Session { host, session, .. } => .Some(a.ids.number(.Session { host, session: session.clone() })),
+        .NoSession { host } => .Some(a.ids.number(.Host(host))),
+        .NoHosts => .None,
+    }
+}
+
+priv fn pane_rows(mut a: App) -> Vec<rex.chrome.Pane> {
+    let rows = a.client.panes()
+    let header = a.header_height()
+    let several = rows.len() > 1
+    let panes = a.config.panes
+    let out: Vec<rex.chrome.Pane> = []
+    for row in rows {
+        let id = a.pane_number(row)
+        let area = row.area
+        let faded = !row.focused && panes.fade_inactive_headers || !a.active && panes.fade_headers_in_inactive_window
+        let top: Option<rex.chrome.Header> = if header == 0.0 { .None } else {
+            .Some(rex.chrome.Header { name: row.name.clone(), icon: .Terminal, faded, zoomed: row.zoomed })
+        }
+        out.push(rex.chrome.Pane {
+            id
+            area
+            body: rex.model.Area { x: area.x, y: area.y + header, w: area.w, h: std.f32.max(area.h - header, 0.0) }
+            header: top
+            focused: row.focused
+            floating: row.place is .Floating { .. }
+            zoomed: row.zoomed
+            fade: if panes.fade_inactive && several && !row.focused { a.palette.veil.alpha } else { 0.0 }
+            outlined: several && row.focused && (panes.highlight_active || a.metrics.panes.auto_focus_border)
+            note: row.note.clone()
+            word: row.word
+            placeholder: if row.pane is .None { .Some(row.kind.clone()) } else { .None }
+        })
+    }
+    out
+}
+
+fn App.pane_number(mut a: App, row: rex.client.PaneRow) -> u64 {
+    match row.pane {
+        .Some(pane) => a.ids.number(.Pane(pane)),
+        .None => a.ids.number(.Block { host: row.spot.host, session: row.spot.session.clone(), block: row.spot.block.clone() }),
+    }
+}
+
+priv fn App.dividers(a: App) -> Vec<rex.chrome.Divider> {
+    let under = a.divider_under()
+    let out: Vec<rex.chrome.Divider> = []
+    for divider in a.client.placement().dividers {
+        let hot: rex.chrome.Heat = match a.grip {
+            .Divider(held) => if held.split_id == divider.split_id { .Dragged } else { .Cold },
+            _ => if under == .Some(divider.split_id.clone()) { .Hovered } else { .Cold },
+        }
+        out.push(rex.chrome.Divider { line: divider.line, hot })
+    }
+    out
+}
+
+/// The border that a press would take hold of.
+fn App.divider_under(a: App) -> Option<str> {
+    let (x, y) = a.pointer?
+    if !(a.grip is .None) || a.over_chrome { return .None }
+    let placement = a.client.placement()
+    let divider = placement.divider_at(x, y, a.metrics.panes.separator_grab / 2.0)?
+    .Some(divider.split_id.clone())
+}
+
+priv fn minimized_rows(mut a: App) -> Vec<rex.chrome.Minimized> {
+    let out: Vec<rex.chrome.Minimized> = []
+    for layer in a.client.placement().minimized {
+        let name = a.client.block_name(layer.block_ids.get_cloned(0) ?? "")
+        out.push(rex.chrome.Minimized { id: a.ids.number(.Layer(layer.layer_id.clone())), name, word: .None })
+    }
+    out
+}
+
+priv fn empty_stage(hosts: Vec<rex.client.HostRow>, shown: rex.client.Shown, now: u64) -> rex.chrome.Empty {
+    let (host, session) = current(hosts, shown)
+    let .Some(h) = host else {
+        return rex.chrome.Empty { title: "No servers", detail: "Add a host to see its sessions here.", action: .Some(("Add a host", .AddHost)) }
+    }
+    match h.phase {
+        .Connecting => rex.chrome.Empty { title: "Connecting to ${h.name}", detail: "", action: .None },
+        .Waiting { why, .. } => rex.chrome.Empty { title: "${h.name} is offline", detail: "$why ${phase_note(h.phase, now)}.", action: .Some(("Try now", .Reconnect)) },
+        .Unsupported { why } => rex.chrome.Empty { title: "${h.name} can't be used", detail: why.clone(), action: .Some(("Try again", .Reconnect)) },
+        .Online => if session is .Some(_) {
+            rex.chrome.Empty { title: "Nothing here yet", detail: "This session has no tabs.", action: .Some(("New tab", .NewTab)) }
+        } else {
+            rex.chrome.Empty { title: "No sessions on ${h.name}", detail: "Sessions keep running when this window closes.", action: .Some(("New session", .NewSession)) }
+        },
+    }
+}
+
+priv fn App.key_hints(a: App) -> Option<rex.chrome.Keys> {
+    if a.client.key_state() is .Some(state) {
+        let typed = std.text.join(state.typed, " ")
+        let title = match state.mode {
+            .Some(mode) if typed.is_empty() => mode,
+            .Some(mode) => "$mode: $typed",
+            .None => typed,
+        }
+        return .Some(rex.chrome.Keys { title, hints: [(hint.key.clone(), hint_text(a, hint.next)) for hint in state.hints] })
+    }
+    let i = a.focused_terminal()?
+    let title = a.terminals[i].screen.mode_text()?
+    .Some(rex.chrome.Keys { title, hints: [] })
+}
+
+/// What the action behind a key is called.
+priv fn hint_text(a: App, next: rex.keys.HintNext) -> str {
+    match next {
+        .Continues => "more",
+        .Runs { action, .. } => match a.client.commands().find({ c => c.action == action }) {
+            .Some(command) => command.title,
+            .None => action.clone(),
+        },
+    }
+}
+
+priv fn App.sync_title(mut a: App, hosts: Vec<rex.client.HostRow>, shown: rex.client.Shown) {
+    let (_, session) = current(hosts, shown)
+    let title = match session {
+        .Some(s) => match s.tabs.find({ t => t.current }) { .Some(tab) => "${tab.name} · ${s.name}", .None => s.name },
+        .None => "rex-blood",
+    }
+    if title == a.title { return }
+    a.title = title.clone()
+    a.errands.push(.Retitle(title))
+}
+
+/// What the panels need to know. Not cheap: ask only while one is open or about to be.
+fn App.facts(a: App, hosts: Vec<rex.client.HostRow>, shown: rex.client.Shown) -> rex.panels.Facts {
+    let problems = problem_lines(a.info.config_path, a.config_file)
+    for d in a.client.diagnostics() { problems.push(if d.source.is_empty() { d.message.clone() } else { "${d.source}: ${d.message}" }) }
+    rex.panels.Facts {
+        config: a.config.clone()
+        set: a.config_file.set.clone()
+        state: a.state.clone()
+        config_path: a.info.config_path.clone()
+        config_writable: a.info.config_writable
+        state_path: a.info.state_path.clone()
+        commands: a.client.commands()
+        hosts: hosts.clone()
+        shown: shown.clone()
+        dark: wants_dark(a.config, a.dark)
+        theme: a.theme.id.clone()
+        version: a.info.version.clone()
+        problems
+        pane: match a.client.focused_pane() {
+            .Some(pane) => match a.client.panes().find({ p => p.pane == .Some(pane) }) { .Some(row) => .Some((pane, row.name)), .None => .None }
+            .None => .None
+        }
+    }
+}
+
+fn App.facts_now(a: App) -> rex.panels.Facts { a.facts(a.client.hosts(), a.client.shown()) }
+
+/// Whether the terminal with this number is on show.
+fn App.is_visible(a: App, id: u64) -> bool { a.picture.panes.any({ p => p.id == id }) }

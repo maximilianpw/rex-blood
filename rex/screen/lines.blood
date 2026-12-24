@@ -1,0 +1,218 @@
+namespace rex.screen
+
+/// A cell of the history. Rows count from the oldest line that is kept.
+@derive(Copy, Eq, Show)
+struct Place { row: u64, col: u64 }
+
+/// What copy mode reads of a terminal.
+trait Lines {
+    fn width(t: Self) -> u64
+    /// How many rows are on the screen at once.
+    fn height(t: Self) -> u64
+    /// How many rows there are, with the ones on the screen.
+    fn row_count(t: Self) -> u64
+    /// 0 for a cell nothing was written to, `TAIL` for the second half of a wide character.
+    fn letter(t: Self, row: u64, col: u64) -> u32
+    /// Whether the line goes on in the next row.
+    fn continues(t: Self, row: u64) -> bool
+}
+
+const TAIL: u32 = 0xffff_ffff
+/// Several characters that make up one letter, whichever it is.
+const CLUSTER: u32 = 0xfffd
+
+impl Lines for vt.Terminal {
+    fn width(t: vt.Terminal) -> u64 { t.cols() }
+    fn height(t: vt.Terminal) -> u64 { t.rows() }
+    fn row_count(t: vt.Terminal) -> u64 { screen_of(t).pages.total_rows }
+    fn letter(t: vt.Terminal, row: u64, col: u64) -> u32 {
+        let pages = screen_of(t).pages
+        if row >= pages.total_rows || col >= t.cols() { return 0 }
+        let at = pages.locate(row)
+        let page = at.page_id.to_u64()
+        // A compressed page has no cells to read.
+        let cell = if pages.pages[page].is_cold() { t.scrollback_cell(row, col) } else { vt.Cell.from_raw(std.buf.get<u64>(pages.pages[page].cells, at.cell_off + col)) }
+        if cell.width_bits() == vt.WIDE_TAIL { return TAIL }
+        let tag = cell.tag_bits()
+        if tag == vt.TAG_GRAPHEME { CLUSTER } else if tag == vt.TAG_CODEPOINT { cell.codepoint() } else { 0 }
+    }
+    fn continues(t: vt.Terminal, row: u64) -> bool {
+        row < screen_of(t).pages.total_rows && screen_of(t).row_meta(row).is_wrapped()
+    }
+}
+
+fn screen_of(t: vt.Terminal) -> view vt.Screen { if t.is_alt_screen() { t.alt } else { t.primary } }
+
+/// Where a word ends depends on these. With `big` words everything between spaces is one.
+@derive(Copy, Eq, Show)
+priv enum Class { Blank, Word, Mark }
+
+priv fn is_blank(letter: u32) -> bool { letter == 0 || letter == ' ' }
+
+priv fn class_of(letter: u32, big: bool) -> Class {
+    if is_blank(letter) { return .Blank }
+    if big || letter == '_' || letter == TAIL { return .Word }
+    if letter < 128 { return if std.text.is_ascii_alnum(letter.to_u8()) { .Word } else { .Mark } }
+    let .Some(c) = std.text.Char.check(letter) else { return .Word }
+    if std.text.is_alphanumeric(c) || letter == CLUSTER { .Word } else { .Mark }
+}
+
+priv fn class_at<L: Lines>(lines: L, p: Place, big: bool) -> Class { class_of(lines.letter(p.row, p.col), big) }
+
+/// The next cell and whether a line ended before it.
+priv fn after<L: Lines>(lines: L, p: Place) -> Option<(Place, bool)> {
+    let col = p.col + 1
+    if col < lines.width() && lines.letter(p.row, col) == TAIL { col += 1 }
+    if col < lines.width() { return .Some((Place { row: p.row, col }, false)) }
+    if p.row + 1 >= lines.row_count() { return .None }
+    .Some((Place { row: p.row + 1, col: 0 }, !lines.continues(p.row)))
+}
+
+/// The cell before and whether a line ended after it.
+priv fn before<L: Lines>(lines: L, p: Place) -> Option<(Place, bool)> {
+    if p.col > 0 { return .Some((head(lines, Place { row: p.row, col: p.col - 1 }), false)) }
+    if p.row == 0 { return .None }
+    .Some((head(lines, Place { row: p.row - 1, col: lines.width() - 1 }), !lines.continues(p.row - 1)))
+}
+
+/// The first half of a wide character, for a place on its second.
+fn head<L: Lines>(lines: L, p: Place) -> Place {
+    if p.col > 0 && lines.letter(p.row, p.col) == TAIL { Place { row: p.row, col: p.col - 1 } } else { p }
+}
+
+/// The column of the last thing written in a row, or 0.
+fn last_col<L: Lines>(lines: L, row: u64) -> u64 {
+    let col = lines.width()
+    while col > 0 {
+        col -= 1
+        if !is_blank(lines.letter(row, col)) { return head(lines, Place { row, col }).col }
+    }
+    0
+}
+
+fn first_col<L: Lines>(lines: L, row: u64) -> u64 {
+    for col in 0..lines.width() { if !is_blank(lines.letter(row, col)) { return col } }
+    0
+}
+
+fn is_blank_row<L: Lines>(lines: L, row: u64) -> bool {
+    for col in 0..lines.width() { if !is_blank(lines.letter(row, col)) { return false } }
+    true
+}
+
+/// Words stop at an empty line, as in vi, but not at the one they start from.
+priv fn is_stop<L: Lines>(lines: L, at: Place, from: Place) -> bool {
+    at.col == 0 && at.row != from.row && is_blank_row(lines, at.row)
+}
+
+/// To the start of the next word.
+fn word_forward<L: Lines>(lines: L, from: Place, big: bool) -> Place {
+    let at = from
+    let kind = class_at(lines, from, big)
+    while kind != .Blank {
+        let .Some((next, ended)) = after(lines, at) else { return at }
+        at = next
+        if ended || class_at(lines, at, big) != kind { break }
+    }
+    while class_at(lines, at, big) == .Blank {
+        if is_stop(lines, at, from) { return at }
+        let .Some((next, _)) = after(lines, at) else { return Place { row: at.row, col: last_col(lines, at.row) } }
+        at = next
+    }
+    at
+}
+
+/// To the end of this word, or of the next one when already there.
+fn word_end<L: Lines>(lines: L, from: Place, big: bool) -> Place {
+    let .Some((at, _)) = after(lines, from) else { return from }
+    while class_at(lines, at, big) == .Blank {
+        let .Some((next, _)) = after(lines, at) else { return Place { row: at.row, col: last_col(lines, at.row) } }
+        at = next
+    }
+    let kind = class_at(lines, at, big)
+    loop {
+        let .Some((next, ended)) = after(lines, at) else { return at }
+        if ended || class_at(lines, next, big) != kind { return at }
+        at = next
+    }
+}
+
+/// To the start of this word, or of the one before when already there.
+fn word_back<L: Lines>(lines: L, from: Place, big: bool) -> Place {
+    let .Some((at, _)) = before(lines, from) else { return from }
+    while class_at(lines, at, big) == .Blank {
+        if is_stop(lines, at, from) { return at }
+        let .Some((next, _)) = before(lines, at) else { return at }
+        at = next
+    }
+    let kind = class_at(lines, at, big)
+    loop {
+        let .Some((next, ended)) = before(lines, at) else { return at }
+        if ended || class_at(lines, next, big) != kind { return at }
+        at = next
+    }
+}
+
+/// To the empty line after this paragraph, or the end of everything.
+fn paragraph_forward<L: Lines>(lines: L, from: Place) -> Place {
+    let last = lines.row_count() - 1
+    let row = from.row
+    while row < last && is_blank_row(lines, row) { row += 1 }
+    while row < last && !is_blank_row(lines, row) { row += 1 }
+    Place { row, col: if row == last { last_col(lines, row) } else { 0 } }
+}
+
+fn paragraph_back<L: Lines>(lines: L, from: Place) -> Place {
+    let row = from.row
+    while row > 0 && is_blank_row(lines, row) { row -= 1 }
+    while row > 0 && !is_blank_row(lines, row) { row -= 1 }
+    Place { row, col: 0 }
+}
+
+/// To the bracket that belongs to the first one at or after `from` in its row.
+fn matching_bracket<L: Lines>(lines: L, from: Place) -> Option<Place> {
+    for col in from.col..lines.width() {
+        let own = lines.letter(from.row, col)
+        let (other, opens): (u32, bool) = match own {
+            '(' => (')', true),
+            '[' => (']', true),
+            '{' => ('}', true),
+            ')' => ('(', false),
+            ']' => ('[', false),
+            '}' => ('{', false),
+            _ => continue,
+        }
+        let at = Place { row: from.row, col }
+        let depth: u64 = 1
+        loop {
+            let .Some((next, _)) = (if opens { after(lines, at) } else { before(lines, at) }) else { return .None }
+            at = next
+            let letter = lines.letter(at.row, at.col)
+            if letter == own { depth += 1 }
+            if letter == other { depth -= 1 }
+            if depth == 0 { return .Some(at) }
+        }
+    }
+    .None
+}
+
+/// A search for one letter in its line.
+@derive(Copy, Eq, Show)
+struct LetterFind {
+    letter: u32
+    forward: bool
+    /// Stops next to the letter and not on it.
+    short: bool
+}
+
+/// `again` steps over the letter that a short search already stands next to.
+fn find_letter<L: Lines>(lines: L, from: Place, find: LetterFind, again: bool) -> Option<Place> {
+    let at = from
+    let skip = find.short && again
+    loop {
+        let .Some((next, ended)) = (if find.forward { after(lines, at) } else { before(lines, at) }) else { return .None }
+        if ended { return .None }
+        if lines.letter(next.row, next.col) == find.letter && !(skip && at == from) { return .Some(if find.short { at } else { next }) }
+        at = next
+    }
+}

@@ -1,0 +1,255 @@
+namespace rex.panels
+
+priv fn settings_of(p: Panels, facts: Facts) -> rex.chrome.Settings {
+    match p.overlay(facts) {
+        .Settings(settings) => settings,
+        _ => rex.chrome.Settings { pages: [], page: 0, sections: [], banner: "" },
+    }
+}
+
+priv fn page_of(page: u64, facts: Facts) -> rex.chrome.Settings {
+    let p = opened(.OpenSettings, facts)
+    let _ = p.told_intent(.Page { index: page }, facts)
+    settings_of(p, facts)
+}
+
+priv fn rows_of(settings: rex.chrome.Settings) -> Vec<rex.chrome.Setting> {
+    let rows: Vec<rex.chrome.Setting> = []
+    for section in settings.sections { for row in section.rows { rows.push(row.clone()) } }
+    rows
+}
+
+@derive(Eq, Show)
+priv struct Absent { what: str }
+
+priv fn setting_named(label: str, facts: Facts) -> rex.chrome.Setting fails { Absent } {
+    for page in 0..8 {
+        for row in rows_of(page_of(page, facts)) { if row.label == label { return row.clone() } }
+    }
+    fail Absent { what: label.clone() }
+}
+
+priv fn change(label: str, to: rex.chrome.Change, facts: Facts) -> Vec<Does> {
+    for page in 0..8 {
+        for row in rows_of(page_of(page, facts)) {
+            if row.label == label {
+                let p = opened(.OpenSettings, facts)
+                let _ = p.told_intent(.Page { index: page }, facts)
+                return p.told_intent(.Change { id: row.id, to }, facts)
+            }
+        }
+    }
+    []
+}
+
+priv fn saved(does: Vec<Does>) -> rex.config.State fails { Absent } {
+    if does.len() == 1 && does[0] is .Save(state) { state.clone() } else { fail Absent { what: "$does" } }
+}
+
+/// The change that every control of this kind takes, if it changes something by itself.
+priv fn change_for(control: rex.chrome.Control) -> Option<rex.chrome.Change> {
+    match control {
+        .Switch(_) => .Some(.Toggle),
+        .Choice { options, chosen } => .Some(.Choose { index: if chosen == 0 { options.len() - 1 } else { 0 } }),
+        .Stepper { can_more, .. } => .Some(if can_more { .More } else { .Less }),
+        .Button(_) | .Theme { .. } | .Keys(_) | .Text(_) => .None,
+    }
+}
+
+test "every switch, choice and stepper changes its own setting, and shows it" {
+    let facts = sample_facts()
+    let changed: u64 = 0
+    for page in 0..8 {
+        for row in rows_of(page_of(page, facts)) {
+            let .Some(to) = change_for(row.control) else { continue }
+            let p = opened(.OpenSettings, facts)
+            let _ = p.told_intent(.Page { index: page }, facts)
+            let state = saved(p.told_intent(.Change { id: row.id, to }, facts))?
+            assert state != facts.state
+            let after = rows_of(settings_of(p, facts.with_state(state)))
+            let before = rows_of(settings_of(p, facts))
+            let others: Vec<str> = []
+            for other in before {
+                let .Some(now) = after.find({ known => known.id == other.id }) else { continue }
+                if now.control != other.control { others.push(other.label.clone()) }
+            }
+            assert others.contains(row.label)
+            changed += 1
+        }
+    }
+    assert changed == 42
+}
+
+test "every setting of config.toml is on a page, but for hosts and shortcuts, which the app has no say in" {
+    let facts = sample_facts()
+    let missing: Vec<str> = []
+    for setting in rex.config.settings() {
+        facts.set = [setting.path.clone()]
+        let found = false
+        for page in 0..8 { found = found || rows_of(page_of(page, facts)).any({ row => row.managed }) }
+        if !found { missing.push(setting.path.clone()) }
+    }
+    assert std.text.join(missing, " ") == "hosts shortcuts.replace_defaults shortcuts.bindings shortcuts.removals"
+}
+
+test "a managed setting is marked, explained and left alone" {
+    let facts = sample_facts()
+    facts.set = [setting.path.clone() for setting in rex.config.settings()]
+    let marked: u64 = 0
+    for page in 0..8 {
+        let settings = page_of(page, facts)
+        for row in rows_of(settings) {
+            if !row.managed { continue }
+            marked += 1
+            assert settings.banner.contains(facts.config_path)
+            let p = opened(.OpenSettings, facts)
+            let _ = p.told_intent(.Page { index: page }, facts)
+            for to in [rex.chrome.Change.Toggle, .Less, .More, .Press, .Choose { index: 1 }] {
+                assert p.told_intent(.Change { id: row.id, to }, facts).is_empty()
+            }
+            assert settings_of(p, facts).page == page
+        }
+    }
+    assert marked > 40
+    facts.config_writable = false
+    assert page_of(0, facts).banner.contains("read-only")
+    facts.set = []
+    assert page_of(0, facts).banner == ""
+}
+
+test "steppers stop at their ends and find their steps again" {
+    let facts = sample_facts()
+    facts.config.font.size = 48.0
+    let size = setting_named("Size", facts)?
+    assert size.control == .Stepper { text: "48 pt", can_less: true, can_more: false }
+    assert change("Size", .More, facts).is_empty()
+    assert saved(change("Size", .Less, facts))?.font_size == .Some(47.5)
+    facts.config.font.size = 13.3
+    assert saved(change("Size", .More, facts))?.font_size == .Some(13.5)
+    assert saved(change("Size", .Less, facts))?.font_size == .Some(13.0)
+    facts.config.font.line_height = 1.15
+    assert saved(change("Line height", .More, facts))?.line_height == .Some(1.2)
+}
+
+test "bold text goes back to automatic, and padding to the same on every side" {
+    let facts = sample_facts()
+    let state = saved(change("Weight of bold text", .More, facts))?
+    assert state.font_bold_weight is .Some(_)
+    assert saved(change("Weight of bold text", .Less, facts.with_state(state)))?.font_bold_weight == .None
+    let more = saved(change("Space above and below", .More, facts))?
+    assert more.pane_padding_vertical is .Some(_)
+    assert saved(change("Space above and below", .Less, facts.with_state(more)))?.pane_padding_vertical == .None
+}
+
+test "a time to undo from the file is offered among the others" {
+    let facts = sample_facts()
+    facts.config.closing.undo = .Seconds(45)
+    let row = setting_named("Undo close", facts)?
+    assert row.control == .Choice { options: ["Off", "10 s", "30 s", "45 s", "1 min", "5 min", "10 min"], chosen: 3 }
+    assert saved(change("Undo close", .Choose { index: 0 }, facts))?.undo_close == .Some(.Off)
+}
+
+test "a theme of its own for the terminals starts with the one on show" {
+    let facts = sample_facts()
+    assert (try setting_named("Terminal theme", facts)) == .Err(Absent { what: "Terminal theme" })
+    let state = saved(change("Terminal colours", .Choose { index: 2 }, facts))?
+    assert state.terminal_theme == .Some(.Named("catppuccin_mocha"))
+    assert setting_named("Terminal theme", facts.with_state(state))?.control is .Theme { chosen: true, .. }
+}
+
+test "a theme and a font open their own panel over the settings" {
+    let facts = sample_facts()
+    let p = opened(.OpenSettings, facts)
+    let _ = p.tap("down", facts)?
+    let light = setting_named("Light theme", facts)?
+    assert p.told_intent(.Change { id: light.id, to: .Press }, facts).is_empty()
+    assert list_of(p, facts).title == "Light Theme"
+    let _ = p.type_text("latte", facts)
+    let chosen = p.tap("enter", facts)?
+    assert chosen[0] is .Save(state) && state.light_theme == .Some("catppuccin_latte")
+    assert settings_of(p, facts).page == 1
+    let _ = p.tap("down", facts)?
+    let font = setting_named("Font", facts)?
+    assert p.told_intent(.Change { id: font.id, to: .Press }, facts).is_empty()
+    let _ = p.type_text("Iosevka", facts)
+    assert saved(p.tap("enter", facts)?)?.font_family == .Some("Iosevka")
+    assert settings_of(p, facts).page == 2
+    let fallbacks = setting_named("Fallback fonts", facts)?
+    assert p.told_intent(.Change { id: fallbacks.id, to: .Press }, facts).is_empty()
+    let _ = p.type_text("Noto Emoji, ,Noto Sans", facts)
+    assert saved(p.tap("enter", facts)?)?.font_fallbacks == .Some(["Noto Emoji", "Noto Sans"])
+}
+
+test "keys turn the pages, all the way round" {
+    let facts = sample_facts()
+    let p = opened(.OpenSettings, facts)
+    assert settings_of(p, facts).pages[0] == "General"
+    let _ = p.tap("up", facts)?
+    assert settings_of(p, facts).page == 7
+    let _ = p.tap("tab", facts)?
+    assert settings_of(p, facts).page == 0
+    let _ = p.told_intent(.Page { index: 3 }, facts)
+    assert settings_of(p, facts).page == 3
+    assert p.type_text("abc", facts).is_empty()
+}
+
+test "the hosts page says how each one is, and leads to adding, retrying and removing" {
+    let facts = sample_facts()
+    let workshop = setting_named("Workshop", facts)?
+    assert workshop.help == "This computer"
+    assert workshop.control == .Text("Online")
+    assert setting_named("Build box", facts)?.help == "Nobody answered at that address."
+    assert change("Build box", .Press, facts) == [.Reconnect { host: host_id(2) }]
+    assert change("Allow Build box", .Toggle, facts)[0] is .Save(state) && state.hosts[0].remote_control
+    let p = opened(.OpenSettings, facts)
+    let _ = p.told_intent(.Page { index: 5 }, facts)
+    let remove = setting_named("Remove a host", facts)?
+    let _ = p.told_intent(.Change { id: remove.id, to: .Press }, facts)
+    assert labels(list_of(p, facts).rows) == ["Build box"]
+}
+
+test "the shortcuts page lists every shortcut and where it comes from" {
+    let facts = sample_facts()
+    facts.bindings = [
+        rex.wire.Binding { keys: ["ctrl+,"], action: "client.settings", args: "{}", mode: .None, source: "linux" },
+        rex.wire.Binding { keys: ["ctrl+b", "v"], action: "pane.split.right", args: "{}", mode: .None, source: "config.lua" },
+        rex.wire.Binding { keys: ["h"], action: "pane.resize", args: "{\"direction\":\"left\"}", mode: .Some("resize"), source: "config.lua" },
+        rex.wire.Binding { keys: ["alt+d"], action: "deploy", args: "{\"to\":\"staging\"}", mode: .None, source: "Workshop" },
+    ]
+    let settings = page_of(6, facts)
+    let rows = rows_of(settings)
+    assert settings_label(rows, "Settings…") == .Some((.Keys(["Ctrl+,"]), ""))
+    assert settings_label(rows, "Split Pane Right") == .Some((.Keys(["Ctrl+B", "V"]), "config.lua"))
+    assert settings_label(rows, "Resize Pane") == .Some((.Keys(["H"]), "In the mode resize. config.lua"))
+    assert settings_label(rows, "Deploy to Staging") == .Some((.Keys(["Alt+D"]), "Workshop"))
+}
+
+priv fn settings_label(rows: Vec<rex.chrome.Setting>, label: str) -> Option<(rex.chrome.Control, str)> {
+    for row in rows { if row.label == label { return .Some((row.control.clone(), row.help.clone())) } }
+    .None
+}
+
+test "typing on the shortcuts page searches it" {
+    let facts = sample_facts()
+    let p = opened(.OpenSettings, facts)
+    let _ = p.told_intent(.Page { index: 6 }, facts)
+    let _ = p.type_text("split ctrl", facts)
+    let rows = rows_of(settings_of(p, facts))
+    assert [row.label.clone() for row in rows] == ["Search", "Split Pane Right"]
+    assert rows[0].control == .Text("split ctrl")
+    let _ = p.type_text("q", facts)
+    let sections = settings_of(p, facts).sections
+    assert sections[sections.len() - 1].note == "No shortcut matches “split ctrlq”."
+}
+
+test "the last page has the version, the files and the problems" {
+    let facts = sample_facts()
+    facts.problems = ["config.toml: font.size must be a number."]
+    assert setting_named("Version", facts)?.control == .Text("0.1.0")
+    assert change("Settings file", .Press, facts) == [.Copy(facts.config_path.clone())]
+    facts.config_writable = false
+    assert setting_named("Settings file, read-only", facts)?.help == facts.config_path
+    let shown = page_of(7, facts)
+    let all = std.text.join([std.text.join([row.label.clone(), row.help.clone()], " ") for row in rows_of(shown)], " ")
+    assert all.contains(facts.problems[0].clone())
+}

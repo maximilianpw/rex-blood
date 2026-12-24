@@ -1,0 +1,153 @@
+namespace rex.panels
+
+test "every command of the window's own opens its panel" {
+    let facts = sample_facts()
+    let own: Vec<rex.keys.Command> = [
+        .TogglePalette, .SwitchSession, .SwitchHost, .ChooseTheme { name: .None }, .AddHost, .RemoveHost,
+        .ReconnectHost { host: .None }, .OpenSettings, .RenameSession, .RenameTab, .RenamePane,
+        .MoveTabToSession { to: .Choose }, .MovePaneToTab,
+    ]
+    for command in own {
+        let p = Panels.new()
+        assert p.open(command, facts)
+        assert p.is_open()
+        assert !(p.overlay(facts) is .None)
+    }
+    for info in rex.keys.catalogue() {
+        let .Some(command) = rex.keys.Command.parse(info.name, "{}") else { continue }
+        let p = Panels.new()
+        assert p.open(command, facts) == own.contains(command)
+        assert p.is_open() == own.contains(command)
+    }
+}
+
+test "a command that says what it wants is the window's to carry out" {
+    let facts = sample_facts()
+    let p = Panels.new()
+    assert !p.open(.ChooseTheme { name: .Some("nord") }, facts)
+    assert !p.open(.ReconnectHost { host: .Some("Build box") }, facts)
+    assert !p.open(.MoveTabToSession { to: .Next }, facts)
+    assert !p.is_open()
+}
+
+test "renaming needs something on show" {
+    let facts = sample_facts()
+    facts.shown = .NoSession { host: host_id(1) }
+    facts.pane = .None
+    let p = Panels.new()
+    let commands: Vec<rex.keys.Command> = [.RenameSession, .RenameTab, .RenamePane, .MoveTabToSession { to: .Choose }]
+    for command in commands { assert !p.open(command, facts) }
+}
+
+test "opening something that is already open puts it on top" {
+    let facts = sample_facts()
+    let p = opened(.OpenSettings, facts)
+    assert p.open(.TogglePalette, facts)
+    assert p.open(.OpenSettings, facts)
+    assert p.overlay(facts) is .Settings(_)
+    assert p.tap("escape", facts)?.is_empty()
+    assert p.overlay(facts) is .List(_)
+    assert p.tap("escape", facts)?.is_empty()
+    assert !p.is_open()
+}
+
+test "nothing is used while nothing is open" {
+    let facts = sample_facts()
+    let p = Panels.new()
+    let does: Vec<Does> = []
+    assert !p.press(press_of("enter")?, facts, mut does)
+    p.paste("text", facts, mut does)
+    p.on(.Accept, facts, mut does)
+    assert does.is_empty()
+    assert p.overlay(facts) is .None
+}
+
+test "a panel uses every key but the shortcuts that make sense over it" {
+    let facts = sample_facts()
+    let p = opened(.SwitchSession, facts)
+    let does: Vec<Does> = []
+    assert !p.press(press_of("ctrl+shift+p")?, facts, mut does)
+    assert !p.press(press_of("ctrl+,")?, facts, mut does)
+    for chord in ["alt+d", "ctrl+b", "f5", "alt+x", "a", "ctrl+shift+a"] { assert p.press(press_of(chord)?, facts, mut does) }
+    assert does.is_empty()
+    assert p.is_open()
+}
+
+test "the keymap in force decides which keys go through, before the shortcuts of the palette" {
+    let facts = sample_facts()
+    facts.bindings = [
+        rex.wire.Binding { keys: ["alt+p"], action: "client.palette.toggle" },
+        rex.wire.Binding { keys: ["alt+m"], action: "client.palette.toggle", mode: .Some("resize") },
+        rex.wire.Binding { keys: ["alt+w"], action: "client.close" },
+    ]
+    let p = opened(.SwitchSession, facts)
+    let does: Vec<Does> = []
+    assert !p.press(press_of("alt+p")?, facts, mut does)
+    assert p.press(press_of("alt+m")?, facts, mut does)
+    assert p.press(press_of("ctrl+shift+p")?, facts, mut does)
+    assert p.is_open()
+    assert p.press(press_of("alt+w")?, facts, mut does)
+    assert !p.is_open()
+}
+
+test "a key held down chooses nothing" {
+    let facts = sample_facts()
+    let p = opened(.TogglePalette, facts)
+    let does: Vec<Does> = []
+    let held = rex.keys.Press { repeat: true, ..press_of("enter")? }
+    assert p.press(held, facts, mut does)
+    assert does.is_empty()
+    assert p.is_open()
+}
+
+test "a confirmation comes back as confirmed, once" {
+    let facts = sample_facts()
+    let ask = rex.client.Confirm { title: "Close this pane?", body: "make is still running.", accept: "Close Pane", destructive: true }
+    let p = Panels.new()
+    p.confirm(ask, .Run(.ClosePane))
+    assert p.overlay(facts) == .Confirm(rex.chrome.Confirm { title: "Close this pane?", body: "make is still running.", accept: "Close Pane", destructive: true })
+    assert p.tap("x", facts)?.is_empty()
+    assert p.tap("enter", facts)? == [.Confirmed(.Run(.ClosePane))]
+    assert !p.is_open()
+    p.confirm(ask, .Run(.ClosePane))
+    assert p.tap("escape", facts)?.is_empty()
+    assert !p.is_open()
+    p.confirm(ask, .Run(.ClosePane))
+    assert p.told_intent(.Dismiss, facts).is_empty()
+    assert !p.is_open()
+}
+
+test "the pointer moves the same selection as the keys" {
+    let facts = sample_facts()
+    let p = opened(.TogglePalette, facts)
+    let rows = list_of(p, facts).rows
+    let zoom = row_named(rows, "Zoom Pane")
+    assert p.told_intent(.Hover { id: zoom.id }, facts).is_empty()
+    assert selected_label(p, facts) == "Zoom Pane"
+    let _ = p.tap("down", facts)?
+    let _ = p.tap("up", facts)?
+    assert selected_label(p, facts) == "Zoom Pane"
+    assert p.told_intent(.Row { id: zoom.id }, facts) == [.Run(.ZoomPane)]
+    assert !p.is_open()
+}
+
+test "editing the query" {
+    let facts = sample_facts()
+    let p = opened(.TogglePalette, facts)
+    let _ = p.type_text("Split Right", facts)
+    assert list_of(p, facts).query.text == "Split Right"
+    let _ = p.tap("ctrl+w", facts)?
+    assert list_of(p, facts).query.text == "Split "
+    let _ = p.tap("ctrl+a", facts)?
+    assert p.tap("ctrl+c", facts)? == [.Copy("Split ")]
+    assert p.tap("ctrl+shift+c", facts)? == [.Copy("Split ")]
+    assert p.tap("ctrl+x", facts)? == [.Copy("Split ")]
+    assert list_of(p, facts).query.text.is_empty()
+    assert p.tap("ctrl+v", facts)? == [.Run(.Paste)]
+    assert p.tap("ctrl+shift+v", facts)? == [.Run(.Paste)]
+    let does: Vec<Does> = []
+    p.paste("clo\nse", facts, mut does)
+    assert list_of(p, facts).query.text == "clo se"
+    let _ = p.tap("ctrl+u", facts)?
+    assert list_of(p, facts).query.text.is_empty()
+}

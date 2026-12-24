@@ -3,6 +3,7 @@
   stdenv,
   blood,
   blood-cc,
+  blood-packages,
   copyDesktopItems,
   makeDesktopItem,
   versionCheckHook,
@@ -22,7 +23,7 @@ stdenv.mkDerivation {
       ../workspace.blood
     ];
   };
-  postUnpack = "cp -R --no-preserve=mode ${blood.src}/{std,pkg} $sourceRoot/";
+  postUnpack = "cp -R --no-preserve=mode ${blood-packages}/{std,pkg} $sourceRoot/";
 
   strictDeps = true;
   nativeBuildInputs = [

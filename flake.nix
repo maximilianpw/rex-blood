@@ -27,7 +27,8 @@
       pkgs = nixpkgs.legacyPackages.${system};
       blood = pkgs.callPackage blood-recipe.outPath { };
       blood-cc = pkgs.callPackage ./nix/blood-cc.nix { inherit blood; };
-      rex-blood = pkgs.callPackage ./nix/package.nix { inherit blood blood-cc; };
+      blood-packages = pkgs.callPackage ./nix/blood-packages.nix { inherit blood; };
+      rex-blood = pkgs.callPackage ./nix/package.nix { inherit blood blood-cc blood-packages; };
     in
     {
       packages.${system} = {
@@ -39,8 +40,8 @@
 
       apps.${system}.vendor = {
         type = "app";
-        program = pkgs.lib.getExe (pkgs.callPackage ./nix/vendor.nix { inherit blood; });
-        meta.description = "Copy the pinned Blood packages into std/ and pkg/";
+        program = pkgs.lib.getExe (pkgs.callPackage ./nix/vendor.nix { inherit blood blood-packages; });
+        meta.description = "Copy the pinned Blood packages, with our patches, into std/ and pkg/";
       };
 
       devShells.${system}.default = pkgs.mkShellNoCC {

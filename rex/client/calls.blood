@@ -1,0 +1,161 @@
+namespace rex.client
+
+/// How long keys are held off while a new pane is on its way.
+priv const AWAIT_TIMEOUT: u64 = 3_000_000_000
+
+/// What an answer is for.
+@derive(Eq, Show)
+enum Purpose {
+    View { session: str }
+    Attach { session: str }
+    Wish { session: str }
+    Own { session: str, blocks: Vec<str> }
+    Resize { pane: rex.link.PaneId }
+    /// Input, and requests whose refusal shows by itself.
+    Nothing
+    /// Text for a terminal. `failed` says so when it is refused, without a full stop.
+    Typed { failed: str }
+    Key
+    /// A change to a session, or with an empty `session` to something else.
+    Said { session: str, failed: str }
+    CreateSession
+    SentTab { session: str, to: str, window: str }
+    MovedOut { session: str, block: str }
+    Undone
+    Read(Read)
+    Keymap { for_host: rex.link.HostId, step: Step }
+    Hosts
+    Sessions
+    Action { action: str }
+    Foreign { asker: rex.link.HostId, call_id: str }
+    CopyPart { spot: Spot, id: u64, so_far: str }
+}
+
+struct Asked {
+    id: u64
+    host: rex.link.HostId
+    purpose: Purpose
+    /// The host's clock when it was asked.
+    clock: u64
+}
+
+fn Client.ask(mut c: Client, i: u64, move purpose: Purpose, move request: rex.wire.Request, _now: u64) -> u64 needs { rex.link.Rex } {
+    let id = c.next_call
+    c.next_call += 1
+    let host = c.hosts[i].id
+    c.calls.push(Asked { id, host, purpose: move purpose, clock: c.hosts[i].clock })
+    rex.link.Rex.send(host, .Call { id, request: move request })
+    id
+}
+
+fn Client.on_answer(mut c: Client, host: rex.link.HostId, id: u64, move result: Result<std.json.Value, rex.link.CallError>, now: u64) needs { rex.link.Rex } {
+    let .Some(at) = c.calls.find_index { asked => asked.id == id } else { return }
+    let .Some(asked) = c.calls.try_remove(at) else { return }
+    let .Some(i) = c.host_at(host) else { return }
+    match asked.purpose {
+        .View { session } => c.on_view_answer(i, session, false, result, asked.clock, now)
+        .Attach { session } => c.on_view_answer(i, session, true, result, asked.clock, now)
+        .Wish { session } => c.on_wish(i, session, id, result, now)
+        .Own { session, blocks } => c.on_owned(i, session, blocks, result)
+        .Resize { pane } => c.on_resized(pane, now)
+        .Nothing => {}
+        .Typed { failed } => c.on_typed(failed, result)
+        .Key => c.on_typed("The shortcut failed", result)
+        .Said { session, failed } => c.on_done(i, session, id, failed, result, now)
+        .CreateSession => c.on_created(i, id, result, now)
+        .SentTab { session, to, window } => {
+            c.on_done(i, session, id, "The tab couldn't be moved", result, now)
+            if result is .Ok(_) { c.follow_tab(i, to, window, now) }
+        }
+        .MovedOut { session, block } => c.on_moved_out(i, session, block, id, result, now)
+        .Undone => c.on_undone(i, result, now)
+        .Read(read) => c.on_read(i, id, read, asked.clock, result, now)
+        .Keymap { for_host, step } => c.on_keymap(for_host, step, id, result, now)
+        .Hosts => c.on_listed(result)
+        .Sessions => c.on_sessions(i, result, now)
+        .Action { action } => c.on_action(i, action, result, now)
+        .Foreign { asker, call_id } => c.on_foreign_answer(i, asker, call_id, result, now)
+        .CopyPart { spot, id: copy, so_far } => c.on_copy_part(i, spot, copy, so_far, result, now)
+    }
+}
+
+fn Client.on_view_answer(
+    mut c: Client,
+    i: u64,
+    session: str,
+    attached: bool,
+    result: Result<std.json.Value, rex.link.CallError>,
+    clock: u64,
+    now: u64,
+) needs { rex.link.Rex } {
+    let .Some(j) = c.session_at(i, session) else { return }
+    if attached { c.hosts[i].sessions[j].attached = .No } else { c.hosts[i].sessions[j].asking = false }
+    match result {
+        .Ok(value) => {
+            let view = try { if attached { rex.wire.read_attached(value)? } else { rex.wire.read_view(value)? } } catch {
+                rex.wire.Malformed { why } => {
+                    c.say(.Error, "The server sent a session that can't be read: $why.")
+                    return
+                }
+            }
+            if attached { c.on_attached(i, view, clock) } else { c.take_view(i, j, view, clock) }
+            c.want_view(i, j, now)
+        }
+        .Err(.Refused(error)) => if error.status == 404 { c.on_session_gone(i, session) },
+        .Err(.Lost) | .Err(.NotSent) | .Err(.TooLong) => {}
+    }
+}
+
+/// The answer to a change that a command asked for.
+fn Client.on_done(
+    mut c: Client,
+    i: u64,
+    session: str,
+    call: u64,
+    failed: str,
+    result: Result<std.json.Value, rex.link.CallError>,
+    now: u64,
+) needs { rex.link.Rex } {
+    match result {
+        .Ok(value) => {
+            let revision: Option<u64> = match c.session_at(i, session) { .Some(j) => c.heard_revision(i, j, value, now), .None => .None }
+            c.on_awaited(i, call, revision)
+        }
+        .Err(error) => {
+            c.on_awaited(i, call, .None)
+            c.say(.Error, "$failed: ${c.reason(i, error)}")
+        }
+    }
+}
+
+/// Why a request failed, as the end of a sentence.
+fn Client.reason(c: Client, i: u64, error: rex.link.CallError) -> str {
+    match error {
+        .Refused(refusal) => {
+            let message = rex.model.clean_text(if refusal.message.is_empty() { refusal.code } else { refusal.message }, 300)
+            if message.ends_with(".") { message } else { "$message." }
+        }
+        .Lost => "the connection to ${c.hosts[i].name} was lost before it answered."
+        .NotSent => "${c.hosts[i].name} isn't connected."
+        .TooLong => "it is too long to send."
+    }
+}
+
+/// From here on keys would go to the wrong pane, until the view that `call` leads to is on show.
+fn Client.await_view(mut c: Client, call: u64, session: str, now: u64) {
+    c.awaiting = .Some(Awaited { call, session: session.clone(), until: now + AWAIT_TIMEOUT })
+}
+
+fn Client.on_awaited(mut c: Client, i: u64, call: u64, revision: Option<u64>) {
+    if !(c.awaiting is .Some(awaited) && awaited.call == call) { return }
+    let session = match c.awaiting { .Some(awaited) => awaited.session.clone(), .None => "" }
+    let is_there = match (revision, c.session_at(i, session)) {
+        (.Some(at), .Some(j)) => c.hosts[i].sessions[j].view is .Some(view) && view.revision >= at
+        _ => true
+    }
+    if is_there {
+        c.awaiting = .None
+        return
+    }
+    if c.awaiting is .Some(awaited) { c.awaiting = .Some(Awaited { call, session, revision, until: awaited.until }) }
+}

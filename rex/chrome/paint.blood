@@ -1,0 +1,258 @@
+namespace rex.chrome
+
+priv fn solid(color: rex.look.Rgb) -> ui.Color { ui.Color.srgb(color.r, color.g, color.b, 1.0) }
+
+/// A wash is meant for encoded sRGB, but the window blends in linear light, where the same alpha
+/// comes out weaker over dark and stronger over light. This is the alpha that gives the same colour
+/// over `under`.
+priv fn glaze(wash: rex.look.Wash, under: rex.look.Rgb) -> ui.Color {
+    let top = solid(wash.color)
+    let below = brightness(solid(under))
+    let reach = brightness(top) - below
+    if reach.abs() < 0.001 { return top.with_alpha(wash.alpha) }
+    let wanted = brightness(solid(wash.on(under)))
+    top.with_alpha(std.num.clamp((wanted - below) / reach, 0.0, 1.0))
+}
+
+priv fn brightness(c: ui.Color) -> f32 { 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b }
+
+priv fn rect(x: f32, y: f32, w: f32, h: f32) -> ui.Rect { ui.Rect.new(x, y, std.num.max(w, 0.0), std.num.max(h, 0.0)) }
+
+priv fn fixed(w: f32, h: f32, style: ui.StyleId) -> ui.Box { ui.Box.fixed(std.num.max(w, 0.0), std.num.max(h, 0.0)).with_style(style) }
+
+/// The box around one that is `x` and `y` away from the corner of a stack.
+priv fn at(x: f32, y: f32) -> ui.Box {
+    ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 } }
+}
+
+priv fn font_of(scene: Scene, style: rex.look.TextStyle, align: ui.TextAlign) -> ui.Font {
+    ui.Font.aligned(style.size, face_at(scene.faces, style.weight), align)
+}
+
+/// One line of text, centred between the top and the bottom of `area`. It ends in an ellipsis when
+/// it doesn't fit.
+priv fn write(mut v: ui.View<Intent>, scene: Scene, text: str, area: ui.Rect, style: rex.look.TextStyle, ink: rex.look.Rgb) {
+    write_aligned(mut v, scene, text, area, style, ink, .Left)
+}
+
+priv fn write_aligned(
+    mut v: ui.View<Intent>, scene: Scene, text: str, area: ui.Rect, style: rex.look.TextStyle, ink: rex.look.Rgb, align: ui.TextAlign,
+) {
+    if area.w <= 0.0 { return }
+    let _ = v.paint_text(text, ui.PaintText { at: area, color: solid(ink), font: font_of(scene, style, align), trim_cap: true })
+}
+
+priv fn line_height(style: rex.look.TextStyle) -> f32 { std.f32.round(style.size * 1.38) }
+
+/// Text broken between words and at its own line breaks. A word that is too long keeps a line of its own.
+priv fn lines_of(mut v: ui.View<Intent>, scene: Scene, text: str, style: rex.look.TextStyle, room: f32) -> Vec<str> {
+    let font = font_of(scene, style, .Left)
+    let space = v.measure_text(" ", font)
+    let lines: Vec<str> = []
+    for part in text.split("\n") {
+        let line = ""
+        let used: f32 = 0.0
+        for word in part.split(" ") {
+            let w = v.measure_text(word, font)
+            if !line.is_empty() {
+                if used + space + w > room {
+                    lines.push(std.mem.replace(mut line, ""))
+                    used = 0.0
+                } else {
+                    line.push(" ")
+                    used += space
+                }
+            }
+            line.push(word)
+            used += w
+        }
+        lines.push(line)
+    }
+    lines
+}
+
+/// Text as high as it needs to be to fit `room`. The ui package breaks lines too, but it starts them
+/// all at the left and loses the last one when a line ends right at the edge.
+priv fn paragraph(mut v: ui.View<Intent>, scene: Scene, key: str, text: str, room: f32, style: rex.look.TextStyle, ink: rex.look.Rgb, align: ui.TextAlign = .Left) {
+    let lines = lines_of(mut v, scene, text, style, room)
+    let h = line_height(style)
+    v.stack(key, fixed(room, h * lines.len().to_f32(), ui.StyleId.none())) { mut v =>
+        v.describe(0, text)
+        for i in 0..lines.len() { write_aligned(mut v, scene, lines[i], rect(0.0, h * i.to_f32(), room, h), style, ink, align) }
+    }
+}
+
+/// Text in capitals with room between the letters.
+priv fn write_capitals(mut v: ui.View<Intent>, scene: Scene, text: str, area: ui.Rect, style: rex.look.TextStyle, ink: rex.look.Rgb) {
+    let font = font_of(scene, style, .Left)
+    let capitals = std.text.upper(text)
+    let room = area.w - spaced_width(mut v, capitals, font, style.tracking)
+    let x = area.x
+    for c in capitals.chars() {
+        let letter = ""
+        std.text.push_char(mut letter, c)
+        let w = v.measure_text(letter, font)
+        if room < 0.0 && x + w > area.right() - 12.0 {
+            let _ = v.paint_text("…", ui.PaintText { at: rect(x, area.y, 20.0, area.h), color: solid(ink), font, trim_cap: true })
+            return
+        }
+        let _ = v.paint_text(letter, ui.PaintText { at: rect(x, area.y, w + 2.0, area.h), color: solid(ink), font, trim_cap: true })
+        x += w + style.tracking
+    }
+}
+
+priv fn spaced_width(mut v: ui.View<Intent>, text: str, font: ui.Font, tracking: f32) -> f32 {
+    let w: f32 = 0.0
+    for c in text.chars() {
+        let letter = ""
+        std.text.push_char(mut letter, c)
+        w += v.measure_text(letter, font) + tracking
+    }
+    w
+}
+
+/// Rounded up, so that text given this much room is never cut.
+priv fn width_of(mut v: ui.View<Intent>, scene: Scene, text: str, style: rex.look.TextStyle) -> f32 {
+    if text.is_empty() { return 0.0 }
+    std.f32.ceil(v.measure_text(text, font_of(scene, style, .Left)))
+}
+
+priv fn block(mut v: ui.View<Intent>, area: ui.Rect, fill: ui.Color, radius: f32) {
+    let _ = v.paint_rect(ui.PaintRect { at: area, fill, radius })
+}
+
+priv fn outlined_block(mut v: ui.View<Intent>, area: ui.Rect, fill: ui.Color, radius: f32, border_w: f32, border_color: ui.Color) {
+    let _ = v.paint_rect(ui.PaintRect { at: area, fill, radius, border_w, border_color })
+}
+
+/// The colour a word is drawn in.
+priv fn word_ink(word: rex.model.Word, status: rex.look.Status, muted: rex.look.Rgb) -> rex.look.Rgb {
+    match word.urgency() {
+        .Attention => status.warning
+        .Danger => status.danger
+        .Calm => if word == .Done { status.live } else { muted }
+    }
+}
+
+/// What a screen reader says about something with a status.
+priv fn spoken(name: str, word: Option<rex.model.Word>) -> str {
+    match word { .Some(w) => "$name, ${w.text()}", .None => name.clone() }
+}
+
+/// Draws icons over the whole of the open stack.
+priv const ART: str = "art"
+
+/// The height of a word or an icon that sits in the middle of `h`, from the top.
+priv fn middle(h: f32, inner: f32) -> f32 { std.f32.floor((h - inner) / 2.0) }
+
+@derive(Copy)
+priv struct ButtonLook { icon: f32, radius: f32, ink: rex.look.Rgb, fill: Option<ui.Color> = .None, hover: ui.Color, pressed: ui.Color }
+
+/// A button that is nothing but an icon. `label` is what a screen reader says.
+priv fn icon_button(mut v: ui.View<Intent>, key: str, area: ui.Rect, look: ButtonLook, icon: Icon, label: str, msg: Intent) {
+    v.stack(key, at(area.x, area.y)) { mut v =>
+        let style = v.style(ui.Style { radius: look.radius, bg: look.fill, hover_bg: .Some(look.hover), pressed_bg: .Some(look.pressed) })
+        v.stack("hit", fixed(area.w, area.h, style)) { mut v =>
+            v.on_click(msg)
+            v.describe(0, label)
+            v.canvas_static(ART, ui.Size { w: area.w, h: area.h }) { mut c =>
+                draw_icon(mut c, icon, middle(area.w, look.icon), middle(area.h, look.icon), look.icon, look.ink)
+            }
+        }
+    }
+}
+
+/// How wide `keycaps` draws these keys.
+priv fn keycaps_width(mut v: ui.View<Intent>, scene: Scene, keys: [str]) -> f32 {
+    let w: f32 = 0.0
+    for i in 0..keys.len() {
+        let chord = keys[i]
+        if i > 0 { w += CHORD_GAP }
+        let parts = split_chord(chord)
+        for j in 0..parts.len() {
+            if j > 0 { w += CAP_GAP }
+            w += cap_width(mut v, scene, parts[j])
+        }
+    }
+    w
+}
+
+priv const CAP_GAP: f32 = 3.0
+/// Between the chords of a sequence.
+priv const CHORD_GAP: f32 = 9.0
+
+priv fn cap_width(mut v: ui.View<Intent>, scene: Scene, key: str) -> f32 {
+    let m = scene.metrics.keycap
+    std.num.max(width_of(mut v, scene, key, scene.metrics.text.keycap) + 2.0 * m.padding + 1.0, m.min_width)
+}
+
+/// The keys of "Ctrl+Shift+P". A plus at the end is a key of its own.
+priv fn split_chord(chord: str) -> Vec<str> {
+    let keys: Vec<str> = []
+    let from: u64 = 0
+    for i in 0..chord.len() {
+        if chord[i..i + 1] == "+" && i > from {
+            keys.push(chord[from..i].clone())
+            from = i + 1
+        }
+    }
+    if from < chord.len() { keys.push(chord[from..].clone()) }
+    keys
+}
+
+/// Draws keycaps whose middle is at `y`, from `x` to the right, on the fill `under`.
+priv fn keycaps(mut v: ui.View<Intent>, scene: Scene, keys: [str], x: f32, y: f32, cap: rex.look.Keycap, under: rex.look.Rgb) {
+    let m = scene.metrics.keycap
+    let fill = cap.fill.on(under)
+    let border = cap.border.on(fill)
+    let left = x
+    let top = std.f32.ceil(y - m.height / 2.0)
+    for i in 0..keys.len() {
+        let chord = keys[i]
+        if i > 0 { left += CHORD_GAP }
+        let parts = split_chord(chord)
+        for j in 0..parts.len() {
+            let key = parts[j]
+            if j > 0 { left += CAP_GAP }
+            let area = rect(left, top, cap_width(mut v, scene, key), m.height)
+            outlined_block(mut v, area, solid(fill), m.radius, 1.0, solid(border))
+            write_aligned(mut v, scene, key, area, scene.metrics.text.keycap, cap.ink, .Center)
+            left = area.right()
+        }
+    }
+}
+
+/// A word such as "Done", or a dot in its colour where the word doesn't fit. Ends at `right` and
+/// returns where it starts.
+priv fn write_status(
+    mut v: ui.View<Intent>, scene: Scene, word: rex.model.Word, right: f32, h: f32, room: f32, style: rex.look.TextStyle, ink: rex.look.Rgb,
+) -> f32 {
+    let text = word.text()
+    let w = width_of(mut v, scene, text, style)
+    if w <= room {
+        write(mut v, scene, text, rect(right - w, 0.0, w + 1.0, h), style, ink)
+        return right - w
+    }
+    block(mut v, rect(right - DOT, middle(h, DOT), DOT, DOT), solid(ink), DOT / 2.0)
+    right - DOT
+}
+
+priv const DOT: f32 = 6.0
+
+/// The 2-point line under a tab.
+priv fn write_progress(mut v: ui.View<Intent>, scene: Scene, progress: rex.model.Progress, area: ui.Rect, under: rex.look.Rgb) {
+    let colors = scene.palette.tabs
+    let ink = match progress.stage {
+        .Failed => colors.status.danger
+        .Paused => colors.status.warning
+        .Running => scene.palette.accent
+    }
+    let radius = scene.metrics.tabs.progress_radius
+    let Some(percent) = progress.percent else {
+        block(mut v, area, solid(rex.look.Wash { color: ink, alpha: 0.5 }.on(under)), radius)
+        return
+    }
+    block(mut v, area, solid(colors.progress_track.on(under)), radius)
+    let done = std.f32.round(area.w * std.num.min(percent.to_f32() / 100.0, 1.0))
+    block(mut v, area.with_w(std.num.max(done, area.h)), solid(ink), radius)
+}

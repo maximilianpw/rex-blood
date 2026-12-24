@@ -1,0 +1,263 @@
+namespace rex.client
+
+/// Two tabs, the first with two panes side by side, and another session.
+fn two_sessions() -> Vec<rex.wire.View> {
+    [
+        a_session("work", [a_tab("w1", beside("s", leaf("a"), leaf("b"))), a_tab("w2", leaf("c"))])
+        a_session("notes", [a_tab("w3", leaf("d"))])
+    ]
+}
+
+fn World.go(mut w: World, session: str, window: Option<str>) needs { rex.link.Rex, rex.link.RexControl } {
+    w.client.show(w.servers[0].host, session, window, .None, w.now, mut w.effects)
+    w.run()
+}
+
+fn World.run_command(mut w: World, command: rex.keys.Command) needs { rex.link.Rex, rex.link.RexControl } {
+    w.client.run(command.clone(), w.now, mut w.effects)
+    w.run()
+}
+
+test "with no hosts there is nothing to show" {
+    provide { rex.link.Rex.Memory } {
+        let w = world_with(setup([]))
+        assert w.client.shown() == .NoHosts
+        assert w.client.hosts().is_empty()
+        assert w.client.panes().is_empty()
+        assert w.client.commands().any({ row => row.action == "client.host.add" })
+        assert !w.client.commands().any({ row => row.action == "client.tab.new" })
+    }
+}
+
+test "every host connects at once, asking for the session shown there last" {
+    provide { rex.link.Rex.Memory } {
+        let remembered = setup(["desk", "forge"])
+        remembered.history = [(endpoint("forge").format(), "notes")]
+        let w = world_with(remembered)
+        assert w.opened == ["${endpoint("desk").format()} -", "${endpoint("forge").format()} notes"]
+        assert w.client.shown() == .NoSession { host: w.servers[1].host }
+        w.start(1, two_sessions())
+        assert w.client.shown() == .Session { host: w.servers[1].host, session: "notes", window: .Some("w3") }
+    }
+}
+
+test "the server's choice of session is on show, with its active tab and its terminals" {
+    provide { rex.link.Rex.Memory } {
+        let w = world(two_sessions())
+        assert w.client.shown() == .Session { host: w.servers[0].host, session: "work", window: .Some("w1") }
+        assert w.focused() == "a"
+        assert w.streamed(0) == "a b"
+        assert [(row.spot.block.clone(), row.focused) for row in w.client.panes()] == [("a", true), ("b", false)]
+        assert [(row.name.clone(), row.tabs.len(), row.current) for row in w.client.hosts()[0].sessions] == [("work", 2, true), ("notes", 1, false)]
+        assert w.client.history() == [(endpoint("desk").format(), "work")]
+    }
+}
+
+test "another tab is on show at once, and stays when the server agrees" {
+    provide { rex.link.Rex.Memory } {
+        let w = world(two_sessions())
+        w.servers[0].slow = ["session.focus_window"]
+        w.go("work", .Some("w2"))
+        assert w.window() == "w2" && w.focused() == "c"
+        assert w.streamed(0) == "a b c"
+        w.release(0)
+        assert w.window() == "w2"
+        assert w.servers[0].sessions[0].active_window_id == .Some("w2")
+        assert w.client.hosts[0].sessions[0].wishes.is_empty()
+    }
+}
+
+test "another tab is given up when the server refuses" {
+    provide { rex.link.Rex.Memory } {
+        let w = world(two_sessions())
+        w.servers[0].broken = [("session.focus_window", "no")]
+        w.servers[0].slow = ["session.focus_window"]
+        w.go("work", .Some("w2"))
+        assert w.window() == "w2"
+        w.release(0)
+        assert w.window() == "w1" && w.focused() == "a"
+    }
+}
+
+test "a wish that nobody answers is given up" {
+    provide { rex.link.Rex.Memory } {
+        let w = world(two_sessions())
+        w.servers[0].slow = ["session.focus_window"]
+        w.go("work", .Some("w2"))
+        w.pass(7 * SECOND_NS)
+        assert w.window() == "w2"
+        w.pass(2 * SECOND_NS)
+        assert w.window() == "w1"
+    }
+}
+
+test "a wish on top of another client's change keeps both" {
+    provide { rex.link.Rex.Memory } {
+        let w = world(two_sessions())
+        w.servers[0].slow = ["session.focus_window"]
+        w.go("work", .Some("w2"))
+        w.other(0, rex.wire.ask.new_split("work", "c", .Vertical, .After, .None))
+        assert w.window() == "w2"
+        assert w.client.panes().len() == 2
+        w.release(0)
+        assert w.window() == "w2"
+    }
+}
+
+test "what another client changes is on show" {
+    provide { rex.link.Rex.Memory } {
+        let w = world(two_sessions())
+        w.other(0, rex.wire.ask.new_split("work", "a", .Vertical, .After, .None))
+        assert w.client.panes().len() == 3
+        assert w.focused() == "block-new-1"
+        w.other(0, rex.wire.ask.focus_tab("work", "w2"))
+        assert w.window() == "w2"
+        w.other(0, rex.wire.ask.rename_session("notes", "ideas"))
+        assert w.client.hosts()[0].sessions[1].name == "ideas"
+        w.other(0, rex.wire.ask.close_session("notes", true))
+        assert w.client.hosts()[0].sessions.len() == 1
+    }
+}
+
+test "an older view never replaces a newer one" {
+    provide { rex.link.Rex.Memory } {
+        let w = world(two_sessions())
+        w.servers[0].slow = ["session.view"]
+        w.other(0, rex.wire.ask.rename_tab("work", "w1", "first"))
+        assert w.servers[0].held.len() == 1
+        let old = view_json(w.servers[0].sessions[0])
+        w.other(0, rex.wire.ask.rename_tab("work", "w1", "second"))
+        // The second change asks for nothing while the first request is out, and again after its answer.
+        assert w.servers[0].held.len() == 1
+        let (id, _) = w.servers[0].held[0].clone()
+        w.servers[0].held = []
+        w.servers[0].reply(id, .Ok(old))
+        w.run()
+        assert w.client.hosts()[0].sessions[0].tabs[0].name == "first"
+        w.release(0)
+        assert w.client.hosts()[0].sessions[0].tabs[0].name == "second"
+    }
+}
+
+test "after closing the session on show, the one visited before it is on show" {
+    provide { rex.link.Rex.Memory } {
+        let sessions = two_sessions()
+        sessions.push(a_session("logs", [a_tab("w4", leaf("e"))]))
+        let w = world(sessions)
+        w.go("logs", .None)
+        w.go("notes", .None)
+        w.run_command(.CloseSession)
+        assert w.client.shown() == .Session { host: w.servers[0].host, session: "logs", window: .Some("w4") }
+        w.other(0, rex.wire.ask.close_session("logs", false))
+        assert w.client.shown() == .Session { host: w.servers[0].host, session: "work", window: .Some("w1") }
+        w.other(0, rex.wire.ask.close_session("work", false))
+        assert w.client.shown() == .NoSession { host: w.servers[0].host }
+        assert w.streamed(0) == ""
+    }
+}
+
+test "a session that someone makes on an empty host is on show" {
+    provide { rex.link.Rex.Memory } {
+        let w = world([])
+        assert w.client.shown() == .NoSession { host: w.servers[0].host }
+        w.other(0, rex.wire.ask.create_session(.Some("first"), .None, "k"))
+        assert w.client.shown() is .Session { .. }
+        assert w.client.panes().len() == 1
+    }
+}
+
+test "a host that is away keeps what it had on show, and has the changes when it is back" {
+    provide { rex.link.Rex.Memory } {
+        let w = world(two_sessions())
+        w.disconnect(0)
+        let row = w.client.hosts()[0].clone()
+        assert row.phase is .Waiting { .. } && row.sessions.len() == 2 && row.sessions[0].tabs.len() == 2
+        assert w.client.panes()[0].note == .Some("Reconnecting. Input is off.")
+        assert !w.client.paste(w.pane("a"), "hello", w.now)
+        // While it was away someone closed a pane and a session, and the server started counting anew.
+        let _ = w.servers[0].sessions.try_remove(1)
+        w.servers[0].sessions[0] = a_session("work", [a_tab("w1", leaf("b"))])
+        w.connect(0)
+        assert [pane.spot.block.clone() for pane in w.client.panes()] == ["b"]
+        assert w.client.panes()[0].note == .None
+        assert w.streamed(0) == "b"
+        assert w.client.hosts()[0].sessions.len() == 1
+        assert w.client.paste(w.pane("b"), "hello", w.now)
+    }
+}
+
+test "going back and forward follows where the focus has been" {
+    provide { rex.link.Rex.Memory } {
+        let w = world(two_sessions())
+        assert !w.client.can(.GoBack)
+        w.run_command(.FocusPane { to: .Right, wrap: false })
+        w.go("work", .Some("w2"))
+        w.go("notes", .None)
+        w.run_command(.GoBack)
+        assert w.focused() == "c"
+        w.run_command(.GoBack)
+        assert w.focused() == "b"
+        w.run_command(.GoForward)
+        w.run_command(.GoForward)
+        assert w.focused() == "d"
+        assert !w.client.can(.GoForward)
+        // A place that is gone is passed over.
+        w.other(0, rex.wire.ask.close_block("work", "c", false))
+        w.run_command(.GoBack)
+        assert w.focused() == "b"
+        w.go("notes", .None)
+        assert !w.client.can(.GoForward)
+    }
+}
+
+test "the config can add, rename and remove hosts" {
+    provide { rex.link.Rex.Memory } {
+        let w = world(two_sessions())
+        let next = setup(["forge", "desk"])
+        next.hosts[1].name = "this desk"
+        w.client.configure(next, w.now, mut w.effects)
+        w.run()
+        assert [row.name.clone() for row in w.client.hosts()] == ["forge", "this desk"]
+        assert w.client.shown() is .Session { session: "work", .. }
+        w.client.configure(setup(["forge"]), w.now, mut w.effects)
+        w.run()
+        assert w.client.shown() == .NoSession { host: w.client.hosts()[0].host }
+        assert w.client.panes.is_empty()
+        assert w.servers.len() == 1
+    }
+}
+
+test "hosts that the local server knows come after those of the config" {
+    provide { rex.link.Rex.Memory } {
+        let w = world_with(setup(["desk", "forge"]))
+        w.servers[0].answers = [("hosts.list", "{\"hosts\":[{\"label\":\"Forge\",\"endpoints\":[\"forge\"]},{\"label\":\"attic\",\"endpoints\":[\"ssh://attic\",\"http://attic:7000\"]},{\"label\":\"cellar\",\"endpoints\":[\"ssh://cellar\"]}],\"hash\":\"1\"}")]
+        w.start(0, two_sessions())
+        assert [row.name.clone() for row in w.client.hosts()] == ["desk", "forge", "attic", "cellar"]
+        assert w.client.hosts()[3].phase is .Unsupported { why } && why.contains("SSH")
+        assert w.opened.len() == 3 && w.opened[2] == "http://attic:7000 -"
+        w.servers[0].answers = [("hosts.list", "{\"hosts\":[{\"label\":\"cellar\",\"endpoints\":[\"cellar:7297\"]}],\"hash\":\"2\"}")]
+        w.happen(0, .HostsChanged { hash: "2" })
+        assert [row.name.clone() for row in w.client.hosts()] == ["desk", "forge", "cellar"]
+        assert w.client.hosts()[2].phase == .Connecting
+    }
+}
+
+test "a tab is called what the person called it, or else what runs in it" {
+    provide { rex.link.Rex.Memory } {
+        let w = world(two_sessions())
+        w.block_event("work", "a", .ProgramChanged { name: "fish", cwd: "/srv/site" })
+        assert w.client.hosts()[0].sessions[0].tabs[0].name == "fish - site"
+        w.block_event("work", "a", .PwdChanged { pwd: "file://desk/srv/caf%C3%A9" })
+        assert w.client.hosts()[0].sessions[0].tabs[0].name == "fish - café"
+        assert w.client.cwd_of(w.pane("a")) == "/srv/café"
+        w.block_event("work", "a", .TitleChanged { title: "vim \u{202e}notes" })
+        assert w.client.hosts()[0].sessions[0].tabs[0].name == "vim notes"
+        assert w.client.panes()[0].name == "vim notes"
+        w.client.rename(.Tab { host: w.servers[0].host, session: "work", window: "w1" }, "mine", w.now)
+        w.client.rename(.Pane(w.pane("a")), "editor", w.now)
+        w.client.rename(.Session { host: w.servers[0].host, session: "work" }, "main", w.now)
+        w.run()
+        let session = w.client.hosts()[0].sessions[0].clone()
+        assert session.name == "main" && session.tabs[0].name == "mine" && w.client.panes()[0].name == "editor"
+    }
+}

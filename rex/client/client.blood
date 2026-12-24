@@ -1,0 +1,274 @@
+namespace rex.client
+
+/// Where a terminal lives. A block ID means something on one server only.
+@derive(Eq, Hash, Show)
+pub struct Spot {
+    pub host: rex.link.HostId
+    pub session: str
+    pub block: str
+}
+
+@derive(Eq, Show)
+pub struct HostSetup {
+    pub name: str
+    pub endpoint: rex.wire.Endpoint
+    /// This computer's own server.
+    pub local: bool
+    /// Lets other clients of that server run actions in this one.
+    pub remote_control: bool
+}
+
+pub struct Setup {
+    pub config: rex.config.Config
+    /// In the order to show them.
+    pub hosts: Vec<HostSetup>
+    /// The session shown last on each host, newest first: the endpoint as `Endpoint.format` writes it,
+    /// and the session's ID.
+    pub history: Vec<(str, str)>
+}
+
+/// How a terminal's cells fit its pane. Lengths are in points except the last two, which are in
+/// device pixels.
+@derive(Copy, Eq, Show)
+pub struct Cells {
+    pub width: f32
+    pub height: f32
+    pub pad_x: f32
+    pub pad_y: f32
+    pub width_px: u16
+    pub height_px: u16
+}
+
+/// Where the panes of the tab on show go.
+@derive(Copy, Eq, Show)
+pub struct Stage {
+    pub area: rex.model.Area
+    pub gap: f32
+    /// The height of each pane's header, or 0.
+    pub header: f32
+    pub cells: Cells
+}
+
+@derive(Copy, Eq, Show)
+pub enum Tone { Info, Success, Warning, Error }
+
+/// What only the window can do. The caller does each at once, in order.
+@derive(Eq, Show)
+pub enum Effect {
+    /// For the terminal of this pane. `.Restored` starts it from nothing.
+    Pane { pane: rex.link.PaneId, event: rex.link.PaneEvent }
+    /// The pane is gone or no longer streamed. Drop its terminal.
+    Drop { pane: rex.link.PaneId }
+    /// A command about the window or the terminal in it. `pane` is the focused one.
+    Window { command: rex.keys.Command, pane: Option<rex.link.PaneId> }
+    /// A desktop notification about a pane.
+    Notify { spot: Spot, notice: rex.model.Notice }
+    /// Something to tell the person inside the window. A plain sentence.
+    Say { text: str, tone: Tone }
+    /// Text a program put on the clipboard. The caller applies the clipboard setting.
+    Copy { text: str, spot: Spot }
+    OpenUrl { url: str, spot: Spot }
+    /// A custom action asks something. Answer with `Client.answer`.
+    Ask { host: rex.link.HostId, prompt: rex.wire.Prompt }
+    /// The question was answered elsewhere or withdrawn.
+    AskEnded { call_id: str }
+    /// What is shown changed. Draw again.
+    Changed
+}
+
+/// Everything the window shows, and what it does with what a person or a server says. Times are the
+/// monotonic clock in nanoseconds.
+pub struct Client {
+    priv config: rex.config.Config
+    priv hosts: Vec<Host> = []
+    /// The host whose session is on show.
+    priv current: Option<rex.link.HostId> = .None
+    priv history: Vec<(str, str)>
+    priv stage: Option<Stage> = .None
+    priv focused: bool = false
+    priv colors: Option<rex.wire.ask.Theme> = .None
+    priv panes: Vec<Pane> = []
+    priv calls: Vec<Asked> = []
+    /// A command has just asked for another focused pane. Until it is there, keys would reach the
+    /// wrong one.
+    priv awaiting: Option<Awaited> = .None
+    /// Take every visible pane of the tab on show, whoever owns it, the next time there is one.
+    priv claim_all: bool = false
+    /// Goes up whenever another tab is on show, to tell which panes were shown last.
+    priv turn: u64 = 0
+    priv on_show: Option<Tabspot> = .None
+    priv visits: Visits = Visits {}
+    /// The shortcuts for a host whose server hasn't said.
+    priv local_keys: rex.keys.Table
+    priv matcher: rex.keys.Matcher
+    /// A session that was made or brought back, to go to when the server announces it.
+    priv expected: Option<Spot> = .None
+    /// Where something was closed that can be brought back, and when.
+    priv closed: Vec<(rex.link.HostId, u64)> = []
+    /// Questions that wait for an answer.
+    priv prompts: Vec<(str, rex.link.HostId)> = []
+    /// The time of the last call.
+    priv now: u64
+    priv next_host: u32 = 1u32
+    priv next_pane: u64 = 1
+    priv next_call: u64 = 1
+    /// Something changed that `settle` has to act on.
+    priv unsettled: bool = false
+    priv dirty: bool = false
+    /// What to tell the window, from calls that couldn't hand it over themselves.
+    priv effects: Vec<Effect> = []
+}
+
+/// A tab somewhere.
+@derive(Eq, Show)
+struct Tabspot {
+    host: rex.link.HostId
+    session: str
+    window: str
+}
+
+struct Awaited {
+    call: u64
+    session: str
+    /// The view that has the new pane in it. `.None` until the server answered.
+    revision: Option<u64> = .None
+    until: u64
+}
+
+pub fn Client.new(move setup: Setup, now: u64) -> Client needs { rex.link.Rex } {
+    let hosts = std.mem.take(mut setup.hosts)
+    let c = Client {
+        config: setup.config.clone()
+        history: std.mem.take(mut setup.history)
+        local_keys: local_table(setup.config)
+        matcher: rex.keys.Matcher.new()
+        now
+    }
+    for host in hosts { c.add_host(host, true) }
+    c.current = c.first_host()
+    c.settle(now)
+    c
+}
+
+/// The config file changed.
+pub fn Client.configure(mut c: Client, move setup: Setup, now: u64, mut effects: Vec<Effect>) needs { rex.link.Rex } {
+    let same_keys = c.config.shortcuts == setup.config.shortcuts && c.config.client == setup.config.client
+    c.config = setup.config.clone()
+    if !same_keys {
+        c.local_keys = local_table(c.config)
+        c.matcher.reset()
+        c.want_keymaps(now)
+    }
+    c.match_hosts(setup.hosts)
+    for i in 0..c.hosts.len() { c.want_listed(i, now) }
+    c.touch()
+    c.finish(now, mut effects)
+}
+
+pub fn Client.on_link(mut c: Client, move event: rex.link.Event, now: u64, mut effects: Vec<Effect>) needs { rex.link.Rex } {
+    match move event {
+        .Host { host, state } => c.on_host(host, move state, now),
+        .Answered { host, id, result } => c.on_answer(host, id, move result, now),
+        .Server { host, event: happened } => c.on_server(host, move happened, now),
+        .Pane { pane, event: happened } => c.on_pane(pane, move happened, now),
+    }
+    c.finish(now, mut effects)
+}
+
+/// Pacing, late answers and everything else that waits. Call it when `deadline` passes, or more often.
+pub fn Client.tick(mut c: Client, now: u64, mut effects: Vec<Effect>) needs { rex.link.Rex } {
+    if c.awaiting is .Some(awaited) && now >= awaited.until { c.awaiting = .None }
+    c.pace_wishes(now)
+    c.pace_sizes(now)
+    c.notice_slow(now)
+    c.expire_keymaps(now)
+    c.pump_reads(now)
+    c.pump_notices(now)
+    c.finish(now, mut effects)
+}
+
+pub fn Client.deadline(c: Client) -> Option<u64> {
+    if c.dirty || c.unsettled || !c.effects.is_empty() { return .Some(0) }
+    let next: Option<u64> = .None
+    if c.awaiting is .Some(awaited) { next = sooner(next, awaited.until) }
+    next = sooner_of(next, c.wishes_due())
+    next = sooner_of(next, c.sizes_due())
+    next = sooner_of(next, c.opening_due())
+    next = sooner_of(next, c.keymaps_due())
+    next = sooner_of(next, c.reads_due())
+    sooner_of(next, c.notices_due())
+}
+
+fn sooner(a: Option<u64>, b: u64) -> Option<u64> {
+    match a { .Some(at) => .Some(std.num.min(at, b)), .None => .Some(b) }
+}
+
+fn sooner_of(a: Option<u64>, b: Option<u64>) -> Option<u64> { match b { .Some(at) => sooner(a, at), .None => a } }
+
+/// Gives every terminal back, for when the window closes. The programs in them keep running.
+pub fn Client.leave(mut c: Client) needs { rex.link.Rex } {
+    c.disown_all()
+    for host in c.hosts { if host.endpoint is .Some(_) { rex.link.Rex.close(host.id) } }
+    c.hosts.clear()
+    c.panes.clear()
+    c.calls.clear()
+}
+
+/// The panes got another place or another font. Resizes the terminals this client owns.
+pub fn Client.set_stage(mut c: Client, stage: Stage, now: u64) needs { rex.link.Rex } {
+    if c.stage == .Some(stage) { return }
+    c.stage = .Some(stage)
+    c.touch()
+    c.settle(now)
+}
+
+/// Whether the window has the keyboard. Getting it claims the panes on show and marks their status as
+/// seen.
+pub fn Client.set_focused(mut c: Client, focused: bool, now: u64) needs { rex.link.Rex } {
+    if focused == c.focused { return }
+    c.focused = focused
+    c.claim_all = focused
+    c.touch()
+    c.settle(now)
+}
+
+/// The colours of terminals this client owns. `.None` leaves the server's.
+pub fn Client.set_colors(mut c: Client, colors: Option<rex.wire.ask.Theme>, now: u64) needs { rex.link.Rex } {
+    if c.colors == colors { return }
+    c.colors = colors.clone()
+    for pane in mut c.panes { pane.themed = false }
+    c.unsettled = true
+    c.settle(now)
+}
+
+/// What is shown changed, and with it perhaps what is attached, owned or sized.
+fn Client.touch(mut c: Client) {
+    c.unsettled = true
+    c.dirty = true
+}
+
+fn Client.finish(mut c: Client, now: u64, mut effects: Vec<Effect>) needs { rex.link.Rex } {
+    c.settle(now)
+    for effect in move std.mem.take(mut c.effects) { effects.push(move effect) }
+    if c.dirty { effects.push(.Changed) }
+    c.dirty = false
+}
+
+/// Brings what is attached, owned and sized in line with what is on show.
+fn Client.settle(mut c: Client, now: u64) needs { rex.link.Rex } {
+    c.now = now
+    if !c.unsettled { return }
+    c.unsettled = false
+    c.choose_session()
+    c.follow_session(now)
+    c.keep_panes(now)
+    c.claim_visible(now)
+    c.fit_panes(now)
+    c.see()
+    c.note_visit()
+    c.pump_reads(now)
+}
+
+fn Client.say(mut c: Client, tone: Tone, text: str) {
+    c.effects.push(.Say { text: rex.model.clean_text(text, 400), tone })
+}

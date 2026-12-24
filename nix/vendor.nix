@@ -1,4 +1,8 @@
-{ writeShellApplication, blood }:
+{
+  writeShellApplication,
+  blood,
+  blood-packages,
+}:
 writeShellApplication {
   name = "vendor-blood";
   text = ''
@@ -9,9 +13,9 @@ writeShellApplication {
     mkdir -p .blood
     new=$(mktemp -d .blood/vendor.XXXXXX)
     trap 'rm -rf "$new"' EXIT
-    cp -R --no-preserve=mode ${blood.src}/{std,pkg} "$new"
+    cp -R --no-preserve=mode ${blood-packages}/{std,pkg} "$new"
     rm -rf std pkg
     mv "$new"/{std,pkg} .
-    echo "std/ and pkg/ are now copies of Blood ${blood.version}."
+    echo "std/ and pkg/ are now copies of Blood ${blood.version} with patches/ applied."
   '';
 }

@@ -1,0 +1,109 @@
+namespace rex.client
+
+/// What there is to act on. Taken out of the client because `Matcher.press` can't look at the
+/// struct that holds it.
+@derive(Copy, Eq, Show)
+struct Able {
+    hosts: bool = false
+    waiting_host: bool = false
+    /// The host on show answers.
+    online: bool = false
+    session: bool = false
+    /// Sessions on every host that is online.
+    sessions: u64 = 0
+    /// Sessions on the host on show.
+    neighbours: u64 = 0
+    tabs: u64 = 0
+    pane: bool = false
+    terminal: bool = false
+    /// Panes in the tab that aren't minimized.
+    panes: u64 = 0
+    tiled: u64 = 0
+    floating: bool = false
+    zoomed: bool = false
+    back: bool = false
+    forward: bool = false
+    closed: bool = false
+    needy: bool = false
+    mode: bool = false
+    keymap: bool = false
+}
+
+fn Client.able(c: Client) -> Able {
+    let able = Able {
+        hosts: !c.hosts.is_empty()
+        waiting_host: c.hosts.any({ host => !host.is_online() })
+        back: c.can_go(true)
+        forward: c.can_go(false)
+        closed: c.undoable() is .Some(_)
+        needy: c.next_activity() is .Some(_)
+        mode: c.matcher.active_mode() is .Some(_)
+    }
+    for host in c.hosts { if host.is_online() { able.sessions += host.sessions.len() } }
+    let .Some(id) = c.current else { return able }
+    let .Some(i) = c.host_at(id) else { return able }
+    able.online = c.hosts[i].is_online()
+    able.neighbours = c.hosts[i].sessions.len()
+    able.keymap = c.hosts[i].keys.base is .Some(_)
+    let .Some((_, j)) = c.session_on_show() else { return able }
+    able.session = able.online
+    let .Some(view) = c.shown_view(i, j) else { return able }
+    able.tabs = view.tabs.len()
+    let .Some(k) = active_tab(view) else { return able }
+    let tab = view.tabs[k]
+    for layer in tab.layers {
+        if layer.minimized { continue }
+        able.panes += layer.blocks.len()
+        if layer.kind == .Tiled { able.tiled += layer.blocks.len() }
+    }
+    able.zoomed = tab.zoomed_block_id is .Some(_) || tab.tiled_zoomed_block_id is .Some(_)
+    let .Some(focused) = tab.focused_block_id else { return able }
+    let .Some((_, l, b)) = find_block(view, focused) else { return able }
+    able.pane = able.online
+    able.terminal = able.online && is_terminal(tab.layers[l].blocks[b])
+    able.floating = tab.layers[l].kind == .Floating
+    able
+}
+
+/// Whether there is anything for a command to do. A shortcut whose command has nothing to do goes to
+/// the terminal.
+fn Able.allows(able: Able, command: rex.keys.Command) -> bool {
+    match command {
+        .NewSession => able.online
+        .SwitchSession => able.sessions > 0
+        .SelectSession { .. } => able.sessions > 0
+        .NextSession | .PreviousSession => able.sessions > 1
+        .RenameSession | .CloseSession | .NewTab => able.session
+        .RefreshSessions => able.online
+        .UndoClose => able.closed
+        .CloseTab | .RenameTab => able.session && able.tabs > 0
+        .NextTab | .PreviousTab | .MoveTab { .. } => able.session && able.tabs > 1
+        .GoToTab { spot } => able.session && match spot { .Nth { number } => number >= 1 && number <= able.tabs, .Last => able.tabs > 0 }
+        .MoveTabToSession { .. } => able.session && able.tabs > 0 && able.neighbours > 1
+        .GoToNextActivity => able.needy
+        .SplitPane { .. } | .ClosePane | .RenamePane => able.pane
+        .FocusPane { .. } | .FocusNextPane | .FocusPreviousPane | .MovePane { .. } | .BalancePanes => able.pane && able.panes > 1
+        .ResizePane { .. } => able.pane && able.panes > 1 && !able.zoomed
+        .ZoomPane => able.pane && (able.panes > 1 || able.zoomed)
+        .FloatPane => able.pane && (able.floating || able.tiled > 1)
+        .NewFloatingPane => able.pane
+        .MinimizeFloatingPane => able.pane && able.floating
+        .MovePaneToTab => able.pane && able.tabs > 1
+        .MovePaneToNewTab => able.pane && able.panes > 1
+        .GoToDirectory | .InsertPath | .ForwardKey => false
+        .SendKey { .. } | .ClearPane | .Copy | .Paste | .SelectAll | .EnterCopyMode | .ExitCopyMode | .OpenSearch | .NextMatch
+            | .PreviousMatch | .CloseSearch | .PreviousPrompt | .NextPrompt | .ScrollLines { .. } | .ScrollPages { .. }
+            | .ScrollToTop | .ScrollToBottom => able.terminal
+        .ReconnectHost { host } => if host is .Some(_) { able.hosts } else { able.waiting_host }
+        .GoBack => able.back
+        .GoForward => able.forward
+        .CopyConfigPath => able.keymap
+        .ExitMode | .ExitAllModes => able.mode
+        .Close => able.pane || able.session && able.tabs > 0
+        .SwitchHost | .AddHost | .RemoveHost | .ToggleSidebar | .ToggleActivity | .ToggleToolbar | .ToggleTabPlacement
+            | .TogglePaneHeaders | .IncreaseFont | .DecreaseFont | .ResetFont | .ChooseTheme { .. } | .ToggleFullscreen
+            | .TogglePalette | .OpenSettings | .ReloadConfig | .OpenUrl { .. } | .EnterMode { .. } => true
+    }
+}
+
+pub fn Client.can(c: Client, command: rex.keys.Command) -> bool { c.able().allows(command) }

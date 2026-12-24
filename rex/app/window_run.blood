@@ -1,148 +1,114 @@
 namespace rex.app
 
-/// Rings by ending a window's wait.
-layer WindowBell(host: u64): rex.link.Doorbell needs { rex.native.WindowWakeSys } {
-    fn ring() { rex.native.wake_window(host) }
-}
+/// Both ring by ending a window's wait.
+layer LinkBell(host: u64): rex.link.Doorbell needs { rex.native.WindowWakeSys } { fn ring() { rex.native.wake_window(host) } }
+layer DeskBell(host: u64): rex.desktop.Bell needs { rex.native.WindowWakeSys } { fn ring() { rex.native.wake_window(host) } }
 
-pub struct WindowOptions {
-    attach: AttachOptions
-    config: rex.config.Config
-    theme: rex.look.Theme
-}
+/// How often to look whether the config file changed.
+priv const FILE_CHECK: u64 = 1_000_000_000
 
-/// Runs until the window closes.
-pub fn run_window(move options: WindowOptions, identity: rex.link.Identity) -> Outcome
+/// Shows the window until it closes. Every session on every server keeps running.
+pub fn run_window(server: Option<rex.wire.Endpoint>, paths: Paths) -> u8
     needs {
-        rex.native.Snapshots, rex.native.WindowWakeSys, ui.WindowHost, std.sys.Poll, std.sys.Net, std.sys.Dns, std.sys.Clock
-        std.sys.Random, std.os.Libc, std.tasks.Tasks
+        rex.native.Snapshots, rex.native.WindowWakeSys, ui.WindowHost, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Poll, std.sys.Net
+        std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Process, std.os.Libc, std.tasks.Tasks
     }
     fails { std.sys.IoError }
 {
-    let .Some(window) = Window.open("rex-blood", 1000.0, 640.0, options.config, options.theme) else {
-        return .Failed { why: "This computer can't open a window. rex-blood needs Wayland or X11, and Vulkan or OpenGL." }
+    let files = Files.open(paths)
+    let size = files.state.window ?? rex.config.WindowSize { width: 1280, height: 800 }
+    let .Some(window) = Window.open(size.width.to_f32(), size.height.to_f32(), true) else {
+        std.sys.Stdio.eprintln("rex-blood can't open a window here. It needs Wayland or X11, and Vulkan or OpenGL.")
+        return 1
     }
     defer window.close()
-    let bridge = rex.link.Bridge.open()?
-    defer bridge.release()
+    let links = rex.link.Bridge.open()?
+    defer links.release()
+    let desk = rex.desktop.Bridge.open()?
+    defer desk.release()
     let caller = std.perf.thread_id()
-    let outcome = Outcome.Detached
-    provide { WindowBell(window.host.host_handle()) } {
+    let identity = rex.link.Identity { name: "rex-blood", version: VERSION, label: files.label() }
+    provide { LinkBell(window.host.host_handle()), DeskBell(window.host.host_handle()) } {
         scope {
-            let worker = fork { rex.link.work(bridge.share(), identity, caller) }
-            let first = fork { rex.link.help(bridge.share(), caller) }
-            let second = fork { rex.link.help(bridge.share(), caller) }
-            provide { rex.link.Rex.Live(bridge) } { outcome = follow(mut window, move options.attach) }
-            bridge.close()
+            let worker = fork { rex.link.work(links.share(), identity, caller) }
+            let first = fork { rex.link.help(links.share(), caller) }
+            let second = fork { rex.link.help(links.share(), caller) }
+            let third = fork { rex.link.help(links.share(), caller) }
+            let desktop = fork { rex.desktop.work(desk.share(), caller) }
+            provide { rex.link.Rex.Live(links), rex.desktop.Desktop.Live(desk) } { live(mut window, mut files, server) }
+            links.close()
+            desk.close()
             let _ = worker.join()
+            let _ = desktop.join()
             // Nothing can interrupt a look-up, so waiting for one could take minutes.
-            if bridge.is_busy() { std.os.exit(0) }
+            if links.is_busy() { std.os.exit(0) }
             first.join()
             second.join()
+            third.join()
         }
     }
-    outcome
+    0
 }
 
-/// Shows one terminal until it ends or the window closes.
-priv fn follow(mut w: Window, move options: AttachOptions) -> Outcome needs { rex.link.Rex, ui.WindowHost, std.sys.Clock } {
-    let a = Attach.new(move options, w.grid())
-    let events: Vec<rex.link.Event> = []
-    while w.open && a.outcome is .None {
-        let heard = w.listen(std.sys.Clock.now())
+priv fn live(mut window: Window, mut files: Files, server: Option<rex.wire.Endpoint>)
+    needs { ui.WindowHost, rex.link.Rex, rex.desktop.Desktop, std.sys.Clock, std.sys.Fs }
+{
+    let dark = rex.desktop.Desktop.scheme() != .Some(.Light)
+    let config = rex.config.apply(files.parsed.config, files.parsed.set, files.state)
+    let (look, missing) = window.look(config.font, config, theme_for(config, dark, .None))
+    let now = std.sys.Clock.now()
+    let app = App.new(Start { config_file: files.parsed.clone(), state: files.state.clone(), dark, width: window.width, height: window.height, server: server.clone(), info: files.info() }, look, now)
+    app.faces = window.faces
+    if missing is .Some(why) { app.say(why, .Warning, now) }
+    if files.state_problem is .Some(why) { app.say(why, .Warning, now) }
+    let next_check = now + FILE_CHECK
+    let from_links: Vec<rex.link.Event> = []
+    let from_desktop: Vec<rex.desktop.Event> = []
+    while app.open {
+        let until = earliest(.Some(next_check), earliest(window.next_frame(app), app.deadline(std.sys.Clock.now()))) ?? next_check
+        window.listen(mut app, until)
         let now = std.sys.Clock.now()
-        rex.link.Rex.drain(mut events)
-        let fresh = std.mem.replace(mut events, Vec.new())
-        for event in move fresh {
-            if event is .Pane { pane, event: pane_event } { w.on_pane(pane, pane_event, now) }
-            a.on_event(move event)
+        rex.link.Rex.drain(mut from_links)
+        for event in move std.mem.replace(mut from_links, Vec.new()) { app.on_link(move event, now) }
+        rex.desktop.Desktop.drain(mut from_desktop)
+        for event in move std.mem.replace(mut from_desktop, Vec.new()) { app.on_desktop(move event, now) }
+        app.tick(now)
+        if now >= next_check {
+            next_check = now + FILE_CHECK
+            files.check(mut app, false, now)
         }
-        for item in move heard {
-            let typed = w.on_heard(move item, now)
-            if !typed.is_empty() { a.on_input(typed.view_of()) }
-        }
-        a.on_size(w.grid())
-        w.tick(now)
-        w.present(now)
+        window.run_errands(mut app, mut files, now)
+        window.present(mut app, now)
     }
-    a.leave()
-    a.outcome ?? .Detached
+    app.leave()
+    for terminal in mut app.terminals { terminal.screen.release(mut window.host) }
+    files.keep(app)
 }
 
-fn Window.on_pane(mut w: Window, pane: rex.link.PaneId, event: rex.link.PaneEvent, now: u64) {
-    w.dirty = true
-    if event is .Restored { cols, rows, vt: contents, .. } {
-        let screen = Screen.new(pane, rex.wire.GridSize { cols, rows, cell_width: 0, cell_height: 0 }, w.look, now)
-        screen.feed(contents.view_of(), now)
-        w.picture.screens = [move screen]
-        return
-    }
-    let .Some(i) = w.picture.screens.find_index { s => s.pane == pane } else { return }
-    match event {
-        .Output(bytes) => w.picture.screens[i].feed(bytes.view_of(), now),
-        .Resized(size) => w.picture.screens[i].resize(size, now),
-        _ => {}
-    }
-}
-
-fn Window.tick(mut w: Window, now: u64) {
-    let actions: Vec<ui.terminal.PaneAction> = []
-    for screen in mut w.picture.screens { screen.state.tick(now, mut actions) }
-}
-
-/// Deals with one event and gives back the bytes it typed.
-fn Window.on_heard(mut w: Window, move heard: Heard, now: u64) -> std.bytes.Bytes needs { ui.WindowHost } {
-    let Heard { event, text } = move heard
-    match event.kind {
-        ui.engine.EV_QUIT => {
-            w.open = false
-            return std.bytes.Bytes.new()
-        }
-        ui.engine.EV_RESIZE => {
-            w.width = event.a.to_f32() / 16.0
-            w.height = event.b.to_f32() / 16.0
-            w.scene.input_with(mut w.picture, .Resize { width: w.width, height: w.height }, draw, on_message)
-            w.dirty = true
-            return std.bytes.Bytes.new()
-        }
-        ui.engine.EV_MOVE | ui.engine.EV_DOWN | ui.engine.EV_UP => {
-            w.pointer = .Some((event.a.to_f32() / 16.0, event.b.to_f32() / 16.0))
-        }
-        ui.engine.EV_FOCUS | ui.engine.EV_BLUR => w.dirty = true,
-        _ => {}
-    }
-    w.typed(event, text, now)
-}
-
-priv fn on_message(mut picture: Picture, move message: u8, move cmds: ui.Cmds<u8>) -> ui.Cmds<u8> { cmds }
-
-priv fn Window.typed(mut w: Window, event: ui.engine.HostEvent, text: str, now: u64) -> std.bytes.Bytes needs { ui.WindowHost } {
-    let out = std.bytes.Bytes.new()
-    if w.picture.screens.is_empty() { return out }
-    if w.picture.screens[0].state.has_pending_snapshot() { w.picture.screens[0].state.flush_snapshot() }
-    let context = ui.terminal.InputContext {
-        overlay_open: !(w.picture.screens[0].state.overlay is .None)
-        has_selection: w.picture.screens[0].state.selection is .Some(_)
-        platform: .Other
-    }
-    let (x, y) = w.pointer ?? (0.0, 0.0)
-    let metrics = w.picture.screens[0].state.metrics
-    let size = w.picture.screens[0].state.term.size()
-    let stamped = ui.engine.HostEvent { t_ns: now, ..event }
-    let .Some(input) = ui.terminal.translate_host_event(stamped, metrics, size, x, y, context, text, mut w.tracker) else { return out }
-    let actions: Vec<ui.terminal.PaneAction> = []
-    w.picture.screens[0].state.handle_input(input, now, mut actions)
-    for action in move actions {
-        match move action {
-            .SendBytes(bytes) => out.push_bytes(bytes.view_of()),
-            .CopyText(copied) => { let _ = w.host.clipboard_write(copied) }
-            .RequestPaste => if w.host.clipboard_read() is .Some(pasted) {
-                let more: Vec<ui.terminal.PaneAction> = []
-                w.picture.screens[0].state.handle_input(.Paste(pasted), now, mut more)
-                for reply in move more { if move reply is .SendBytes(bytes) { out.push_bytes(bytes.view_of()) } }
+/// Does what only the window can do, in order.
+fn Window.run_errands(mut w: Window, mut app: App, mut files: Files, now: u64)
+    needs { ui.WindowHost, rex.link.Rex, rex.desktop.Desktop, std.sys.Fs }
+{
+    while !app.errands.is_empty() {
+        let errands = std.mem.replace(mut app.errands, Vec.new())
+        for errand in move errands {
+            match move errand {
+                .SetClipboard(text) => { let _ = w.host.clipboard_write(text) }
+                .SetSelected(_) => {}
+                .ReadClipboard => app.pasted(w.host.clipboard_read() ?? "", now),
+                .ReadSelected => {}
+                .Refont => {
+                    let theme = terminal_theme_for(app.config, app.theme)
+                    let (look, missing) = w.look(app.font(), app.config, theme)
+                    app.dress(look, now)
+                    if missing is .Some(why) { app.say(why, .Warning, now) }
+                }
+                .Retitle(title) => { let _ = w.host.set_title(title) }
+                .ToggleFullscreen => {}
+                .Release(screen) => screen.release(mut w.host),
+                .SaveState => if files.save(app.state) is .Some(why) { app.say(why, .Warning, now) }
+                .ReadConfig => files.check(mut app, true, now),
             }
-            _ => {}
         }
     }
-    out
 }

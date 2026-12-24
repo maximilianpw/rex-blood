@@ -1,0 +1,176 @@
+namespace rex.client
+
+@derive(Eq, Show)
+pub struct HostRow {
+    pub host: rex.link.HostId
+    pub name: str
+    pub local: bool
+    pub phase: Phase
+    pub sessions: Vec<SessionRow>
+}
+
+@derive(Eq, Show)
+pub struct SessionRow {
+    pub session: str
+    pub name: str
+    pub current: bool
+    /// The most urgent word of all its tabs, and how many of them wait for the person.
+    pub word: Option<rex.model.Word>
+    pub waiting: u64
+    /// Empty until its view is known.
+    pub tabs: Vec<TabRow>
+}
+
+@derive(Eq, Show)
+pub struct TabRow {
+    pub window: str
+    pub name: str
+    pub current: bool
+    pub word: Option<rex.model.Word>
+    pub message: str
+    pub progress: Option<rex.model.Progress>
+    /// What runs in it, the focused pane first, for icons.
+    pub programs: Vec<str>
+    pub panes: u64
+}
+
+@derive(Eq, Show)
+pub struct PaneRow {
+    /// `.None` for a block that isn't a terminal.
+    pub pane: Option<rex.link.PaneId>
+    pub spot: Spot
+    /// Includes the header.
+    pub area: rex.model.Area
+    pub place: rex.model.Place
+    pub name: str
+    pub focused: bool
+    pub zoomed: bool
+    /// What the terminal is doing when it isn't simply live, as a sentence.
+    pub note: Option<str>
+    pub word: Option<rex.model.Word>
+    /// Another client decides its size, so the grid may not fill the pane.
+    pub foreign: bool
+    /// The type of the block, for a placeholder.
+    pub kind: str
+}
+
+/// Every host with its sessions and tabs, in the order to show them. A copy.
+pub fn Client.hosts(c: Client) -> Vec<HostRow> {
+    [
+        HostRow {
+            host: c.hosts[i].id
+            name: c.hosts[i].name.clone()
+            local: c.hosts[i].local
+            phase: c.hosts[i].phase.clone()
+            sessions: [c.session_row(i, j) for j in 0..c.hosts[i].sessions.len()]
+        }
+        for i in 0..c.hosts.len()
+    ]
+}
+
+priv fn Client.session_row(c: Client, i: u64, j: u64) -> SessionRow {
+    let s = c.hosts[i].sessions[j]
+    let current = c.current == .Some(c.hosts[i].id) && c.hosts[i].selected == .Some(s.id.clone())
+    let tabs: Vec<TabRow> = []
+    if s.shown is .Some(view) {
+        let active = active_tab(view)
+        for k in 0..view.tabs.len() { tabs.push(c.tab_row(s, view.tabs[k], active == .Some(k))) }
+    }
+    let activities = s.activities()
+    let n = c.config.notifications
+    SessionRow {
+        session: s.id.clone()
+        name: s.name()
+        current
+        word: if n.show_in_tabs { rex.model.session_word(activities, n.show_working_in_tabs) } else { .None }
+        waiting: rex.model.needs_you(activities)
+        tabs
+    }
+}
+
+fn Session.name(s: Session) -> str {
+    let name = rex.model.clean_text(s.label, 160)
+    if name.is_empty() { "Session" } else { name }
+}
+
+priv fn Client.tab_row(c: Client, s: Session, tab: rex.wire.Tab, current: bool) -> TabRow {
+    let programs: Vec<str> = []
+    let blocks = rex.model.blocks_of(tab)
+    if tab.focused_block_id is .Some(focused) { add_program(mut programs, s, focused) }
+    for block in blocks { add_program(mut programs, s, block) }
+    let n = c.config.notifications
+    let activity = if n.show_in_tabs { s.status.tab(tab, false) } else { rex.model.Activity {} }
+    TabRow {
+        window: tab.window_id.clone()
+        name: s.tab_name(tab)
+        current
+        word: rex.model.tab_word(activity, n.show_working_in_tabs)
+        message: activity.message.clone()
+        progress: rex.model.tab_progress(activity)
+        programs
+        panes: blocks.len()
+    }
+}
+
+priv fn add_program(mut programs: Vec<str>, s: Session, block: str) {
+    let .Some(facts) = s.facts.get_view(block) else { return }
+    let program = rex.model.clean_text(facts.program, 40)
+    if !program.is_empty() && !programs.contains(program) { programs.push(program) }
+}
+
+fn Session.tab_name(s: Session, tab: rex.wire.Tab) -> str {
+    let focused = tab.focused_block_id.clone() ?? rex.model.blocks_of(tab).get_cloned(0) ?? ""
+    rex.model.tab_title(tab.label, s.pane_facts(focused))
+}
+
+fn Session.pane_facts(s: Session, block: str) -> rex.model.PaneName {
+    let .Some(facts) = s.facts.get_view(block) else { return rex.model.PaneName {} }
+    rex.model.PaneName { title: facts.title.clone(), program: facts.program.clone(), cwd: facts.directory() }
+}
+
+/// The panes of the tab on show, back to front, with where to draw them.
+pub fn Client.panes(c: Client) -> Vec<PaneRow> {
+    let .Some((i, j, k)) = c.tab_on_show() else { return [] }
+    let .Some(view) = c.shown_view(i, j) else { return [] }
+    let tab = view.tabs[k]
+    let rows: Vec<PaneRow> = []
+    for placed in c.placement().panes {
+        let .Some((_, l, b)) = find_block(view, placed.block_id) else { continue }
+        let block = tab.layers[l].blocks[b]
+        let pane = c.pane_of(c.hosts[i].id, block.block_id)
+        rows.push(PaneRow {
+            pane: match pane { .Some(p) => .Some(c.panes[p].id), .None => .None }
+            spot: Spot { host: c.hosts[i].id, session: c.hosts[i].sessions[j].id.clone(), block: block.block_id.clone() }
+            area: placed.area
+            place: placed.place.clone()
+            name: c.hosts[i].sessions[j].pane_name(block)
+            focused: tab.focused_block_id == .Some(block.block_id.clone())
+            zoomed: tab.zoomed_block_id == .Some(block.block_id.clone()) || tab.tiled_zoomed_block_id == .Some(block.block_id.clone())
+            note: match pane { .Some(p) => c.pane_note(i, p), .None => .None }
+            word: c.pane_word(c.hosts[i].sessions[j], block.block_id)
+            foreign: block.owner is .Some(owner) && owner != c.hosts[i].client_id
+            kind: block.creator_name.clone()
+        })
+    }
+    rows
+}
+
+priv fn Client.pane_word(c: Client, s: Session, block: str) -> Option<rex.model.Word> {
+    let n = c.config.notifications
+    if n.show_in_tabs { rex.model.tab_word(s.status.block(block), n.show_working_in_tabs) } else { .None }
+}
+
+/// The server calls every terminal "shell" until someone gives it a name.
+fn Session.pane_name(s: Session, block: rex.wire.Block) -> str {
+    rex.model.tab_title(if block.label == "shell" { "" } else { block.label }, s.pane_facts(block.block_id))
+}
+
+priv fn Client.pane_note(c: Client, i: u64, p: u64) -> Option<str> {
+    let offline = "Reconnecting. Input is off."
+    match c.panes[p].stream {
+        .Ended { why } => .Some(if why.is_empty() { "The terminal has closed." } else { why.clone() })
+        .Interrupted => .Some(offline)
+        .Opening => if !c.hosts[i].is_online() { .Some(offline) } else if c.panes[p].slow { .Some("Opening the terminal.") } else { .None }
+        .Live => if !c.hosts[i].is_online() { .Some(offline) } else if c.panes[p].exited { .Some("The program has ended.") } else { .None }
+    }
+}

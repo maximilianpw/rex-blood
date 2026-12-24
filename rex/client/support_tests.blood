@@ -1,0 +1,321 @@
+namespace rex.client
+
+const SECOND_NS: u64 = 1_000_000_000
+
+/// A Rex server as the client sees one: it changes its views when asked and announces what changed.
+struct Server {
+    host: rex.link.HostId
+    online: bool = false
+    client: str = "client:me"
+    sessions: Vec<rex.wire.View> = []
+    selected: Option<str> = .None
+    attached: Vec<str> = []
+    /// Terminals the client streams.
+    streams: Vec<(rex.link.PaneId, str)> = []
+    next: u64 = 1
+    /// Requests that aren't answered yet, oldest first.
+    held: Vec<(u64, rex.wire.Request)> = []
+    /// Methods that are held until `World.release`.
+    slow: Vec<str> = []
+    /// Methods that fail, with what they say.
+    broken: Vec<(str, str)> = []
+    /// Answers for methods that the server doesn't work out itself.
+    answers: Vec<(str, str)> = []
+    closed: Vec<rex.wire.View> = []
+    keymap: rex.wire.Keymap
+}
+
+struct World {
+    client: Client
+    now: u64 = SECOND_NS
+    servers: Vec<Server> = []
+    effects: Vec<Effect> = []
+    /// Everything asked, one line each: the method and the rest of the payload.
+    log: Vec<str> = []
+    opened: Vec<str> = []
+}
+
+fn endpoint(name: str) -> rex.wire.Endpoint { .Tcp { host: name.clone(), port: 7297u16 } }
+
+fn host_setup(name: str) -> HostSetup { HostSetup { name: name.clone(), endpoint: endpoint(name), local: name == "desk", remote_control: false } }
+
+fn setup(names: Vec<str>) -> Setup {
+    Setup { config: rex.config.Config {}, hosts: [host_setup(name) for name in names], history: [] }
+}
+
+fn a_stage() -> Stage {
+    Stage {
+        area: rex.model.Area { x: 0.0, y: 0.0, w: 1000.0, h: 600.0 }
+        gap: 0.0
+        header: 0.0
+        cells: Cells { width: 10.0, height: 20.0, pad_x: 0.0, pad_y: 0.0, width_px: 10u16, height_px: 20u16 }
+    }
+}
+
+fn world_with(move setup: Setup) -> World needs { rex.link.Rex, rex.link.RexControl } {
+    let w = World { client: Client.new(move setup, SECOND_NS) }
+    w.client.set_stage(a_stage(), w.now)
+    w.client.set_focused(true, w.now)
+    w.run()
+    w
+}
+
+/// One host called "desk", online, with these sessions. The first is the server's choice.
+fn world(sessions: Vec<rex.wire.View>) -> World needs { rex.link.Rex, rex.link.RexControl } {
+    let w = world_with(setup(["desk"]))
+    w.start(0, sessions)
+    w
+}
+
+fn World.start(mut w: World, at: u64, sessions: Vec<rex.wire.View>) needs { rex.link.Rex, rex.link.RexControl } {
+    w.servers[at].sessions = sessions.clone()
+    w.servers[at].selected = match sessions.get_view(0) { .Some(view) => .Some(view.session_id.clone()), .None => .None }
+    w.connect(at)
+}
+
+/// Brings a server online. What the client had on it before is forgotten.
+fn World.connect(mut w: World, at: u64) needs { rex.link.Rex, rex.link.RexControl } {
+    w.servers[at].online = true
+    w.servers[at].attached = []
+    w.servers[at].held = []
+    for session in mut w.servers[at].sessions { release_owner(mut session, w.servers[at].client) }
+    let boot = w.servers[at].bootstrap()
+    if boot.selected is .Some(view) { w.servers[at].attached.push(view.session_id.clone()) }
+    rex.link.RexControl.happen(.Host { host: w.servers[at].host, state: .Online(boot) })
+    w.run()
+    for (pane, _) in w.servers[at].streams.clone() { rex.link.RexControl.happen(.Pane { pane, event: .Resumed }) }
+    w.run()
+}
+
+fn World.disconnect(mut w: World, at: u64) needs { rex.link.Rex, rex.link.RexControl } {
+    w.servers[at].online = false
+    for (pane, _) in w.servers[at].streams { rex.link.RexControl.happen(.Pane { pane, event: .Interrupted }) }
+    for (id, _) in w.servers[at].held { rex.link.RexControl.happen(.Answered { host: w.servers[at].host, id, result: .Err(.Lost) }) }
+    w.servers[at].held = []
+    rex.link.RexControl.happen(.Host { host: w.servers[at].host, state: .Waiting { retry_at: w.now + 5 * SECOND_NS, why: "The connection was lost." } })
+    w.run()
+}
+
+fn Server.bootstrap(s: Server) -> rex.wire.Bootstrap {
+    rex.wire.Bootstrap {
+        client_id: s.client.clone()
+        sessions: [rex.wire.SessionName { session_id: view.session_id.clone(), label: view.label.clone() } for view in s.sessions]
+        selected: match s.selected { .Some(id) => s.view_of(id), .None => .None }
+        attached: []
+    }
+}
+
+fn Server.view_of(s: Server, id: str) -> Option<rex.wire.View> {
+    let .Some(at) = s.sessions.find_index { view => view.session_id == id } else { return .None }
+    .Some(s.sessions[at].clone())
+}
+
+priv fn release_owner(mut view: rex.wire.View, client: str) {
+    for tab in mut view.tabs {
+        for layer in mut tab.layers {
+            for block in mut layer.blocks { if block.owner == .Some(client.clone()) { block.owner = .None } }
+        }
+    }
+}
+
+/// Answers and announces until nobody has anything more to say.
+fn World.run(mut w: World) needs { rex.link.Rex, rex.link.RexControl } {
+    for _ in 0..200 {
+        let asked = rex.link.RexControl.asked()
+        for one in asked { w.take_order(one) }
+        let events: Vec<rex.link.Event> = []
+        rex.link.Rex.drain(mut events)
+        if asked.is_empty() && events.is_empty() { return }
+        for event in move events { w.client.on_link(move event, w.now, mut w.effects) }
+        w.client.tick(w.now, mut w.effects)
+    }
+    assert false
+}
+
+/// Lets time pass in small steps.
+fn World.pass(mut w: World, ns: u64) needs { rex.link.Rex, rex.link.RexControl } {
+    let end = w.now + ns
+    while w.now < end {
+        w.now = std.num.min(w.now + SECOND_NS / 100, end)
+        if w.client.deadline() is .Some(due) && due <= w.now { w.client.tick(w.now, mut w.effects) }
+        w.run()
+    }
+}
+
+priv fn World.server_of(w: World, host: rex.link.HostId) -> Option<u64> { w.servers.find_index { server => server.host == host } }
+
+priv fn World.take_order(mut w: World, asked: rex.link.Asked) needs { rex.link.RexControl } {
+    match asked {
+        .Open { host, endpoint: address, preferred } => {
+            w.opened.push("${address.format()} ${preferred ?? "-"}")
+            w.servers.push(Server { host, keymap: rex.keys.resolve_locally([rex.keys.linux_defaults()], []) })
+        }
+        .Close { host } => w.servers.retain { server => server.host != host }
+        .Command { host, command } => if w.server_of(host) is .Some(at) { w.take_command(at, command) }
+    }
+}
+
+priv fn World.take_command(mut w: World, at: u64, command: rex.link.Command) needs { rex.link.RexControl } {
+    match command {
+        .Call { id, request } => w.take_call(at, id, request)
+        .Input { pane, id, request } => {
+            let live = w.servers[at].online && w.servers[at].streams.any({ stream => stream.0 == pane })
+            if live { w.take_call(at, id, request) } else { w.servers[at].reply(id, .Err(.NotSent)) }
+        }
+        .Attach { pane, block, .. } => {
+            assert !w.servers[at].streams.any({ stream => stream.1 == block })
+            w.servers[at].streams.push((pane, block.clone()))
+            w.log.push("attach $block")
+            rex.link.RexControl.happen(.Pane { pane, event: .Attaching })
+            if w.servers[at].online { rex.link.RexControl.happen(.Pane { pane, event: .Restored { cols: 80u16, rows: 24u16, vt: [], exact: true } }) }
+        }
+        .Detach { pane } => {
+            if w.servers[at].streams.find_index({ stream => stream.0 == pane }) is .Some(s) && w.servers[at].streams.try_remove(s) is .Some(stream) {
+                w.log.push("detach ${stream.1}")
+            }
+        }
+        .Reconnect => w.log.push("reconnect")
+    }
+}
+
+priv fn World.take_call(mut w: World, at: u64, id: u64, request: rex.wire.Request) needs { rex.link.RexControl } {
+    if !w.servers[at].online {
+        w.servers[at].reply(id, .Err(.NotSent))
+        return
+    }
+    w.log.push("${request.method} ${request.payload}")
+    if w.servers[at].slow.contains(request.method) {
+        w.servers[at].held.push((id, request.clone()))
+        return
+    }
+    w.servers[at].answer(id, request)
+}
+
+/// Answers what was held, oldest first.
+fn World.release(mut w: World, at: u64) needs { rex.link.Rex, rex.link.RexControl } {
+    w.servers[at].slow = []
+    for (id, request) in std.mem.take(mut w.servers[at].held) { w.servers[at].answer(id, request) }
+    w.run()
+}
+
+fn World.happen(mut w: World, at: u64, event: rex.wire.Event) needs { rex.link.Rex, rex.link.RexControl } {
+    rex.link.RexControl.happen(.Server { host: w.servers[at].host, event: event.clone() })
+    w.run()
+}
+
+fn World.block_event(mut w: World, session: str, block: str, event: rex.wire.BlockEvent) needs { rex.link.Rex, rex.link.RexControl } {
+    w.happen(0, .Session { session_id: session.clone(), event: .Block { block_id: block.clone(), event: event.clone() } })
+}
+
+/// Another client does something: the same request, but from someone else.
+fn World.other(mut w: World, at: u64, request: rex.wire.Request) needs { rex.link.Rex, rex.link.RexControl } {
+    let me = w.servers[at].client.clone()
+    w.servers[at].client = "client:other"
+    let _ = w.servers[at].perform(request)
+    w.servers[at].client = move me
+    w.run()
+}
+
+/// What was asked since the last call, of the methods whose name has `part` in it.
+fn World.asked(mut w: World, part: str) -> Vec<str> {
+    let found = [line.clone() for line in w.log if line.contains(part)]
+    w.log = []
+    found
+}
+
+fn World.said(mut w: World) -> Vec<str> {
+    let said: Vec<str> = []
+    for effect in w.effects { if effect is .Say { text, .. } { said.push(text.clone()) } }
+    w.effects = []
+    said
+}
+
+fn World.focused(w: World) -> str { match w.client.focus() { .Some(spot) => spot.block, .None => "" } }
+
+fn World.window(w: World) -> str { w.client.window_on_show() ?? "" }
+
+fn World.streamed(w: World, at: u64) -> str {
+    let blocks = [stream.1.clone() for stream in w.servers[at].streams]
+    blocks.sort()
+    std.text.join(blocks, " ")
+}
+
+fn World.pane(w: World, block: str) -> rex.link.PaneId {
+    match w.client.panes.find_index({ pane => pane.spot.block == block }) {
+        .Some(p) => w.client.panes[p].id
+        .None => rex.link.PaneId { raw: 0 }
+    }
+}
+
+fn World.type_key(mut w: World, chord: str) -> Pressed needs { rex.link.Rex, rex.link.RexControl } {
+    let pressed = w.client.press(a_press(chord), rex.keys.Context {}, w.now, mut w.effects)
+    w.run()
+    pressed
+}
+
+/// A press of the chord written like this. A letter alone has its text, as from a keyboard.
+fn a_press(chord: str) -> rex.keys.Press {
+    let parsed = try rex.keys.Chord.parse(chord)
+    let .Some(read) = (move parsed).ok() else { return rex.keys.Press { key: .Escape } }
+    let press = rex.keys.Press.from_chord(read)
+    if chord.len() == 1 { press.text = chord.clone() }
+    press
+}
+
+// Views
+
+fn leaf(block: str) -> rex.wire.Node { .Leaf { block_id: block.clone() } }
+
+fn beside(split: str, before: rex.wire.Node, after: rex.wire.Node) -> rex.wire.Node {
+    .Split { split_id: split.clone(), direction: .Horizontal, ratio: 0.5, before: Box.new(before.clone()), after: Box.new(after.clone()) }
+}
+
+fn above(split: str, before: rex.wire.Node, after: rex.wire.Node) -> rex.wire.Node {
+    .Split { split_id: split.clone(), direction: .Vertical, ratio: 0.5, before: Box.new(before.clone()), after: Box.new(after.clone()) }
+}
+
+fn a_block(id: str) -> rex.wire.Block { rex.wire.Block { block_id: id.clone(), label: "shell", creator_name: rex.wire.TERMINAL_CREATOR } }
+
+fn leaves(node: rex.wire.Node, mut out: Vec<str>) {
+    match node {
+        .Leaf { block_id } => out.push(block_id.clone())
+        .Split { before, after, .. } => {
+            leaves(before.view(), mut out)
+            leaves(after.view(), mut out)
+        }
+    }
+}
+
+fn a_layer(id: str, kind: rex.wire.LayerKind, bounds: rex.wire.Frac, node: rex.wire.Node) -> rex.wire.Layer {
+    let blocks: Vec<str> = []
+    leaves(node, mut blocks)
+    rex.wire.Layer { layer_id: id.clone(), kind, bounds, minimized: false, layout: .Some(node.clone()), blocks: [a_block(block) for block in blocks] }
+}
+
+fn a_tab(id: str, node: rex.wire.Node) -> rex.wire.Tab {
+    let layer = a_layer("$id-tiled", .Tiled, rex.wire.Frac {}, node)
+    rex.wire.Tab {
+        window_id: id.clone()
+        label: ""
+        focused_block_id: .Some(layer.blocks[0].block_id.clone())
+        zoomed_block_id: .None
+        tiled_zoomed_block_id: .None
+        layers: [move layer]
+    }
+}
+
+fn with_float(tab: rex.wire.Tab, block: str) -> rex.wire.Tab {
+    let out = tab.clone()
+    out.layers.push(a_layer("layer-$block", .Floating, rex.wire.Frac { x: 0.25, y: 0.25, w: 0.5, h: 0.5 }, leaf(block)))
+    out
+}
+
+fn a_session(id: str, tabs: Vec<rex.wire.Tab>) -> rex.wire.View {
+    rex.wire.View {
+        revision: 1
+        session_id: id.clone()
+        label: id.clone()
+        active_window_id: match tabs.get_view(0) { .Some(tab) => .Some(tab.window_id.clone()), .None => .None }
+        tabs: tabs.clone()
+    }
+}

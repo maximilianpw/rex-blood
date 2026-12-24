@@ -1,0 +1,320 @@
+namespace rex.screen
+
+/// The font slots that a terminal's text is drawn with.
+@derive(Copy, Eq, Show)
+pub struct Faces { pub regular: u8, pub bold: u8, pub italic: u8, pub bold_italic: u8 }
+
+/// How every terminal of a window looks.
+pub struct Look {
+    pub faces: Faces
+    pub cells: ui.terminal.CellMetrics
+    pub font_pixels: f32
+    pub theme: rex.look.Theme
+    pub settings: rex.config.Terminal
+    pub copy_on_select: bool
+    /// The face of the find bar's own words.
+    pub text_face: u8 = ui.FACE_REGULAR
+}
+
+/// What the window has to do for a terminal.
+@derive(Eq, Show)
+pub enum Act {
+    /// The program follows the mouse. Cells count from zero.
+    Mouse { action: rex.wire.ask.MouseAction, col: u16, row: u16, mods: str }
+    /// For the program: it follows the mouse, or is a full-screen one that scrolls with the arrow keys.
+    /// In lines; negative is up and to the left.
+    Wheel { col: u16, row: u16, delta_x: i32, delta_y: i32 }
+    /// For the clipboard, because the person asked.
+    Copy(str)
+    /// For the clipboard that the middle button pastes, whenever something gets selected.
+    Selected(str)
+    /// The middle button was pressed and the program doesn't follow the mouse.
+    PasteSelected
+    Open(ui.terminal.LinkTarget)
+    /// A plain sentence for a notice.
+    Say(str)
+}
+
+/// One terminal: what the server sent for it, and the person's own scrolling, selection and search.
+///
+/// Points are relative to the top left corner of the terminal's body. `now` is a monotonic time in
+/// nanoseconds.
+pub struct Screen {
+    priv pane: ui.terminal.PaneState
+    priv size: rex.wire.GridSize
+    priv look: Look
+    priv palette: rex.look.Palette
+    priv body: Option<(f32, f32)> = .None
+    priv fade: f32 = 0.0
+    priv dirty: bool = true
+    priv cursor: CursorChoice = CursorChoice {}
+    /// What the terminal's own snapshot says while `prepare` has put this screen's cursor in it.
+    priv plain: Option<Plain> = .None
+    priv mouse: Mouse = Mouse {}
+    priv wheel: WheelRest = WheelRest {}
+    priv find: Find
+    priv copying: Option<Copying> = .None
+    /// The images of the terminal before a `restore`. The next frame gives them back.
+    priv retired: Vec<ui.terminal.MediaGpuOp>
+}
+
+/// The parts of a snapshot that a screen draws in its own way.
+@derive(Copy)
+struct Plain { cursor: vt.CursorSnapshot, scroll: vt.ScrollInfo }
+
+/// Longer than `PaneState` waits before it believes a new size.
+priv const RESIZE_SETTLED: u64 = 100_000_000
+
+pub fn Screen.new(size: rex.wire.GridSize, look: Look, now: u64) -> Screen {
+    let s = Screen {
+        pane: new_pane(size, look)
+        size
+        palette: rex.look.Palette.new(look.theme)
+        look: look.clone()
+        find: Find.new()
+        retired: []
+    }
+    s.dress(look, now)
+    s
+}
+
+priv fn new_pane(size: rex.wire.GridSize, look: Look) -> ui.terminal.PaneState {
+    let pane = ui.terminal.PaneState.new(size.rows.to_u64(), size.cols.to_u64(), theme_kind(look.theme))
+    pane.media_cache = media_share()
+    pane
+}
+
+priv fn theme_kind(theme: rex.look.Theme) -> ui.terminal.ThemeKind { if theme.dark { .Dark } else { .Light } }
+
+/// Starts from nothing with the contents of a snapshot. Fonts, colours and focus stay, and so does the
+/// text in the find bar.
+pub fn Screen.restore(mut s: Screen, size: rex.wire.GridSize, contents: [u8], now: u64) {
+    let focused = s.pane.focused
+    let old = std.mem.replace(mut s.pane, new_pane(size, s.look))
+    s.retired.append_move(retire(move old))
+    s.pane.focused = focused
+    s.size = size
+    s.plain = .None
+    s.mouse = Mouse {}
+    s.wheel = WheelRest {}
+    s.copying = .None
+    s.cursor = CursorChoice { awake_since: now }
+    let look = s.look.clone()
+    s.dress(look, now)
+    s.take_in(contents, now)
+    // A snapshot always ends by setting a cursor shape, also when no program chose one. A block is what
+    // a terminal starts with, so only a full-screen program is believed about it.
+    if s.pane.term.cursor().shape == .Block && !s.pane.term.is_alt_screen() { s.cursor.chosen = false }
+    s.find.contents_changed(now)
+}
+
+/// Applies fonts, colours and settings.
+pub fn Screen.dress(mut s: Screen, look: Look, now: u64) {
+    s.undress()
+    let faces = look.faces
+    s.pane.mono_face = faces.regular
+    s.pane.bold_face = faces.bold
+    s.pane.italic_face = faces.italic
+    s.pane.bold_italic_face = faces.bold_italic
+    s.pane.set_metrics(look.cells, look.font_pixels)
+    s.pane.set_custom_theme(terminal_theme(look.theme), theme_kind(look.theme))
+    s.pane.cursor_blink_enabled = false
+    keep_images(mut s.pane, look.settings.images)
+    s.palette = rex.look.Palette.new(look.theme)
+    s.look = look.clone()
+    // `set_metrics` keeps the points and changes the grid, but the grid is the server's.
+    let size = s.size
+    s.resize(size, now)
+    s.dirty = true
+}
+
+/// The grid is the server's: this is the only thing that changes it.
+pub fn Screen.resize(mut s: Screen, size: rex.wire.GridSize, now: u64) {
+    s.undress()
+    s.size = size
+    let before = s.pane.term.size()
+    let m = s.pane.metrics
+    let actions: Vec<ui.terminal.PaneAction> = []
+    // Half a cell more, or rounding could lose the last one.
+    let width_pt = (size.cols.to_f32() + 0.5) * m.cell_w + 2.0 * m.pad_x
+    let height_pt = (size.rows.to_f32() + 0.5) * m.cell_h + 2.0 * m.pad_y
+    s.pane.handle_input(.Resize { width_pt, height_pt }, now, mut actions)
+    s.pane.tick(now + RESIZE_SETTLED, mut actions)
+    if s.pane.term.size() == before { return }
+    s.mouse.forget_drag()
+    s.find.contents_changed(now)
+    s.recount_copy_mode()
+    s.dirty = true
+}
+
+/// Shows output. The server's own terminal has answered every question in it already, so answers are
+/// dropped, and so are titles, bells and the rest, which the server reports as events.
+pub fn Screen.feed(mut s: Screen, bytes: [u8], now: u64) {
+    if bytes.is_empty() { return }
+    s.take_in(bytes, now)
+    s.find.contents_changed(now)
+    s.follow_output()
+}
+
+priv fn Screen.take_in(mut s: Screen, bytes: [u8], now: u64) {
+    s.undress()
+    s.cursor.watch(bytes)
+    let actions: Vec<ui.terminal.PaneAction> = []
+    s.pane.feed_deferred(bytes, now, mut actions)
+}
+
+pub fn Screen.set_focused(mut s: Screen, focused: bool, now: u64) {
+    if s.pane.focused == focused { return }
+    s.undress()
+    let actions: Vec<ui.terminal.PaneAction> = []
+    s.pane.handle_input(.Focus(focused), now, mut actions)
+    s.cursor.wake(now)
+    s.dirty = true
+}
+
+/// 0 shows it plainly, 1 not at all.
+pub fn Screen.set_fade(mut s: Screen, fade: f32) {
+    let next = std.f32.clamp(fade, 0.0, 1.0)
+    if s.fade == next { return }
+    s.fade = next
+    s.dirty = true
+}
+
+/// The size of the space the terminal is drawn in, when it isn't exactly its grid with the padding.
+/// The find bar and dragging past the edge go by it.
+pub fn Screen.set_body(mut s: Screen, width: f32, height: f32) {
+    let next: Option<(f32, f32)> = .Some((width, height))
+    if s.body == next { return }
+    s.body = next
+    s.dirty = true
+}
+
+fn Screen.body_size(s: Screen) -> (f32, f32) {
+    let m = s.pane.metrics
+    s.body ?? (s.size.cols.to_f32() * m.cell_w + 2.0 * m.pad_x, s.size.rows.to_f32() * m.cell_h + 2.0 * m.pad_y)
+}
+
+/// Blinking, held output, animations, a drag past the edge.
+pub fn Screen.tick(mut s: Screen, now: u64, mut _acts: Vec<Act>) {
+    s.undress()
+    // `PaneState.tick` builds a snapshot when one is due, which `prepare` does only for a screen that
+    // gets drawn.
+    let due = s.pane.has_pending_snapshot()
+    if due { s.pane.snap_dirty = false }
+    let actions: Vec<ui.terminal.PaneAction> = []
+    s.pane.tick(now, mut actions)
+    if due { s.pane.snap_dirty = true }
+    if s.cursor.tick(now, s.wants_blink()) { s.dirty = true }
+    s.drag_past_edge(now)
+    if s.find.tick(now) { s.dirty = true }
+}
+
+pub fn Screen.deadline(s: Screen, now: u64) -> Option<u64> {
+    let due = if s.pane.has_pending_snapshot() { s.pane.next_animation_deadline_ns() } else { s.pane.next_tick_deadline_ns(now) }
+    earliest(earliest(due, s.cursor.deadline(now, s.wants_blink())), earliest(s.edge_deadline(), s.find.deadline()))
+}
+
+fn earliest(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    let .Some(x) = a else { return b }
+    let .Some(y) = b else { return a }
+    .Some(std.num.min(x, y))
+}
+
+/// Whether drawing it again would show something new.
+pub fn Screen.is_dirty(s: Screen) -> bool {
+    s.dirty || s.pane.dirty || s.pane.has_pending_snapshot() || s.has_images_to_send()
+}
+
+/// Once per frame, before `view`.
+pub fn Screen.prepare(mut s: Screen, mut window: ui.Window) needs { ui.WindowHost } {
+    s.settle()
+    s.send_images(mut window)
+}
+
+/// Everything `prepare` does that needs no window.
+fn Screen.settle(mut s: Screen) {
+    s.undress()
+    if s.find.due { s.search_again() }
+    if s.pane.has_pending_snapshot() { s.pane.flush_snapshot() }
+    s.look_for_link()
+    s.plain = .Some(Plain { cursor: s.pane.snap.cursor, scroll: s.pane.snap.scroll })
+    s.pane.snap.cursor = s.shown_cursor()
+    // Without rows there is no scrollbar: this screen draws its own.
+    s.pane.snap.scroll.viewport_rows = 0
+    if s.pane.selection_fg_override is .None {
+        s.pane.selection_fg_override = .Some(srgb(s.look.theme.terminal.selection_fg))
+    }
+    s.pane.dim_alpha = std.f32.min(s.fade, MAX_DIM)
+    s.pane.hover = s.mouse.link.clone()
+}
+
+/// Gives the terminal its own snapshot back. It has to happen before anything that could rebuild it.
+fn Screen.undress(mut s: Screen) {
+    let .Some(plain) = s.plain else { return }
+    s.pane.snap.cursor = plain.cursor
+    s.pane.snap.scroll = plain.scroll
+    s.plain = .None
+}
+
+/// After the frame is on the screen.
+pub fn Screen.presented(mut s: Screen) {
+    s.dirty = false
+    s.pane.dirty = false
+}
+
+/// Before the screen is dropped: gives its images back.
+pub fn Screen.release(mut s: Screen, mut window: ui.Window) needs { ui.WindowHost } {
+    s.drop_retired(mut window)
+    s.pane.release_gpu_media(mut window)
+}
+
+/// Scrolls back to the newest output, as typing does. Call it for every key that goes to the terminal.
+pub fn Screen.typed(mut s: Screen, now: u64) {
+    s.cursor.wake(now)
+    s.clear_selection()
+    if s.pane.term.viewport_offset() > 0 { s.scroll_to(.Bottom) }
+}
+
+/// Text an input method is still composing, shown at the cursor or in the find bar. Empty ends it.
+pub fn Screen.compose(mut s: Screen, text: str, cursor: u64) {
+    if s.find.open {
+        s.find.field.compose(text, cursor)
+        s.dirty = true
+        return
+    }
+    let next: ui.terminal.ImeState = if text.is_empty() { .Inactive } else { .Preedit { text: text.clone(), cursor } }
+    if s.pane.ime == next { return }
+    s.pane.ime = move next
+    s.dirty = true
+}
+
+/// Where the text cursor is, for the input method's own window.
+pub fn Screen.caret(s: Screen) -> Option<rex.model.Area> {
+    if s.find.open { return .Some(s.find_caret()) }
+    let at: vt.CursorSnapshot = match s.plain { .Some(plain) => plain.cursor, .None => s.pane.snap.cursor }
+    let .Visible { row, col, .. } = at else { return .None }
+    let m = s.pane.metrics
+    .Some(rex.model.Area { x: m.pad_x + col.to_f32() * m.cell_w, y: m.pad_y + row.to_f32() * m.cell_h, w: m.cell_w, h: m.cell_h })
+}
+
+pub fn terminal_theme(theme: rex.look.Theme) -> ui.terminal.Theme {
+    let t = theme.terminal
+    ui.terminal.Theme {
+        fg: srgb(t.fg)
+        bg: srgb(t.bg)
+        cursor: srgb(t.cursor)
+        cursor_text: srgb(t.cursor_text)
+        selection_bg: srgb(t.selection_bg)
+        selection_alpha: 1.0
+        match_bg: srgb(t.selection_bg)
+        active_match_bg: srgb(theme.accent)
+        link_color: srgb(theme.accent)
+        ansi: [
+            srgb(t.ansi[0]), srgb(t.ansi[1]), srgb(t.ansi[2]), srgb(t.ansi[3]), srgb(t.ansi[4]), srgb(t.ansi[5])
+            srgb(t.ansi[6]), srgb(t.ansi[7]), srgb(t.ansi[8]), srgb(t.ansi[9]), srgb(t.ansi[10]), srgb(t.ansi[11])
+            srgb(t.ansi[12]), srgb(t.ansi[13]), srgb(t.ansi[14]), srgb(t.ansi[15])
+        ]
+    }
+}
+
+fn srgb(c: rex.look.Rgb) -> ui.terminal.Srgb { ui.terminal.Srgb { r: c.r, g: c.g, b: c.b } }

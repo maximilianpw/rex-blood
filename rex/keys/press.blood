@@ -8,6 +8,39 @@ pub struct Press {
     pub mods: Mods = Mods {}
     pub text: str = ""
     pub repeat: bool = false
+    /// The key was let go.
+    pub released: bool = false
+    /// `.None` for a press that no keyboard made. A US keyboard is assumed then.
+    pub physical: Option<PhysicalKey> = .None
+}
+
+/// Where a key is, and what the layout makes of it.
+@derive(Eq, Show)
+pub struct PhysicalKey {
+    /// The key's name on the wire, such as `key_a`, or `numpad_7` on the keypad.
+    pub name: str
+    /// The character the key types without Shift, or 0.
+    pub unshifted: u32 = 0
+    /// The modifiers the layout used to type the text.
+    pub consumed: Mods = Mods {}
+}
+
+/// The character a key types without Shift on a US keyboard, by its name on the wire.
+pub fn us_character(name: str) -> Option<u32> {
+    if name.len() == 5 && name.starts_with("key_") { return .Some(name.byte(4).to_u32()) }
+    for us in US_KEYS {
+        if us.wire == name { return .Some(us.plain) }
+    }
+    .None
+}
+
+/// The character to know the key by. A layout in another script gives way to a US keyboard, so that
+/// `ctrl+c` stays where people expect it.
+priv fn PhysicalKey.character(physical: PhysicalKey, typed: u32) -> u32 {
+    let own = if physical.unshifted > ' ' { physical.unshifted } else { typed }
+    let is_latin = own > ' ' && own < 0x250
+    if is_latin { return lower_scalar(own) }
+    us_character(physical.name) ?? lower_scalar(own)
 }
 
 /// The press that a chord stands for, typing what a US keyboard would.
@@ -23,6 +56,7 @@ pub fn Press.from_chord(chord: Chord) -> Press {
 /// into that key.
 priv fn Press.base_key(press: Press) -> Key {
     let .Char(c) = press.key else { return press.key }
+    if press.physical is .Some(physical) { return .Char(physical.character(c)) }
     match c {
         ' ' => .Space,
         8 | 127 => .Backspace,
@@ -44,7 +78,8 @@ pub fn Press.chord(press: Press) -> Chord {
     Chord { mods: press.mods, key: press.base_key() }
 }
 
-priv fn wire_name(key: Key) -> str {
+/// The key's name on the wire, assuming a US keyboard.
+pub fn wire_name(key: Key) -> str {
     if key is .Char(c) {
         if is_ascii_letter(c) { return "key_${scalar_text(lower_scalar(c))}" }
         for us in US_KEYS {
@@ -83,16 +118,55 @@ priv fn Press.typed_text(press: Press, base: Key) -> str {
     }
 }
 
-/// The key as the server wants it. The physical name assumes a US keyboard; the text and the
-/// unshifted character carry what the person's layout typed.
+/// The character of a Ctrl chord, from which the server makes the control byte. Caps Lock has no part
+/// in it, and a character outside ASCII makes none.
+priv fn control_text(text: str, shift: bool) -> str {
+    let .Some(c) = sole_scalar(text) else { return "" }
+    if c <= ' ' || c >= 127 { return "" }
+    if shift { std.text.ascii_upper_str(text) } else { std.text.ascii_lower_str(text) }
+}
+
+priv fn Press.keyboard_text(press: Press) -> str {
+    let mods = press.mods
+    if press.released || mods.cmd { return "" }
+    match press.key {
+        .Char(_) => if mods.ctrl { control_text(press.text, mods.shift) } else { printable(press.text) },
+        _ => press.typed_text(press.key),
+    }
+}
+
+priv fn Mods.wire(mods: Mods) -> str {
+    let names: Vec<str> = []
+    if mods.shift { names.push("shift") }
+    if mods.ctrl { names.push("ctrl") }
+    if mods.alt { names.push("alt") }
+    if mods.cmd { names.push("super") }
+    std.text.join(names, "+")
+}
+
+priv fn Press.motion(press: Press) -> rex.wire.KeyMotion {
+    if press.released { .Release } else if press.repeat { .Repeat } else { .Press }
+}
+
+priv fn Press.keyboard_wire(press: Press, physical: PhysicalKey) -> rex.wire.KeyPress {
+    let text = press.keyboard_text()
+    let is_typed = !text.is_empty() && !press.mods.ctrl
+    rex.wire.KeyPress {
+        key: physical.name.clone(),
+        mods: press.mods.wire(),
+        consumed_mods: if is_typed { physical.consumed.wire() } else { "" },
+        text,
+        unshifted_codepoint: if press.key == .Space { ' ' } else { physical.unshifted },
+        motion: press.motion(),
+    }
+}
+
+/// The key as the server wants it. Without a physical key its name assumes a US keyboard; the text and
+/// the unshifted character carry what the person's layout typed.
 pub fn Press.to_wire(press: Press) -> rex.wire.KeyPress {
+    if press.physical is .Some(physical) { return press.keyboard_wire(physical) }
     let base = press.base_key()
-    let text = press.typed_text(base)
-    let mods: Vec<str> = []
-    if press.mods.shift { mods.push("shift") }
-    if press.mods.ctrl { mods.push("ctrl") }
-    if press.mods.alt { mods.push("alt") }
-    if press.mods.cmd { mods.push("super") }
+    let text = if press.released { "" } else { press.typed_text(base) }
     let unshifted: u32 = match base {
         .Char(c) if !printable(scalar_text(c)).is_empty() => c,
         .Space => ' ',
@@ -102,10 +176,10 @@ pub fn Press.to_wire(press: Press) -> rex.wire.KeyPress {
     let shift_typed = press.mods.shift && !press.mods.ctrl && base is .Char(_) && text != scalar_text(unshifted)
     rex.wire.KeyPress {
         key: wire_name(base),
-        mods: std.text.join(mods, "+"),
+        mods: press.mods.wire(),
         consumed_mods: if shift_typed && !text.is_empty() { "shift" } else { "" },
         text,
         unshifted_codepoint: unshifted,
-        motion: if press.repeat { .Repeat } else { .Press },
+        motion: press.motion(),
     }
 }

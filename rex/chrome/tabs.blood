@@ -1,0 +1,216 @@
+namespace rex.chrome
+
+/// Which tabs are in sight when they are on top, and how wide each one is.
+@derive(Copy, Eq, Show)
+priv struct TabStrip { first: u64, shown: u64, width: f32, arrows: bool }
+
+/// `wanted` is what the widest tab would like. Tabs shrink before any is left out, and the current
+/// one always stays in sight.
+priv fn tab_strip(count: u64, current: u64, wanted: f32, room: f32, m: rex.look.TabMetrics) -> TabStrip {
+    if count == 0 || room <= 0.0 { return TabStrip { first: 0, shown: 0, width: 0.0, arrows: false } }
+    let least = if count == 1 { m.lone_min_width } else { m.min_width }
+    let ideal = std.num.clamp(std.f32.ceil(wanted), m.min_width, m.max_width)
+    let share = tab_share(room, count, m)
+    if share >= least { return TabStrip { first: 0, shown: count, width: std.num.min(ideal, share), arrows: false } }
+
+    let inner = std.num.max(room - 2.0 * (m.arrow + m.gap), 0.0)
+    let shown = std.num.clamp(std.f32.floor((inner - 2.0 * m.track_inset + m.gap) / (m.min_width + m.gap)).to_u64(), 1, count)
+    let half = shown / 2
+    let first = if current < half { 0 } else { std.num.min(current - half, count - shown) }
+    TabStrip { first, shown, width: std.num.max(tab_share(inner, shown, m), 0.0), arrows: true }
+}
+
+/// The width of each of `count` tabs that fill a track `room` wide.
+priv fn tab_share(room: f32, count: u64, m: rex.look.TabMetrics) -> f32 {
+    let n = count.to_f32()
+    std.f32.floor((room - 2.0 * m.track_inset - (n - 1.0) * m.gap) / n)
+}
+
+priv fn draw_tabs(mut v: ui.View<Intent>, scene: Scene, tabs: [Tab], area: ui.Rect) {
+    let m = scene.metrics.tabs
+    let current: u64 = 0
+    let wanted: f32 = 0.0
+    for i in 0..tabs.len() {
+        let tab = tabs[i]
+        if tab.current { current = i }
+        let icons = if tab.icons.is_empty() { 0.0 } else { m.icon + m.inner_gap }
+        let word = match tab.word { .Some(_) => DOT + m.inner_gap, .None => 0.0 }
+        let name = width_of(mut v, scene, tab.name, scene.metrics.text.tab_active)
+        wanted = std.num.max(wanted, name + icons + word + 2.0 * m.padding)
+    }
+    let strip = tab_strip(tabs.len(), current, wanted, area.w, m)
+    if strip.shown == 0 { return }
+    let last = strip.first + strip.shown - 1
+    let x = area.x
+    let y = middle(area.h, m.track_height)
+    if strip.arrows {
+        if strip.first > 0 { more_tabs(mut v, scene, "earlier", rect(x, y, m.arrow, m.track_height), true, tabs[strip.first - 1]) }
+        x += m.arrow + m.gap
+    }
+    let track_w = strip.shown.to_f32() * (strip.width + m.gap) - m.gap + 2.0 * m.track_inset
+    v.stack("tabs", at(x, y)) { mut v =>
+        v.stack("track", fixed(track_w, m.track_height, ui.StyleId.none())) { mut v =>
+            block(mut v, rect(0.0, 0.0, track_w, m.track_height), solid(scene.palette.tabs.track), m.radius + 1.0)
+            for i in strip.first..=last {
+                let tab_x = m.track_inset + (i - strip.first).to_f32() * (strip.width + m.gap)
+                draw_tab(mut v, scene, tabs[i], rect(tab_x, middle(m.track_height, m.height), strip.width, m.height), i + 1 == tabs.len())
+            }
+        }
+        if strip.arrows {
+            v.on_input { move ev => step_tabs(ev, tabs, current) }
+        }
+    }
+    if strip.arrows && last + 1 < tabs.len() {
+        more_tabs(mut v, scene, "later", rect(x + track_w + m.gap, y, m.arrow, m.track_height), false, tabs[last + 1])
+    }
+}
+
+/// The wheel goes from tab to tab when they don't all fit. A touchpad would race through them.
+priv fn step_tabs(ev: ui.InputEvent, tabs: [Tab], current: u64) -> ui.Reply<Intent> {
+    match ev.kind {
+        .Wheel { dx, dy, precise: false } => {
+            let by = if dy != 0.0 { dy } else { dx }
+            if by < 0.0 && current > 0 { return .Send(.Pick { id: tabs[current - 1].id }) }
+            if by > 0.0 && current + 1 < tabs.len() { return .Send(.Pick { id: tabs[current + 1].id }) }
+            .Take
+        }
+        _ => .Pass
+    }
+}
+
+priv fn more_tabs(mut v: ui.View<Intent>, scene: Scene, key: str, area: ui.Rect, back: bool, to: Tab) {
+    v.stack(key, at(area.x, area.y)) { mut v =>
+        let style = v.style(ui.Style { radius: scene.metrics.tabs.radius, hover_bg: .Some(solid(scene.palette.bar.hover)), pressed_bg: .Some(solid(scene.palette.bar.pressed)) })
+        v.stack("hit", fixed(area.w, area.h, style)) { mut v =>
+            v.on_click(.Pick { id: to.id })
+            v.describe(0, if back { "Earlier tabs, ${to.name}" } else { "Later tabs, ${to.name}" })
+            v.canvas_static(ART, ui.Size { w: area.w, h: area.h }) { mut c =>
+                let x = middle(area.w, CHEVRON)
+                let y = middle(area.h, CHEVRON)
+                if back { draw_chevron_back(mut c, x, y, CHEVRON, scene.palette.bar.muted) } else { draw_icon(mut c, .Chevron, x, y, CHEVRON, scene.palette.bar.muted) }
+            }
+        }
+    }
+}
+
+priv fn draw_tab(mut v: ui.View<Intent>, scene: Scene, tab: Tab, area: ui.Rect, last: bool) {
+    let m = scene.metrics.tabs
+    let p = scene.palette.tabs
+    v.stack_ix(tab.id, at(area.x, area.y)) { mut v =>
+        v.stack("tab", fixed(area.w, area.h, ui.StyleId.none())) { mut v =>
+            v.on_click(.Pick { id: tab.id })
+            v.on_drag { ev => drop_of(scene, tab.id, ev) }
+            v.describe(if tab.current { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, spoken(tab.name, tab.word))
+            let here = v.scope_id()
+            let hovered = v.hover_within(here) && !(scene.dragged is .Some(_))
+            let fill = if tab.current { p.active } else if hovered { p.hover } else { p.track }
+            if tab.current {
+                outlined_block(mut v, rect(0.0, 0.0, area.w, area.h), solid(fill), m.radius, 1.0, solid(p.active_border))
+            } else if hovered {
+                block(mut v, rect(0.0, 0.0, area.w, area.h), solid(fill), m.radius)
+            }
+            if lands_before(scene, tab.id) { block(mut v, rect(-2.0, 2.0, 2.0, area.h - 4.0), solid(scene.palette.accent), 1.0) }
+            if last && lands_last(scene) { block(mut v, rect(area.w, 2.0, 2.0, area.h - 4.0), solid(scene.palette.accent), 1.0) }
+            let ink = if is_dragged(scene, tab.id) { p.muted } else if tab.current { scene.palette.ink } else { p.muted }
+            let tight = area.w < 1.5 * m.min_width
+            let padding = if tight { 9.0 } else { m.padding - 2.0 }
+            draw_tab_content(mut v, scene, tab, TabPlace {
+                w: area.w
+                h: area.h
+                left: padding
+                right: padding
+                gap: if tight { 6.0 } else { m.inner_gap }
+                icon: m.icon - 1.0
+                hovered
+                ink
+                muted: p.muted
+                under: fill
+                name: if tab.current { scene.metrics.text.tab_active } else { scene.metrics.text.tab }
+                word: scene.metrics.text.tab_status
+                status: p.status
+                hover: scene.palette.bar.hover
+            })
+        }
+        v.on_input { move ev => tab_input(ev, tab) }
+    }
+}
+
+/// Where the parts of a tab go, on top or in the sidebar.
+priv struct TabPlace {
+    w: f32
+    h: f32
+    left: f32
+    right: f32
+    gap: f32
+    icon: f32
+    hovered: bool
+    ink: rex.look.Rgb
+    muted: rex.look.Rgb
+    under: rex.look.Rgb
+    name: rex.look.TextStyle
+    word: rex.look.TextStyle
+    status: rex.look.Status
+    hover: rex.look.Rgb
+}
+
+priv const CLOSE: f32 = 18.0
+/// A name gives way to a status word down to this width.
+priv const NAME_LEAST: f32 = 72.0
+
+priv fn draw_tab_content(mut v: ui.View<Intent>, scene: Scene, tab: Tab, place: TabPlace) {
+    let x = place.left
+    let icon: Icon = if tab.icons.is_empty() { .None } else { tab.icons[0] }
+    if icon != .None { x += place.icon + place.gap }
+    if tab.editing is .Some(field) {
+        draw_field(mut v, scene, field, rect(x - 5.0, 4.0, place.w - x + 1.0, place.h - 8.0), place.name)
+        v.canvas_static(ART, ui.Size { w: place.w, h: place.h }) { mut c =>
+            draw_icon(mut c, icon, place.left, middle(place.h, place.icon), place.icon, place.ink)
+        }
+        return
+    }
+    let right = place.w - place.right
+    if place.hovered {
+        right = place.w - CLOSE - 8.0
+    } else if tab.word is .Some(word) {
+        let name_w = width_of(mut v, scene, tab.name, place.name)
+        let room = right - x - place.gap - std.num.min(name_w, NAME_LEAST)
+        right = write_status(mut v, scene, word, right, place.h, room, place.word, word_ink(word, place.status, place.muted)) - place.gap
+    }
+    write(mut v, scene, tab.name, rect(x, 0.0, right - x, place.h), place.name, place.ink)
+    if tab.progress is .Some(progress) {
+        let h = scene.metrics.tabs.progress_height
+        write_progress(mut v, scene, progress, rect(place.left, place.h - h - 1.0, place.w - 2.0 * place.left, h), place.under)
+    }
+    v.canvas_static(ART, ui.Size { w: place.w, h: place.h }) { mut c =>
+        draw_icon(mut c, icon, place.left, middle(place.h, place.icon), place.icon, place.ink)
+    }
+    if place.hovered {
+        let look = ButtonLook { icon: 12.0, radius: 5.0, ink: place.muted, hover: solid(scene.palette.button.pressed.on(place.under)), pressed: solid(scene.palette.button.hover.on(place.under)) }
+        icon_button(mut v, "close", rect(place.w - CLOSE - 5.0, middle(place.h, CLOSE), CLOSE, CLOSE), look, .Close, "Close ${tab.name}", .Close { id: tab.id })
+    }
+}
+
+priv fn tab_input(ev: ui.InputEvent, tab: Tab) -> ui.Reply<Intent> {
+    match ev.kind {
+        .Down { button: .Left, clicks: 2 } => .Send(.Rename { id: tab.id })
+        .Down { button: .Middle, .. } => .Send(.Close { id: tab.id })
+        .Down { button: .Right, .. } => .Send(.OpenMenu { id: tab.id, x: ev.rect.x + ev.x, y: ev.rect.y + ev.y })
+        _ => .Pass
+    }
+}
+
+priv fn is_dragged(scene: Scene, id: u64) -> bool { scene.dragged is .Some(d) && d.id == id }
+
+/// What letting go of a dragged tab does. Hardly moved, it was a click.
+priv fn drop_of(scene: Scene, id: u64, ev: ui.DragEvent) -> Option<Intent> {
+    if !(ev.kind is .End) { return .None }
+    if std.num.max(ev.dx.abs(), ev.dy.abs()) < scene.metrics.tabs.drag_slop { return .Some(.Pick { id }) }
+    match scene.dragged {
+        .Some(d) if d.id == id && d.before != id => .Some(.Reorder { id, before: d.before })
+        _ => .None
+    }
+}
+
+priv fn lands_before(scene: Scene, id: u64) -> bool { scene.dragged is .Some(d) && d.before == id && d.id != id }
+
+priv fn lands_last(scene: Scene) -> bool { scene.dragged is .Some(d) && d.before == 0 }

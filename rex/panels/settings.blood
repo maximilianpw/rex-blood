@@ -1,0 +1,288 @@
+namespace rex.panels
+
+@derive(Copy, Eq, Show)
+priv enum Page { General, Appearance, Terminal, PanesAndTabs, Notifications, Hosts, Shortcuts, About }
+
+priv const PAGES: [(Page, str); 8] = [
+    (.General, "General"),
+    (.Appearance, "Appearance"),
+    (.Terminal, "Terminal"),
+    (.PanesAndTabs, "Panes and Tabs"),
+    (.Notifications, "Notifications"),
+    (.Hosts, "Hosts"),
+    (.Shortcuts, "Shortcuts"),
+    (.About, "About"),
+]
+
+struct SettingsPanel {
+    page: u64 = 0
+    filter: rex.chrome.Field
+}
+
+fn SettingsPanel.new() -> SettingsPanel { SettingsPanel { filter: rex.chrome.Field.empty() } }
+
+/// Declares the rows of the page, and carries the change into `state`.
+priv fn SettingsPanel.board(settings: SettingsPanel, facts: Facts, change: Option<(u64, rex.chrome.Change)>, mut state: rex.config.State) -> Board {
+    let board = Board { set: facts.set.clone(), change }
+    match PAGES[settings.page].0 {
+        .General => general(mut board, facts, mut state),
+        .Appearance => appearance(mut board, facts, mut state),
+        .Terminal => terminal(mut board, facts, mut state),
+        .PanesAndTabs => panes_and_tabs(mut board, facts, mut state),
+        .Notifications => notifications(mut board, facts, mut state),
+        .Hosts => hosts(mut board, facts, mut state),
+        .Shortcuts => shortcuts(mut board, facts, settings.filter.text),
+        .About => about(mut board, facts),
+    }
+    board
+}
+
+fn SettingsPanel.overlay(settings: SettingsPanel, facts: Facts) -> rex.chrome.Overlay {
+    let state = facts.state.clone()
+    let board = settings.board(facts, .None, mut state)
+    let managed = board.sections.any { section => section.rows.any({ row => row.managed }) }
+    .Settings(rex.chrome.Settings {
+        pages: [page.1.clone() for page in PAGES],
+        page: settings.page,
+        sections: board.sections,
+        banner: if managed { managed_banner(facts) } else { "" },
+    })
+}
+
+priv fn managed_banner(facts: Facts) -> str {
+    if facts.config_writable {
+        "Settings marked Managed are set in ${facts.config_path}. Change them there."
+    } else {
+        "Settings marked Managed are set in ${facts.config_path}. That file is read-only, so change them where it is made, such as in Home Manager."
+    }
+}
+
+fn SettingsPanel.tell(mut settings: SettingsPanel, input: Input, facts: Facts, mut does: Vec<Does>) -> After {
+    match input {
+        .Page { index } => settings.go_to(index),
+        .Change { id, to } => return settings.change(id, to, facts, mut does),
+        .Stroke(.Move(motion)) => match motion {
+            .Up | .PageUp => settings.go_to(settings.page + PAGES.len() - 1),
+            .Down | .PageDown => settings.go_to(settings.page + 1),
+            .First => settings.go_to(0),
+            .Last => settings.go_to(PAGES.len() - 1),
+        },
+        .Stroke(.Tab { back }) => settings.go_to(if back { settings.page + PAGES.len() - 1 } else { settings.page + 1 }),
+        .Stroke(stroke) => if settings.filters() { let _ = edit(mut settings.filter, stroke, mut does) },
+        .Paste(text) => if settings.filters() { insert(mut settings.filter, text) },
+        .Row { .. } | .Hover { .. } => {},
+    }
+    .Stay
+}
+
+priv fn SettingsPanel.go_to(mut settings: SettingsPanel, page: u64) { settings.page = page % PAGES.len() }
+
+priv fn SettingsPanel.filters(settings: SettingsPanel) -> bool { PAGES[settings.page].0 == .Shortcuts }
+
+priv fn SettingsPanel.change(settings: SettingsPanel, id: u64, to: rex.chrome.Change, facts: Facts, mut does: Vec<Does>) -> After {
+    let state = facts.state.clone()
+    let board = settings.board(facts, .Some((id, to)), mut state)
+    if board.changed { does.push(.Save(move state)) }
+    match board.pressed {
+        .Some(.Text(setting)) => .Open(.Entry(EntryPanel.new(.Setting(setting), setting.text(facts.config)))),
+        .Some(.Theme(choosing)) => .Open(.Themes(ThemeChooser.new(choosing, facts))),
+        .Some(.List(kind)) => .Open(.List(Listing.new(kind.clone()))),
+        .Some(.AddHost) => .Open(.Entry(EntryPanel.new(.Address, ""))),
+        .Some(.Do(then)) => {
+            does.push(then.clone())
+            .Stay
+        },
+        .None => .Stay,
+    }
+}
+
+priv fn general(mut board: Board, facts: Facts, mut state: rex.config.State) {
+    let config = facts.config
+    board.section("Closing", "Rex servers before 1.0.2 always keep what you close for about a minute.")
+    board.choice("closing.confirm", "Ask before closing", "Applies to panes, tabs and sessions.", config.closing.confirm, [(.Always, "Always"), (.IfProgram, "If a program runs"), (.Never, "Never")], mut state.confirm_close)
+    undo_time(mut board, config.closing.undo, mut state.undo_close)
+    board.section("New Tabs")
+    board.choice("tabs.new_tab_directory", "Start in", "Where the shell of a new tab or pane begins.", config.tabs.new_tab_directory, [(.Inherit, "The same folder"), (.Home, "Home folder")], mut state.new_tab_directory)
+    board.section("Clipboard")
+    board.switch("clipboard.copy_on_select", "Copy on select", "Copies text as soon as you select it.", config.clipboard.copy_on_select, mut state.copy_on_select)
+    board.choice("clipboard.write", "Let programs copy", "Whether a program in a terminal may replace what is on the clipboard.", config.clipboard.write, [(.Allow, "Allow"), (.Ask, "Ask"), (.Deny, "Don't allow")], mut state.clipboard_write)
+    board.section("Rex Servers")
+    let name = TextSetting.ClientLabel.text(config)
+    board.opens("client.label", "Name of this client", "What servers and your other clients call rex-blood on this computer.", .Button(if name.is_empty() { "This computer's name" } else { name }), .Text(.ClientLabel))
+    board.switch("client.remote_control", "Let this computer's server control rex-blood", "“rex do” and other clients can then run actions in this window.", config.client.remote_control, mut state.remote_control)
+    board.switch("client.local_rex_config", "Use this computer's Rex config everywhere", "Its shortcuts and actions also work in sessions on other hosts.", config.client.local_rex_config, mut state.local_rex_config)
+}
+
+priv fn undo_time(mut board: Board, undo: rex.config.UndoClose, mut slot: Option<rex.config.UndoClose>) {
+    let options: Vec<(rex.config.UndoClose, str)> = [(.Off, "Off")]
+    let times: Vec<u32> = [10, 30, 60, 300, 600]
+    let current = undo.seconds()
+    if current > 0 && !times.contains(current) {
+        times.push(current)
+        times.sort()
+    }
+    for time in times { options.push((.Seconds(time), if time % 60 == 0 { "${time / 60} min" } else { "$time s" })) }
+    board.choice("closing.undo", "Undo close", "How long you can bring something back.", undo, options, mut slot)
+}
+
+priv fn appearance(mut board: Board, facts: Facts, mut state: rex.config.State) {
+    let config = facts.config
+    board.section("Theme")
+    board.choice("appearance.mode", "Light or dark", "Automatic follows the light or dark setting of your desktop.", config.appearance.mode, [(.System, "Automatic"), (.Light, "Light"), (.Dark, "Dark")], mut state.mode)
+    board.opens("appearance.dark_theme", "Dark theme", "", theme_control(config.appearance.dark_theme, facts.dark), .Theme(.Dark))
+    board.opens("appearance.light_theme", "Light theme", "", theme_control(config.appearance.light_theme, !facts.dark), .Theme(.Light))
+    terminal_theme(mut board, facts, mut state.terminal_theme)
+    board.section("Window")
+    if board.stepper("appearance.background_opacity", "Opacity", "Less than 100% lets the desktop show through.", config.appearance.background_opacity, Steps { least: 0.0, most: 1.0, by: 0.05 }, percent(config.appearance.background_opacity)) is .Some(to) {
+        state.background_opacity = .Some(to)
+    }
+    board.switch("sidebar.open", "Show the sidebar", "", config.sidebar.open, mut state.sidebar_open)
+    if board.stepper("sidebar.width", "Sidebar width", "You can also drag its edge.", config.sidebar.width.to_f64(), Steps { least: 200.0, most: 360.0, by: 4.0 }, "${config.sidebar.width} px") is .Some(to) {
+        state.sidebar_width = .Some(to.to_u32())
+    }
+}
+
+priv fn percent(share: f64) -> str { "${std.f64.round(share * 100.0).to_u64()}%" }
+
+priv fn theme_control(name: str, chosen: bool) -> rex.chrome.Control {
+    let theme = rex.look.find(name) ?? rex.look.default_theme(true)
+    .Theme { name: theme.name, ground: theme.ground, ink: theme.ink, accent: theme.accent, chosen }
+}
+
+priv fn terminal_theme(mut board: Board, facts: Facts, mut slot: Option<rex.config.TerminalTheme>) {
+    let current = facts.config.appearance.terminal_theme
+    let kind: u64 = match current { .FollowWindow => 0, .FollowServer => 1, .Named(_) => 2 }
+    let before = board.changed
+    let to: Option<u64> = .None
+    board.choice("appearance.terminal_theme", "Terminal colours", "The window's theme, the colours of each server, or a theme for terminals alone.", kind, [(0, "Same as the window"), (1, "From the server"), (2, "Own theme")], mut to)
+    if board.changed != before {
+        slot = .Some(match to ?? 0 { 0 => .FollowWindow, 1 => .FollowServer, _ => .Named(facts.theme.clone()) })
+    }
+    if current is .Named(name) {
+        board.opens("appearance.terminal_theme.name", "Terminal theme", "", theme_control(name, true), .Theme(.Terminal))
+    }
+}
+
+priv fn terminal(mut board: Board, facts: Facts, mut state: rex.config.State) {
+    let font = facts.config.font
+    let config = facts.config.terminal
+    board.section("Font")
+    board.opens("font.family", "Font", "A monospaced font that is installed on this computer.", .Button(font.family.clone()), .Text(.FontFamily))
+    if board.stepper("font.size", "Size", "", font.size, Steps { least: 8.0, most: 48.0, by: 0.5 }, "${number(font.size)} pt") is .Some(to) { state.font_size = .Some(to) }
+    if board.stepper("font.weight", "Weight", "400 is regular, 500 medium and 700 bold.", font.weight.to_f64(), WEIGHTS, "${font.weight}") is .Some(to) { state.font_weight = .Some(to.to_u32()) }
+    let bold = font.bold()
+    let automatic = std.num.min(font.weight + 300, 900)
+    if board.stepper("font.bold_weight", "Weight of bold text", "Automatic is 300 more than ordinary text.", bold.to_f64(), WEIGHTS, if bold == automatic { "$bold, automatic" } else { "$bold" }) is .Some(to) {
+        state.font_bold_weight = if to.to_u32() == automatic { .None } else { .Some(to.to_u32()) }
+    }
+    if board.stepper("font.line_height", "Line height", "", font.line_height, Steps { least: 0.8, most: 2.0, by: 0.05 }, percent(font.line_height)) is .Some(to) { state.line_height = .Some(to) }
+    let fallbacks = TextSetting.FontFallbacks.text(facts.config)
+    board.opens("font.fallbacks", "Fallback fonts", "Tried in order for characters that the font lacks.", .Button(if fallbacks.is_empty() { "None" } else { fallbacks }), .Text(.FontFallbacks))
+    board.section("Cursor", "A program can choose another shape for itself.")
+    board.choice("terminal.cursor_style", "Shape", "", config.cursor_style, [(.Block, "Block"), (.Bar, "Bar"), (.Underline, "Underline")], mut state.cursor_style)
+    board.choice("terminal.cursor_blink", "Blinking", "", config.cursor_blink, [(.Off, "Off"), (.Slow, "Slow"), (.Normal, "Normal"), (.Fast, "Fast")], mut state.cursor_blink)
+    board.section("Scrolling, Links and Images")
+    if board.stepper("terminal.scroll_multiplier", "Scroll speed", "", config.scroll_multiplier, Steps { least: 0.25, most: 5.0, by: 0.25 }, "${number(config.scroll_multiplier)}×") is .Some(to) { state.scroll_multiplier = .Some(to) }
+    board.choice("terminal.links_open_apps", "Links to other apps", "Web links always open. This is about links such as those that start a mail or chat app.", config.links_open_apps, [(.AskFirst, "Ask first"), (.AlwaysOpen, "Open"), (.NeverOpen, "Don't open")], mut state.links_open_apps)
+    board.switch("terminal.images", "Images", "Shows the pictures that programs draw.", config.images, mut state.images)
+}
+
+priv const WEIGHTS: Steps = Steps { least: 100.0, most: 900.0, by: 100.0 }
+
+/// At most three decimals, and none that say nothing.
+priv fn number(value: f64) -> str {
+    let text = ""
+    text.push_f64_trimmed(value, 3)
+    text
+}
+
+priv fn panes_and_tabs(mut board: Board, facts: Facts, mut state: rex.config.State) {
+    let panes = facts.config.panes
+    let tabs = facts.config.tabs
+    board.section("Tabs")
+    board.choice("tabs.position", "Where tabs are", "", tabs.position, [(.Sidebar, "In the sidebar"), (.Top, "On top")], mut state.tab_position)
+    if board.stepper("tabs.icon_count", "Program icons per tab", "", tabs.icon_count.to_f64(), Steps { least: 0.0, most: 5.0, by: 1.0 }, if tabs.icon_count == 0 { "None" } else { "${tabs.icon_count}" }) is .Some(to) { state.tab_icon_count = .Some(to.to_u32()) }
+    board.choice("tabs.icon_color", "Colour in program icons", "", tabs.icon_color, [(.Never, "Never"), (.Always, "Always")], mut state.tab_icon_color)
+    board.section("Panes")
+    board.choice("panes.density", "Spacing", "Compact panes sit edge to edge.", panes.density, [(.Compact, "Compact"), (.Comfortable, "Comfortable")], mut state.pane_density)
+    board.choice("panes.headers", "Headers", "The name and buttons above a pane. Automatic leaves them out of compact panes.", panes.headers, [(.Auto, "Automatic"), (.Always, "Always"), (.Hidden, "Hidden")], mut state.pane_headers)
+    let sides = panes.padding
+    let ends = panes.padding_vertical ?? sides
+    let pixels = Steps { least: 0.0, most: 32.0, by: 1.0 }
+    if board.stepper("panes.padding", "Space at the sides", "Between the edge of a pane and its text.", sides, pixels, "${number(sides)} px") is .Some(to) { state.pane_padding = .Some(to) }
+    if board.stepper("panes.padding_vertical", "Space above and below", "", ends, pixels, if panes.padding_vertical is .None { "${number(ends)} px, same" } else { "${number(ends)} px" }) is .Some(to) {
+        state.pane_padding_vertical = if to == sides { .None } else { .Some(to) }
+    }
+    board.section("Focus")
+    board.switch("panes.focus_follows_mouse", "Focus follows the pointer", "Moving the pointer into a pane focuses it without a click.", panes.focus_follows_mouse, mut state.focus_follows_mouse)
+    board.switch("panes.highlight_active", "Outline the focused pane", "", panes.highlight_active, mut state.highlight_active_pane)
+    board.switch("panes.fade_inactive", "Dim the other panes", "", panes.fade_inactive, mut state.fade_inactive_panes)
+    board.switch("panes.fade_inactive_headers", "Dim their headers", "", panes.fade_inactive_headers, mut state.fade_inactive_headers)
+    board.switch("panes.fade_headers_in_inactive_window", "Dim all headers while another window is in front", "", panes.fade_headers_in_inactive_window, mut state.fade_headers_in_inactive_window)
+}
+
+priv fn notifications(mut board: Board, facts: Facts, mut state: rex.config.State) {
+    let config = facts.config.notifications
+    board.section("In the Window")
+    board.switch("notifications.show_in_tabs", "Status on tabs", "What the agents and programs in a tab are doing.", config.show_in_tabs, mut state.show_in_tabs)
+    board.switch("notifications.show_working_in_tabs", "Also while they work", if config.show_in_tabs { "" } else { "Needs status on tabs." }, config.show_working_in_tabs, mut state.show_working_in_tabs)
+    board.section("On the Desktop", if config.desktop { "" } else { "None of these come while desktop notifications are off." })
+    board.switch("notifications.desktop", "Desktop notifications", "Only for tabs you aren't looking at.", config.desktop, mut state.desktop_notifications)
+    board.switch("notifications.blocked", "When an agent needs you", "It asks for approval, an answer or a sign-in.", config.blocked, mut state.notify_blocked)
+    board.switch("notifications.error", "When something fails", "", config.error, mut state.notify_error)
+    board.switch("notifications.done", "When something is done", "", config.done, mut state.notify_done)
+    board.switch("notifications.working", "When something starts to work", "", config.working, mut state.notify_working)
+    board.switch("notifications.program_messages", "Messages from programs", "Those that a program sends itself, such as a build script.", config.program_messages, mut state.program_messages)
+}
+
+priv fn hosts(mut board: Board, facts: Facts, mut state: rex.config.State) {
+    board.section("Hosts")
+    for row in facts.hosts {
+        let help = match row.phase {
+            .Waiting { why, .. } | .Unsupported { why } => why.clone(),
+            .Online | .Connecting => address_of(facts, row),
+        }
+        if row.phase is .Waiting { .. } | .Unsupported { .. } {
+            board.button("reconnect:${row.host.raw}", row.name, help, .Button("Try Again"), .Do(.Reconnect { host: row.host }))
+        } else {
+            board.show("host:${row.host.raw}", row.name, help, .Text(phase_text(row.phase)))
+        }
+    }
+    board.button("add-host", "Add a host", "A Rex server on another computer, by its address.", .Button("Add Host…"), .AddHost)
+    if facts.hosts.any({ row => added_here(facts, row) }) {
+        board.button("remove-host", "Remove a host", "Its sessions keep running.", .Button("Remove Host…"), .List(.RemoveHost))
+    }
+    remote_control(mut board, facts, mut state)
+}
+
+priv fn address_of(facts: Facts, row: rex.client.HostRow) -> str {
+    if row.local { return "This computer" }
+    if facts.config.hosts.find_index({ host => host.name == row.name }) is .Some(at) { facts.config.hosts[at].address.clone() } else { "From this computer's Rex server" }
+}
+
+/// Whether other hosts may run actions here. The app can change it for the hosts it keeps.
+priv fn remote_control(mut board: Board, facts: Facts, mut state: rex.config.State) {
+    if facts.config.hosts.is_empty() { return }
+    board.section("Remote Control", "A host that is allowed to, and its other clients, can run actions in this window.")
+    for host in facts.config.hosts {
+        let kept = state.hosts.find_index { other => other.address == host.address }
+        let path = if kept is .Some(_) { "host.${host.address}" } else { "hosts" }
+        if kept is .Some(at) {
+            let to: Option<bool> = .None
+            board.switch(path, "Allow ${host.name}", "", host.remote_control, mut to)
+            if to is .Some(on) { state.hosts[at].remote_control = on }
+        } else {
+            board.show("remote:${host.address}", "Allow ${host.name}", "Set in config.toml.", .Text(if host.remote_control { "On" } else { "Off" }))
+        }
+    }
+}
+
+priv fn about(mut board: Board, facts: Facts) {
+    board.section("rex-blood", "Unofficial. Not made by or affiliated with Superlogical.")
+    board.show("version", "Version", "", .Text(facts.version.clone()))
+    board.section("Files")
+    board.button("config-path", if facts.config_writable { "Settings file" } else { "Settings file, read-only" }, facts.config_path, .Button("Copy Path"), .Do(.Copy(facts.config_path.clone())))
+    board.button("state-path", "What the app remembers", facts.state_path, .Button("Copy Path"), .Do(.Copy(facts.state_path.clone())))
+    board.section("Problems", if facts.problems.is_empty() { "There are none." } else { "" })
+    for i in 0..facts.problems.len() { board.show("problem:$i", facts.problems[i], "", .Text("")) }
+}
