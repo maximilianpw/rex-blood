@@ -15,9 +15,9 @@ for i = 1, 9 do
 end
 ```
 
-- When both files are there, `config.toml` counts. rex-blood then says that it doesn't read `init.lua` until
-  `config.toml` is gone, so a new `init.lua` never takes away a config that works. Try the new one with
-  `rex-blood check-config ~/.config/rex-blood/init.lua` before you delete the old one.
+- When both files are there, `config.toml` counts, so a new `init.lua` never takes away a config that works. rex-blood
+  says that it doesn't read `init.lua`. Try the new one with `rex-blood check-config ~/.config/rex-blood/init.lua`, and
+  then delete `config.toml`.
 - `--config FILE` and `check-config FILE` take that file alone, as Lua when its name ends in `.lua`.
 - Rex's `init.lua` is another file, in `~/.config/rex`, and the Rex server runs it. rex-blood uses the hosts, shortcuts,
   modes and actions in there anyway. You don't have to repeat them.
@@ -39,11 +39,10 @@ end
 | `rex.unbind{ mode = "resize" }` | the same with `mode` alone |
 | `rex.mode("resize", { exclusive = true })` | `[[shortcuts.modes]]` |
 
-- The names of the [settings](config.md#settings), their values and their limits are the same in both files. A list is
-  written `{ "one", "two" }`.
+- The [settings](config.md#settings) have the same names, values and limits in both files. A list is written
+  `{ "one", "two" }`.
 - `rex.set` with a table sets what the table names and leaves the rest alone. When a setting is set twice, the later
-  call counts, unless there is a mistake in it. Whether there is a theme of that name shows only at the end, so a name
-  that nobody has leaves the theme as it was before the file ran.
+  call counts, unless there is a mistake in it.
 - `rex.unbind` also takes away what this file has bound before it. In `config.toml` a removal never does.
 - `rex.host` takes `remote_control = true` as well. Of a list of `endpoints` rex-blood uses the first with `http://` or
   a socket, and no other one when that doesn't answer.
@@ -51,7 +50,7 @@ end
   As in Rex, you can add other directories to `package.path`, such as one with a module that both programs use.
 - `rex.log("text")` and `print("text")` write to the terminal that rex-blood was started from.
 
-## What belongs in Rex's `init.lua`
+## What belongs in Rex's own file
 
 rex-blood only writes down what the file asks for. It never calls one of its functions later. So these do nothing here
 and give a warning:
@@ -61,7 +60,8 @@ and give a warning:
 - The settings that Rex itself has, `resume` and all below it.
 - `rex.session`, `rex.client`, `rex.ui`, `rex.call` and what else asks a server. There is none while the file is read,
   so they return `nil` and the reason.
-- `rex.exec`, which Rex allows while it reads its own file. A config of rex-blood can't run commands.
+- `rex.exec`. A config of rex-blood can't run commands.
+- `rex.json`, `rex.profile`, `rex.bindings` and `rex.modes`.
 
 `rex.on` works in neither file, only in scripts for `rex do`.
 
@@ -95,11 +95,8 @@ keys.lua:12: rex.bind key: "hyper+x" can't be used, because "hyper" isn't a modi
 init.lua:20: warning: rex.action: rex-blood can't run an action. Define “scratch” in Rex's own init.lua, and it works here too.
 ```
 
-- If the file isn't valid Lua or an error stops it half way, nothing in it applies and everything stays as it was.
-- The file is stopped after 50 million steps of Lua or 3 seconds of work, with 128 MiB of memory in use, or after 5,000
-  calls of these functions. That is such an error too.
-- Lua forgets where a call right after `return` was, as in `return rex.set("font.size", 99)`. Such a mistake has the
-  line of what came before it, or none.
+- If the file isn't valid Lua or an error stops it half way, nothing in it applies and everything stays as it was. The
+  same goes for a file that runs for too long, takes too much memory or makes more than 5,000 calls. rex-blood stops it.
 - `check-config` shows warnings as well, but they alone don't make it end with status 1.
 
 ## When it is read again
@@ -108,26 +105,11 @@ rex-blood runs the file again by itself when it changes, or one that it has load
 `loadfile`. Rex reads its own file again only after `rex config reload`. What the file reads with `io.open` isn't
 watched. After a change there, run Reload Config in the command palette.
 
-One reading can run the file several times, because it starts anew with each file that it loads. So it is no place to
-write files.
+One reading can run the file several times, so it is no place to write files.
 
-The file runs beside the window, which goes on with the last config until it is done. Something that waits, such as
-reading a named pipe, can't be stopped. Then the last config stays, and rex-blood says so after a few seconds. When
-rex-blood starts, the window opens only after the file has run.
+## What its Lua can't do
 
-Once a second the window itself looks whether one of these files has changed. If one is on a network drive that has
-stopped answering, the window stands still until the drive answers. So keep what the config loads on this computer.
-
-## How its Lua differs from Rex's
-
-It is Lua 5.1 with its standard library, as in Rex. `os.execute`, `io.popen` and `os.exit` raise an error, and compiled
-Lua and libraries written in C can't be loaded, as it is there. These are different:
-
-- `goto` is missing, and so is what Rex's documentation lists as
-  [extensions to Lua 5.1](https://www.superlogical.com/rex/docs/reference/lua#extensions-to-lua-51), such as `bit`,
-  `utf8` and `table.move`. Rex 1.0.1 doesn't have those extensions yet either.
-- `string.format("%s", x)` takes only a text or a number. Write `tostring(x)` for anything else.
-- `rex.unbind` returns nothing. In Rex it returns how many shortcuts it has taken away.
-- `rex.json` and `rex.profile` only give a warning. So do `rex.bindings()` and `rex.modes()`, which return an empty
-  list.
-- `debug` has only `getinfo` and `traceback`, `os.setlocale` raises an error, and `io.read` finds nothing to read.
+It is Lua 5.1 with its standard library, as in Rex. `os.execute`, `io.popen` and `os.exit` raise an error, as they do
+there. `goto` is missing, and so is what Rex's documentation lists as
+[extensions to Lua 5.1](https://www.superlogical.com/rex/docs/reference/lua#extensions-to-lua-51), such as `bit`, `utf8`
+and `table.move`.
