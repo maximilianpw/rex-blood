@@ -5,7 +5,7 @@ rex-blood has two files and two directories of themes.
 | File | Who writes it | What is in it |
 |---|---|---|
 | `$XDG_CONFIG_HOME/rex-blood/config.toml` (usually `~/.config/rex-blood/config.toml`) | You, or Nix | Your settings, hosts and shortcuts. rex-blood only reads it, so it can be read-only. |
-| `$XDG_STATE_HOME/rex-blood/state.toml` (usually `~/.local/state/rex-blood/state.toml`) | rex-blood | The window size, recent sessions, folded hosts and sessions, the order of the hosts, those you disconnected, tabs you muted, whether the bar and the activity view are on and how that is sorted, hosts you added in the app, and settings and shortcuts you changed in the app. |
+| `$XDG_STATE_HOME/rex-blood/state.toml` (usually `~/.local/state/rex-blood/state.toml`) | rex-blood | The window size, recent sessions, the paths you inserted, folded hosts and sessions, the order of the hosts, those you disconnected, tabs you muted, whether the bar and the activity view are on and how that is sorted, hosts you added in the app, and settings and shortcuts you changed in the app. |
 | `$XDG_CONFIG_HOME/rex-blood/themes/` | You, or Nix | [Themes of your own](#themes-of-your-own), one in each file. |
 | `$XDG_DATA_HOME/rex-blood/themes/` (usually `~/.local/share/rex-blood/themes/`) | rex-blood | Themes that you imported in the app. |
 
@@ -216,7 +216,7 @@ remote_control = true
   in, list its address here with `remote_control = true`.
 - A host that you added in the app isn't in this file. You can give it another name or address and move it up
   and down on the Hosts page of the settings and in the host's own menu. With another address it keeps its name,
-  its place and its recent sessions. rex-blood keeps all of that in `state.toml`. For a host that is listed here,
+  its place, its recent sessions and its paths. rex-blood keeps all of that in `state.toml`. For a host that is listed here,
   both places say that it is set in `config.toml`.
 
 ## Themes of your own
