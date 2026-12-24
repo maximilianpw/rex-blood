@@ -88,7 +88,9 @@ rex.set({ ["font.size"] = 13, panes = { padding = print } })
             (16, r#""path":"","value":{"font.size":true}"#)
             (16, r#""path":"panes.padding","refused":"#)
         ]
-        for (line, words) in refused { assert ran.split(",\n").any { said => said.contains("\"line\":$line,") && said.contains(words) } }
+        for (line, words) in refused {
+            assert ran.split(",\n").any { said => said.contains("\"line\":$line,") && said.contains(words) }
+        }
         assert !ran.contains("\"error\":")
     }
 }
@@ -115,12 +117,18 @@ if rex.sleep or rex.args or not rex.blood then never() end
     }
 }
 
-test "a file that loads others asks for those it lacks, and names them in what goes wrong" {
+test "a file that loads others asks for those it lacks" {
     provide { LuaSys } {
-        let main = "local keys = require(\"keys\")\nrequire(\"deep.er\")\nkeys.tab(\"alt+t\")\nassert(require(\"keys\") == keys)\nassert(not pcall(require, \"local\"))\n"
-        let keys = "local M = {}\n\nfunction M.tab(key) rex.bind(key, \"client.tab.new\") end\nreturn M\n"
+        let main = r#"
+local keys = require("keys")
+require("deep.er")
+keys.tab("alt+t")
+assert(require("keys") == keys)
+assert(not pcall(require, "local"))
+"#
         let files: Vec<LuaFile> = [LuaFile { path: "/c/init.lua", text: .Ok(main) }]
         assert run_lua_config(files) == .Ok(wants("/c/keys.lua"))
+        let keys = "local M = {}\n\nfunction M.tab(key) rex.bind(key, 'client.tab.new') end\nreturn M\n"
         files.push(LuaFile { path: "/c/keys.lua", text: .Ok(keys) })
         assert run_lua_config(files) == .Ok(wants("/c/deep/er.lua"))
         files.push(no_file("/c/deep/er.lua"))
@@ -130,64 +138,109 @@ test "a file that loads others asks for those it lacks, and names them in what g
         assert run_lua_config(files) == .Ok(wants("/c/local.lua"))
         files.push(no_file("/c/local.lua"))
         files.push(no_file("/c/local/init.lua"))
-        assert run_lua_config(files) == .Ok("{\"calls\":[{\"name\":\"rex.log\",\"file\":\"/c/deep/er/init.lua\",\"line\":1,\"level\":\"warn\",\"text\":\"here\\u00091\"},\n{\"name\":\"rex.bind\",\"file\":\"/c/keys.lua\",\"line\":3,\"key\":\"alt+t\",\"action\":\"client.tab.new\",\"args\":{},\"options\":{}}]}")
+        assert run_lua_config(files) == .Ok(whole([
+            r#"{"name":"rex.log","file":"/c/deep/er/init.lua","line":1,"level":"warn","text":"here\u00091"}"#
+            r#"{"name":"rex.bind","file":"/c/keys.lua","line":3,"key":"alt+t","action":"client.tab.new","args":{},"options":{}}"#
+        ]))
+    }
+}
 
-        assert report_of([("/c/init.lua", "require 'a'"), ("/c/a.lua", "x = = 1")]) == failed("/c/a.lua", 1, "unexpected symbol near '='")
-        assert report_of([("/c/init.lua", "\nrequire 'a'"), ("/c/a.lua", "\n\nlocal x = nil + 1")]) == failed("/c/a.lua", 3, "attempt to perform arithmetic on a nil value")
-        assert report_of([("/c/init.lua", "\nfoo.bar()")]) == failed("/c/init.lua", 2, "attempt to index global 'foo' (a nil value)")
-        assert report_of([("/c/init.lua", "local function f() error('no', 2) end\n\nf()")]) == failed("/c/init.lua", 3, "no")
-        assert report_of([("/c/init.lua", "error({ message = 'said' })")]) == failed("/c/init.lua", 1, "said")
-        assert report_of([("/c/init.lua", "\ndofile('a.lua')"), ("/c/a.lua", "\n\nx = = 1")]) == failed("/c/a.lua", 3, "unexpected symbol near '='")
-        assert report_of([("/c/init.lua", "local run, why = loadfile('a.lua')\nassert(not run)\nerror(why, 0)"), ("/c/a.lua", "x = = 1")]) == failed("/c/a.lua", 1, "unexpected symbol near '='")
-        assert report_of([("/c/init.lua", "local ok, why = pcall(require, 'a')\nassert(why == \"/c/a.lua:1: unexpected symbol near '='\", why)"), ("/c/a.lua", "x = = 1")]) == whole([])
-        assert report_of([("/c/init.lua", "assert(loadfile('a.lua'))('given')"), ("/c/a.lua", "assert(... == 'given')")]) == whole([])
-        for silent in ["error()", "error(nil)", "coroutine.wrap(function() error() end)()"] { assert report("x = 1\n$silent") == failed("/c/init.lua", 2, "(error object is a nil value)") }
-        let elsewhere: Vec<LuaFile> = [LuaFile { path: "/c/init.lua", text: .Ok("package.path = package.path .. ';/far/?.lua;near/?.lua'\nassert(require('b.c') == 1 and require('d') == 2)") }]
-        for path in ["/c/b/c.lua", "/c/b/c/init.lua"] {
-            assert run_lua_config(elsewhere) == .Ok(wants(path))
-            elsewhere.push(no_file(path))
+priv const UNEXPECTED: str = "unexpected symbol near '='"
+
+test "what goes wrong names the file and the line" {
+    provide { LuaSys } {
+        let load = "local run, why = loadfile('a.lua')\nassert(not run)\nerror(why, 0)"
+        let cases: [(str, str, str, u64, str)] = [
+            ("require 'a'", "x = = 1", "/c/a.lua", 1, UNEXPECTED)
+            ("\nrequire 'a'", "\n\nlocal x = nil + 1", "/c/a.lua", 3, "attempt to perform arithmetic on a nil value")
+            ("\nfoo.bar()", "", "/c/init.lua", 2, "attempt to index global 'foo' (a nil value)")
+            ("local function f() error('no', 2) end\n\nf()", "", "/c/init.lua", 3, "no")
+            ("error({ message = 'said' })", "", "/c/init.lua", 1, "said")
+            ("\ndofile('a.lua')", "\n\nx = = 1", "/c/a.lua", 3, UNEXPECTED)
+            (load, "x = = 1", "/c/a.lua", 1, UNEXPECTED)
+            ("x = 1\nerror()", "", "/c/init.lua", 2, "(error object is a nil value)")
+            ("x = 1\nerror(nil)", "", "/c/init.lua", 2, "(error object is a nil value)")
+            ("x = 1\ncoroutine.wrap(function() error() end)()", "", "/c/init.lua", 2, "(error object is a nil value)")
+            ("error('one\\n\\ttwo')", "", "/c/init.lua", 1, "one two")
+            ("x = 'a", "", "/c/init.lua", 1, "unfinished string near '<eof>'")
+        ]
+        for (main, other, file, line, message) in cases {
+            assert report_of([("/c/init.lua", main.clone()), ("/c/a.lua", other.clone())]) == failed(file, line, message)
         }
-        elsewhere.push(LuaFile { path: "/far/b/c.lua", text: .Ok("return 1") })
-        for path in ["/c/d.lua", "/c/d/init.lua", "/far/d.lua"] { elsewhere.push(no_file(path)) }
-        elsewhere.push(LuaFile { path: "/c/near/d.lua", text: .Ok("return 2") })
-        assert run_lua_config(elsewhere) == .Ok(whole([]))
-        for main in ["init.lua", "mine/init.lua", "./mine/init.lua"] {
-            let directory: str = main[..main.len() - 8].clone()
-            assert report_of([(main.clone(), "require('keys') dofile('more.lua')"), ("${directory}keys.lua", ""), ("${directory}more.lua", "")]) == whole([])
-        }
-        for name in ["keys", "./keys", "/keys", ".keys"] {
-            for main in ["/c/init.lua", "init.lua", "mine/init.lua"] {
-                let directory: str = main[..main.len() - 8].clone()
-                assert report_of([(main.clone(), "require('$name')"), ("${directory}keys.lua", "")]) == whole([])
-            }
-        }
-        for (template, name, file) in [("?.lua", "/far/keys", "/far/keys.lua"), ("/far/lib?.lua", "./keys", "/far/lib/keys.lua"), ("/far/lib?.lua", "keys", "/far/libkeys.lua")] {
-            assert report_of([("/c/init.lua", "package.path = '$template;' .. package.path\nrequire('$name')"), (file.clone(), "")]) == whole([])
-        }
-        for own in ["package.path:match('^(.-)/%?')", "package.path:match('^[^?]*'):sub(1, -2)"] {
-            assert report("local place = $own\nassert(place == '/c', place)") == whole([])
-        }
-        for odd in ["/a?b/", "/a;b/", "/100%1/"] {
-            assert report_of([("${odd}init.lua", "require('keys')"), ("${odd}keys.lua", "")]) == whole([])
-            assert report_of([("${odd}init.lua", "package.path = '/far/lib?.lua;' .. package.path\nrequire('./keys')"), ("/far/lib/keys.lua", "")]) == whole([])
-        }
-        assert report("package.preload.own = function() return 5 end assert(require('own') == 5)") == whole([])
+        let caught = "local ok, why = pcall(require, 'a')\nassert(why == \"/c/a.lua:1: ${UNEXPECTED}\", why)"
+        assert report_of([("/c/init.lua", caught), ("/c/a.lua", "x = = 1")]) == whole([])
+    }
+}
+
+test "a file that isn't there or can't be read is named" {
+    provide { LuaSys } {
         let shut = LuaFile { path: "/c/gone/init.lua", text: .Err("/c/gone/init.lua can't be read") }
         for (asks, why) in [
             ("require 'gone'", "module 'gone' not found: no file '/c/gone.lua', /c/gone/init.lua can't be read")
             ("dofile 'gone.lua'", "no file '/c/gone.lua'")
             ("assert(loadfile 'gone/init.lua')", "/c/gone/init.lua can't be read")
         ] {
-            assert run_lua_config([LuaFile { path: "/c/init.lua", text: .Ok(asks.clone()) }, no_file("/c/gone.lua"), shut.clone()]) == .Ok(failed("/c/init.lua", 1, why))
+            let main = LuaFile { path: "/c/init.lua", text: .Ok(asks.clone()) }
+            let files: Vec<LuaFile> = [main, no_file("/c/gone.lua"), shut.clone()]
+            assert run_lua_config(files) == .Ok(failed("/c/init.lua", 1, why))
         }
-        assert report("error('one\\n\\ttwo')") == failed("/c/init.lua", 1, "one two")
-        assert report_of([("/c/init.lua", "x = 'a")]) == failed("/c/init.lua", 1, "unfinished string near '<eof>'")
+    }
+}
+
+test "files are found next to the config and along package.path, whatever their names" {
+    provide { LuaSys } {
+        let main = "assert(loadfile('a.lua'))('given')"
+        assert report_of([("/c/init.lua", main), ("/c/a.lua", "assert(... == 'given')")]) == whole([])
+        assert report("package.preload.own = function() return 5 end assert(require('own') == 5)") == whole([])
+        for main in ["/c/init.lua", "init.lua", "mine/init.lua", "./mine/init.lua"] {
+            let directory: str = main[..main.len() - 8].clone()
+            let (keys, more) = (("${directory}keys.lua", ""), ("${directory}more.lua", ""))
+            assert report_of([(main.clone(), "require('keys') dofile('more.lua')"), keys.clone(), more]) == whole([])
+            for name in ["keys", "./keys", "/keys", ".keys"] {
+                assert report_of([(main.clone(), "require('$name')"), keys.clone()]) == whole([])
+            }
+        }
+        for (template, name, file) in [
+            ("?.lua", "/far/keys", "/far/keys.lua")
+            ("/far/lib?.lua", "./keys", "/far/lib/keys.lua")
+            ("/far/lib?.lua", "keys", "/far/libkeys.lua")
+        ] {
+            let main = "package.path = '$template;' .. package.path\nrequire('$name')"
+            assert report_of([("/c/init.lua", main), (file.clone(), "")]) == whole([])
+        }
+        for own in ["package.path:match('^(.-)/%?')", "package.path:match('^[^?]*'):sub(1, -2)"] {
+            assert report("local place = $own\nassert(place == '/c', place)") == whole([])
+        }
+        for odd in ["/a?b/", "/a;b/", "/100%1/"] {
+            assert report_of([("${odd}init.lua", "require('keys')"), ("${odd}keys.lua", "")]) == whole([])
+            let main = "package.path = '/far/lib?.lua;' .. package.path\nrequire('./keys')"
+            assert report_of([("${odd}init.lua", main), ("/far/lib/keys.lua", "")]) == whole([])
+        }
+    }
+}
+
+test "a module is looked for in every place of package.path in turn" {
+    provide { LuaSys } {
+        let main = "package.path = package.path .. ';/far/?.lua;near/?.lua'\nassert(require('b.c') == 1 and require('d') == 2)"
+        let files: Vec<LuaFile> = [LuaFile { path: "/c/init.lua", text: .Ok(main) }]
+        for path in ["/c/b/c.lua", "/c/b/c/init.lua"] {
+            assert run_lua_config(files) == .Ok(wants(path))
+            files.push(no_file(path))
+        }
+        files.push(LuaFile { path: "/far/b/c.lua", text: .Ok("return 1") })
+        for path in ["/c/d.lua", "/c/d/init.lua", "/far/d.lua"] { files.push(no_file(path)) }
+        files.push(LuaFile { path: "/c/near/d.lua", text: .Ok("return 2") })
+        assert run_lua_config(files) == .Ok(whole([]))
     }
 }
 
 test "nothing after a file that is asked for runs until it is there" {
     provide { LuaSys } {
-        for asks in ["pcall(require, 'mine')", "loadfile('mine.lua')", "pcall(dofile, 'mine.lua')", "coroutine.resume(coroutine.create(function() require('mine') end))", "coroutine.wrap(function() pcall(require, 'mine') end)()"] {
+        for asks in [
+            "pcall(require, 'mine')", "loadfile('mine.lua')", "pcall(dofile, 'mine.lua')"
+            "coroutine.resume(coroutine.create(function() require('mine') end))"
+            "coroutine.wrap(function() pcall(require, 'mine') end)()"
+        ] {
             let ran = report("$asks\nassert(loadstring('the', 'first'))\nrequire('never.asked')")
             assert ran == wants("/c/mine.lua")
         }
@@ -211,8 +264,10 @@ test "a config can't start programs, end the app or run for ever" {
         ] {
             assert report(endless) == failed("/c/init.lua", 1, "This ran for too long and was stopped.")
         }
-        assert report("local kept = {}\nfor i = 1, 1e9 do kept[i] = { i } end") == failed("/c/init.lua", 2, "This took too much memory and was stopped.")
-        assert report("\nfor i = 1, 200000 do print(i) end").ends_with("\"error\":{\"file\":\"/c/init.lua\",\"line\":2,\"message\":\"This made too many calls and was stopped.\"}}")
+        assert report("local kept = {}\nfor i = 1, 1e9 do kept[i] = { i } end")
+            == failed("/c/init.lua", 2, "This took too much memory and was stopped.")
+        assert report("\nfor i = 1, 200000 do print(i) end")
+            .ends_with(r#""error":{"file":"/c/init.lua","line":2,"message":"This made too many calls and was stopped."}}"#)
         assert !report("for i = 1, 5000 do rex.bind('alt+a', 'pane.zoom') end").contains("\"error\"")
         assert report("('x'):rep(1e10)") == failed("/c/init.lua", 1, "the text would be too long")
         assert report("local function f() return 1 + f() end f()").contains("stack overflow")

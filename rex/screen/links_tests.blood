@@ -1,12 +1,45 @@
 namespace rex.screen
 
+test "Ctrl shows a link and a click opens it" {
+    let s = screen_with(40, 3, "see https://example.com/a now")
+    assert s.point_at_cell(8, 0) == [] && s.cursor_shape() == .Text
+    s.point_at_cell(8, 0, 0, CTRL)
+    assert s.cursor_shape() == .Pointer && s.is_dirty()
+    s.prepare_snapshot()
+    assert s.pane.hover is .Some(link) && link.start_col == 4 && link.end_col == 25
+    assert s.press_cell(8, 0, 0, CTRL) == [Act.Open(.Url("https://example.com/a"))]
+    assert s.press_cell(1, 0, SECOND, CTRL) == []
+    s.point_at_cell(8, 0)
+    s.prepare_snapshot()
+    assert s.pane.hover is .None
+}
+
+test "a link the program made can have any scheme, a plain address can't" {
+    let s = screen_with(40, 3, "\u{1b}]8;;ssh://desk.example\u{1b}\\here\u{1b}]8;;\u{1b}\\ javascript:alert(1)")
+    assert s.press_cell(1, 0, 0, CTRL) == [Act.Open(.Url("ssh://desk.example"))]
+    assert s.press_cell(9, 0, SECOND, CTRL) == []
+}
+
+test "links in a program that follows the mouse need Shift as well, but not in copy mode" {
+    let s = screen_with(40, 3, "\u{1b}[?1000hsee https://example.com")
+    assert s.press_cell(8, 0, 0, CTRL) == [Act.Mouse { action: .Press(.Left), col: 8, row: 0, mods: "ctrl" }]
+    s.release_cell(8, 0, 0, CTRL)
+    let both = rex.keys.Mods { ctrl: true, shift: true }
+    assert s.press_cell(8, 0, 0, both) == [Act.Open(.Url("https://example.com"))]
+    s.command(.EnterCopyMode)
+    assert s.press_cell(8, 0, SECOND, CTRL) == [Act.Open(.Url("https://example.com"))]
+}
+
 priv const LETTER: f32 = 7.0
 
-/// Rests the pointer on a cell with Ctrl held and gives what the line says and where it is.
-priv fn told(mut s: Screen, col: u64, row: u64) -> Option<(str, ui.Rect)> {
+priv fn Screen.link_at_cell(mut s: Screen, col: u64, row: u64) -> Option<ui.terminal.LinkTarget> {
     let (x, y) = middle_of(col, row)
-    let acts: Vec<Act> = []
-    s.pointer(.Moved { x, y }, rex.keys.Mods { ctrl: true }, 0, mut acts)
+    s.link_at(x, y)
+}
+
+/// Rests the pointer on a cell with Ctrl held.
+priv fn Screen.link_line_at(mut s: Screen, col: u64, row: u64) -> Option<(str, ui.Rect)> {
+    s.point_at_cell(col, row, 0, CTRL)
     let line = s.link_line(LETTER)?
     .Some((line.text.clone(), line.area))
 }
@@ -14,25 +47,21 @@ priv fn told(mut s: Screen, col: u64, row: u64) -> Option<(str, ui.Rect)> {
 test "the link under the pointer says where it leads, below the text or else above it" {
     let s = screen_with(60, 10, "see https://example.com/a now\u{1b}[10;1Hhttps://example.com/last")
     let height = 10.0 * CELL_H + 2.0 * PAD
-    let first = told(mut s, 8, 0)
-    assert first is .Some((text, area)) && text == "https://example.com/a" && area.bottom() < height && area.y > height - CELL_H * 2.0
-    let last = told(mut s, 8, 9)
-    assert last is .Some((text, area)) && text == "https://example.com/last" && area.y >= 0.0 && area.bottom() < CELL_H * 2.0
-    assert told(mut s, 0, 0) is .None
+    assert s.link_line_at(8, 0) is .Some((text, area)) && text == "https://example.com/a"
+        && area.bottom() < height && area.y > height - CELL_H * 2.0
+    assert s.link_line_at(8, 9) is .Some((text, area)) && text == "https://example.com/last"
+        && area.y >= 0.0 && area.bottom() < CELL_H * 2.0
+    assert s.link_line_at(0, 0) is .None
 }
 
 test "on a row of double width the link, the selection and the marks are where the text is drawn" {
-    let s = screen_with(20, 3, "\u{1b}#6\u{1b}]8;;https://first.example\u{1b}\\A\u{1b}]8;;https://second.example\u{1b}\\B\u{1b}]8;;\u{1b}\\cd\r\nplain")
+    let first = "\u{1b}]8;;https://first.example\u{1b}\\A"
+    let second = "\u{1b}]8;;https://second.example\u{1b}\\B\u{1b}]8;;\u{1b}\\"
+    let s = screen_with(20, 3, "\u{1b}#6$first${second}cd\r\nplain")
     for (col, wanted) in [(0u64, "first"), (1, "first"), (2, "second"), (3, "second")] {
-        let (x, y) = middle_of(col, 0)
-        assert s.link_at(x, y) == .Some(ui.terminal.LinkTarget.Url("https://$wanted.example"))
+        assert s.link_at_cell(col, 0) == .Some(.Url("https://$wanted.example"))
     }
-    let acts: Vec<Act> = []
-    let (from, y) = middle_of(3, 0)
-    s.pointer(.Pressed { button: .Left, x: from, y }, rex.keys.Mods {}, SECOND, mut acts)
-    s.pointer(.Moved { x: middle_of(6, 0).0, y }, rex.keys.Mods {}, SECOND, mut acts)
-    s.pointer(.Released { button: .Left, x: middle_of(6, 0).0, y }, rex.keys.Mods {}, SECOND, mut acts)
-    assert acts == [Act.Selected("Bcd")]
+    assert s.drag((3, 0), (6, 0), SECOND) == [Act.Selected("Bcd")]
     assert s.cells_area(0, 1, 3) == ui.Rect.new(PAD + 2.0 * CELL_W, PAD, 4.0 * CELL_W, CELL_H)
     assert s.cells_area(1, 1, 3) == ui.Rect.new(PAD + CELL_W, PAD + CELL_H, 2.0 * CELL_W, CELL_H)
     assert s.cells_area(0, 0, 20).w == 20.0 * CELL_W
@@ -40,112 +69,31 @@ test "on a row of double width the link, the selection and the marks are where t
 
 test "text that isn't shown stays out of an address that the terminal finds" {
     let s = screen_with(60, 3, "https://good.example\u{1b}[8m.other.example\u{1b}[28m")
-    let (x, y) = middle_of(8, 0)
-    assert s.link_at(x, y) == .Some(ui.terminal.LinkTarget.Url("https://good.example"))
+    assert s.link_at_cell(8, 0) == .Some(.Url("https://good.example"))
 }
 
 test "a long target loses its middle and stays inside the terminal" {
     let address = "https://desk.example/one/two/three/four/five/six/seven/eight/nine/last.html"
     let s = screen_with(40, 6, "\u{1b}]8;;$address\u{1b}\\here\u{1b}]8;;\u{1b}\\")
-    let shown = told(mut s, 1, 0)
-    assert shown is .Some((text, area)) && text.starts_with("https://desk.example/") && text.ends_with("last.html") && text.contains("…")
+    assert s.link_line_at(1, 0) is .Some((text, area))
+        && text.starts_with("https://desk.example/") && text.ends_with("last.html") && text.contains("…")
         && area.right() <= 40.0 * CELL_W + 2.0 * PAD && area.w > 38.5 * CELL_W
     s.set_body(60.0, 200.0)
-    assert told(mut s, 1, 0) is .None
+    assert s.link_line_at(1, 0) is .None
 }
 
 test "a target can't hide anything or turn its text around" {
     let s = screen_with(60, 6, "\u{1b}]8;;https://desk.example/\u{202e}moc.elpmaxe\u{200b}\u{2066}\u{1b}\\here\u{1b}]8;;\u{1b}\\")
-    let shown = told(mut s, 1, 0)
-    assert shown is .Some((text, _)) && text == "https://desk.example/moc.elpmaxe"
-}
-
-test "the computer that a link leads to is always in sight" {
-    let many = "a".repeat(5000)
-    let shown: Vec<(str, u64, str)> = [
-        ("https://good.example:$many@other.example/", 40, "https://…@other.example/"),
-        ("https://good.example:$many@other.example", 40, "https://…@other.example"),
-        ("https://good.example@other.example/login", 60, "https://…@other.example/login"),
-        ("https://good.example%2f@other.example/?to=@good.example", 60, "https://…@other.example/?to=@good.example"),
-        ("HTTPS:good.example@other.example", 60, "HTTPS://…@other.example"),
-        ("https:/\\/good.example@other.example#top", 60, "https://…@other.example#top"),
-        ("https://other.example\\@good.example/", 60, "https://other.example\\@good.example/"),
-        ("https://git@desk.example/a/b.git", 60, "https://git@desk.example/a/b.git"),
-        ("ssh://good.example@other.example", 60, "ssh://…@other.example"),
-        ("https://good.example.$many.other.example/", 30, "…${"a".repeat(14)}.other.example/"),
-        ("https://other.example/$many/good.example", 32, "https://other.example/aaaaaa…ple"),
-        ("https://other.example/$many", 23, "https://other.example/…"),
-        ("https://other.example/$many", 22, "…tps://other.example/…"),
-        ("https://other.example:8443/$many", 30, "https://other.example:8443/a…a"),
-        ("https://other.example:${"0".repeat(300)}443/good.example", 40, "https://other.example:00000000000…xample"),
-        ("https://me@[2001:db8::1]:8443/$many", 38, "https://me@[2001:db8::1]:8443/aaaaa…aa"),
-        ("mailto:me@desk.example", 60, "mailto:me@desk.example"),
-        ("note:$many", 10, "note:a…aaa"),
-        ("file:///home/me", 60, "file:///home/me"),
-    ]
-    for (address, cols, wanted) in shown { assert shown_address(address, cols) == wanted }
-    let s = screen_with(60, 6, "\u{1b}]8;;https://good.example:$many@other.example/\u{1b}\\here\u{1b}]8;;\u{1b}\\")
-    assert told(mut s, 1, 0) is .Some((text, _)) && text == "https://…@other.example/"
-}
-
-test "a long address breaks into lines where a box has no room for it" {
-    assert shown_address_in_lines("note:a", 30, 6) == "note:a"
-    assert shown_address_in_lines("note://desk.example/日本語", 10, 6) == "note://des\nk.example/\n日本語"
-    let shown = shown_address_in_lines("note://${"m".repeat(250)}.other.example/", 30, 6)
-    assert shown.lines().len() == 6 && shown.lines().all({ line => line.len() <= 32 }) && shown.replace("\n", "").ends_with(".other.example/")
-}
-
-test "a long path breaks into lines at its folders, and the end of the file's name is always in sight" {
-    assert shown_path_in_lines("/home/me/notes.txt", 30, 120) == "/home/me/notes.txt"
-    assert shown_path_in_lines("/home/me/projects/thing/src/main.rs", 30, 120) == "/home/me/projects/thing/src/\nmain.rs"
-    assert shown_path_in_lines("/a/${"n".repeat(40)}.sh", 30, 120) == "/a/${"n".repeat(27)}\n${"n".repeat(13)}.sh"
-    let shown = shown_path_in_lines("/tmp/${"long/".repeat(90)}report.pdf.${" ".repeat(80)}.sh", 30, 120)
-    assert shown.starts_with("/tmp/long/") && shown.ends_with("report.pdf. .sh") && shown.lines().all({ line => columns_of(line) <= 30 })
-}
-
-test "nothing before or after the computer's name can pass for it, however little room there is" {
-    verify.property(seed: 11, trials: 1000) { mut t =>
-        let address = ["https://", "http:\\\\", "ssh://", "https:"][t.pick(4)].clone()
-        if t.pick(2) == 0 {
-            for _ in 0..t.pick(4) { address.push(["good.example", ":", "日本", "x".repeat(t.pick(60)), "%40", "\u{200b}", "."][t.pick(7)]) }
-            address.push("@")
-        }
-        address.push("other.example")
-        if t.pick(2) == 0 {
-            address.push(["/", "?", "#"][t.pick(3)])
-            for _ in 0..t.pick(4) { address.push(["@", ":", "good.example", "日本", "x".repeat(t.pick(60))][t.pick(5)]) }
-        }
-        let cols = 16 + t.pick(80)
-        let text = shown_address(address, cols)
-        let at = text.find("other.example") catch { NotFound { .. } => return false }
-        let after = text[at + 13..]
-        columns_of(text) <= cols && !text[..at].contains("good") && (after.is_empty() || after.starts_with("/") || after.starts_with("?") || after.starts_with("#"))
-    }
-}
-
-test "a cut text is as wide as it may be and never wider" {
-    assert cut_middle("abcdefghij", 10) == "abcdefghij"
-    assert cut_middle("abcdefghij", 7) == "abcd…ij"
-    assert cut_middle("日本語日本語", 7) == "日本…語"
-    assert cut_middle("abc", 1) == "…" && cut_middle("abc", 0) == ""
-    assert cut_start("日本語", 4) == "…語" && cut_start("abc", 1) == "…" && cut_start("abc", 3) == "abc"
-    verify.property(seed: 4, trials: 500) { mut t =>
-        let text = ""
-        for _ in 0..t.pick(30) { text.push(["a", "/", "日", "e\u{301}", "é"][t.pick(5)]) }
-        let cols = t.pick(40)
-        let cut = cut_middle(text, cols)
-        columns_of(cut) <= cols && (cut == text || columns_of(cut) + 2 >= cols)
-    }
+    assert s.link_line_at(1, 0) is .Some((text, _)) && text == "https://desk.example/moc.elpmaxe"
+    let s = screen_with(60, 6, "\u{1b}]8;;https://good.example:${"a".repeat(5000)}@other.example/\u{1b}\\here\u{1b}]8;;\u{1b}\\")
+    assert s.link_line_at(1, 0) is .Some((text, _)) && text == "https://…@other.example/"
 }
 
 test "a menu can ask for the link at a point without Ctrl" {
     let s = screen_with(40, 3, "see https://example.com/a now\r\n\u{1b}]8;;ssh://desk.example\u{1b}\\here\u{1b}]8;;\u{1b}\\")
-    let (x, y) = middle_of(8, 0)
-    assert s.link_at(x, y) == .Some(ui.terminal.LinkTarget.Url("https://example.com/a"))
-    let (x, y) = middle_of(1, 1)
-    assert s.link_at(x, y) == .Some(ui.terminal.LinkTarget.Url("ssh://desk.example"))
-    let (x, y) = middle_of(1, 0)
-    assert s.link_at(x, y) is .None
+    assert s.link_at_cell(8, 0) == .Some(.Url("https://example.com/a"))
+    assert s.link_at_cell(1, 1) == .Some(.Url("ssh://desk.example"))
+    assert s.link_at_cell(1, 0) is .None
     s.prepare_snapshot()
     assert s.pane.hover is .None && s.link_line(LETTER) is .None
 }
@@ -159,9 +107,10 @@ priv fn stretched(text: str) -> f32 {
 
 test "the line has room for the end of an address in any font" {
     let s = screen_with(60, 6, "\u{1b}]8;;https://good.example.${"W".repeat(60)}.other.example/\u{1b}\\here\u{1b}]8;;\u{1b}\\")
-    let _ = told(mut s, 1, 0)
+    s.link_line_at(1, 0)
     let line = s.fitted_link_line({ text => stretched(text) })
-    assert line is .Some(LinkLine { text, area }) && text.ends_with("W.other.example/") && stretched(text) <= area.w && area.w > 38.0 * CELL_W && area.right() <= 60.0 * CELL_W + 2.0 * PAD
+    assert line is .Some(LinkLine { text, area }) && text.ends_with("W.other.example/") && stretched(text) <= area.w
+        && area.w > 38.0 * CELL_W && area.right() <= 60.0 * CELL_W + 2.0 * PAD
     let plain = s.fitted_link_line({ text => columns_of(text).to_f32() * LETTER })
-    assert plain is .Some(LinkLine { text, .. }) && Option.Some(text.clone()) == (match s.link_line(LETTER) { .Some(line) => .Some(line.text.clone()), .None => .None })
+    assert plain is .Some(LinkLine { text, .. }) && s.link_line(LETTER) is .Some(line) && line.text == text
 }

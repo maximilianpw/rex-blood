@@ -5,6 +5,11 @@ const CELL_H: f32 = 20.0
 const PAD: f32 = 8.0
 const SECOND: u64 = 1_000_000_000
 
+const NONE: rex.keys.Mods = rex.keys.Mods {}
+const SHIFT: rex.keys.Mods = rex.keys.Mods { shift: true }
+const CTRL: rex.keys.Mods = rex.keys.Mods { ctrl: true }
+const ALT: rex.keys.Mods = rex.keys.Mods { alt: true }
+
 fn test_look() -> Look {
     Look {
         faces: Faces { regular: 16, bold: 17, italic: 18, bold_italic: 19 }
@@ -25,12 +30,92 @@ fn screen_with(cols: u16, rows: u16, contents: str) -> Screen {
     s
 }
 
-/// Feeds text and draws it, without a window.
+/// With the find bar open and `query` typed into it.
+fn finding(cols: u16, rows: u16, contents: str, query: str) -> Screen {
+    let s = screen_with(cols, rows, contents)
+    s.command(.OpenSearch)
+    assert s.is_searching()
+    let acts: Vec<Act> = []
+    for press in typed_as(query) { s.search_key(press, 0, mut acts) }
+    s
+}
+
+fn copying(cols: u16, rows: u16, contents: str) -> Screen {
+    let s = screen_with(cols, rows, contents)
+    s.command(.EnterCopyMode)
+    assert s.is_copying()
+    s
+}
+
 fn Screen.show(mut s: Screen, contents: str) {
     s.feed(contents, 0)
     s.prepare_snapshot()
     s.presented()
 }
+
+fn Screen.command(mut s: Screen, command: rex.keys.Command) -> Vec<Act> {
+    let acts: Vec<Act> = []
+    assert s.run(command, 0, mut acts)
+    acts
+}
+
+fn Screen.tick_at(mut s: Screen, now: u64) {
+    let acts: Vec<Act> = []
+    s.tick(now, mut acts)
+}
+
+fn Screen.copy_keys(mut s: Screen, text: str) -> Vec<Act> {
+    let acts: Vec<Act> = []
+    for press in typed_as(text) { s.copy_key(press, SECOND, mut acts) }
+    acts
+}
+
+fn Screen.copy_cursor(s: Screen) -> Place {
+    match s.copying { .Some(session) => session.mode.cursor, .None => place(999, 999) }
+}
+
+fn Screen.hear(mut s: Screen, event: Pointer, now: u64 = 0, mods: rex.keys.Mods = NONE) -> Vec<Act> {
+    let acts: Vec<Act> = []
+    s.pointer(event, mods, now, mut acts)
+    acts
+}
+
+fn Screen.press_cell(mut s: Screen, col: u64, row: u64, now: u64 = 0, mods: rex.keys.Mods = NONE) -> Vec<Act> {
+    let (x, y) = middle_of(col, row)
+    s.hear(.Pressed { button: .Left, x, y }, now, mods)
+}
+
+fn Screen.point_at_cell(mut s: Screen, col: u64, row: u64, now: u64 = 0, mods: rex.keys.Mods = NONE) -> Vec<Act> {
+    let (x, y) = middle_of(col, row)
+    s.hear(.Moved { x, y }, now, mods)
+}
+
+fn Screen.release_cell(mut s: Screen, col: u64, row: u64, now: u64 = 0, mods: rex.keys.Mods = NONE) -> Vec<Act> {
+    let (x, y) = middle_of(col, row)
+    s.hear(.Released { button: .Left, x, y }, now, mods)
+}
+
+fn Screen.drag(mut s: Screen, from: (u64, u64), to: (u64, u64), now: u64 = 0, mods: rex.keys.Mods = NONE) -> Vec<Act> {
+    let acts = s.press_cell(from.0, from.1, now, mods)
+    acts.append_move(s.point_at_cell(to.0, to.1, now, mods))
+    acts.append_move(s.release_cell(to.0, to.1, now, mods))
+    acts
+}
+
+fn Screen.click(mut s: Screen, col: u64, row: u64, now: u64 = 0) -> Vec<Act> { s.drag((col, row), (col, row), now) }
+
+fn Screen.double_click(mut s: Screen, col: u64, row: u64, now: u64 = 0) -> Vec<Act> {
+    s.click(col, row, now)
+    s.click(col, row, now + 1)
+}
+
+/// Draws, and gives the rows without the blanks at their ends.
+fn Screen.rows_on_show(mut s: Screen) -> Vec<str> {
+    s.prepare_snapshot()
+    [std.text.join([run.text.clone() for run in row.runs], "").trim_end().clone() for row in s.pane.snap.rows]
+}
+
+fn selected_by(acts: Vec<Act>) -> str { match acts.get_cloned(0) { .Some(.Selected(text)) => text, _ => "" } }
 
 fn lines_of(count: u64) -> str {
     let out = ""
@@ -38,12 +123,61 @@ fn lines_of(count: u64) -> str {
     out
 }
 
-/// The middle of a cell.
+fn place(row: u64, col: u64) -> Place { Place { row, col } }
+
 fn middle_of(col: u64, row: u64) -> (f32, f32) { (PAD + (col.to_f32() + 0.5) * CELL_W, PAD + (row.to_f32() + 0.5) * CELL_H) }
 
-fn key(key: rex.keys.Key) -> rex.keys.Press { rex.keys.Press { key } }
+fn key_of(letter: u32) -> rex.keys.Key { match letter { '\u{1b}' => .Escape, '\n' => .Enter, ' ' => .Space, _ => .Char(letter) } }
 
-/// Types text, each character as one key. The space bar has a name and no text, as from the window.
+/// Only letters have a text, as from the window: the space bar has a name.
 fn typed_as(text: str) -> Vec<rex.keys.Press> {
-    [if c == ' ' { rex.keys.Press { key: .Space } } else { rex.keys.Press { key: .Char(c), text: std.text.from_scalar(c) } } for c in text.chars()]
+    [if key_of(c) is .Char(_) { rex.keys.Press { key: key_of(c), text: std.text.from_scalar(c) } } else { rex.keys.Press { key: key_of(c) } }
+        for c in text.chars()]
+}
+
+/// Draws a screen without a window.
+fn drawn_in(mut s: Screen, width: f32, height: f32, faded: bool = false) -> ui.Window needs { ui.WindowHost } {
+    s.prepare_snapshot()
+    let scene = ui.Scene.open<u8>(4096, width, height)
+    scene.prefer(.Instant)
+    let window = ui.Window.headless(.Dark)
+    if faded {
+        scene.step_with(s, mut window, ui.OutlineText {}, draw_faded)
+    } else {
+        scene.step_with(s, mut window, ui.OutlineText {}, draw_opaque)
+    }
+    window
+}
+
+priv fn draw_opaque(s: Screen, mut v: ui.View<u8>) { s.view(1.0, mut v) }
+priv fn draw_faded(s: Screen, mut v: ui.View<u8>) { s.view(0.6, mut v) }
+
+fn drawn(mut s: Screen) -> ui.Window needs { ui.WindowHost } {
+    let (width, height) = s.body_size()
+    drawn_in(mut s, width, height)
+}
+
+fn text_colors(mut s: Screen) -> Vec<rex.look.Rgb> needs { ui.WindowHost } {
+    let colors: Vec<rex.look.Rgb> = []
+    for run in drawn(mut s).core.fb.runs {
+        let color = rex.look.Rgb { r: run.rgba[0], g: run.rgba[1], b: run.rgba[2] }
+        if !colors.contains(color) { colors.push(color) }
+    }
+    colors
+}
+
+fn is_color(ink: simd<f16, 4>, color: ui.Color) -> bool {
+    let drawn = std.simd.f16x4.to_array(ink)
+    let off = [drawn[0].to_f32() - color.r, drawn[1].to_f32() - color.g, drawn[2].to_f32() - color.b]
+    off.all { part => part.abs() < 0.001 }
+}
+
+fn rect_of(rect: simd<f32, 4>) -> ui.Rect {
+    let at = std.simd.f32x4.to_array(rect)
+    ui.Rect.new(at[0], at[1], at[2], at[3])
+}
+
+fn is_at(quad: ui.engine.QuadInst, area: ui.Rect) -> bool {
+    let at = rect_of(quad.rect)
+    (at.x - area.x).abs() < 0.1 && (at.y - area.y).abs() < 0.1 && (at.w - area.w).abs() < 0.1 && (at.h - area.h).abs() < 0.1
 }

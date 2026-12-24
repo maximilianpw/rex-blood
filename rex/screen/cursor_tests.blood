@@ -1,0 +1,121 @@
+namespace rex.screen
+
+priv fn shape_shown(mut s: Screen) -> Option<vt.CursorShape> {
+    s.prepare_snapshot()
+    match s.pane.snap.cursor { .Visible { shape, .. } => .Some(shape), _ => .None }
+}
+
+priv fn look_with(style: rex.config.CursorStyle, blink: rex.config.CursorBlink) -> Look {
+    let look = test_look()
+    look.settings.cursor_style = style
+    look.settings.cursor_blink = blink
+    look
+}
+
+test "the settings pick the cursor until the program does" {
+    let s = Screen.new(grid(20, 3), look_with(.Bar, .Off), 0)
+    s.set_focused(true, 0)
+    assert shape_shown(mut s) == .Some(.Bar)
+    // A steady block is what a terminal starts with, and still a choice.
+    s.feed("\u{1b}[2 q", 1)
+    assert shape_shown(mut s) == .Some(.Block)
+    s.feed("\u{1b}[4 q", 2)
+    assert shape_shown(mut s) == .Some(.Underline)
+    s.feed("\u{1b}[0 q", 3)
+    assert shape_shown(mut s) == .Some(.Bar)
+}
+
+test "a shape that is forced stays, and a program still says whether it blinks" {
+    let look = look_with(.Bar, .Fast)
+    look.settings.cursor_force = true
+    let s = Screen.new(grid(20, 3), look, 0)
+    s.set_focused(true, 0)
+    s.feed("\u{1b}[2 q", 1)
+    assert shape_shown(mut s) == .Some(.Bar) && s.wants_blink() == .None
+    s.feed("\u{1b}[3 q", 2)
+    assert shape_shown(mut s) == .Some(.Bar) && s.wants_blink().is_some()
+}
+
+test "a cursor sequence can come in pieces" {
+    let whole = "\u{1b}[31m\u{1b}[4 q"
+    for cut in 0..whole.len() + 1 {
+        let s = Screen.new(grid(20, 3), look_with(.Bar, .Off), 0)
+        s.feed(whole[0..cut], 1)
+        s.feed(whole[cut..whole.len()], 2)
+        assert shape_shown(mut s) == .Some(.Underline)
+    }
+}
+
+test "a reset gives the cursor back to the settings" {
+    for reset in ["\u{1b}[!p", "\u{1b}c"] {
+        let s = Screen.new(grid(20, 3), look_with(.Bar, .Off), 0)
+        s.feed("\u{1b}[4 q", 1)
+        s.feed(reset, 2)
+        assert shape_shown(mut s) == .Some(.Bar)
+    }
+}
+
+test "the block at the end of a snapshot isn't a choice at a shell's prompt" {
+    let s = Screen.new(grid(20, 3), look_with(.Bar, .Off), 0)
+    s.restore(grid(20, 3), "$ \u{1b}[2 q", 1)
+    assert shape_shown(mut s) == .Some(.Bar)
+    s.restore(grid(20, 3), "\u{1b}[?1049hvim\u{1b}[2 q", 2)
+    assert shape_shown(mut s) == .Some(.Block)
+}
+
+test "the cursor blinks at the rate of the settings while it has the keyboard" {
+    let s = Screen.new(grid(20, 3), look_with(.Block, .Fast), 0)
+    s.set_focused(true, 0)
+    s.prepare_snapshot()
+    s.presented()
+    assert s.deadline(0) == .Some(400_000_000)
+    s.tick_at(400_000_000)
+    assert s.is_dirty()
+    assert shape_shown(mut s) is .None
+    s.tick_at(800_000_000)
+    assert shape_shown(mut s) == .Some(.Block)
+    s.tick_at(1_200_000_000)
+    s.typed(1_250_000_000)
+    assert shape_shown(mut s) == .Some(.Block)
+    s.tick_at(61_300_000_000)
+    assert shape_shown(mut s) == .Some(.Block)
+    assert (s.deadline(61_300_000_000) ?? std.u64.MAX) > 61_300_000_000
+    s.set_focused(false, 62 * SECOND)
+    s.tick_at(62 * SECOND + 400_000_000)
+    assert shape_shown(mut s) == .Some(.Block)
+}
+
+test "the cursor is solid only while the program hears what is typed" {
+    let s = screen_with(20, 3, "x")
+    assert s.pane.focused
+    s.command(.OpenSearch)
+    s.prepare_snapshot()
+    assert !s.pane.focused
+    s.command(.CloseSearch)
+    s.prepare_snapshot()
+    assert s.pane.focused
+    s.set_focused(false, 0)
+    assert s.is_dirty()
+    s.prepare_snapshot()
+    assert !s.pane.focused
+}
+
+test "the caret is where the cursor is" {
+    let s = screen_with(20, 3, "abc\r\nde")
+    s.prepare_snapshot()
+    assert s.caret() == .Some(rex.model.Area { x: PAD + 2.0 * CELL_W, y: PAD + CELL_H, w: CELL_W, h: CELL_H })
+    s.feed("\u{1b}[?25l\rdef", 1)
+    s.prepare_snapshot()
+    assert s.caret() is .Some(hidden) && hidden.x == PAD + 3.0 * CELL_W && hidden.y == PAD + CELL_H
+    s.command(.EnterCopyMode)
+    assert s.caret() is .None
+}
+
+test "a cursor that is scrolled away has no caret, hidden or not" {
+    for hide in ["", "\u{1b}[?25l"] {
+        let s = screen_with(20, 3, "${lines_of(30)}$hide")
+        s.scroll_lines(-10)
+        s.prepare_snapshot()
+        assert s.caret() is .None
+    }
+}

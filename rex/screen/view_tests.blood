@@ -1,35 +1,9 @@
 namespace rex.screen
 
-/// Draws a screen in a space of its own, without a window.
-priv fn drawn_in(mut s: Screen, width: f32, height: f32, faded: bool = false) -> ui.Window needs { ui.WindowHost } {
-    s.prepare_snapshot()
-    let scene = ui.Scene.open<u8>(4096, width, height)
-    scene.prefer(.Instant)
-    let window = ui.Window.headless(.Dark)
-    let _kind = if faded { scene.step_with(s, mut window, ui.OutlineText {}, draw_faded) } else { scene.step_with(s, mut window, ui.OutlineText {}, draw_alone) }
-    window
-}
-
-/// The colours of the text on a screen.
-priv fn inks_of(mut s: Screen) -> Vec<rex.look.Rgb> needs { ui.WindowHost } {
-    let (width, height) = s.body_size()
-    let window = drawn_in(mut s, width, height)
-    let inks: Vec<rex.look.Rgb> = []
-    for run in window.core.fb.runs {
-        let ink = rex.look.Rgb { r: run.rgba[0], g: run.rgba[1], b: run.rgba[2] }
-        if !inks.contains(ink) { inks.push(ink) }
-    }
-    inks
-}
-
-priv fn draw_alone(s: Screen, mut v: ui.View<u8>) { s.view(1.0, mut v) }
-priv fn draw_faded(s: Screen, mut v: ui.View<u8>) { s.view(0.6, mut v) }
-
-/// The colours that bright yellow text is drawn in.
-priv fn bright_yellow(theme: rex.look.Theme, improve_contrast: bool) -> Vec<rex.look.Rgb> needs { ui.WindowHost } {
+priv fn colors_of_yellow_text(theme: rex.look.Theme, improve_contrast: bool) -> Vec<rex.look.Rgb> needs { ui.WindowHost } {
     let s = Screen.new(grid(20, 3), Look { theme: theme.clone(), improve_contrast, ..test_look() }, 0)
     s.show("\u{1b}[?25l\u{1b}[38;2;255;255;0mbright yellow")
-    inks_of(mut s)
+    text_colors(mut s)
 }
 
 test "text that can hardly be read moves away from its background, unless that is turned off" {
@@ -37,11 +11,11 @@ test "text that can hardly be read moves away from its background, unless that i
         let light = rex.look.find("merino-light") ?? rex.look.default_theme(false)
         let dark = rex.look.default_theme(true)
         let yellow = rex.look.Rgb { r: 255, g: 255, b: 0 }
-        let inks = bright_yellow(light, true)
-        assert inks.len() == 1 && inks[0].r == inks[0].g && inks[0].b == 0
-        assert rex.look.contrast(yellow, light.terminal.bg) < 1.1 && rex.look.contrast(inks[0], light.terminal.bg) >= 2.98
-        assert bright_yellow(light, false) == [yellow]
-        assert bright_yellow(dark, true) == [yellow]
+        let colors = colors_of_yellow_text(light, true)
+        assert colors.len() == 1 && colors[0].r == colors[0].g && colors[0].b == 0
+        assert rex.look.contrast(yellow, light.terminal.bg) < 1.1 && rex.look.contrast(colors[0], light.terminal.bg) >= 2.98
+        assert colors_of_yellow_text(light, false) == [yellow]
+        assert colors_of_yellow_text(dark, true) == [yellow]
     }
 }
 
@@ -50,12 +24,10 @@ priv fn reach(mut s: Screen, color: ui.Color, width: f32, height: f32) -> (f32, 
     let window = drawn_in(mut s, width, height)
     let (right, bottom): (f32, f32) = (0.0, 0.0)
     for quad in window.core.fb.quads {
-        let fill = std.simd.f16x4.to_array(quad.fill)
-        if (fill[0].to_f32() - color.r).abs() > 0.001 || (fill[1].to_f32() - color.g).abs() > 0.001 || (fill[2].to_f32() - color.b).abs() > 0.001 { continue }
-        let rect = std.simd.f32x4.to_array(quad.rect)
-        let clip = std.simd.f32x4.to_array(quad.clip)
-        right = std.f32.max(right, std.f32.min(rect[0] + rect[2], clip[0] + clip[2]))
-        bottom = std.f32.max(bottom, std.f32.min(rect[1] + rect[3], clip[1] + clip[3]))
+        if !is_color(quad.fill, color) { continue }
+        let (at, clip) = (rect_of(quad.rect), rect_of(quad.clip))
+        right = std.f32.max(right, std.f32.min(at.right(), clip.right()))
+        bottom = std.f32.max(bottom, std.f32.min(at.bottom(), clip.bottom()))
     }
     (right, bottom)
 }
@@ -75,11 +47,10 @@ test "until the new size comes the old grid is cut off, or has the terminal's ba
 /// How much a screen covers of what lies behind the window.
 priv fn ground_alpha(mut s: Screen) -> f32 needs { ui.WindowHost } {
     let (width, height) = s.body_size()
-    let window = drawn_in(mut s, width, height)
     let most: f32 = 0.0
-    for quad in window.core.fb.quads {
-        let rect = std.simd.f32x4.to_array(quad.rect)
-        if rect[2] >= width && rect[3] >= height { most = std.f32.max(most, std.simd.f16x4.to_array(quad.fill)[3].to_f32()) }
+    for quad in drawn(mut s).core.fb.quads {
+        let at = rect_of(quad.rect)
+        if at.w >= width && at.h >= height { most = std.f32.max(most, std.simd.f16x4.to_array(quad.fill)[3].to_f32()) }
     }
     most
 }
@@ -104,52 +75,31 @@ test "bold text in one of the first eight colours is bright when that is asked f
     provide { ui.WindowHost } {
         let theme = rex.look.default_theme(true)
         let ansi = theme.terminal.ansi
-        let drawn = [(false, ansi[1]), (true, ansi[9])]
-        for (bold_is_bright, color) in drawn {
+        for (bold_is_bright, color) in [(false, ansi[1]), (true, ansi[9])] {
             let look = Look { improve_contrast: false, ..test_look() }
             look.settings.bold_is_bright = bold_is_bright
             let s = Screen.new(grid(20, 3), look, 0)
             s.show("\u{1b}[?25l\u{1b}[1;31mred")
-            assert inks_of(mut s) == [color]
+            assert text_colors(mut s) == [color]
             s.show("\u{1b}[H\u{1b}[0;31mred\u{1b}[K")
-            assert inks_of(mut s) == [ansi[1]]
-            // Colour 1 of the palette of 256 is the same colour, but one with a number from 16 on or of its own is left alone.
+            assert text_colors(mut s) == [ansi[1]]
+            // Colours from 16 on and those of a program's own are left alone.
             s.show("\u{1b}[H\u{1b}[0;1;38;5;20mred\u{1b}[K")
-            assert !inks_of(mut s).contains(ansi[9]) && inks_of(mut s) != [ansi[1]]
+            assert !text_colors(mut s).contains(ansi[9]) && text_colors(mut s) != [ansi[1]]
             s.show("\u{1b}[H\u{1b}[0;1;38;2;${ansi[1].r};${ansi[1].g};${ansi[1].b}mred\u{1b}[K")
-            assert inks_of(mut s) == [ansi[1]]
+            assert text_colors(mut s) == [ansi[1]]
             s.show("\u{1b}[H\u{1b}[0;7;1;31m${"x".repeat(20)}")
             assert reach(mut s, solid(color), 600.0, 100.0) == (PAD + 21.0 * CELL_W + PAD, PAD + CELL_H)
-            assert s.padding_fills()[s.padding_fills().len() - 1].color == ui.terminal.Srgb { r: color.r, g: color.g, b: color.b }
+            let fills = s.padding_fills()
+            assert fills[fills.len() - 1].color == srgb(color)
         }
     }
 }
 
-test "the find bar can be drawn however the composing in it ended" {
-    provide { ui.WindowHost } {
-        let ends: [str; 4] = ["committed", "looked for something else", "lost the keyboard", "closed and opened"]
-        for end in ends {
-            let s = screen_with(60, 5, "nihon")
-            let acts: Vec<Act> = []
-            assert s.run(.OpenSearch, 0, mut acts)
-            s.compose("ni", 2)
-            let _ = inks_of(mut s)
-            match end {
-                "committed" => s.search_text("nihon"),
-                "looked for something else" => s.open_search("hon"),
-                "lost the keyboard" => s.set_focused(false, 0),
-                _ => {
-                    s.close_search()
-                    s.open_search("")
-                }
-            }
-            assert s.composing() == "" && !inks_of(mut s).is_empty()
-        }
-    }
-}
-
-/// How wide and high a cursor is drawn, and how thick its outline is.
-priv fn cursor_drawn(style: rex.config.CursorStyle, thickness: Option<f64>, focused: bool) -> (f32, f32, f32) needs { ui.WindowHost } {
+/// Width, height and how thick its outline is.
+priv fn cursor_drawn(
+    style: rex.config.CursorStyle, thickness: Option<f64>, focused: bool,
+) -> (f32, f32, f32) needs { ui.WindowHost } {
     let look = test_look()
     look.settings.cursor_style = style
     look.settings.cursor_thickness = thickness
@@ -159,70 +109,21 @@ priv fn cursor_drawn(style: rex.config.CursorStyle, thickness: Option<f64>, focu
     let color = solid(s.look.theme.terminal.cursor)
     let window = drawn_in(mut s, width, height)
     for quad in window.core.fb.quads {
-        let rect = std.simd.f32x4.to_array(quad.rect)
-        let fill = std.simd.f16x4.to_array(quad.fill)
-        let border = std.simd.f16x4.to_array(quad.border)[0].to_f32()
-        let filled = fill[3].to_f32() == 1.0 && (fill[0].to_f32() - color.r).abs() < 0.001 && (fill[1].to_f32() - color.g).abs() < 0.001 && (fill[2].to_f32() - color.b).abs() < 0.001
-        if filled || border > 0.0 { return (rect[2], rect[3], border) }
+        let (at, border) = (rect_of(quad.rect), std.simd.f16x4.to_array(quad.border)[0].to_f32())
+        let is_filled = std.simd.f16x4.to_array(quad.fill)[3].to_f32() == 1.0 && is_color(quad.fill, color)
+        if is_filled || border > 0.0 { return (at.w, at.h, border) }
     }
     (0.0, 0.0, 0.0)
 }
 
 test "the thickness is that of a bar, an underline and the outline of a block without the keyboard" {
     provide { ui.WindowHost } {
-        assert cursor_drawn(.Bar, .None, true) == (2.0, CELL_H, 0.0) && cursor_drawn(.Bar, .Some(3.0), true) == (3.0, CELL_H, 0.0)
-        assert cursor_drawn(.Underline, .None, true) == (CELL_W, 2.0, 0.0) && cursor_drawn(.Underline, .Some(0.5), true) == (CELL_W, 0.5, 0.0)
-        assert cursor_drawn(.Block, .None, false) == (CELL_W, CELL_H, 1.5) && cursor_drawn(.Block, .Some(3.0), false) == (CELL_W, CELL_H, 3.0)
+        assert cursor_drawn(.Bar, .None, true) == (2.0, CELL_H, 0.0)
+        assert cursor_drawn(.Bar, .Some(3.0), true) == (3.0, CELL_H, 0.0)
+        assert cursor_drawn(.Underline, .None, true) == (CELL_W, 2.0, 0.0)
+        assert cursor_drawn(.Underline, .Some(0.5), true) == (CELL_W, 0.5, 0.0)
+        assert cursor_drawn(.Block, .None, false) == (CELL_W, CELL_H, 1.5)
+        assert cursor_drawn(.Block, .Some(3.0), false) == (CELL_W, CELL_H, 3.0)
         assert cursor_drawn(.Block, .Some(3.0), true) == (CELL_W, CELL_H, 0.0)
     }
-}
-
-/// The colour and the width of what goes around the find bar.
-priv fn find_outline(mut s: Screen) -> (rex.look.Rgb, f32) needs { ui.WindowHost } {
-    let bar = s.find_places().bar
-    let (width, height) = s.body_size()
-    let window = drawn_in(mut s, width, height)
-    for quad in window.core.fb.quads {
-        if !is_at(quad, bar) { continue }
-        let drawn = std.simd.f16x4.to_array(quad.second_ink)
-        for color in [s.palette.focus_border, s.palette.popover.status.danger, s.palette.popover.border] {
-            let ink = solid(color)
-            if (drawn[0].to_f32() - ink.r).abs() < 0.001 && (drawn[1].to_f32() - ink.g).abs() < 0.001 && (drawn[2].to_f32() - ink.b).abs() < 0.001 { return (color, std.simd.f16x4.to_array(quad.border)[0].to_f32()) }
-        }
-    }
-    (rex.look.BLACK, 0.0)
-}
-
-test "the find bar says with its outline that it has the keyboard, and that nothing matches" {
-    provide { ui.WindowHost } {
-        let s = screen_with(60, 8, "foo")
-        s.open_search("foo")
-        assert find_outline(mut s) == (s.palette.focus_border, 1.5)
-        s.search_text("nothing")
-        assert find_outline(mut s) == (s.palette.popover.status.danger, 1.5)
-        s.set_focused(false, 0)
-        assert find_outline(mut s) == (s.palette.popover.border, 1.0)
-    }
-}
-
-test "text under the find bar is covered, and a see-through window shows through there as it does beside it" {
-    provide { ui.WindowHost } {
-        for (opacity, faded) in [(1.0f32, false), (0.8, false), (0.8, true)] {
-            let s = Screen.new(grid(60, 8), Look { opacity, ..test_look() }, 0)
-            s.show("x".repeat(60 * 8))
-            s.open_search("foo")
-            let ground = s.find_places().ground
-            let (width, height) = s.body_size()
-            let window = drawn_in(mut s, width, height, faded)
-            let layers = [quad for quad in window.core.fb.quads if is_at(quad, ground)]
-            let top = std.simd.f16x4.to_array(layers[layers.len() - 1].fill)
-            assert (top[2].to_f32() - solid(s.ground()).b * opacity).abs() < 0.001 && (top[3].to_f32() - opacity).abs() < 0.001
-            assert opacity == 1.0 || layers[0].kind == ui.engine.QUAD_VIBRANCY
-        }
-    }
-}
-
-priv fn is_at(quad: ui.engine.QuadInst, area: ui.Rect) -> bool {
-    let at = std.simd.f32x4.to_array(quad.rect)
-    (at[0] - area.x).abs() < 0.1 && (at[1] - area.y).abs() < 0.1 && (at[2] - area.w).abs() < 0.1 && (at[3] - area.h).abs() < 0.1
 }

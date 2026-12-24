@@ -1,0 +1,146 @@
+namespace rex.screen
+
+priv fn Screen.click_on(mut s: Screen, area: ui.Rect) -> Vec<Act> {
+    s.hear(.Pressed { button: .Left, x: area.x + area.w / 2.0, y: area.y + area.h / 2.0 })
+}
+
+test "the bar's buttons work and the rest of it keeps clicks from the terminal" {
+    let s = finding(60, 10, "foo foo foo", "foo")
+    let places = s.find_places()
+    assert s.click_on(places.older) == []
+    assert s.find.count_text() == "2 of 3" && s.cursor_shape() == .Pointer
+    assert s.click_on(places.newer) == []
+    assert s.find.count_text() == "1 of 3"
+    assert s.click_on(places.field) == []
+    assert s.cursor_shape() == .Text && !s.has_selection()
+    assert s.click_on(places.close) == []
+    assert !s.is_searching()
+}
+
+test "the bar moves when it would hide the current match" {
+    let s = finding(60, 10, "\u{1b}[1;55Hfoo", "foo")
+    assert s.find_places().bar.y > 100.0
+}
+
+test "what is typed has room in every pane, and the other parts of the bar make way for it" {
+    let s = finding(60, 10, "foo", "foo")
+    let had: u64 = 0
+    // A window that gets smaller makes panes that a drag of their border can't.
+    for width in 16..400 {
+        s.set_body(width.to_f32(), 200.0)
+        let FindPlaces { bar, glass, field, count, line, older, newer, close, .. } = s.find_places()
+        assert bar.x >= 0.0 && bar.right() <= width.to_f32()
+        assert field.w >= std.f32.min(LEAST_FIELD, bar.w - 8.0) && field.w >= 8.0
+        if close.w == 0.0 { assert field.right() <= bar.right() - 4.0 }
+        let shown = [part for part in [glass, field, count, line, older, newer, close] if part.w > 0.0]
+        for i in 0..shown.len() {
+            assert shown[i].x >= bar.x && shown[i].right() <= bar.right()
+            if i > 0 { assert shown[i].x >= shown[i - 1].right() }
+        }
+        assert shown.len() >= had
+        had = shown.len()
+    }
+    assert had == 7
+}
+
+test "the bar lies on whole rows and columns, whatever the size of the letters" {
+    let sizes: [(f32, f32, f32); 5] = [(10.0, 20.0, 8.0), (8.4, 17.5, 8.0), (13.1, 41.9, 0.0), (6.0, 11.0, 20.0), (30.0, 70.0, 3.0)]
+    for (cell_w, cell_h, pad) in sizes {
+        for low in [false, true] {
+            let look = test_look()
+            look.cells = ui.terminal.CellMetrics { cell_w, cell_h, pad_x: pad, pad_y: pad, ..look.cells }
+            let s = Screen.new(grid(60, 20), look, 0)
+            s.set_body(60.4 * cell_w + 2.0 * pad, 20.3 * cell_h + 2.0 * pad)
+            s.show(if low { "\u{1b}[1;58Hfoo" } else { "foo" })
+            s.open_search("foo")
+            let FindPlaces { ground, bar, field, count, line, older, .. } = s.find_places()
+            let (width, height) = s.body_size()
+            assert low == (bar.y > height / 2.0)
+            assert ground.right() == width && (if low { (ground.bottom() - height).abs() < 0.01 } else { ground.y == 0.0 })
+            let columns = (ground.x - pad) / cell_w
+            let edge = if low { ground.y } else { ground.bottom() }
+            let rows = (edge - pad) / cell_h
+            assert (columns - std.f32.round(columns)).abs() < 0.001 && (rows - std.f32.round(rows)).abs() < 0.001
+            let (first, last) = if low { (ground.y, pad + 20.0 * cell_h) } else { (pad, edge) }
+            let (above, below) = (bar.y - first, last - bar.bottom())
+            assert above >= 3.0 - 0.01 && below >= 3.0 - 0.01 && (above - below).abs() < 0.01
+            assert bar.x - ground.x >= 3.0 && bar.x - ground.x < 3.0 + cell_w + 0.01
+            assert field.right() < count.x && count.right() < line.x && line.right() < older.x
+        }
+    }
+}
+
+test "a match beside the bar but under its ground moves the bar too, and a link there can't be clicked" {
+    // The bar begins 6 points further to the right.
+    let s = finding(60, 10, "\u{1b}[3;27Hx\u{1b}[1;26Hhttps://a.example\u{1b}[4;1Hend", "x")
+    let ground = s.find_places().ground
+    assert ground.y == 0.0 && ground.h == PAD + 3.0 * CELL_H
+    let t = finding(60, 10, "\u{1b}[3;28Hx", "x")
+    assert t.find_places().bar.y > 100.0
+    let (x, y) = middle_of(30, 0)
+    assert s.is_under_find(x, y) && s.link_at(x, y) is .None
+    s.close_search()
+    assert s.link_at(x, y) is .Some(_)
+}
+
+test "the find bar can be drawn however the composing in it ended" {
+    provide { ui.WindowHost } {
+        let ends: [str; 4] = ["committed", "looked for something else", "lost the keyboard", "closed and opened"]
+        for end in ends {
+            let s = screen_with(60, 5, "nihon")
+            s.command(.OpenSearch)
+            s.compose("ni", 2)
+            drawn(mut s)
+            match end {
+                "committed" => s.search_text("nihon"),
+                "looked for something else" => s.open_search("hon"),
+                "lost the keyboard" => s.set_focused(false, 0),
+                _ => {
+                    s.close_search()
+                    s.open_search("")
+                }
+            }
+            assert s.find.field.composing == "" && !text_colors(mut s).is_empty()
+        }
+    }
+}
+
+priv fn find_outline(mut s: Screen) -> (rex.look.Rgb, f32) needs { ui.WindowHost } {
+    let bar = s.find_places().bar
+    for quad in drawn(mut s).core.fb.quads {
+        if !is_at(quad, bar) { continue }
+        for color in [s.palette.focus_border, s.palette.popover.status.danger, s.palette.popover.border] {
+            if is_color(quad.second_ink, solid(color)) { return (color, std.simd.f16x4.to_array(quad.border)[0].to_f32()) }
+        }
+    }
+    (rex.look.BLACK, 0.0)
+}
+
+test "the find bar says with its outline that it has the keyboard, and that nothing matches" {
+    provide { ui.WindowHost } {
+        let s = screen_with(60, 8, "foo")
+        s.open_search("foo")
+        assert find_outline(mut s) == (s.palette.focus_border, 1.5)
+        s.search_text("nothing")
+        assert find_outline(mut s) == (s.palette.popover.status.danger, 1.5)
+        s.set_focused(false, 0)
+        assert find_outline(mut s) == (s.palette.popover.border, 1.0)
+    }
+}
+
+test "text under the find bar is covered, and a see-through window shows through there as it does beside it" {
+    provide { ui.WindowHost } {
+        for (opacity, faded) in [(1.0f32, false), (0.8, false), (0.8, true)] {
+            let s = Screen.new(grid(60, 8), Look { opacity, ..test_look() }, 0)
+            s.show("x".repeat(60 * 8))
+            s.open_search("foo")
+            let ground = s.find_places().ground
+            let (width, height) = s.body_size()
+            let window = drawn_in(mut s, width, height, faded)
+            let layers = [quad for quad in window.core.fb.quads if is_at(quad, ground)]
+            let top = std.simd.f16x4.to_array(layers[layers.len() - 1].fill)
+            assert (top[2].to_f32() - solid(s.ground()).b * opacity).abs() < 0.001 && (top[3].to_f32() - opacity).abs() < 0.001
+            assert opacity == 1.0 || layers[0].kind == ui.engine.QUAD_VIBRANCY
+        }
+    }
+}

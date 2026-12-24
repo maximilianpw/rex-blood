@@ -1,0 +1,167 @@
+namespace rex.screen
+
+test "a drag selects characters, and a click takes the selection away" {
+    let s = screen_with(20, 3, "hello world\r\nnext line")
+    assert s.drag((2, 0), (3, 1)) == [Act.Selected("llo world\nnext")]
+    assert s.has_selection()
+    assert s.click(5, 0, SECOND) == []
+    assert !s.has_selection()
+}
+
+test "a selection takes the text on show while a program holds back newer text" {
+    let s = screen_with(20, 3, "one\r\ntwo\r\nSAFE text")
+    s.show("\u{1b}[?2026h\rDIFFERENT\r\nmore\r\nand more")
+    assert s.drag((0, 2), (3, 2)) == [Act.Selected("SAFE")]
+    s.click(0, 2, SECOND)
+    s.click(0, 2, SECOND)
+    assert s.click(0, 2, SECOND) == [Act.Selected("SAFE text")]
+    s.show("\u{1b}[?2026l")
+    assert s.selected_text() == "DIFFERENT"
+}
+
+test "text that a reset takes away can be selected while it is still on show, and nothing stays selected" {
+    let s = screen_with(20, 3, lines_of(50))
+    s.show("\u{1b}[?2026h\u{1b}c\u{1b}[?2026h")
+    assert s.drag((0, 1), (6, 1)) == [Act.Selected("line 48")]
+    s.press_cell(0, 1, SECOND)
+    s.point_at_cell(6, 1, SECOND)
+    s.show("\u{1b}[?2026l")
+    assert !s.has_selection()
+    s.point_at_cell(7, 1, SECOND)
+    assert !s.has_selection()
+}
+
+test "copy on select fills both clipboards" {
+    let s = screen_with(20, 3, "hello world")
+    s.look.copy_on_select = true
+    assert s.drag((0, 0), (4, 0)) == [Act.Copy("hello"), Act.Selected("hello")]
+}
+
+test "a double click selects a word, a triple click a line, and a fourth starts over" {
+    let s = screen_with(20, 3, "hello world\r\nnext line")
+    assert s.click(7, 0) == []
+    assert s.click(7, 0, 100_000_000) == [Act.Selected("world")]
+    assert s.click(7, 0, 200_000_000) == [Act.Selected("hello world")]
+    assert s.click(7, 0, 300_000_000) == [] && !s.has_selection()
+    assert s.click(7, 0, 2 * SECOND) == []
+}
+
+test "dragging after a double click goes on by words" {
+    let s = screen_with(30, 3, "one two three four")
+    s.click(5, 0)
+    assert s.drag((5, 0), (10, 0), 100_000_000) == [Act.Selected("two three")]
+}
+
+test "a double click takes a whole path and stops at quotes and brackets" {
+    let picks: Vec<(str, u64, str)> = [
+        ("see /etc/app/main.conf, ok", 10, "/etc/app/main.conf"),
+        ("run --long-flag=on now", 8, "--long-flag=on"),
+        ("(a.b)[c]", 2, "a.b"),
+        ("name:10:4", 6, "10"),
+        ("x '日本 y", 3, "日本"),
+        ("x '日本 y", 4, "日本"),
+        ("a||b", 2, "||"),
+    ]
+    for (text, col, wanted) in picks {
+        let s = screen_with(40, 3, text)
+        assert s.double_click(col, 0) == [Act.Selected(wanted.clone())]
+    }
+}
+
+test "a double click follows a word into the next row and selects nothing where there is nothing" {
+    let s = screen_with(10, 4, "go /usr/share/doc\r\nend")
+    assert s.double_click(2, 1) == [Act.Selected("/usr/share/doc")]
+    assert s.double_click(8, 2, SECOND) == [] && !s.has_selection()
+}
+
+test "a double click unpacks a compressed history only for a word that reaches into it" {
+    let s = screen_with(80, 3, "${"a".repeat(80_000)}\r\nend")
+    for _ in 0u64..20 { let _ = s.pane.compress_now(1000) }
+    assert s.pane.term.primary.pages.cold_count > 0
+    assert s.double_click(0, 2) == [Act.Selected("end")]
+    assert s.pane.term.primary.pages.cold_count > 0
+    assert selected_by(s.double_click(4, 1, SECOND)).len() == 80_000
+    assert s.pane.term.primary.pages.cold_count == 0
+}
+
+test "words can be dragged backwards" {
+    let s = screen_with(30, 3, "one two three four")
+    s.click(10, 0)
+    assert s.drag((10, 0), (5, 0), 1) == [Act.Selected("two three")]
+}
+
+test "Alt selects a block and Shift goes on from the last selection" {
+    let s = screen_with(20, 3, "abcdef\r\nghijkl\r\nmnopqr")
+    assert s.drag((1, 0), (2, 1), 0, ALT) == [Act.Selected("bc\nhi")]
+    s.drag((1, 0), (2, 0), SECOND)
+    assert s.drag((4, 0), (4, 0), 2 * SECOND, SHIFT) == [Act.Selected("bcde")]
+}
+
+test "the selection stays on its text while output comes" {
+    let s = screen_with(20, 3, lines_of(5))
+    s.press_cell(0, 1)
+    s.point_at_cell(5, 1)
+    s.feed("\r\nmore\r\nand more", 1)
+    s.prepare_snapshot()
+    assert s.pane.term.selected_text() == "line 3"
+}
+
+test "a drag past the edge scrolls, faster further out, and stops at the end" {
+    let s = screen_with(20, 3, lines_of(50))
+    s.press_cell(2, 1)
+    s.hear(.Moved { x: 40.0, y: -5.0 })
+    assert s.deadline(0) == .Some(0)
+    s.tick_at(0)
+    assert s.pane.term.viewport_offset() == 1
+    s.tick_at(10_000_000)
+    assert s.pane.term.viewport_offset() == 1
+    s.hear(.Moved { x: 40.0, y: -90.0 }, 20_000_000)
+    s.tick_at(60_000_000)
+    assert s.pane.term.viewport_offset() == 6
+    for i in 0..60u64 { s.tick_at(100_000_000 + i * 50_000_000) }
+    assert s.top_row() == 0
+    let selected = s.pane.term.selected_text()
+    assert ["ne 0", "e 0", " 0"].any { start => selected.starts_with(start) }
+    s.hear(.Moved { x: 40.0, y: 30.0 }, 5 * SECOND)
+    let offset = s.pane.term.viewport_offset()
+    s.tick_at(6 * SECOND)
+    assert s.pane.term.viewport_offset() == offset
+}
+
+test "copying joins a line that was broken, drops blanks at its end and the empty rows below the text" {
+    let s = screen_with(10, 6, "ab   \r\n\r\n0123456789xy  \r\nlast   end")
+    assert s.drag((0, 0), (9, 5)) == [Act.Selected("ab\n\n0123456789xy\nlast   end")]
+    assert s.drag((8, 2), (1, 3), SECOND) == [Act.Selected("89xy")]
+    assert s.drag((0, 2), (9, 4), 2 * SECOND, ALT) == [Act.Selected("0123456789\nxy\nlast   end")]
+    assert s.command(.SelectAll) == [Act.Selected("ab\n\n0123456789xy\nlast   end")]
+    assert s.command(.Copy) == [Act.Copy("ab\n\n0123456789xy\nlast   end")]
+}
+
+test "a selection of nothing leaves the clipboard alone" {
+    let s = screen_with(10, 6, "ab")
+    assert s.drag((0, 2), (9, 4)) == []
+    assert s.command(.Copy) == []
+}
+
+test "a selection outlives the output below it, also when that scrolls it into the history" {
+    let s = screen_with(20, 5, "one\r\ntwo\r\nthree")
+    assert s.drag((0, 0), (2, 0)) == [Act.Selected("one")]
+    s.show("\u{1b}[5;1Hspinner\u{1b}[5;1H\u{1b}[2Kdone")
+    for i in 0..40 { s.show("\r\nmore $i") }
+    assert s.has_selection() && s.selected_text() == "one"
+}
+
+test "a line break of two characters is one Enter without bracketed paste" {
+    let s = screen_with(20, 5, "")
+    assert s.paste_text("a\r\nb\n") == "a\nb\n"
+    s.show("\u{1b}[?2004h")
+    assert s.paste_text("a\r\nb\n") == "a\r\nb\n"
+}
+
+test "everything can be selected and copied" {
+    let s = screen_with(20, 3, lines_of(5))
+    let acts: Vec<Act> = []
+    assert !s.run(.Copy, 0, mut acts) && acts == []
+    assert s.command(.SelectAll) == [Act.Selected("line 0\nline 1\nline 2\nline 3\nline 4")]
+    assert s.command(.Copy) == [Act.Copy("line 0\nline 1\nline 2\nline 3\nline 4")]
+}
