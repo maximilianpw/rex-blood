@@ -22,12 +22,16 @@ pub fn work(move bridge: Bridge, identity: Identity, caller: u64) -> bool
     needs { Doorbell, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.os.Libc }
 {
     defer Bridge.release(move bridge)
-    if std.perf.thread_id() == caller { return false }
     let taken = std.sync.Shared.with_mutex(bridge.desk) { mut d => std.mem.replace(mut d[0].poller, .None) }
     let .Some(poller) = move taken else { return false }
+    if std.perf.thread_id() == caller {
+        let _ = (try std.sys.Poll.close(mut poller)).is_ok()
+        return false
+    }
     let w = Worker.new(identity)
     let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(64)
     let buffer = std.bytes.Bytes.with_capacity(READ_SIZE)
+    let told: Vec<(rex.wire.Endpoint, std.sys.SocketAddr)> = Vec.new()
     loop {
         let (orders, closing, unread) = std.sync.Shared.with_mutex(bridge.desk) { mut d =>
             (std.mem.replace(mut d[0].orders, Vec.new()), d[0].closing, d[0].unread.clone())
@@ -37,6 +41,11 @@ pub fn work(move bridge: Bridge, identity: Identity, caller: u64) -> bool
         if closing { for host in mut w.hosts { host.leave(now) } }
         let next = w.turn(mut poller, unread, now)
         w.hand_jobs(bridge)
+        let reached = w.reached()
+        if reached != told {
+            std.sync.Shared.with_mutex(bridge.desk) { mut d => d[0].reached = reached.clone() }
+            told = move reached
+        }
         if hand_events(bridge, std.mem.replace(mut w.events, Vec.new())) { Doorbell.ring() }
         if closing && w.hosts.is_empty() { break }
 
@@ -103,8 +112,14 @@ fn Worker.at_desk(w: Worker, host: HostId) -> Option<u64> {
     .None
 }
 
+priv fn Worker.reached(w: Worker) -> Vec<(rex.wire.Endpoint, std.sys.SocketAddr)> {
+    let reached: Vec<(rex.wire.Endpoint, std.sys.SocketAddr)> = Vec.new()
+    for host in w.hosts { if host.online_address() is .Some(address) { reached.push((host.endpoint.clone(), address)) } }
+    reached
+}
+
 /// A socket has something to say. The waker's token belongs to no host.
-fn Worker.on_ready(mut w: Worker, event: std.sys.PollEvent, mut buffer: std.bytes.Bytes, now: u64) needs { std.sys.Net } {
+fn Worker.on_ready(mut w: Worker, event: std.sys.PollEvent, mut buffer: std.bytes.Bytes, now: u64) needs { std.sys.Net, std.os.Libc } {
     let room = MAX_LINKS - std.num.min(w.links(), MAX_LINKS)
     for host in mut w.hosts {
         if host.opening != event.token.raw >> 32 { continue }
