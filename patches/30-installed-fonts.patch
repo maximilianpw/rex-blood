@@ -1,0 +1,165 @@
+Adds ui.installed_fonts, which lists the font families that Fontconfig knows and says which of them are
+monospaced.
+
+diff -ru a/pkg/ui/host/abi.blood b/pkg/ui/host/abi.blood
+--- a/pkg/ui/host/abi.blood
++++ b/pkg/ui/host/abi.blood
+@@ -536,6 +536,7 @@
+     fn font_style(host: u64, face: u64, family: [u8], weight: u64, italic: u64, ligatures: u64) -> u64 = "blood_linux_font_style"
+     fn clear_fallbacks(host: u64) -> u64 = "blood_linux_clear_fallbacks"
+     fn add_fallback(host: u64, family: [u8]) -> u64 = "blood_linux_add_fallback"
++    fn font_families(mut out: [u8]) -> u64 = "blood_linux_font_families"
+ }
+ 
+ /// Queries the linked platform host's capability bitmask without opening a window.
+diff -ru a/pkg/ui/linux/shell_linux.c b/pkg/ui/linux/shell_linux.c
+--- a/pkg/ui/linux/shell_linux.c
++++ b/pkg/ui/linux/shell_linux.c
+@@ -1306,6 +1306,8 @@
+     return s && s->gpu && ui_text_add_fallback(ui_gpu_text(s->gpu), spec, spec_len) ? 1u : 0u;
+ }
+ 
++uint64_t blood_linux_font_families(uint8_t *out, uint64_t cap) { return ui_text_font_families(out, cap); }
++
+ uint64_t blood_linux_image(uint64_t host, uint64_t image, const uint8_t *rgba, uint64_t rgba_len, uint64_t w, uint64_t h) {
+     BORROW_SHELL(s, host);
+     if (!s || !s->gpu || image > UINT32_MAX || w > UINT32_MAX || h > UINT32_MAX) return 0;
+@@ -2063,6 +2065,7 @@
+ 
+ uint64_t blood_linux_clear_fallbacks(uint64_t host) { (void)host; return 0; }
+ uint64_t blood_linux_add_fallback(uint64_t host, const uint8_t *spec, uint64_t spec_len) { (void)host; (void)spec; (void)spec_len; return 0; }
++uint64_t blood_linux_font_families(uint8_t *out, uint64_t cap) { (void)out; (void)cap; return 0; }
+ 
+ uint64_t blood_linux_image(uint64_t host, uint64_t image, const uint8_t *rgba, uint64_t rgba_len, uint64_t w, uint64_t h) {
+     (void)host; (void)image; (void)rgba; (void)rgba_len; (void)w; (void)h;
+diff -ru a/pkg/ui/linux/text_linux.c b/pkg/ui/linux/text_linux.c
+--- a/pkg/ui/linux/text_linux.c
++++ b/pkg/ui/linux/text_linux.c
+@@ -426,6 +426,31 @@
+     return true;
+ }
+ 
++uint64_t ui_text_font_families(uint8_t *out, uint64_t cap) {
++    FcPattern *any = FcPatternCreate();
++    FcObjectSet *what = FcObjectSetBuild(FC_FAMILY, FC_SPACING, (char *)NULL);
++    FcFontSet *found = any && what && FcPatternAddBool(any, FC_SCALABLE, FcTrue) ? FcFontList(NULL, any, what) : NULL;
++    uint64_t len = 0;
++    for (int i = 0; found && i < found->nfont; i++) {
++        FcChar8 *name = NULL;
++        int spacing = FC_PROPORTIONAL;
++        if (FcPatternGetString(found->fonts[i], FC_FAMILY, 0, &name) != FcResultMatch || !name) continue;
++        (void)FcPatternGetInteger(found->fonts[i], FC_SPACING, 0, &spacing);
++        const size_t size = strlen((const char *)name);
++        if (size == 0 || size > 255 || memchr(name, '\n', size) != NULL) continue;
++        if (len + size + 2u <= cap) {
++            out[len] = spacing >= FC_DUAL ? 'm' : 'p';
++            memcpy(out + len + 1u, name, size);
++            out[len + 1u + size] = '\n';
++        }
++        len += size + 2u;
++    }
++    if (found) FcFontSetDestroy(found);
++    if (what) FcObjectSetDestroy(what);
++    if (any) FcPatternDestroy(any);
++    return len;
++}
++
+ static const FaceFile *slot_file(const UiText *t, uint32_t slot) {
+     if (slot >= BACKUP_SLOT) return &t->backups[slot - BACKUP_SLOT];
+     if (slot == NAMED_SLOT) return &t->named;
+@@ -1168,6 +1193,11 @@
+     return false;
+ }
+ 
++uint64_t ui_text_font_families(uint8_t *out, uint64_t cap) {
++    (void)out; (void)cap;
++    return 0;
++}
++
+ uint32_t ui_text_shape(
+     UiText *t,
+     const TextRun *runs, uint32_t run_count,
+diff -ru a/pkg/ui/linux/ui_linux.h b/pkg/ui/linux/ui_linux.h
+--- a/pkg/ui/linux/ui_linux.h
++++ b/pkg/ui/linux/ui_linux.h
+@@ -118,6 +118,7 @@
+ uint64_t blood_linux_font_style(uint64_t host, uint64_t face, const uint8_t *spec, uint64_t spec_len, uint64_t weight, uint64_t italic, uint64_t ligatures);
+ uint64_t blood_linux_clear_fallbacks(uint64_t host);
+ uint64_t blood_linux_add_fallback(uint64_t host, const uint8_t *spec, uint64_t spec_len);
++uint64_t blood_linux_font_families(uint8_t *out, uint64_t cap);
+ uint64_t blood_linux_image(uint64_t host, uint64_t image, const uint8_t *rgba, uint64_t rgba_len, uint64_t w, uint64_t h);
+ uint64_t blood_linux_image_release(uint64_t host, uint64_t image);
+ uint64_t blood_linux_screenshot(uint64_t host, const uint8_t *path, uint64_t path_len);
+@@ -179,6 +180,10 @@
+ // comes from a colour font first. Adding answers false when the font isn't installed.
+ void           ui_text_clear_fallbacks(UiText *t);
+ bool           ui_text_add_fallback(UiText *t, const uint8_t *spec, uint64_t spec_len);
++// A line for each installed family that can be drawn at any size: 'm' when its characters are equally
++// wide or 'p', then the name. A family can come more than once. Answers how long all the lines are and
++// writes those that fit.
++uint64_t       ui_text_font_families(uint8_t *out, uint64_t cap);
+ // Shapes the runs of one layer into glyphs from out[start], each glyph clipped by a rect this
+ // appends to clips; answers how many glyphs it wrote.
+ uint32_t       ui_text_shape(
+diff -ru a/pkg/ui/linux_shell_tests.blood b/pkg/ui/linux_shell_tests.blood
+--- a/pkg/ui/linux_shell_tests.blood
++++ b/pkg/ui/linux_shell_tests.blood
+@@ -2790,6 +2790,22 @@
+     }
+ }
+ 
++test "the installed fonts are listed as fontconfig names them" {
++    if std.os.target_os() != 0u8 { return }
++    provide { ui.WindowHost, ui.LinuxHost, std.sys.FsSys, std.sys.SystemProcess, std.sys.SystemEnv } {
++        if ui.host_capabilities().is_empty() { return }
++        let listed = run(["fc-list", ":scalable=True:spacing=100", "family"])?
++        if !(listed.status is std.sys.Exit.Code { code: 0 }) { return }
++        let fonts = ui.installed_fonts()
++        for line in listed.stdout.split("\n") {
++            let name = line.split(",")[0]
++            if name.is_empty() || name.contains("\\") { continue }
++            assert fonts.any({ font => font.name == name && font.mono })
++        }
++        assert fonts.all({ font => !font.name.is_empty() && !font.name.contains("\n") })
++    }
++}
++
+ test "a missing character comes from the first font asked for that has it, and from the ranking again without one" {
+     if std.os.target_os() != 0u8 { return }
+     provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+diff -ru a/pkg/ui/window/linux.blood b/pkg/ui/window/linux.blood
+--- a/pkg/ui/window/linux.blood
++++ b/pkg/ui/window/linux.blood
+@@ -31,6 +31,32 @@
+     missing
+ }
+ 
++/// An installed font family.
++@derive(Eq, Show)
++pub struct InstalledFont {
++    pub name: str
++    /// Its characters are equally wide.
++    pub mono: bool
++}
++
++/// The installed font families that can be drawn at any size, in no order. One whose fonts differ in
++/// whether they are monospaced comes twice.
++pub fn installed_fonts() -> Vec<ui.InstalledFont> needs { ui.LinuxHost } {
++    let fonts: Vec<ui.InstalledFont> = []
++    provide { std.mem.Arena } {
++        let none: [u8] = std.slice.new<u8>(0, 0)
++        let len = ui.LinuxHost.font_families(mut none)
++        if len == 0 { return fonts }
++        let out: [u8] = std.slice.new<u8>(len, 0)
++        if ui.LinuxHost.font_families(mut out) != len { return fonts }
++        for line in std.text.from_utf8_lossy(out).split("\n") {
++            if line.len() < 2 { continue }
++            fonts.push(ui.InstalledFont { name: line[1..].clone(), mono: line.starts_with("m") })
++        }
++    }
++    fonts
++}
++
+ /// Names the window for window rules and the program's `.desktop` file, whatever its title says. A call
+ /// between `open` and the first frame counts before the compositor places the window. False for a name
+ /// that is empty or longer than 255 bytes.
