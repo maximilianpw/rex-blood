@@ -58,6 +58,73 @@ test "a stream cut anywhere gives the same messages" {
     }
 }
 
+/// The bytes of a message that is longer than any the reader keeps.
+priv fn draw_long(mut t: std.Tape) -> Vec<u8> {
+    let bytes = draw_message(mut t).encode()
+    let more = MAX_MESSAGE + t.pick(300)
+    let body = std.bytes.load_u32_le(bytes, 4)
+    bytes.put_u32_le(4, body + more.to_u32())
+    bytes.resize_u8(bytes.len() + more, t.draw<u8>())
+    bytes
+}
+
+/// What came of `stream` when it arrived in pieces, and whether the reader still wanted more.
+priv fn receive_cut(mut t: std.Tape, stream: Vec<u8>) -> (Vec<Message>, bool) {
+    let frames = Frames.new()
+    let messages: Vec<Message> = Vec.new()
+    let from: u64 = 0
+    while from < stream.len() {
+        let to = std.num.min(from + t.uint_span(1, if t.draw<bool>() { 120 } else { 70_000 }), stream.len())
+        if (try frames.receive(stream[from..to], mut messages)).is_err() { return (messages, false) }
+        assert frames.bytes.len() < MAX_MESSAGE
+        from = to
+    }
+    (messages, true)
+}
+
+test "the messages after one that is too long or of no known kind are found, wherever the stream is cut" {
+    verify.property(seed: 3203, trials: 300) { mut t =>
+        let sent: Vec<Message> = Vec.new()
+        let stream: Vec<u8> = Vec.new()
+        for _ in 0..=t.pick(6) {
+            match t.pick(5) {
+                0 => stream.push_bytes(draw_long(mut t)),
+                1 => {
+                    let strange = draw_message(mut t).encode()
+                    strange[1] = t.uint_span(5, 255).to_u8()
+                    stream.push_bytes(strange)
+                }
+                _ => {
+                    let message = draw_message(mut t)
+                    stream.push_bytes(message.encode())
+                    sent.push(message)
+                }
+            }
+        }
+        receive_cut(mut t, stream) == (sent, true)
+    }
+}
+
+test "rubbish costs no message before it, and ends the same however the stream is cut" {
+    verify.property(seed: 3204, trials: 300) { mut t =>
+        let sent: Vec<Message> = Vec.new()
+        let stream: Vec<u8> = Vec.new()
+        for _ in 0..t.pick(4) {
+            let message = draw_message(mut t)
+            stream.push_bytes(message.encode())
+            sent.push(message)
+        }
+        if t.draw<bool>() { stream.push_bytes(draw_long(mut t)) }
+        let before = sent.len()
+        for _ in 0..t.uint_span(1, 60) { stream.push(if t.pick(4) == 0 { LITTLE } else { t.pick(3).to_u8() }) }
+        for _ in 0..t.pick(4) { stream.push_bytes(draw_message(mut t).encode()) }
+        let (whole, is_sound) = (Vec.new<Message>(), true)
+        let frames = Frames.new()
+        is_sound = (try frames.receive(stream, mut whole)).is_ok()
+        whole.len() >= before && whole[..before] == sent[..] && receive_cut(mut t, stream) == (whole, is_sound)
+    }
+}
+
 test "damaged bytes never stop the program or pile up" {
     verify.property(seed: 3202, trials: 400) { mut t =>
         let stream: Vec<u8> = Vec.new()
