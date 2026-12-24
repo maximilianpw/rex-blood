@@ -85,6 +85,12 @@ in {
     grep -q '^ok: 0 lint findings' lint.log
   '';
 
+  # The links in the docs that lead to a file or a heading of this repository.
+  links = pkgs.testers.lycheeLinkCheck {
+    site = ../.;
+    relocatable = true;
+  };
+
   native-abi = run "native-abi" ''
     {
       sed -nE 's/^priv const ([A-Z_]+): i32 = (.+)$/#define REX_\1 (\2)/p' rex/native/*.blood
