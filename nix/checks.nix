@@ -15,30 +15,37 @@ let
       doInstallCheck = false;
     };
 
-  home = home-manager.lib.homeManagerConfiguration {
-    inherit pkgs;
-    modules = [
-      homeModule
-      {
-        manual.manpages.enable = false;
-        home = {
-          username = "someone";
-          homeDirectory = "/home/someone";
-          stateVersion = "26.11";
-        };
-        programs.rex-blood = {
-          enable = true;
-          settings = pkgs.lib.recursiveUpdate (fromTOML (builtins.readFile ../docs/examples/config.toml)) {
-            appearance.dark_theme = "garden";
+  home =
+    options:
+    (home-manager.lib.homeManagerConfiguration {
+      inherit pkgs;
+      modules = [
+        homeModule
+        {
+          manual.manpages.enable = false;
+          home = {
+            username = "someone";
+            homeDirectory = "/home/someone";
+            stateVersion = "26.11";
           };
-          themes.garden = ''
-            background = #101418
-            foreground = #d0d8e0
-          '';
-        };
-      }
-    ];
-  };
+          programs.rex-blood.enable = true;
+        }
+        { programs.rex-blood = options; }
+      ];
+    }).config;
+  files = options: (home options).xdg.configFile."rex-blood".source;
+  garden = ''
+    background = #101418
+    foreground = #d0d8e0
+  '';
+
+  # Succeeds when the module's files can't be built, with `message` in what the build says.
+  refusing =
+    message: options:
+    pkgs.testers.testBuildFailure' {
+      drv = files options;
+      expectedBuilderLogEntries = [ message ];
+    };
 
   # The module alone, for what it says about settings that it refuses.
   refused = pkgs.lib.evalModules {
@@ -52,6 +59,7 @@ let
           programs.rex-blood = {
             enable = true;
             package = null;
+            lua = ''rex.set("font.size", 13)'';
             settings = {
               font.family = "/fonts/are/not/paths";
               appearance.dark_theme = /themes/dark;
@@ -106,22 +114,90 @@ in
         };
       };
 
-  home-module = pkgs.runCommand "rex-blood-home-module" { } ''
-    config=${home.config.home-files}/.config/rex-blood/config.toml
-    test -s $config
-    test -s ${home.config.home-files}/.config/rex-blood/themes/garden
-    ${home.config.home.path}/bin/rex-blood check-config $config
-    touch $out
-  '';
+  home-module =
+    let
+      someone = home {
+        settings = pkgs.lib.recursiveUpdate (fromTOML (builtins.readFile ../docs/examples/config.toml)) {
+          appearance.dark_theme = "garden";
+        };
+        themes = { inherit garden; };
+      };
+    in
+    pkgs.runCommand "rex-blood-home-module" { } ''
+      config=${someone.home-files}/.config
+      test -s $config/rex-blood/config.toml
+      test -s $config/rex-blood/themes/garden
+      XDG_CONFIG_HOME=$config ${someone.home.path}/bin/rex-blood check-config
+      touch $out
+    '';
 
-  home-module-refuses-paths =
-    pkgs.runCommand "rex-blood-home-module-refuses-paths"
+  home-module-lua =
+    let
+      someone = home {
+        lua = pkgs.linkFarm "lua-of-someone" {
+          "init.lua" = pkgs.writeText "init.lua" ''
+            require("keys.tabs")
+            rex.set("appearance.dark_theme", "garden")
+            rex.action{ name = "only_a_warning" }
+          '';
+          "keys/tabs.lua" = pkgs.writeText "tabs.lua" ''rex.bind("alt+t", "client.tab.new")'';
+          "themes/own" = pkgs.writeText "own" garden;
+        };
+        themes = { inherit garden; };
+      };
+      merged = files (
+        pkgs.lib.mkMerge [
+          { lua = pkgs.lib.mkAfter "rex.mode(name)"; }
+          { lua = ''local name = "resize"''; }
+          { lua = pkgs.lib.mkIf false "This isn't Lua."; }
+        ]
+      );
+    in
+    pkgs.runCommand "rex-blood-home-module-lua" { } ''
+      config=${someone.home-files}/.config
+      test -s $config/rex-blood/init.lua
+      test -s $config/rex-blood/keys/tabs.lua
+      test -s $config/rex-blood/themes/own
+      test -s $config/rex-blood/themes/garden
+      XDG_CONFIG_HOME=$config ${someone.home.path}/bin/rex-blood check-config
+      printf 'local name = "resize"\nrex.mode(name)' | cmp - ${merged}/init.lua
+      cmp ${../docs/examples/init.lua} ${files { lua = ../docs/examples/init.lua; }}/init.lua
+      touch $out
+    '';
+
+  home-module-refuses-mistakes = pkgs.linkFarm "rex-blood-home-module-refuses-mistakes" {
+    settings = refusing "font.size: Use a number from 8 to 48." { settings.font.size = 99; };
+    module = refusing "keys.lua:2: font.size: Use a number from 8 to 48." {
+      lua = pkgs.linkFarm "lua-with-a-mistake" {
+        "init.lua" = pkgs.writeText "init.lua" ''require("keys")'';
+        "keys.lua" = pkgs.writeText "keys.lua" "\nrex.set('font.size', 99)";
+      };
+    };
+    no-init-lua = refusing "or a directory there with an init.lua in it" {
+      package = null;
+      lua = ../docs/decisions;
+    };
+    init-lua-folder = refusing "or a directory there with an init.lua in it" {
+      package = null;
+      lua = pkgs.linkFarm "lua-in-a-folder" { "init.lua/init.lua" = ../docs/examples/init.lua; };
+    };
+    # Both examples are in there, and only config.toml would be read.
+    both-files = refusing "rex-blood can't use all of programs.rex-blood's config" {
+      lua = ../docs/examples;
+    };
+  };
+
+  home-module-assertions =
+    pkgs.runCommand "rex-blood-home-module-assertions"
       {
         expected = ''
           programs.rex-blood.settings.appearance.dark_theme is a Nix path, so rex-blood would get a copy of it in the Nix store. Write it as a string, in double quotes.
           programs.rex-blood.settings.hosts[1].address is a Nix path, so rex-blood would get a copy of it in the Nix store. Write it as a string, in double quotes.
+          programs.rex-blood.settings and programs.rex-blood.lua are both set. rex-blood would read the settings and never the Lua, so keep one of them.
         '';
-        actual = pkgs.lib.concatMapStrings (refusal: refusal.message + "\n") refused.config.assertions;
+        actual = pkgs.lib.concatMapStrings (failed: failed.message + "\n") (
+          pkgs.lib.filter (one: !one.assertion) refused.config.assertions
+        );
         passAsFile = [
           "expected"
           "actual"
