@@ -1,0 +1,282 @@
+namespace rex.keys
+
+/// What `pane.resize` moves a divider by, in per cent, unless it says how far.
+const RESIZE_STEP: f64 = 5.0
+
+priv const DIRECTIONS: [(str, Direction); 4] = [("left", .Left), ("right", .Right), ("up", .Up), ("down", .Down)]
+
+priv const TAB_STEPS: [(str, TabStep); 2] = [("backward", .Backward), ("forward", .Forward)]
+
+priv const SPLIT_SIDES: [(str, SplitSide); 5] = [("right", .Right), ("down", .Down), ("left", .Left), ("up", .Up), ("auto", .Auto)]
+
+priv const LIGHT_SWITCHES: [(str, LightSwitch); 3] = [("light", .Light), ("dark", .Dark), ("toggle", .Toggle)]
+
+struct Argument { name: str, kind: ArgumentKind, needed: bool = false, title: str = "", about: str = "" }
+
+enum ArgumentKind {
+    Text
+    Flag
+    Whole
+    WholeFrom(i64)
+    Number
+    NumberAbove(i64)
+    OneOf(Vec<str>)
+}
+
+priv fn words_of<T: std.Copy>(choices: [(str, T)]) -> Vec<str> { [choice.0.clone() for choice in choices] }
+
+fn CommandKind.arguments(kind: CommandKind) -> Vec<Argument> {
+    match kind {
+        .Always(_) => [],
+        .SelectSession => [Argument { name: "session_id", kind: .Text, needed: true }, Argument { name: "window_id", kind: .Text }],
+        .GoToTab => [Argument { name: "index", kind: .WholeFrom(-1), needed: true, title: "Tab number", about: "Tabs count from 1, and -1 means the last tab." }],
+        .MoveTab => [Argument { name: "direction", kind: .OneOf(words_of(TAB_STEPS)), needed: true }],
+        .SplitPane => [Argument { name: "direction", kind: .OneOf(words_of(SPLIT_SIDES)), needed: true }],
+        .FocusPane => [
+            Argument { name: "direction", kind: .OneOf(words_of(DIRECTIONS)), needed: true },
+            Argument { name: "wrap", kind: .Flag, about: "Continue from the opposite edge. The default is true." },
+        ],
+        .MovePane => [Argument { name: "direction", kind: .OneOf(words_of(DIRECTIONS)), needed: true }],
+        .ResizePane => [
+            Argument { name: "direction", kind: .OneOf(words_of(DIRECTIONS)), needed: true },
+            Argument { name: "amount", kind: .NumberAbove(0), about: "How far to move the divider, as a percentage of the split. The default is 5." },
+        ],
+        .SendKey => [Argument { name: "key", kind: .Text, needed: true, about: "The key to send, written as in a shortcut, such as ctrl+u." }],
+        .StepMatch(_) => [Argument { name: "when", kind: .OneOf(["searching"]), about: "Leave the key alone unless a search is open." }],
+        .ScrollLines => [Argument { name: "count", kind: .Whole, needed: true, title: "Lines", about: "Negative scrolls back." }],
+        .ScrollRows => [Argument { name: "lines", kind: .Whole, needed: true, about: "Negative scrolls back." }],
+        .ScrollPages => [Argument { name: "count", kind: .Number, needed: true, title: "Pages", about: "0.5 is half a page. Negative scrolls back." }],
+        .ChooseTheme => [Argument { name: "name", kind: .Text, about: "The name of a theme, or a part of it. Leave it out to choose from a list." }],
+        .ImportTheme => [
+            Argument { name: "path", kind: .Text, about: "The absolute path of a Ghostty theme or an iTerm colour file on this computer. Leave it out to be asked." },
+        ],
+        .FoldSession(_) => [Argument { name: "session_id", kind: .Text, about: "Leave it out for the session on show." }],
+        .ReconnectHost => [Argument { name: "host", kind: .Text, about: "A saved host. Leave it out to choose from a list." }],
+        .DisconnectHost => [Argument { name: "host", kind: .Text, about: "The name or the address of a host. Leave it out to choose from a list." }],
+        .MarkTabUnread => [
+            Argument { name: "block_id", kind: .Text },
+            Argument { name: "unread", kind: .Flag, about: "Leave it out to change it to the other." },
+            Argument { name: "window_id", kind: .Text, about: "Leave it out for the tab on show." },
+        ],
+        .MuteTab => [
+            Argument { name: "muted", kind: .Flag, about: "Leave it out to change it to the other." },
+            Argument { name: "window_id", kind: .Text, about: "Leave it out for the tab on show." },
+        ],
+        .SwitchAppearance => [Argument { name: "mode", kind: .OneOf(words_of(LIGHT_SWITCHES)), about: "The default is toggle." }],
+        .EnterMode => [
+            Argument { name: "name", kind: .Text, needed: true },
+            Argument { name: "once", kind: .Flag, about: "Leave the mode after one of its own keys." },
+        ],
+        .OpenUrl => [Argument { name: "url", kind: .Text, needed: true, title: "Address", about: "An address that begins with https://, for instance." }],
+        .Setting(setting) => setting.arguments(),
+    }
+}
+
+/// The JSON schema by which the server checks arguments. `needs_one` asks for any one of them.
+fn schema_of(arguments: [Argument], needs_one: bool) -> str {
+    if arguments.is_empty() { return "" }
+    let needed = [argument.name.clone() for argument in arguments if argument.needed]
+    let w = std.json.Writer.new()
+    w.object() { mut w =>
+        w.field_str("type", "object")
+        w.field_object("properties") { mut w => for argument in arguments { argument.write_schema(mut w) } }
+        if !needed.is_empty() { w.field("required", needed) }
+        if needs_one { w.field_u64("minProperties", 1) }
+        w.field_bool("additionalProperties", false)
+    }
+    w.finish()
+}
+
+priv fn Argument.write_schema(argument: Argument, mut w: std.json.Writer) {
+    w.field_object(argument.name) { mut w =>
+        match argument.kind {
+            .Text => w.field_str("type", "string"),
+            .Flag => w.field_str("type", "boolean"),
+            .Whole | .WholeFrom(_) => w.field_str("type", "integer"),
+            .Number | .NumberAbove(_) => w.field_str("type", "number"),
+            .OneOf(words) => w.field("enum", words),
+        }
+        if !argument.title.is_empty() { w.field_str("title", argument.title) }
+        if argument.kind is .WholeFrom(least) { w.field_i64("minimum", least) }
+        if argument.kind is .NumberAbove(limit) { w.field_i64("exclusiveMinimum", limit) }
+        if !argument.about.is_empty() { w.field_str("description", argument.about) }
+    }
+}
+
+/// An argument that doesn't fit its action.
+@derive(Eq, Show)
+pub struct BadArgument {
+    pub name: str
+    pub why: Misfit
+}
+
+@derive(Eq, Show)
+pub enum Misfit {
+    /// The action takes only those in `known`.
+    Unknown { known: Vec<str> }
+    Missing
+    /// `accepts` completes the sentence "Use ...".
+    Unfit { accepts: str }
+}
+
+/// Reading an argument that doesn't fit notes it in `bad` and gives a stand-in.
+struct Reader { args: std.json.Value, bad: Vec<BadArgument> = [] }
+
+fn Reader.unfit(mut r: Reader, name: str, accepts: str) {
+    r.bad.push(BadArgument { name: name.clone(), why: .Unfit(accepts.clone()) })
+}
+
+priv fn Reader.allow(mut r: Reader, known: Vec<str>) {
+    let .Object { keys, .. } = r.args.clone() else { return }
+    for i in 0..keys.len() {
+        if !known.contains(keys[i]) { r.bad.push(BadArgument { name: keys[i].clone(), why: .Unknown(known.clone()) }) }
+    }
+}
+
+/// Lua has no way to write a null, but a server may send one for an argument left out.
+fn Reader.given(r: Reader, name: str) -> Option<std.json.Value> {
+    let .Some(value) = r.args.get_view(name) else { return .None }
+    if value.is_null() { .None } else { .Some(value.to_owned()) }
+}
+
+fn Reader.needed(mut r: Reader, name: str) -> Option<std.json.Value> {
+    let value = r.given(name)
+    if value is .None { r.bad.push(BadArgument { name: name.clone(), why: .Missing }) }
+    value
+}
+
+priv fn Reader.read_text(mut r: Reader, name: str, value: std.json.Value) -> str {
+    let text = value.as_str() ?? ""
+    if text.is_empty() { r.unfit(name, "text in quotes that isn't empty") }
+    text
+}
+
+fn Reader.text(mut r: Reader, name: str) -> str {
+    let .Some(value) = r.needed(name) else { return "" }
+    r.read_text(name, value)
+}
+
+priv fn Reader.optional_text(mut r: Reader, name: str) -> Option<str> {
+    let .Some(value) = r.given(name) else { return .None }
+    .Some(r.read_text(name, value))
+}
+
+fn Reader.optional_flag(mut r: Reader, name: str) -> Option<bool> {
+    let .Some(value) = r.given(name) else { return .None }
+    let on = value.as_bool()
+    if on is .None { r.unfit(name, "true or false") }
+    on
+}
+
+/// `0.0` when `value` isn't a number that `allows` lets through.
+fn Reader.read_number(mut r: Reader, name: str, value: std.json.Value, accepts: str, allows: f64 -> bool) -> f64 {
+    let number = value.as_f64() ?? std.f64.NAN
+    if number >= -1.0e15 && number <= 1.0e15 && allows(number) { return number }
+    r.unfit(name, accepts)
+    0.0
+}
+
+/// A whole number, which Lua may write as `3.0`.
+priv fn Reader.whole(mut r: Reader, name: str, accepts: str, allows: i64 -> bool) -> i64 {
+    let .Some(value) = r.needed(name) else { return 0 }
+    let number = value.as_i64() ?? r.read_number(name, value, accepts, { n => std.f64.round(n) == n }).to_i64()
+    if !allows(number) && !r.bad.any({ bad => bad.name == name }) { r.unfit(name, accepts) }
+    number
+}
+
+priv const FAR: i64 = 1_000_000_000_000
+
+/// The least and the greatest number there is, a way to say "all the way", have no room for the arithmetic of scrolling.
+priv fn Reader.lines(mut r: Reader, name: str) -> i64 { std.num.clamp(r.whole(name, "a whole number") { _n => true }, -FAR, FAR) }
+
+fn Reader.choice<T: std.Copy>(mut r: Reader, name: str, choices: [(str, T)]) -> T {
+    let fallback = choices[0].1
+    let .Some(value) = r.needed(name) else { return fallback }
+    let given = value.as_str() ?? ""
+    for choice in choices { if choice.0 == given { return choice.1 } }
+    let quoted = ["\"${choice.0}\"" for choice in choices]
+    let last = quoted.pop() ?? ""
+    r.unfit(name, "${std.text.join(quoted, ", ")} or $last")
+    fallback
+}
+
+/// The command that the arguments ask for. It means nothing when `r.bad` has something in it.
+priv fn CommandKind.read(kind: CommandKind, mut r: Reader) -> Command {
+    match kind {
+        .Always(command) => command.clone(),
+        .SelectSession => .SelectSession { session_id: r.text("session_id"), window_id: r.optional_text("window_id") },
+        .GoToTab => {
+            let index = r.whole("index", "a whole number from 1, or -1 for the last tab") { n => n == -1 || n >= 1 }
+            if index < 1 { .GoToTab { spot: .Last } } else { .GoToTab { spot: .Nth { number: index.to_u64() } } }
+        },
+        .MoveTab => .MoveTab { to: r.choice("direction", TAB_STEPS) },
+        .SplitPane => .SplitPane { side: r.choice("direction", SPLIT_SIDES) },
+        .FocusPane => .FocusPane { to: r.choice("direction", DIRECTIONS), wrap: r.optional_flag("wrap") ?? true },
+        .MovePane => .MovePane { to: r.choice("direction", DIRECTIONS) },
+        .ResizePane => {
+            let percent = if r.given("amount") is .Some(value) { r.read_number("amount", value, "a number above 0", { n => n > 0.0 }) } else { RESIZE_STEP }
+            .ResizePane { to: r.choice("direction", DIRECTIONS), percent }
+        },
+        .SendKey => {
+            let key = r.text("key")
+            let chord = Chord.parse(key) catch {
+                e => {
+                    if !key.is_empty() { r.unfit("key", "a key such as \"ctrl+u\", because ${e.message()}") }
+                    Chord { key: .Escape }
+                }
+            }
+            .SendKey { chord }
+        },
+        .StepMatch(command) => {
+            if r.optional_text("when") is .Some(when) && !when.is_empty() && when != "searching" { r.unfit("when", "\"searching\"") }
+            command.clone()
+        },
+        .ScrollLines => .ScrollLines { count: r.lines("count") },
+        .ScrollRows => .ScrollLines { count: r.lines("lines") },
+        .ScrollPages => {
+            let count = if r.needed("count") is .Some(value) { r.read_number("count", value, "a number", { _n => true }) } else { 0.0 }
+            .ScrollPages { count }
+        },
+        .ChooseTheme => .ChooseTheme { name: r.optional_text("name") },
+        .ImportTheme => .ImportTheme { path: r.optional_text("path") },
+        .FoldSession(how) => .FoldSession { session_id: r.optional_text("session_id"), how },
+        .ReconnectHost => .ReconnectHost { host: r.optional_text("host") },
+        .DisconnectHost => .DisconnectHost { host: r.optional_text("host") },
+        .MarkTabUnread => .MarkTabUnread { window_id: r.optional_text("window_id"), block_id: r.optional_text("block_id"), unread: r.optional_flag("unread") },
+        .MuteTab => .MuteTab { window_id: r.optional_text("window_id"), muted: r.optional_flag("muted") },
+        .SwitchAppearance => .SwitchAppearance { to: if r.given("mode") is .Some(_) { r.choice("mode", LIGHT_SWITCHES) } else { .Toggle } },
+        .EnterMode => .EnterMode { name: r.text("name"), once: r.optional_flag("once") ?? false },
+        .OpenUrl => .OpenUrl { url: r.text("url") },
+        .Setting(setting) => .ChangeSetting(setting.read(mut r)),
+    }
+}
+
+/// The command means nothing when there are bad arguments.
+priv fn read_command(name: str, args_json: str) -> Option<(Command, Vec<BadArgument>)> {
+    let row = row_named(name)?
+    let args = std.json.Value.parse(args_text(args_json)) catch { std.json.Bad { .. } => return .None }
+    if !args.is_object() { return .None }
+    let r = Reader { args }
+    r.allow([argument.name.clone() for argument in row.command.arguments()])
+    let command = row.command.read(mut r)
+    .Some((command, r.bad))
+}
+
+/// What an action's name and arguments ask for, or `.None` when rex-blood has no such action or
+/// the arguments don't fit it.
+pub fn Command.parse(name: str, args_json: str) -> Option<Command> {
+    let (command, bad) = read_command(name, args_json)?
+    if bad.is_empty() { .Some(command) } else { .None }
+}
+
+/// Every argument that keeps `Command.parse` from reading the arguments of one of rex-blood's own
+/// actions. Nothing for an action it doesn't have, because a server may have it.
+pub fn bad_arguments(name: str, args_json: str) -> Vec<BadArgument> {
+    if read_command(name, args_json) is .Some((_, bad)) { bad } else { [] }
+}
+
+/// Empty text and `null` mean no arguments.
+fn args_text(args_json: str) -> str {
+    let text = args_json.trim()
+    if text.is_empty() || text == "null" { "{}" } else { text }
+}
