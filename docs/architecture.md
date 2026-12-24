@@ -444,5 +444,6 @@ same beat as `config.toml`, and `rex.look.read_theme_file` makes themes of them.
 
 Every window has its own process, and all of them write the same `state.toml`. To save, a window locks
 `state.toml.lock`, reads the file again, puts in what it changed since it last read or saved, and replaces the
-file whole. The system lets go of the lock when a process dies. A window waits at most 200 ms for it. After
+file whole. In lists of hosts, sessions, tabs and shortcuts each item counts by itself. An open window doesn't take over
+what another one changed. The system lets go of the lock when a process dies. A window waits at most 200 ms for it. After
 that it says that the change isn't saved yet and tries again with the next one.
