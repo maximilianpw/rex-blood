@@ -106,11 +106,11 @@ The order of the sessions is each server's, and a session dragged elsewhere (`Cl
 too. When moves cross, the client asks for the server's list again, and that one counts. The order of the hosts
 (`Client.order_hosts`) is this app's own.
 
-A host that the person disconnected is `Phase.Parted`: nobody connects it again until they ask for that or add
-it anew. Two hosts may have one name, so whatever names a host goes by its address. `Client.kept` is what the client wants remembered:
-the disconnected hosts, the muted tabs and the order of the hosts. The app puts it in `state.toml` whenever it
-changes and hands it back with `Setup.kept` at the next start. A muted tab is forgotten once its host is connected
-and no longer has it.
+A host that the person disconnected is `Phase.Parted`: nobody connects it again until they ask for that or add it
+anew. Two hosts may have one name, so whatever names a host goes by its address. `Client.kept` is what the client
+wants remembered: the disconnected hosts, the muted tabs and the order of the hosts. The app puts it in
+`state.toml` whenever it changes and hands it back with `Setup.kept` at the next start. A muted tab is forgotten
+once its host is connected and no longer has it.
 
 After every event `settle` compares what is shown with what was asked for: it attaches to the session, opens
 the terminals of the tab, claims and sizes them, and marks their status as seen. The 24 terminals shown last
