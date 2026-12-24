@@ -1,0 +1,320 @@
+namespace rex.link
+
+test "a pane shows its terminal and follows it" {
+    let w = world(fake_server(["block:a"]))
+    w.server.print("block:a", "before ")
+    w.attach(1, "session:one", "block:a")
+    w.run(20)
+    w.server.print("block:a", "after")
+    w.run(2)
+    assert w.is_right()
+    assert w.shown[0].text == std.bytes.of_str("before after")
+}
+
+test "a dropped terminal socket goes on where it stopped" {
+    let w = one_live_pane()
+    w.server.print("block:a", "one ")
+    w.run(2)
+    w.drop_socket(1)
+    w.server.print("block:a", "two ")
+    w.run(20)
+    assert w.is_right()
+    assert w.shown[0].restores == 1
+}
+
+test "a stream the server forgot starts over" {
+    let w = one_live_pane()
+    w.server.print("block:a", "one ")
+    w.run(2)
+    w.server.streams[0].kept = false
+    w.drop_socket(1)
+    w.server.print("block:a", "two ")
+    w.run(30)
+    assert w.is_right()
+    assert w.shown[0].restores == 2
+}
+
+test "a terminal in another session is attached to first, and once" {
+    let w = world(fake_server(["block:a", "block:b"]))
+    w.attach(1, "session:two", "block:a")
+    w.attach(2, "session:two", "block:b")
+    w.run(20)
+    assert w.is_right()
+    assert w.server.requests == ["session.bootstrap", "session.attach", "data.connect", "data.connect"]
+}
+
+test "a snapshot that can't be read is replaced by text" {
+    let w = world(fake_server(["block:a"]))
+    w.server.snapshots_are_unreadable = true
+    w.server.print("block:a", "more than five bytes")
+    w.attach(1, "session:one", "block:a")
+    w.run(20)
+    w.server.print("block:a", ", and more")
+    w.run(2)
+    assert w.is_right()
+    assert w.log.any({ e => e is .Pane { event: .Restored { exact: false, cols: 80, rows: 24, .. }, .. } })
+}
+
+test "a terminal that is gone ends" {
+    let w = world(fake_server([]))
+    w.attach(1, "session:one", "block:a")
+    w.run(20)
+    assert w.shown[0].state == "ended "
+}
+
+fn typed(id: u64) -> Command { .Input { pane: PaneId { raw: 1 }, id, request: rex.wire.ask.list_sessions() } }
+
+test "input for a pane that isn't live is answered without being sent" {
+    let w = world(fake_server(["block:a"]))
+    w.machine.command(typed(1), w.now)
+    w.attach(1, "session:one", "block:a")
+    w.run(20)
+    w.machine.command(typed(2), w.now)
+    w.run(3)
+    let answers = [(id, result.is_ok()) for e in w.log if e is .Answered { id, result, .. }]
+    assert answers == [(1, false), (2, true)]
+}
+
+test "an answer for an earlier attachment leaves no socket behind" {
+    let w = world(fake_server(["block:a"]))
+    w.run(10)
+    w.server.holds_answers = true
+    w.attach(1, "session:one", "block:a")
+    w.run(2)
+    w.command(.Detach { pane: PaneId { raw: 1 } })
+    w.attach_again(0)
+    w.run(2)
+    assert w.server.held_answers.len() == 2
+    w.server.let_go(0)
+    w.server.let_go(0)
+    w.run(20)
+    assert w.is_right()
+    assert w.owns_its_sockets()
+    assert w.leaves_nothing()
+}
+
+test "a stream cut inside its first snapshot isn't live before its contents are there" {
+    let w = world(fake_server(["block:a"]))
+    w.run(10)
+    w.server.print("block:a", "a text that takes a while to arrive")
+    w.attach(1, "session:one", "block:a")
+    while !(w.machine.panes[0].received_bytes > 30) { w.advance(SECOND / 100, 40) }
+    w.drop_socket(1)
+    w.run(20)
+    assert w.is_right()
+    assert !w.log.any({ e => e is .Pane { event: .Resumed | .Interrupted, .. } })
+}
+
+test "contents are asked for as text only while the host answers" {
+    let w = world(fake_server(["block:a"]))
+    w.server.resumes_clients = true
+    w.server.snapshots_are_unreadable = true
+    w.run(10)
+    w.server.print("block:a", "a text that takes a while to arrive")
+    w.attach(1, "session:one", "block:a")
+    while !(w.machine.panes[0].received_bytes > 30) { w.advance(SECOND / 100, 40) }
+    w.drop_socket(0)
+    w.run(40)
+    assert w.is_complete()
+}
+
+test "a terminal's socket that goes silent is given up, and the stream goes on" {
+    let w = one_live_pane()
+    w.server.sockets[1].is_silently_cut = true
+    w.server.print("block:a", "unheard")
+    w.wait(60)
+    assert w.is_right()
+    assert w.shown[0].restores == 1
+}
+
+test "a session that was closed and restored is attached to again" {
+    let w = one_live_pane()
+    w.server.destroy_and_restore("session:one")
+    w.run(5)
+    assert w.shown[0].state == "ended "
+    w.attach_again(0)
+    w.run(20)
+    assert w.is_right()
+    assert w.server.requests == ["session.bootstrap", "data.connect", "session.attach", "data.connect"]
+}
+
+test "input reaches a pane only while it is live on a connected host" {
+    let w = world(fake_server(["block:a"]))
+    w.holds_snapshots = true
+    w.run(10)
+    w.attach(1, "session:one", "block:a")
+    w.run(10)
+    let before_the_contents = w.type_in(0)
+    w.decode(0)
+    let live = w.type_in(0)
+    w.run(2)
+    w.drop_socket(1)
+    let interrupted = w.type_in(0)
+    w.run(10)
+    let resumed = w.type_in(0)
+    w.run(2)
+    w.drop_socket(0)
+    let offline = w.type_in(0)
+    w.run(20)
+    w.command(.Detach { pane: PaneId { raw: 1 } })
+    let detached = w.type_in(0)
+    w.run(20)
+    for id in [before_the_contents, interrupted, offline, detached] { assert w.answers(id) == ["not sent"] }
+    for id in [live, resumed] { assert w.answers(id) == ["ok"] }
+    assert w.server.typed == ["$live", "$resumed"]
+}
+
+test "output that waits for its snapshot fills the pane's budget, and nothing is given up over it" {
+    let w = world(fake_server(["block:a"]))
+    w.holds_snapshots = true
+    w.attach(1, "session:one", "block:a")
+    w.run(20)
+    let line = "x".repeat(99_999)
+    for _ in 0u64..30 { w.server.print("block:a", "$line ") }
+    w.run(40)
+    let socket = w.machine.panes[0].socket
+    assert !w.machine.reads(socket)
+    assert w.machine.panes[0].later_len < MAX_UNREAD_PER_PANE + 200_000
+    w.wait(100)
+    assert w.machine.panes[0].socket == socket
+    w.holds_snapshots = false
+    w.run(60)
+    assert w.is_right()
+    assert w.shown[0].restores == 1
+}
+
+test "a window that reads nothing isn't taken for a silent connection" {
+    let w = one_live_pane()
+    w.byte_weight = .Some(MAX_UNREAD_PER_PANE)
+    w.server.print("block:a", "one ")
+    w.run(2)
+    w.server.print("block:a", "two ")
+    w.wait(100)
+    assert w.shown[0].text == std.bytes.of_str("one ")
+    w.byte_weight = .None
+    w.run(5)
+    assert w.is_right()
+    assert !w.log.any({ e => e is .Pane { event: .Interrupted, .. } })
+}
+
+test "what a closed terminal printed is shown before its end" {
+    let w = world(fake_server(["block:a"]))
+    w.holds_snapshots = true
+    w.server.print("block:a", "last words")
+    w.attach(1, "session:one", "block:a")
+    w.run(20)
+    w.server.close_with(1, 4000, "block closed")
+    w.run(5)
+    assert w.shown[0].state == "attaching"
+    w.decode(0)
+    assert w.shown[0].state == "ended "
+    assert w.shown[0].text == std.bytes.of_str("last words")
+}
+
+test "contents that never end are given up with a reason" {
+    let w = world(fake_server(["block:a"]))
+    w.server.snapshots_are_unreadable = true
+    w.run(10)
+    w.server.print("block:a", "more than five bytes")
+    w.attach(1, "session:one", "block:a")
+    while !(w.machine.panes[0].contents is .Fetching { .. }) {
+        w.advance(SECOND / 100, 100_000)
+        w.server.holds_answers = w.machine.panes[0].phase is .Live { .. }
+    }
+    w.machine.panes[0].contents = .Fetching { vt: Vec.filled<u8>(rex.native.MAX_VT, 32), id: .None }
+    w.server.holds_answers = false
+    w.run(5)
+    w.server.let_go_of_all()
+    w.run(5)
+    assert w.shown[0].state == "ended This terminal holds more text than rex-blood can show."
+    assert w.leaves_nothing()
+}
+
+test "a terminal with more than there is room for ends with a reason, and its snapshot isn't asked for again" {
+    let w = world(fake_server(["block:a"]))
+    w.server.snapshots_claim_too_much = true
+    w.attach(1, "session:one", "block:a")
+    w.run(600)
+    assert w.shown[0].state == "ended This terminal holds more text and pictures than rex-blood can show."
+    assert w.server.requests.count({ method => method == "data.connect" }) == 1
+    assert w.server.sockets.len() == 1
+}
+
+priv fn World.hear_a_part(mut w: World, i: u64) {
+    let part = std.bytes.of_str("GHOSTSNP\x01\0\x01\0")
+    part.push_u32_le(300_000_000)
+    part.resize_u8(200_000_000, 1)
+    w.machine.on_stream(i, part, w.now)
+}
+
+test "a pane that ends keeps nothing of a snapshot that was still coming in" {
+    let w = world(fake_server(["block:a"]))
+    w.server.sends_no_output = true
+    w.attach(1, "session:one", "block:a")
+    w.run(20)
+    let before = resident()
+    w.hear_a_part(0)
+    assert resident() - before > 100_000_000
+    w.server.close_with(1, 4000, "block closed")
+    w.run(5)
+    assert resident().saturating_sub(before) < 100_000_000
+    // Asked last, because Blood lets go of `w` after its last use.
+    assert w.shown[0].state == "ended "
+}
+
+test "only a server's refusals end a pane, not a bad network" {
+    let w = world(fake_server(["block:a"]))
+    w.holds_snapshots = true
+    w.attach(1, "session:one", "block:a")
+    for _ in 0u64..20 {
+        w.run(100)
+        for s in mut w.server.streams { s.kept = false }
+        w.drop_socket(1)
+    }
+    w.holds_snapshots = false
+    w.run(100)
+    assert w.is_right()
+    w.machine.panes[0].refusals = MAX_REFUSALS
+    w.server.attached.clear()
+    for s in mut w.server.streams { s.kept = false }
+    w.drop_socket(1)
+    w.run(20)
+    assert w.shown[0].state == "ended not attached"
+}
+
+test "another server in the place of the old one has every pane restored before it takes input" {
+    let w = world(fake_server(["block:a", "block:b"]))
+    w.attach(1, "session:one", "block:a")
+    w.run(20)
+    w.holds_snapshots = true
+    w.attach(2, "session:one", "block:b")
+    w.run(5)
+    w.server.replace()
+    w.drop_socket(0)
+    w.server.streams[0].bytes.push_str("from the old server")
+    while !w.online { w.run(1) }
+    assert [s.state.clone() for s in w.shown] == ["attaching", "attaching"]
+    let early = w.type_in(0)
+    w.run(10)
+    assert w.answers(early) == ["not sent"]
+    w.decode(0)
+    w.holds_snapshots = false
+    w.run(10)
+    assert w.is_right()
+    assert w.shown[0].text == std.bytes.of_str("run2 ")
+    let instances: Vec<str> = Vec.new()
+    for e in w.log { if e is .Host { state: .Online(start), .. } { instances.push(start.instance_id.clone()) } }
+    assert instances == ["run-1", "run-2"]
+    let typed = w.type_in(0)
+    w.run(3)
+    assert w.answers(typed) == ["ok"]
+}
+
+test "the same server after a drop leaves the panes as they are" {
+    let w = one_live_pane()
+    w.drop_socket(0)
+    w.run(20)
+    assert w.is_right()
+    assert w.shown[0].restores == 1
+    assert w.server.streams.len() == 1
+}

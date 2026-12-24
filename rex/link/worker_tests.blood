@@ -1,5 +1,7 @@
 namespace rex.link
 
+layer ThisComputer = { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.os.Libc }
+
 priv fn is_open(gate: std.sync.Shared<std.sync.Atomic<bool>>) -> bool { gate.with { g => g.load(.Acquire) } }
 
 priv fn pass(gate: std.sync.Shared<std.sync.Atomic<bool>>) needs { std.sys.Clock } {
@@ -8,7 +10,7 @@ priv fn pass(gate: std.sync.Shared<std.sync.Atomic<bool>>) needs { std.sys.Clock
 
 priv fn open_gate(gate: std.sync.Shared<std.sync.Atomic<bool>>) { gate.with { g => g.store(true, .Release) } }
 
-/// Every name is this computer. The one that starts with "slow" isn't found before the gate opens.
+/// Names that start with "slow" aren't found before the gate opens.
 priv layer SlowNames(gate: std.sync.Shared<std.sync.Atomic<bool>>): std.sys.Dns needs { std.sys.Clock } {
     fn resolve(host: str) -> Vec<str> fails { std.sys.DnsError } {
         if host.starts_with("slow") { pass(gate) }
@@ -16,7 +18,9 @@ priv layer SlowNames(gate: std.sync.Shared<std.sync.Atomic<bool>>): std.sys.Dns 
     }
 }
 
-priv layer SlowSnapshots(gate: std.sync.Shared<std.sync.Atomic<bool>>): rex.native.Snapshots needs { rex.native.Snapshots, std.sys.Clock } {
+priv layer SlowSnapshots(gate: std.sync.Shared<std.sync.Atomic<bool>>): rex.native.Snapshots
+    needs { rex.native.Snapshots, std.sys.Clock }
+{
     fn decode(snapshot: [u8]) -> rex.native.Restored fails { rex.native.Rejected } {
         pass(gate)
         rex.native.Snapshots.decode(snapshot)?
@@ -25,8 +29,7 @@ priv layer SlowSnapshots(gate: std.sync.Shared<std.sync.Atomic<bool>>): rex.nati
 
 priv layer Silent: Doorbell { fn ring() {} }
 
-/// Notes where connections go. None is ever answered.
-priv layer NoAnswer(dialed: std.sync.Shared<std.sync.Mutex<Vec<str>>>): std.sys.Net needs { std.sys.Net } {
+priv layer NobodyAnswers(dialed: std.sync.Shared<std.sync.Mutex<Vec<str>>>): std.sys.Net needs { std.sys.Net } {
     fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> { .None }
     fn connect_start(addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } {
         std.sync.Shared.with_mutex(dialed) { mut d => d.push(addr.text()) }
@@ -35,9 +38,7 @@ priv layer NoAnswer(dialed: std.sync.Shared<std.sync.Mutex<Vec<str>>>): std.sys.
     ..
 }
 
-priv struct Site { peer: Peer, connections: Vec<std.os.Fd>, is_reading: bool }
-
-priv fn Site.new(move peer: Peer) -> Site { Site { peer: move peer, connections: Vec.new(), is_reading: true } }
+priv struct Site { server: FakeServer, connections: Vec<std.os.Fd> = [], is_reading: bool = true }
 
 priv fn Site.release(move s: Site) needs { std.sys.Net } {
     let Site { connections, .. } = move s
@@ -45,31 +46,28 @@ priv fn Site.release(move s: Site) needs { std.sys.Net } {
 }
 
 priv fn Site.step(mut s: Site, listener: std.os.Fd, mut read: std.bytes.Bytes) needs { std.sys.Net } {
-    let accepted: Option<std.os.Fd> = try { .Some(std.sys.Net.accept_nonblocking(listener)?) } catch { std.sys.IoError { .. } => .None }
+    let accepted: Option<std.os.Fd> = try std.sys.Net.accept_nonblocking(listener)
     if move accepted is .Some(fd) {
-        s.peer.sockets.push(PeerSocket.new(s.connections.len()))
+        s.server.sockets.push(FakeSocket { id: s.connections.len() })
         s.connections.push(move fd)
     }
-    s.peer.stream_on(100_000)
+    s.server.stream_on(100_000)
     for i in 0u64..s.connections.len() {
         if s.is_reading { s.hear(i, mut read) }
-        let sent = s.tell(i)
-        s.peer.sockets[i].to_client.consume(sent)
+        s.server.sockets[i].flush(s.connections[i])
     }
-}
-
-priv fn Site.tell(s: Site, i: u64) -> u64 needs { std.sys.Net } {
-    try { std.sys.Net.send_vectored2(s.connections[i], s.peer.sockets[i].to_client, [])? } catch { std.sys.IoError { .. } => 0 }
 }
 
 priv fn Site.hear(mut s: Site, i: u64, mut read: std.bytes.Bytes) needs { std.sys.Net } {
     read.clear()
-    let count = try { std.sys.Net.recv_upto(s.connections[i], mut read, 65536)? } catch { std.sys.IoError { .. } => 0 }
-    if count > 0 { s.peer.receive(i, read.view_of()) }
+    let count = std.sys.Net.recv_upto(s.connections[i], mut read, 65536) ?? 0
+    if count > 0 { s.server.receive(i, read.view_of()) }
 }
 
-priv fn serve(listener: std.os.Fd, move peer: Peer, gate: std.sync.Shared<std.sync.Atomic<bool>>) needs { std.sys.Net, std.sys.Clock } {
-    let site = Site.new(move peer)
+priv fn serve(listener: std.os.Fd, move server: FakeServer, gate: std.sync.Shared<std.sync.Atomic<bool>>)
+    needs { std.sys.Net, std.sys.Clock }
+{
+    let site = Site { server: move server }
     let read = std.bytes.Bytes.new()
     while !is_open(gate) {
         site.step(listener, mut read)
@@ -78,7 +76,6 @@ priv fn serve(listener: std.os.Fd, move peer: Peer, gate: std.sync.Shared<std.sy
     site.release()
 }
 
-/// Lets the worker and `site` talk for a moment. For the worker it is `now` all the while.
 priv fn talk(mut w: Worker, mut poller: std.sys.Poller, mut site: Site, listener: std.os.Fd, now: u64)
     needs { std.sys.Net, std.sys.Poll, std.os.Libc } fails { std.sys.IoError }
 {
@@ -93,7 +90,6 @@ priv fn talk(mut w: Worker, mut poller: std.sys.Poller, mut site: Site, listener
     }
 }
 
-/// Waits at most ten seconds for `done` to be true of what `Rex` tells.
 priv fn hears(mut events: Vec<Event>, done: |Vec<Event>| -> bool) -> bool needs { Rex, std.sys.Clock } {
     for _ in 0u64..10_000 {
         Rex.drain(mut events)
@@ -112,16 +108,15 @@ test "a name that can't be found in time holds up no other host, and not the end
     defer std.sync.Shared.release_atomic(move gate)
     let over = std.sync.Shared.new_atomic<bool>(false)
     defer std.sync.Shared.release_atomic(move over)
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.os.Libc, rex.native.Snapshots.Plain, Silent, SlowNames(gate), std.tasks.Tasks = std.tasks.PoolTasks } {
-        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    provide { ThisComputer, rex.native.Snapshots.Plain, Silent, SlowNames(gate), std.tasks.Tasks = std.tasks.PoolTasks } {
+        let .Some(listener) = listen_at(0) else { return assert false }
         defer std.sys.Net.close_quiet(move listener)
-        std.sys.Net.set_nonblocking(listener, true)?
         let port = std.sys.Net.local_port(listener)?
         let bridge = Bridge.open()?
         defer bridge.release()
         let caller = std.perf.thread_id()
         scope {
-            let server = fork { serve(listener, peer([]), over) }
+            let server = fork { serve(listener, fake_server([]), over) }
             let worker = fork { work(bridge.share(), me(), caller) }
             let one = fork { help(bridge.share(), caller) }
             let two = fork { help(bridge.share(), caller) }
@@ -130,7 +125,9 @@ test "a name that can't be found in time holds up no other host, and not the end
                 Rex.open(FIRST, .Tcp { host: "slow.example.com", port }, .None)
                 Rex.open(SECOND_HOST, .Tcp { host: "quick.example.com", port }, .None)
                 let events: Vec<Event> = Vec.new()
-                assert hears(mut events, { all => all.any({ e => e is .Host { host, state: .Online(_) } && host == SECOND_HOST }) })
+                assert hears(mut events, { all =>
+                    all.any({ e => e is .Host { host, state: .Online(_) } && host == SECOND_HOST })
+                })
                 assert bridge.address_of(.Tcp { host: "quick.example.com", port }) == .Some(std.sys.SocketAddr.localhost(port))
                 assert bridge.address_of(.Tcp { host: "slow.example.com", port }) is .None
                 bridge.close()
@@ -154,16 +151,15 @@ test "a snapshot that takes long to decode keeps nobody waiting" {
     defer std.sync.Shared.release_atomic(move gate)
     let over = std.sync.Shared.new_atomic<bool>(false)
     defer std.sync.Shared.release_atomic(move over)
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Dns.Live, std.os.Libc, rex.native.Snapshots.Plain, Silent, std.tasks.Tasks = std.tasks.PoolTasks } {
-        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    provide { ThisComputer, std.sys.Dns.Live, rex.native.Snapshots.Plain, Silent, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let .Some(listener) = listen_at(0) else { return assert false }
         defer std.sys.Net.close_quiet(move listener)
-        std.sys.Net.set_nonblocking(listener, true)?
         let port = std.sys.Net.local_port(listener)?
         let bridge = Bridge.open()?
         defer bridge.release()
         let caller = std.perf.thread_id()
         scope {
-            let server = fork { serve(listener, peer(["block:a"]), over) }
+            let server = fork { serve(listener, fake_server(["block:a"]), over) }
             let worker = fork { work(bridge.share(), me(), caller) }
             let helper = fork { provide { SlowSnapshots(gate) } { help(bridge.share(), caller) } }
             provide { Rex.Live(bridge) } {
@@ -186,6 +182,18 @@ test "a snapshot that takes long to decode keeps nobody waiting" {
     }
 }
 
+fn Worker.open(mut w: Worker, host: HostId, move endpoint: rex.wire.Endpoint, now: u64)
+    needs { std.sys.Net, std.sys.Random, std.os.Libc }
+{
+    w.take_order(.Open { host, endpoint: move endpoint, preferred_session: .None }, now)
+}
+
+fn Worker.command(mut w: Worker, host: HostId, move command: Command, now: u64)
+    needs { std.sys.Net, std.sys.Random, std.os.Libc }
+{
+    w.take_order(.Command { host, command: move command }, now)
+}
+
 priv fn names_wanted(w: Worker) -> Vec<str> {
     let names: Vec<str> = Vec.new()
     for job in w.jobs { if job is .LookUp { name } { names.push(name.clone()) } }
@@ -195,16 +203,16 @@ priv fn names_wanted(w: Worker) -> Vec<str> {
 test "an address found for a host that was closed doesn't go to the one that took its place" {
     let dialed: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex(Vec.new())
     defer std.sync.Shared.release_mutex(move dialed)
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.os.Libc } {
-        provide { NoAnswer(dialed) } {
+    provide { ThisComputer } {
+        provide { NobodyAnswers(dialed) } {
             let poller = std.sys.Poll.open()?
             defer { let _ = (try std.sys.Poll.close(mut poller)).is_ok() }
             let w = Worker { identity: me() }
             defer w.release()
-            w.take_order(.Open { host: FIRST, endpoint: .Tcp { host: "old.example.com", port: 1 }, preferred_session: .None }, SECOND)
+            w.open(FIRST, .Tcp { host: "old.example.com", port: 1 }, SECOND)
             let _ = w.turn(mut poller, [], SECOND)
             w.take_order(.Close { host: FIRST }, SECOND)
-            w.take_order(.Open { host: FIRST, endpoint: .Tcp { host: "new.example.com", port: 2 }, preferred_session: .None }, SECOND)
+            w.open(FIRST, .Tcp { host: "new.example.com", port: 2 }, SECOND)
             let _ = w.turn(mut poller, [], SECOND)
             assert names_wanted(w) == ["old.example.com", "new.example.com"]
             w.take_order(.Found { name: "old.example.com", found: .Ok(["192.0.2.1"]) }, SECOND)
@@ -217,14 +225,14 @@ test "an address found for a host that was closed doesn't go to the one that too
 test "an address that doesn't answer makes way for the next, and a name is looked up once at a time" {
     let dialed: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex(Vec.new())
     defer std.sync.Shared.release_mutex(move dialed)
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.os.Libc } {
-        provide { NoAnswer(dialed) } {
+    provide { ThisComputer } {
+        provide { NobodyAnswers(dialed) } {
             let poller = std.sys.Poll.open()?
             defer { let _ = (try std.sys.Poll.close(mut poller)).is_ok() }
             let w = Worker { identity: me() }
             defer w.release()
-            w.take_order(.Open { host: FIRST, endpoint: .Tcp { host: "two.example.com", port: 1 }, preferred_session: .None }, 0)
-            w.take_order(.Open { host: SECOND_HOST, endpoint: .Tcp { host: "two.example.com", port: 1 }, preferred_session: .None }, 0)
+            w.open(FIRST, .Tcp { host: "two.example.com", port: 1 }, 0)
+            w.open(SECOND_HOST, .Tcp { host: "two.example.com", port: 1 }, 0)
             // The look-up takes so long that both hosts give up on it and try again.
             for i in 0u64..12 { let _ = w.turn(mut poller, [], i * SECOND) }
             assert names_wanted(w) == ["two.example.com"]
@@ -239,14 +247,14 @@ test "an address that doesn't answer makes way for the next, and a name is looke
 }
 
 test "a request to a host that is closed or was never opened is answered" {
-    provide { std.sys.Net.Live, std.sys.Random.Live, std.os.Libc } {
+    provide { ThisComputer } {
         let w = Worker { identity: me() }
         defer w.release()
-        w.take_order(.Open { host: FIRST, endpoint: .Unix { path: "/run/rex.sock" }, preferred_session: .None }, SECOND)
+        w.open(FIRST, .Unix { path: "/run/rex.sock" }, SECOND)
         w.take_order(.Close { host: FIRST }, SECOND)
-        w.take_order(.Command { host: FIRST, command: .Call { id: 1, request: rex.wire.ask.list_sessions() } }, SECOND)
-        w.take_order(.Command { host: SECOND_HOST, command: .Input { pane: PaneId { raw: 1 }, id: 2, request: rex.wire.ask.list_sessions() } }, SECOND)
-        w.take_order(.Command { host: SECOND_HOST, command: .Reconnect }, SECOND)
+        w.command(FIRST, .Call { id: 1, request: rex.wire.ask.list_sessions() }, SECOND)
+        w.command(SECOND_HOST, .Input { pane: PaneId { raw: 1 }, id: 2, request: rex.wire.ask.list_sessions() }, SECOND)
+        w.command(SECOND_HOST, .Reconnect, SECOND)
         assert w.events.len() == 2
         assert w.events[0] is .Answered { id: 1, result: .Err(.NotSent), .. }
         assert w.events[1] is .Answered { id: 2, result: .Err(.NotSent), .. }
@@ -274,18 +282,19 @@ test "names never keep every helper from the snapshots" {
 
 priv fn has_order(bridge: Bridge) -> bool { std.sync.Shared.with_mutex(bridge.mailbox) { mut mail => !mail.orders.is_empty() } }
 
-/// How much memory this process takes.
 priv fn resident() -> u64 { std.perf.rss_bytes() ?? 0 }
 
 test "a helper keeps nothing of a snapshot that it has decoded" {
-    provide { std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Dns.Live, std.os.Libc, rex.native.Snapshots.Plain, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { ThisComputer, std.sys.Dns.Live, rex.native.Snapshots.Plain, std.tasks.Tasks = std.tasks.PoolTasks } {
         let bridge = Bridge.open()?
         defer bridge.release()
         let caller = std.perf.thread_id()
         let before = resident()
         let snapshot = Vec.filled<u8>(200_000_000, 1)
         assert resident() - before > 100_000_000
-        std.sync.Shared.with_mutex(bridge.mailbox) { mut mail => mail.jobs.push(.Decode { opening: 1, pane: PaneId { raw: 1 }, attempt: 1, snapshot: move snapshot }) }
+        std.sync.Shared.with_mutex(bridge.mailbox) { mut mail =>
+            mail.jobs.push(.Decode { opening: 1, pane: PaneId { raw: 1 }, attempt: 1, snapshot: move snapshot })
+        }
         let kept = 0u64
         scope {
             let helper = fork { help(bridge.share(), caller) }
@@ -300,7 +309,7 @@ test "a helper keeps nothing of a snapshot that it has decoded" {
 }
 
 test "an address that takes connections and never says a word makes way for one with a Rex server" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.os.Libc } {
+    provide { ThisComputer } {
         let silent = std.sys.Net.listen(std.sys.SocketAddr.parse_ip("127.0.0.1", 0)?, std.sys.ListenOptions {})?
         defer std.sys.Net.close_quiet(move silent)
         let port = std.sys.Net.local_port(silent)?
@@ -311,18 +320,18 @@ test "an address that takes connections and never says a word makes way for one 
         defer { let _ = (try std.sys.Poll.close(mut poller)).is_ok() }
         let w = Worker { identity: me() }
         defer w.release()
-        let site = Site.new(peer(["block:a"]))
+        let site = Site { server: fake_server(["block:a"]) }
         defer site.release()
-        w.take_order(.Open { host: FIRST, endpoint: .Tcp { host: "two.example.com", port }, preferred_session: .None }, 0)
-        w.take_order(.Command { host: FIRST, command: .Attach { pane: PaneId { raw: 1 }, session: "session:one", block: "block:a" } }, 0)
+        w.open(FIRST, .Tcp { host: "two.example.com", port }, 0)
+        w.command(FIRST, .Attach { pane: PaneId { raw: 1 }, session: "session:one", block: "block:a" }, 0)
         let _ = w.turn(mut poller, [], 0)
         w.take_order(.Found { name: "two.example.com", found: .Ok(["127.0.0.1", "127.0.0.2"]) }, 0)
         for i in 0u64..12 { talk(mut w, mut poller, mut site, listener, i * SECOND)? }
         assert w.events.any({ e => e is .Host { state: .Online(_), .. } })
-        assert site.peer.streams.len() == 1
+        assert site.server.streams.len() == 1
         // It stays there after a drop, although the name still has the silent address first.
         w.take_order(.Found { name: "two.example.com", found: .Ok(["127.0.0.1", "127.0.0.2"]) }, 12 * SECOND)
-        site.peer.replace()
+        site.server.replace()
         for i in 0u64..site.connections.len() { std.sys.Net.shutdown_write(site.connections[i])? }
         w.events.clear()
         for i in 12u64..15 { talk(mut w, mut poller, mut site, listener, i * SECOND)? }
@@ -331,23 +340,22 @@ test "an address that takes connections and never says a word makes way for one 
 }
 
 test "a connection that is given up is reset, so that the kernel sends no more of it" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.os.Libc } {
-        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    provide { ThisComputer } {
+        let .Some(listener) = listen_at(0) else { return assert false }
         defer std.sys.Net.close_quiet(move listener)
-        std.sys.Net.set_nonblocking(listener, true)?
         let port = std.sys.Net.local_port(listener)?
         let poller = std.sys.Poll.open()?
         defer { let _ = (try std.sys.Poll.close(mut poller)).is_ok() }
         let w = Worker { identity: me() }
         defer w.release()
-        let site = Site.new(peer([]))
+        let site = Site { server: fake_server([]) }
         defer site.release()
-        w.take_order(.Open { host: FIRST, endpoint: .Tcp { host: "127.0.0.1", port }, preferred_session: .None }, 0)
+        w.open(FIRST, .Tcp { host: "127.0.0.1", port }, 0)
         talk(mut w, mut poller, mut site, listener, 0)?
         assert w.hosts[0].machine.control.phase is .Online { .. }
         site.is_reading = false
         let request = rex.wire.Request { method: "session.list", payload: "{\"filler\":\"${"x".repeat(1_000_000)}\"}" }
-        for id in 1u64..=12 { w.take_order(.Command { host: FIRST, command: .Call { id, request: request.clone() } }, SECOND) }
+        for id in 1u64..=12 { w.command(FIRST, .Call { id, request: request.clone() }, SECOND) }
         talk(mut w, mut poller, mut site, listener, SECOND)?
         assert w.hosts[0].machine.unsent(w.hosts[0].machine.control.socket).len() > 0
         for i in 2u64..30 { talk(mut w, mut poller, mut site, listener, i * SECOND)? }

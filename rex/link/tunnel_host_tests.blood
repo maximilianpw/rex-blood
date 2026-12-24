@@ -1,0 +1,308 @@
+namespace rex.link
+
+/// Ports of the host, by what the program there does.
+const REPEATS: u16 = 1
+const NEVER_ANSWERS: u16 = 2
+const COUNTS: u16 = 3
+const BREAKS_OFF: u16 = 4
+const NEVER_STOPS: u16 = 5
+const ENDS_AT_ONCE: u16 = 6
+
+struct FarHost {
+    listener: std.os.Fd,
+    port: u16,
+    lines: Vec<FarLine> = [],
+    blocks: Vec<str> = [],
+    client_id: str = "client:1",
+    ownerless: Vec<str> = [],
+    blocks_by_key: Vec<(str, str)> = [],
+    made: u64 = 0,
+    loses_answers: bool = false,
+    gives_no_tickets: bool = false,
+    was_said_goodbye: bool = false,
+}
+
+struct FarLine {
+    fd: std.os.Fd,
+    is_control: bool = false,
+    end: FarEnd = FarEnd {},
+    program: u16 = 0,
+    is_dead: bool = false,
+    is_finished: bool = false,
+}
+
+fn FarHost.open() -> FarHost needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    let _ = (try std.sys.Net.set_nonblocking(listener, true)).is_ok()
+    let port = std.sys.Net.local_port(listener) ?? 0
+    FarHost { listener: move listener, port }
+}
+
+fn FarHost.release(move h: FarHost) needs { std.sys.Net } {
+    let FarHost { listener, lines, .. } = move h
+    std.sys.Net.close_quiet(move listener)
+    for line in move lines { line.release() }
+}
+
+fn FarLine.release(move l: FarLine) needs { std.sys.Net } {
+    let FarLine { fd, .. } = move l
+    std.sys.Net.close_quiet(move fd)
+}
+
+fn FarLine.flush(mut l: FarLine) needs { std.sys.Net } {
+    l.end.to.consume(std.sys.Net.send_vectored2(l.fd, l.end.to, []) ?? 0)
+}
+
+fn FarHost.step(mut h: FarHost, mut buffer: std.bytes.Bytes) needs { std.sys.Net } {
+    loop {
+        let accepted: Option<std.os.Fd> = try std.sys.Net.accept_nonblocking(h.listener)
+        let .Some(fd) = move accepted else { break }
+        h.lines.push(FarLine { fd: move fd })
+    }
+    for i in 0..h.lines.len() {
+        if h.lines[i].is_dead { continue }
+        match read_some(h.lines[i].fd, mut buffer) {
+            .WouldBlock => {}
+            .Bytes { count: 0 } | .Broken { .. } => h.lines[i].is_dead = true,
+            .Bytes { .. } => h.hear(i, buffer.view_of()),
+        }
+        h.lines[i].act()
+        h.lines[i].flush()
+    }
+}
+
+fn FarHost.hear(mut h: FarHost, i: u64, bytes: [u8]) {
+    if !h.lines[i].is_control && !h.lines[i].end.is_upgraded {
+        let head = str.from_utf8_lossy(bytes.to_vec())
+        if head.starts_with("GET /api/control ") {
+            h.lines[i].end.to.push_str(upgrade_answer(head, "rex.control.v1"))
+            h.lines[i].is_control = true
+            return
+        }
+    }
+    if !h.lines[i].is_control {
+        if h.lines[i].end.hear(bytes) is .Some(secret) { h.lines[i].program = secret.to_u16() }
+        return
+    }
+    h.lines[i].end.from.push_bytes(bytes)
+    while next_frame(mut h.lines[i].end.from, 1_000_000) is .Some(frame) {
+        if frame.opcode == 8 { h.was_said_goodbye = true }
+        if frame.opcode == 9 { h.lines[i].end.say(10, frame.payload) }
+        if frame.opcode == 1 { h.on_text(i, str.from_utf8_lossy(frame.payload)) }
+    }
+}
+
+fn FarHost.on_text(mut h: FarHost, i: u64, text: str) {
+    let .Ok(message) = try std.json.decode_value_bytes(text, 32) else { return assert false }
+    if text_at(message, "type") == "hello" {
+        h.lines[i].end.say(1, std.bytes.of_str(control_welcome(h.client_id, "secret", false)))
+        return
+    }
+    let .Some(payload) = message.get_view("payload") else { return }
+    let block = text_at(payload, "block_id")
+    let answer = match text_at(message, "method") {
+        "session.bootstrap" => bootstrap_answer(h.client_id, "run", SESSION_ONE)
+        "session.new_block" => {
+            assert text_at(payload, "flavor") == "com.superlogical.tunnel.dial"
+            let .Some(options) = payload.get_view("options") else { return assert false }
+            assert text_at(options, "host") == "localhost"
+            let to = match options.get_view("port") { .Some(port) => port.as_u64() ?? 0, .None => 0 }
+            let key = text_at(payload, "idempotency_key")
+            // For a key it knows, Rex answers with the block it made before and doesn't change its owner, whoever asks.
+            let known = h.blocks_by_key.find { pair => pair.0 == key }
+            let made = match known { .Some(pair) => pair.1.clone(), .None => "$to/${h.made + 1}" }
+            if !h.blocks.contains(made) {
+                h.made += 1
+                h.blocks.push(made.clone())
+                if !key.is_empty() { h.blocks_by_key.push((key, made.clone())) }
+            }
+            if h.loses_answers { return }
+            "\"payload\":{\"block_id\":\"$made\",\"revision\":1}"
+        }
+        "session.list_blocks" => {
+            let list: Vec<str> = Vec.new()
+            for block in h.blocks {
+                let owner = if h.ownerless.contains(block) { "" } else { ",\"owner\":\"${h.client_id}\"" }
+                let kind = r#""label":"rex-blood 127.0.0.1:1","flavor":"com.superlogical.tunnel.dial""#
+                list.push("{\"block_id\":\"$block\",$kind$owner}")
+            }
+            "\"payload\":{\"blocks\":[${std.text.join(list, ",")}]}"
+        }
+        "block.close" => {
+            h.blocks.retain { open => open != block }
+            "\"payload\":{\"block_id\":\"$block\",\"revision\":1}"
+        }
+        "data.connect" => {
+            if h.gives_no_tickets { return }
+            assert text_at(payload, "subprotocol") == "rex.data.bytes.v1" && text_at(payload, "data_ref_id").starts_with("conn:")
+            let program = (std.num.parse_u64(block[..block.find("/") ?? 0]) ?? 0).to_u8()
+            if h.blocks.contains(block) { ticket_answer(program) } else {
+                r#""error":{"code":"block_not_found","message":"It is gone."}"#
+            }
+        }
+        _ => "\"payload\":{\"view\":$EMPTY_VIEW}"
+    }
+    h.lines[i].end.say(1, std.bytes.of_str("{\"type\":\"response\",\"id\":\"${text_at(message, "id")}\",\"seq\":0,$answer}"))
+}
+
+fn FarLine.act(mut l: FarLine) {
+    if !l.end.is_welcome || l.is_finished { return }
+    match l.program {
+        REPEATS => if l.end.to.len() < 200_000 {
+            let heard = std.mem.take(mut l.end.got)
+            let at = 0u64
+            while at < heard.len() {
+                let next = std.num.min(at + 30_000, heard.len())
+                l.end.say(2, heard[at..next])
+                at = next
+            }
+        }
+        COUNTS => if l.end.is_ended { l.end.say(2, std.bytes.of_str("${l.end.got.len()}")) }
+        BREAKS_OFF => {
+            l.end.say(2, b"half an ans")
+            l.end.close(1001)
+            l.is_finished = true
+        }
+        NEVER_STOPS => while l.end.to.len() < 200_000 { l.end.say(2, [5u8; 20_000]) }
+        ENDS_AT_ONCE => {
+            l.end.say(2, [])
+            l.is_finished = true
+        }
+        _ => {}
+    }
+    if l.end.is_ended && (l.program == REPEATS || l.program == COUNTS) {
+        l.end.say(2, [])
+        l.end.close(1000)
+        l.is_finished = true
+    }
+}
+
+struct Bench {
+    worker: Worker,
+    poller: std.sys.Poller,
+    far: FarHost,
+    now: u64 = SECOND,
+    buffer: std.bytes.Bytes,
+    ready: Vec<std.sys.PollEvent> = [],
+    heard: Vec<ForwardEvent> = [],
+}
+
+fn Bench.open() -> Bench needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    let opened: Option<FarHost> = try FarHost.open()
+    let .Some(far) = move opened else {
+        let _ = (try std.sys.Poll.close(mut poller)).is_ok()
+        fail std.sys.io_of(std.os.EMFILE, "")
+    }
+    let b = Bench { worker: Worker { identity: me() }, poller: move poller, far: move far, buffer: std.bytes.Bytes.new() }
+    b.worker.open(FIRST, .Tcp { host: "127.0.0.1", port: b.far.port }, b.now)
+    b
+}
+
+fn Bench.release(move b: Bench) needs { std.sys.Net, std.sys.Poll } {
+    let Bench { worker, poller, far, .. } = move b
+    worker.release()
+    far.release()
+    let _ = (try std.sys.Poll.close(mut poller)).is_ok()
+}
+
+fn Bench.step(mut b: Bench) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
+    let _ = b.worker.turn(mut b.poller, [], b.now)
+    b.far.step(mut b.buffer)
+    let count = std.sys.Poll.wait(mut b.poller, mut b.ready, .Some(SECOND / 2000)) ?? 0
+    if count > 0 { b.worker.on_ready(b.ready, mut b.buffer, b.now) }
+    for event in move std.mem.take(mut b.worker.events) {
+        if move event is .Forward { event: told, .. } { b.heard.push(move told) }
+    }
+}
+
+fn Bench.run(mut b: Bench, steps: u64) needs { std.sys.Net, std.sys.Poll, std.os.Libc } { for _ in 0..steps { b.step() } }
+
+fn Bench.run_with(mut b: Bench, steps: u64, mut c: Caller) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
+    for _ in 0u64..steps {
+        b.step()
+        c.step(mut b.buffer)
+    }
+}
+
+fn Bench.run_to_end(mut b: Bench, mut c: Caller) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
+    for _ in 0u64..4000 {
+        b.step()
+        c.step(mut b.buffer)
+        if c.end is .Some(_) { return }
+    }
+}
+
+/// Long enough for the host's kernel to confirm what it got (40 ms), and shorter than `MAX_STILL_TIME`.
+fn Bench.pass_ends(mut b: Bench) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
+    for _ in 0u64..10 {
+        b.now += LOOK_FOR_PROGRESS_EVERY
+        b.run(20)
+    }
+}
+
+fn Bench.command(mut b: Bench, move command: Command) needs { std.sys.Net, std.sys.Random, std.os.Libc } {
+    b.worker.command(FIRST, move command, b.now)
+}
+
+fn Bench.carried(b: Bench) -> u64 { b.worker.hosts[0].tunnels.connections.len() }
+fn Bench.places(b: Bench) -> u64 { b.worker.hosts[0].tunnels.places() }
+
+fn Bench.forward(mut b: Bench, id: u64, port: u16) -> u16 needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc } {
+    b.heard.clear()
+    b.command(.Forward { forward: ForwardId { raw: id }, session: "session:one", port })
+    for _ in 0u64..2000 {
+        b.step()
+        for event in b.heard { if event is .Ready { port: here } { return here } }
+    }
+    assert false
+    0
+}
+
+/// A program on this computer that uses a forwarded port.
+struct Caller { fd: std.os.Fd, heard: Vec<u8> = [], unsent: Vec<u8>, end: Option<str> = .None, hangs_up: bool }
+
+fn call_port(port: u16, says: [u8], hangs_up: bool) -> Caller needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    let _ = (try std.sys.Net.set_nonblocking(fd, true)).is_ok()
+    Caller { fd: move fd, unsent: says.to_vec(), hangs_up }
+}
+
+fn Caller.release(move c: Caller) needs { std.sys.Net } {
+    let Caller { fd, .. } = move c
+    std.sys.Net.close_quiet(move fd)
+}
+
+fn Caller.step(mut c: Caller, mut buffer: std.bytes.Bytes) needs { std.sys.Net } {
+    if !c.unsent.is_empty() {
+        c.unsent.consume(std.sys.Net.send_vectored2(c.fd, c.unsent, []) ?? 0)
+    } else if c.hangs_up {
+        c.hangs_up = false
+        // It fails for a connection that was reset meanwhile.
+        let _ = (try std.sys.Net.shutdown_write(c.fd)).is_ok()
+    }
+    if c.end is .Some(_) { return }
+    match read_some(c.fd, mut buffer) {
+        .Bytes { count: 0 } => c.end = .Some("done"),
+        .Bytes { .. } => c.heard.push_bytes(buffer.view_of()),
+        .WouldBlock => {}
+        .Broken { .. } => c.end = .Some("reset"),
+    }
+}
+
+fn FarHost.forget_client(mut h: FarHost) {
+    h.made += 1
+    h.client_id = "client:${h.made}"
+    h.ownerless = h.blocks.clone()
+}
+
+fn FarHost.send_event(mut h: FarHost, seq: u64, kind: str, payload: str) {
+    let event = "{\"type\":\"$kind\",\"payload\":$payload}"
+    h.lines[0].end.say(1, std.bytes.of_str("{\"type\":\"event\",\"seq\":$seq,\"payload\":$event}"))
+}
+
+fn FarHost.cut_line(mut h: FarHost, i: u64) needs { std.sys.Net } {
+    if h.lines[i].is_dead { return }
+    h.lines[i].is_dead = true
+    let _ = (try std.sys.Net.shutdown_write(h.lines[i].fd)).is_ok()
+}

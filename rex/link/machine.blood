@@ -1,9 +1,7 @@
 namespace rex.link
 
-/// One host's connections, as a state machine that never touches a socket.
-///
-/// `Host` opens the sockets in `dials`, closes the ones in `closes`, passes in what happens to them, writes out what `unsent`
-/// holds and has the snapshots in `undecoded` decoded.
+/// One host's connections. It never touches a socket: `Host` does what `dials`, `closes`, `unsent` and `undecoded` ask for and
+/// passes in what happens.
 struct Machine {
     host: HostId,
     host_header: str,
@@ -14,21 +12,17 @@ struct Machine {
     next_request: u64,
     next_attempt: u64,
     control: Control,
-    /// Which run of the server the last bootstrap was from.
     instance: Option<str>,
     panes: Vec<Pane>,
-    /// In the order they were sent.
     calls: Vec<Call>,
-    /// When the server last finished a request that waited for a person.
     person_answered_at: u64,
-    /// The server streams only terminals of sessions that this client has attached to.
+    /// The server streams only terminals of these sessions.
     attached_sessions: Vec<str>,
-    /// By number, those from before the answer to `session.bootstrap`.
     early_events: Vec<(u64, rex.wire.Event)>,
     leaving: Vec<Leaving>,
     dials: Vec<u64>,
     closes: Vec<Close>,
-    /// Control sockets, and whether a Rex server introduced itself there.
+    /// Control sockets, and whether a Rex server answered there.
     verdicts: Vec<(u64, bool)>,
     undecoded: Vec<Undecoded>,
     events: Vec<Event>,
@@ -39,10 +33,8 @@ struct Close { socket: u64, discards_unsent: bool }
 
 struct Undecoded { pane: PaneId, attempt: u64, snapshot: Vec<u8> }
 
-/// The last words for a socket nobody needs any more.
 priv struct Leaving { socket: u64, bytes: Vec<u8>, until: u64 }
 
-/// When a socket was last heard, and whether it was pinged since.
 @derive(Copy, Eq, Show)
 struct Pulse { heard_at: u64, pinged: bool }
 
@@ -53,8 +45,7 @@ priv const LEAVE_TIMEOUT: u64 = SECOND
 priv const PING_AFTER: u64 = 10 * SECOND
 priv const DEAD_AFTER: u64 = 20 * SECOND
 priv const MAX_MESSAGE: u64 = 16_777_216
-/// How much a pane's window may have left to read before its socket has to wait.
-priv const MAX_UNREAD: u64 = 2_097_152
+priv const MAX_UNREAD_PER_PANE: u64 = 2_097_152
 
 fn Machine.new(host: HostId, host_header: str, identity: Identity, preferred_session: Option<str>, seed: u64) -> Machine {
     Machine {
@@ -88,7 +79,7 @@ fn Machine.command(mut m: Machine, move command: Command, now: u64) {
         .Input { pane, id, request } => if m.is_live(pane) { m.call(id, request, now) } else { m.answer(id, .Err(.NotSent)) },
         .Attach { pane, session, block } => m.attach(pane, session, block, now),
         .Detach { pane } => m.detach(pane, now),
-        // `Host` leaves these to `Tunnels`.
+        // `Host` gives these to `Tunnels`.
         .Forward { .. } | .StopForwarding { .. } => {}
         .Reconnect => match m.control.phase {
             .Online { .. } => {}
@@ -101,7 +92,6 @@ fn Machine.command(mut m: Machine, move command: Command, now: u64) {
     }
 }
 
-/// Says goodbye on every socket. The machine is of no use after this but for `unsent`.
 fn Machine.leave(mut m: Machine, now: u64) {
     while !m.panes.is_empty() { m.detach(m.panes[0].id, now) }
     m.say_goodbye(m.control.socket, std.mem.replace(mut m.control.ws, http.WsClient.closed()), now)
@@ -138,20 +128,19 @@ fn Machine.sent(mut m: Machine, socket: u64, count: u64) {
     }
 }
 
-priv fn Machine.leaving_on(m: Machine, socket: u64) -> Option<u64> { m.leaving.find_index { l => l.socket == socket } }
+fn Machine.leaving_on(m: Machine, socket: u64) -> Option<u64> { m.leaving.find_index { l => l.socket == socket } }
 
 priv fn Machine.finish_leaving(mut m: Machine, i: u64) {
     m.closes.push(Close { socket: m.leaving[i].socket, discards_unsent: false })
     let _ = m.leaving.try_remove(i)
 }
 
-/// Takes in how much of each pane's output the window hasn't read yet, before `on_tick`.
 fn Machine.on_unread(mut m: Machine, unread: Vec<(PaneId, u64)>, now: u64) {
     for i in 0u64..m.panes.len() {
         let .Live { mark, pulse } = m.panes[i].phase else { continue }
         let waiting = m.panes[i].later_len
         for (pane, count) in unread { if pane == m.panes[i].id { waiting += count } }
-        if waiting >= MAX_UNREAD { m.panes[i].phase = .Live { mark, pulse: .None } }
+        if waiting >= MAX_UNREAD_PER_PANE { m.panes[i].phase = .Live { mark, pulse: .None } }
         else if pulse is .None {
             m.panes[i].phase = .Live { mark, pulse: .Some(Pulse.new(now)) }
             m.panes[i].incoming.expect_again(m.panes[i].contents is .Missing, now)
@@ -159,7 +148,7 @@ fn Machine.on_unread(mut m: Machine, unread: Vec<(PaneId, u64)>, now: u64) {
     }
 }
 
-/// Whether to take what `socket` brings. If not, leaving it there slows the terminal's program down.
+/// Output that is left in the socket slows the terminal's program down.
 fn Machine.reads(m: Machine, socket: u64) -> bool {
     match m.pane_on(socket) { .Some(i) => !(m.panes[i].phase is .Live { pulse: .None, .. }), .None => true }
 }
@@ -173,14 +162,13 @@ fn Machine.on_bytes(mut m: Machine, socket: u64, bytes: [u8], now: u64) {
     else if m.pane_on(socket) is .Some(i) { m.on_pane_bytes(i, bytes, now) }
 }
 
-/// The socket broke or never opened, and is in `closes` now. `why` is a sentence to show, or empty.
+/// `why` is a sentence to show, or empty.
 fn Machine.on_closed(mut m: Machine, socket: u64, why: str, now: u64) {
     if socket == m.control.socket { m.lose_control(if why.is_empty() { "The connection was lost." } else { why }, now) }
     else if m.pane_on(socket) is .Some(i) { m.interrupt(i, now) }
     else if m.leaving_on(socket) is .Some(i) { m.finish_leaving(i) }
 }
 
-/// When `on_tick` next has something to do.
 fn Machine.deadline(m: Machine) -> Option<u64> {
     let next = m.control_deadline()
     for pane in m.panes { next = std.num.min(next, pane.deadline()) }
@@ -198,7 +186,6 @@ fn Machine.on_tick(mut m: Machine, now: u64) {
 
 fn Pulse.new(now: u64) -> Pulse { Pulse { heard_at: now, pinged: false } }
 
-/// When the silence asks for a ping or, after one, means the socket is dead.
 fn Pulse.deadline(pulse: Pulse) -> u64 { pulse.heard_at + if pulse.pinged { DEAD_AFTER } else { PING_AFTER } }
 
 fn Machine.open_socket(mut m: Machine) -> u64 {

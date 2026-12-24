@@ -2,7 +2,7 @@ namespace rex.link
 
 pub const READS: u8 = 1
 pub const WRITES: u8 = 2
-/// Has the poller say once that the other side has closed, and nothing else.
+/// Tells once that the other side has closed, and nothing else.
 const ONLY_ITS_END: u8 = 4
 
 priv fn interest(reads: bool, writes: bool) -> u8 { (if reads { READS } else { 0u8 }) | (if writes { WRITES } else { 0u8 }) }
@@ -11,12 +11,10 @@ const READ_SIZE: u64 = 65536
 
 pub const UNREACHABLE: str = "The host can't be reached."
 
-// Linux's numbers.
 priv const SO_KEEPALIVE: i32 = 9
 priv const TCP_KEEPIDLE: i32 = 4
 priv const TCP_KEEPINTVL: i32 = 5
 
-/// Has the poller watch `fd` for `wants` instead of `before`. Returns what it watches for now.
 pub fn watch_fd(mut poller: std.sys.Poller, fd: std.os.Fd, token: std.sys.Token, before: u8, wants: u8) -> u8
     needs { std.sys.Poll }
 {
@@ -35,12 +33,14 @@ pub fn watch_fd(mut poller: std.sys.Poller, fd: std.os.Fd, token: std.sys.Token,
     } catch { std.sys.IoError { .. } => before }
 }
 
-/// Connects without waiting, to `address` or to the socket file of `endpoint`. The error is that file's errno, or 0.
+/// The error is the errno of a socket file, or 0.
 pub fn start_connecting(endpoint: rex.wire.Endpoint, address: Option<std.sys.SocketAddr>) -> Result<std.os.TcpConnectStart, i32>
     needs { std.sys.Net, std.os.Libc }
 {
     if endpoint is .Unix { path } {
-        return try { .Ok(.Connected { fd: std.os.unix_connect_nonblocking(path)? }) } catch { std.os.Errno { code } => .Err(code) }
+        return try { .Ok(.Connected { fd: std.os.unix_connect_nonblocking(path)? }) } catch {
+            std.os.Errno { code } => .Err(code)
+        }
     }
     let .Some(server) = address else { return .Err(0) }
     try { .Ok(std.sys.Net.connect_start(server)?) } catch { std.sys.IoError { .. } => .Err(0) }
@@ -56,7 +56,6 @@ fn write_some(fd: std.os.Fd, bytes: [u8]) -> SocketOutcome needs { std.sys.Net }
     } catch { std.sys.IoError { kind, .. } => if kind == .WouldBlock { .WouldBlock } else { .Broken { kind } } }
 }
 
-/// `.Bytes` of none is the end.
 fn read_some(fd: std.os.Fd, mut buffer: std.bytes.Bytes) -> SocketOutcome needs { std.sys.Net } {
     buffer.clear()
     try { .Bytes { count: std.sys.Net.recv_upto(fd, mut buffer, READ_SIZE)? } } catch {
@@ -64,26 +63,25 @@ fn read_some(fd: std.os.Fd, mut buffer: std.bytes.Bytes) -> SocketOutcome needs 
     }
 }
 
-/// Makes the kernel forget what it still has for the other side. It would go on sending that after a close.
+/// Without this, the kernel goes on sending after a close.
 pub fn discard_unsent(fd: std.os.Fd) needs { std.os.Libc } {
     // On Linux, connecting to an address of no family (AF_UNSPEC) resets a TCP connection.
     let nowhere = std.os.SockAddrIn { len: 0, family: 0, port: 0, addr: 0, zero: [0u8; 120] }
     let _ = (try std.os.Libc.connect(fd.borrow().raw_fd(), nowhere, 16)).is_ok()
 }
 
-/// How many bytes written to `fd` the other side's kernel hasn't confirmed.
 pub fn held_by_kernel(fd: std.os.Fd) -> u64 needs { std.os.Libc } {
     let count = std.os.SockValue { bytes: [0; 128] }
-    let known = try { std.os.Libc.ioctl(fd.borrow().raw_fd(), std.os.TIOCOUTQ, mut count)? >= 0 } catch { std.os.Errno { .. } => false }
-    if known { std.os.SockValue.load_u32_le(count, 0).to_u64() } else { 0 }
+    let result = try std.os.Libc.ioctl(fd.borrow().raw_fd(), std.os.TIOCOUTQ, mut count)
+    if result is .Ok(code) && code >= 0 { std.os.SockValue.load_u32_le(count, 0).to_u64() } else { 0 }
 }
 
-/// Has the kernel ask every few `seconds` whether the other side is still there. A program that has closed looks like one that
-/// only has nothing more to say, until its end is forgotten after a minute (tcp_fin_timeout) and such a question brings a
-/// reset.
+/// A program that has closed looks like one that only has nothing more to say, until its kernel forgets that end after a minute
+/// and answers such a question with a reset.
 priv fn probe(program: std.os.Fd, seconds: i32) needs { std.os.Libc } {
-    let options = [
-        (std.os.IPPROTO_TCP, TCP_KEEPIDLE, seconds), (std.os.IPPROTO_TCP, TCP_KEEPINTVL, seconds), (std.os.SOL_SOCKET, SO_KEEPALIVE, 1)
-    ]
-    for (level, name, value) in options { let _ = (try std.os.set_option(program, level, name, value)).is_ok() }
+    for (level, name, value) in [
+        (std.os.IPPROTO_TCP, TCP_KEEPIDLE, seconds)
+        (std.os.IPPROTO_TCP, TCP_KEEPINTVL, seconds)
+        (std.os.SOL_SOCKET, SO_KEEPALIVE, 1)
+    ] { let _ = (try std.os.set_option(program, level, name, value)).is_ok() }
 }

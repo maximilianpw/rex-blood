@@ -1,0 +1,323 @@
+namespace rex.link
+
+struct FakeServer {
+    sockets: Vec<FakeSocket> = [],
+    blocks: Vec<FakeBlock> = [],
+    streams: Vec<FakeStream> = [],
+    unused_tickets: Vec<(u8, str)> = [],
+    next_secret: u8 = 1,
+    seq: u64 = 0,
+    resumes_clients: bool = false,
+    snapshots_are_unreadable: bool = false,
+    snapshots_claim_too_much: bool = false,
+    attached: Vec<str> = [],
+    requests: Vec<str> = [],
+    typed: Vec<str> = [],
+    holds_answers: bool = false,
+    held_answers: Vec<(u64, str)> = [],
+    instance: u64 = 1,
+    past_blocks: Vec<FakeBlock> = [],
+    sends_no_output: bool = false,
+    is_not_rex: bool = false,
+}
+
+struct FakeSocket {
+    id: u64,
+    from_client: Vec<u8> = [],
+    to_client: Vec<u8> = [],
+    upgraded: bool = false,
+    is_control: bool = false,
+    stream: Option<u64> = .None,
+    streamed: u64 = 0,
+    is_silently_cut: bool = false,
+    server_reads_nothing: bool = false,
+    client_sends_nothing: bool = false,
+    most_per_step: Option<u64> = .None,
+}
+
+fn FakeSocket.flush(mut s: FakeSocket, socket: std.os.Fd) needs { std.sys.Net } {
+    s.to_client.consume(std.sys.Net.send_vectored2(socket, s.to_client, []) ?? 0)
+}
+
+struct FakeBlock { session: str, id: str, text: str }
+
+struct FakeStream { token: u8, nonce: u64, block: str, bytes: Vec<u8>, kept: bool = true, instance: u64 }
+
+fn fake_server(blocks: [str]) -> FakeServer {
+    FakeServer { blocks: [FakeBlock { session: "session:one", id: id.clone(), text: "" } for id in blocks] }
+}
+
+fn FakeServer.secret(mut p: FakeServer) -> u8 {
+    let n = p.next_secret
+    p.next_secret = if n == 255 { 1 } else { n + 1 }
+    n
+}
+
+fn FakeServer.replace(mut p: FakeServer) {
+    p.instance += 1
+    p.attached.clear()
+    p.unused_tickets.clear()
+    p.held_answers.clear()
+    for b in mut p.blocks {
+        p.past_blocks.push(b.clone())
+        b.text = "run${p.instance} "
+    }
+    for stream in mut p.streams {
+        stream.kept = false
+        stream.instance = p.instance - 1
+    }
+}
+
+fn FakeServer.print(mut p: FakeServer, block: str, text: str) {
+    for b in mut p.blocks { if b.id == block { b.text.push(text) } }
+    for stream in mut p.streams { if stream.block == block && stream.instance == p.instance { stream.bytes.push_str(text) } }
+}
+
+fn FakeServer.text_of(p: FakeServer, block: str) -> str {
+    match p.blocks.find_index({ b => b.id == block }) { .Some(i) => p.blocks[i].text.clone(), .None => "" }
+}
+
+fn FakeServer.at(p: FakeServer, socket: u64) -> Option<u64> { p.sockets.find_index { s => s.id == socket } }
+
+fn FakeServer.frame(mut p: FakeServer, i: u64, opcode: u8, payload: [u8]) {
+    p.sockets[i].to_client.push_bytes(http.ws_encode_frame(true, opcode, payload, .None).view_of())
+}
+
+fn FakeServer.say(mut p: FakeServer, i: u64, text: str) { p.frame(i, 1, std.bytes.of_str(text)) }
+
+fn FakeServer.close_with(mut p: FakeServer, i: u64, code: u16, reason: str) {
+    let payload: Vec<u8> = [(code >> 8).to_u8(), (code & 0xFF).to_u8()]
+    payload.push_str(reason)
+    p.frame(i, 8, payload)
+}
+
+fn FakeServer.babble(mut p: FakeServer, i: u64, kind: u64) {
+    match kind {
+        0 => p.sockets[i].to_client.push_bytes([0xF1u8, 3, 7, 7, 7]),
+        1 => p.sockets[i].to_client.push_bytes([0x82u8, 0x85, 1, 2, 3, 4, 5, 6, 7, 8, 9]),
+        2 => p.frame(i, 0, b"the rest of nothing"),
+        3 => if p.sockets[i].is_control { p.frame(i, 1, b"{\"type\":") } else { p.close_with(i, 1011, "broken") },
+        _ => p.close_with(i, 1001, "keepalive timeout"),
+    }
+}
+
+fn FakeServer.event(mut p: FakeServer, event: str) {
+    p.seq += 1
+    for i in 0..p.sockets.len() {
+        if p.sockets[i].is_control && p.sockets[i].upgraded {
+            p.say(i, "{\"type\":\"event\",\"seq\":${p.seq},\"payload\":$event}")
+        }
+    }
+}
+
+fn FakeServer.receive(mut p: FakeServer, socket: u64, bytes: [u8]) {
+    let .Some(i) = p.at(socket) else { return }
+    p.sockets[i].from_client.push_bytes(bytes)
+    if p.sockets[i].server_reads_nothing { return }
+    if !p.sockets[i].upgraded {
+        let head = str.from_utf8_lossy(p.sockets[i].from_client)
+        let end = head.find("\r\n\r\n") ?? return
+        if p.is_not_rex {
+            p.sockets[i].to_client.push_str("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nHello")
+            return
+        }
+        p.sockets[i].is_control = head.starts_with("GET /api/control ")
+        p.sockets[i].upgraded = true
+        p.sockets[i].from_client.consume(end + 4)
+        p.sockets[i].to_client.push_str(upgrade_answer(head, field(head, "Sec-WebSocket-Protocol: ")))
+    }
+    while next_frame(mut p.sockets[i].from_client, 1_000_000) is .Some(frame) {
+        match frame.opcode {
+            1 => p.on_text(i, str.from_utf8_lossy(frame.payload)),
+            2 => p.on_binary(i, frame.payload),
+            9 => p.frame(i, 10, frame.payload),
+            _ => {}
+        }
+    }
+}
+
+fn upgrade_answer(request: str, protocol: str) -> str {
+    let accepted = http.websocket_accept_key(field(request, "Sec-WebSocket-Key: "))
+    let head = "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket"
+    "$head\r\nSec-Websocket-Accept: $accepted\r\nSec-Websocket-Protocol: $protocol\r\n\r\n"
+}
+
+fn next_frame(mut from: Vec<u8>, max_message: u64) -> Option<http.WsFrame> {
+    let .Frame { frame, consumed } = http.ws_decode_frame(from, max_message) else { return .None }
+    from.consume(consumed)
+    .Some(frame)
+}
+
+fn field(head: str, name: str) -> str {
+    let at = head.find(name) ?? head.len()
+    if at == head.len() { return "" }
+    let rest = head[at + name.len()..head.len()]
+    rest[0..rest.find("\r") ?? 0].clone()
+}
+
+fn FakeServer.on_text(mut p: FakeServer, i: u64, text: str) {
+    let .Ok(message) = try std.json.decode_value_bytes(text, 32) else { return assert false }
+    if text_at(message, "type") == "hello" {
+        p.seq = 0
+        let resumed = p.resumes_clients && text_at(message, "reconnect_token") != ""
+        if !resumed { p.attached.clear() }
+        let secret = p.secret()
+        p.say(i, control_welcome("client:1", "secret-$secret", resumed))
+        return
+    }
+    let id = text_at(message, "id")
+    let method = text_at(message, "method")
+    p.requests.push(method.clone())
+    let .Some(payload) = message.get_view("payload") else { return assert false }
+    let session = text_at(payload, "session_id")
+    let block = text_at(payload, "block_id")
+    if method == "client.action" && payload.get_view("args") is .Some(args) { p.typed.push(text_at(args, "data")) }
+    let answer = match method {
+        "session.bootstrap" => {
+            p.attached.push("session:one")
+            bootstrap_answer("client:1", "run-${p.instance}", "$SESSION_ONE,$SESSION_TWO")
+        }
+        "session.attach" => {
+            p.attached.push(session.clone())
+            "\"payload\":{\"client_id\":\"client:1\",\"view\":$EMPTY_VIEW}"
+        }
+        "data.connect" => {
+            if !p.attached.contains(session) {
+                r#""error":{"code":"conflict","message":"not attached","status":409}"#
+            } else if !p.blocks.any({ b => b.id == block }) {
+                r#""error":{"code":"not_found","message":"no such block","status":404}"#
+            } else {
+                let secret = p.secret()
+                p.unused_tickets.push((secret, block.clone()))
+                ticket_answer(secret)
+            }
+        }
+        "com.superlogical.terminal.format" => {
+            let whole = p.text_of(block)
+            if whole.len() <= 5 { "\"payload\":{\"content\":${std.json.encode(whole)}}" } else {
+                "\"payload\":{\"content\":${std.json.encode(whole[0..5])},\"id\":9,\"total\":${whole.len()}}"
+            }
+        }
+        "com.superlogical.terminal.blob_read" => {
+            let whole = p.text_of(block)
+            let .Some(args) = payload.get_view("args") else { return assert false }
+            let .Some(offset) = args.get_view("offset") else { return assert false }
+            let from = offset.as_u64() ?? 0
+            let to = std.num.min(whole.len(), from + 5)
+            let part = std.json.encode(whole[from..to])
+            "\"payload\":{\"id\":9,\"data\":$part,\"total\":${whole.len()},\"eof\":${to == whole.len()}}"
+        }
+        _ => "\"payload\":{\"echo\":\"$method\"}",
+    }
+    let response = "{\"type\":\"response\",\"id\":\"$id\",\"seq\":${p.seq},$answer}"
+    let waits_for_person = method == "client.action" && !text_at(payload, "action").contains(".")
+    if waits_for_person || p.holds_answers && method != "session.bootstrap" {
+        p.held_answers.push((p.sockets[i].id, response))
+    } else { p.say(i, response) }
+}
+
+fn FakeServer.let_go(mut p: FakeServer, k: u64) {
+    let .Some((socket, text)) = p.held_answers.try_remove(k) else { return }
+    if p.at(socket) is .Some(i) { p.say(i, text) }
+}
+
+fn FakeServer.let_go_of_all(mut p: FakeServer) { while p.held_answers.len() > 0 { p.let_go(0) } }
+
+fn FakeServer.destroy_and_restore(mut p: FakeServer, session: str) {
+    p.attached.retain({ s => s != session })
+    p.event("{\"type\":\"session_destroyed\",\"payload\":{\"session_id\":\"$session\"}}")
+    for i in 0..p.sockets.len() {
+        let .Some(s) = p.sockets[i].stream else { continue }
+        let block = p.streams[s].block.clone()
+        if p.blocks.any({ b => b.id == block && b.session == session }) {
+            p.streams[s].kept = false
+            p.sockets[i].stream = .None
+            p.close_with(i, 4000, "block closed")
+        }
+    }
+}
+
+const EMPTY_VIEW: str = r#"{"session_id":"session:one","revision":1,"label":"one","windows":[]}"#
+const SESSION_ONE: str = r#"{"session_id":"session:one","label":"one"}"#
+priv const SESSION_TWO: str = r#"{"session_id":"session:two","label":"two"}"#
+
+fn control_welcome(client: str, token: str, resumed: bool) -> str {
+    let who = "{\"id\":\"$client\",\"reconnect_token\":\"$token\",\"resumed\":$resumed}"
+    let limits = r#"{"max_message_bytes":1048576}"#
+    "{\"type\":\"welcome\",\"protocol\":\"rex.control.v1\",\"limits\":$limits,\"client\":$who,\"api_revision\":31}"
+}
+
+fn bootstrap_answer(client: str, instance: str, sessions: str) -> str {
+    let answers = "\"attach_all\":{\"sessions\":[$sessions]},\"selected_session\":{\"view\":$EMPTY_VIEW}"
+    "\"payload\":{\"client_id\":\"$client\",\"server_status\":{\"instance_id\":\"$instance\"},$answers}"
+}
+
+fn ticket_answer(secret: u8) -> str {
+    "\"payload\":{\"ticket\":\"${std.enc.base64_str(Vec.filled<u8>(16, secret), .UrlNoPad)}\",\"expires_in_ms\":60000}"
+}
+
+fn text_at(v: std.json.Value, key: str) -> str {
+    match v.get_view(key) { .Some(field) => field.as_str() ?? "", .None => "" }
+}
+
+fn FakeServer.on_binary(mut p: FakeServer, i: u64, message: Vec<u8>) {
+    let secret = message[1]
+    if message[0] == 1 {
+        let ticket = p.unused_tickets.find_index { t => t.0 == secret }
+        if ticket is .Some(at) && p.unused_tickets.try_remove(at) is .Some((_, block)) { p.open_stream(i, block) }
+        else { p.reject(i, 1) }
+        return
+    }
+    let count = std.bytes.load_u64_le(message, 17)
+    let .Some(s) = p.streams.find_index { s => s.token == secret && s.kept } else {
+        p.reject(i, 1)
+        return
+    }
+    if count > p.streams[s].bytes.len() {
+        p.reject(i, 5)
+        return
+    }
+    p.streams[s].token = p.secret()
+    p.sockets[i].stream = .Some(s)
+    p.sockets[i].streamed = count
+    p.welcome(i, s)
+}
+
+fn FakeServer.open_stream(mut p: FakeServer, i: u64, block: str) {
+    let nonce = p.next_secret.to_u64() + 1000
+    let bytes = rex.native.plain_snapshot(80, 24, std.bytes.of_str(p.text_of(block)))
+    if p.snapshots_are_unreadable { bytes[8] = 9 }
+    if p.snapshots_claim_too_much { for at in 12..16 { bytes[at] = 0xFF } }
+    bytes.push_str("\x1b_rex1;$nonce;{\"type\":\"resize\",\"cols\":80,\"rows\":24}\x1b\\")
+    p.streams.push(FakeStream { token: p.secret(), nonce, block: block.clone(), bytes: move bytes, instance: p.instance })
+    p.sockets[i].stream = .Some(p.streams.len() - 1)
+    p.sockets[i].streamed = 0
+    p.welcome(i, p.streams.len() - 1)
+}
+
+fn FakeServer.welcome(mut p: FakeServer, i: u64, s: u64) {
+    let out: Vec<u8> = [0x81u8]
+    out.push_bytes(Vec.filled<u8>(16, p.streams[s].token))
+    out.push_bytes([0u8, 0, 0, 0x60, 0xea, 0, 0])
+    out.push_u64_le(p.streams[s].nonce)
+    p.frame(i, 2, out)
+}
+
+fn FakeServer.reject(mut p: FakeServer, i: u64, reason: u8) {
+    p.frame(i, 2, [0x82u8, reason])
+    p.close_with(i, 1008, "data handshake rejected")
+}
+
+fn FakeServer.stream_on(mut p: FakeServer, most: u64) {
+    if p.sends_no_output { return }
+    for i in 0..p.sockets.len() {
+        let .Some(s) = p.sockets[i].stream else { continue }
+        if p.sockets[i].is_silently_cut { continue }
+        let from = p.sockets[i].streamed
+        let to = std.num.min(p.streams[s].bytes.len(), from + most)
+        if from == to { continue }
+        let part = p.streams[s].bytes[from..to].to_vec()
+        p.frame(i, 2, part)
+        p.sockets[i].streamed = to
+    }
+}

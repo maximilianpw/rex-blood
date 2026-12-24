@@ -1,7 +1,5 @@
 namespace rex.link
 
-/// The ports of one host that this computer listens for, and the connections that came in there. What it asks the server goes
-/// over the host's control connection: `requests` holds what to send, and the answers come back to `on_answer`.
 struct Tunnels {
     forwards: Vec<Forward> = [],
     connections: Vec<ForwardedConnection> = [],
@@ -9,12 +7,10 @@ struct Tunnels {
     rng: std.rand.Rng,
     next_number: u64 = 1,
     is_online: bool = false,
-    /// Who we are to the server. It is somebody else after a long absence.
+    /// Another one after a long absence.
     client_id: str = "",
-    /// How many more connections may come in.
     room: u64 = MAX_CONNECTIONS,
-    /// How many bytes may still be read before the terminals get a turn.
-    budget: u64 = TUNNEL_TURN,
+    budget: u64 = MAX_BYTES_PER_TURN,
     requests: Vec<(u64, rex.wire.Request)> = [],
     asked: Vec<(u64, TunnelCall)> = [],
     events: Vec<(ForwardId, ForwardEvent)> = [],
@@ -30,11 +26,10 @@ priv struct Forward {
     watched: u8 = 0,
     /// The server's end. Without one, connections wait in the listener's queue.
     block: Option<str> = .None,
-    /// Makes asking for the block twice as good as once, for as long as the server knows this client.
+    /// For a key that it knows, the server gives back the block it has made before.
     key: str,
     is_announced: bool = false,
     ask_again_at: Option<u64> = .None,
-    /// Until when nothing can be accepted, because this computer has no file descriptors left.
     rests_until: u64 = 0,
     is_over: bool = false,
 }
@@ -44,18 +39,15 @@ priv enum TunnelCall {
     Attach { forward: ForwardId },
     Make { forward: ForwardId, session: str },
     Ticket { connection: u64 },
-    /// What a rex-blood left there that was killed, or whose host was away when it stopped.
     FindLost { session: str },
     CloseBlock,
 }
 
-/// How many connections all forwards carry at once. Further ones wait in the listeners' queues.
 priv const MAX_CONNECTIONS: u64 = 256
-/// How many more one host may have that are leaving.
 priv const MAX_LEAVING: u64 = 128
-/// Requests of the tunnels have this bit in their `id`, which those of the window never have.
+/// Tells the ids of the tunnels' requests from those of the window.
 priv const TUNNEL_CALLS: u64 = 1 << 63
-priv const TUNNEL_TURN: u64 = 1_048_576
+priv const MAX_BYTES_PER_TURN: u64 = 1_048_576
 priv const OPEN_TIMEOUT: u64 = 20 * SECOND
 priv const LOOK_EVERY: u64 = SECOND
 priv const PROBE_SECONDS: i32 = 10
@@ -75,7 +67,6 @@ priv fn Forward.release(move f: Forward) needs { std.sys.Net } {
     std.sys.Net.close_quiet(move listener)
 }
 
-/// How many of the 256 places are taken here.
 fn Tunnels.places(t: Tunnels) -> u64 { t.connections.count { c => !c.is_leaving() } }
 
 fn Tunnels.start(mut t: Tunnels, id: ForwardId, session: str, host_port: u16) needs { std.sys.Net } {
@@ -91,7 +82,6 @@ fn Tunnels.start(mut t: Tunnels, id: ForwardId, session: str, host_port: u16) ne
     if t.is_online { t.make_block(t.forwards.len() - 1) }
 }
 
-/// On the loopback address only. Another port is as good when this one is taken.
 priv fn open_listener(port: u16) -> Option<std.os.Fd> needs { std.sys.Net } {
     // A program here may have the port on ::1 alone, which is where browsers look first for "localhost".
     if !is_taken(std.sys.SocketAddr.localhost_v6(port)) && listen_at(port) is .Some(listener) { return .Some(move listener) }
@@ -106,7 +96,8 @@ priv fn is_taken(address: std.sys.SocketAddr) -> bool needs { std.sys.Net } {
 }
 
 priv fn listen_at(port: u16) -> Option<std.os.Fd> needs { std.sys.Net } {
-    let opened: Option<std.os.Fd> = try std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions { backlog: 1024 })
+    let options = std.sys.ListenOptions { backlog: 1024 }
+    let opened: Option<std.os.Fd> = try std.sys.Net.listen(std.sys.SocketAddr.localhost(port), options)
     let .Some(listener) = move opened else { return .None }
     if (try std.sys.Net.set_nonblocking(listener, true)).is_ok() { return .Some(move listener) }
     std.sys.Net.close_quiet(move listener)
@@ -115,7 +106,7 @@ priv fn listen_at(port: u16) -> Option<std.os.Fd> needs { std.sys.Net } {
 
 priv fn Tunnels.new_number(mut t: Tunnels) -> u64 {
     let number = t.next_number
-    // Two bits of a poller's 31 say which socket it is.
+    // Two of the 31 bits in a poller's token say which socket it is.
     t.next_number = (number + 1) & 0x1FFF_FFFF
     number
 }
@@ -128,16 +119,14 @@ fn Tunnels.stop(mut t: Tunnels, id: ForwardId) {
     t.close_block(i)
 }
 
-/// The server's end is gone and doesn't come back.
 priv fn Tunnels.end(mut t: Tunnels, i: u64, why: str) {
     t.events.push((t.forwards[i].id, .Ended { why: why.clone() }))
     t.stop(t.forwards[i].id)
 }
 
-/// Asks the server to forget everything. `is_settled` says when it has.
 fn Tunnels.stop_all(mut t: Tunnels) { for i in 0u64..t.forwards.len() { t.stop(t.forwards[i].id) } }
 
-/// Whether nothing of the tunnels is left on the server, as far as anyone can know.
+/// As far as anyone can know, nothing of the tunnels is left on the server.
 fn Tunnels.is_settled(t: Tunnels) -> bool { !t.asked.any({ asked => asked.1 is .CloseBlock | .Make { .. } }) }
 
 priv fn Tunnels.find_forward(t: Tunnels, id: ForwardId) -> Option<u64> { t.forwards.find_index { f => f.id == id && !f.is_over } }
@@ -153,7 +142,6 @@ priv fn Tunnels.close_block(mut t: Tunnels, i: u64) {
     t.ask(.CloseBlock, rex.wire.ask.close_block(t.forwards[i].session, block, .No))
 }
 
-/// Asks for the server's end, in place of the one before if there was one.
 priv fn Tunnels.make_block(mut t: Tunnels, i: u64) {
     t.close_block(i)
     t.forwards[i].ask_again_at = .None
@@ -166,7 +154,6 @@ fn Tunnels.on_online(mut t: Tunnels, client_id: str) {
     for i in 0u64..t.forwards.len() { if !t.forwards[i].is_over { t.make_block(i) } }
 }
 
-/// What was being carried ends. The listeners stay, and who connects there waits.
 fn Tunnels.on_offline(mut t: Tunnels) {
     t.is_online = false
     for connection in mut t.connections { connection.relay.abort(mut t.rng) }
@@ -178,7 +165,6 @@ fn Tunnels.on_session_gone(mut t: Tunnels, session: str) {
     }
 }
 
-/// When a session is closed, its blocks are named first.
 fn Tunnels.on_block_closed(mut t: Tunnels, block: str) {
     for i in 0u64..t.forwards.len() {
         if t.forwards[i].block == .Some(block.clone()) { t.end(i, "Its session was closed, or somebody closed it on the host.") }
@@ -219,12 +205,13 @@ fn Tunnels.on_answer(mut t: Tunnels, id: u64, result: Result<std.json.Value, Cal
             let lost = rex.wire.read_lost_tunnels(value) ?? Vec.new()
             for block in lost { t.ask(.CloseBlock, rex.wire.ask.close_block(session, block, .No)) }
         }
-        .Ticket { connection } => if t.connections.find_index({ c => c.number == connection }) is .Some(i) { t.on_ticket(i, result, now) }
+        .Ticket { connection } => if t.connections.find_index({ c => c.number == connection }) is .Some(i) {
+            t.on_ticket(i, result, now)
+        }
         .CloseBlock => {}
     }
 }
 
-/// Whether the server did what forward `i` needs. If not, sees to what happens next.
 priv fn Tunnels.was_done(mut t: Tunnels, i: u64, result: Result<std.json.Value, CallError>, now: u64) -> bool {
     match result {
         .Ok(_) => return true,
@@ -250,9 +237,8 @@ priv fn Tunnels.on_ticket(mut t: Tunnels, i: u64, result: Result<std.json.Value,
     if result is .Err(.Refused(_)) && forward is .Some(f) && t.forwards[f].block is .Some(_) { t.make_block(f) }
 }
 
-/// Adds the requests that are due, before the machine sends what it has.
 fn Tunnels.on_tick(mut t: Tunnels, now: u64) {
-    t.budget = TUNNEL_TURN
+    t.budget = MAX_BYTES_PER_TURN
     for i in 0u64..t.forwards.len() {
         if t.is_online && !t.forwards[i].is_over && t.forwards[i].ask_again_at is .Some(at) && now >= at { t.make_block(i) }
     }
@@ -261,7 +247,6 @@ fn Tunnels.on_tick(mut t: Tunnels, now: u64) {
     }
 }
 
-/// When `on_tick` or `turn` next has something to do.
 fn Tunnels.deadline(t: Tunnels) -> u64 {
     let next = std.u64.MAX
     for f in t.forwards {
@@ -276,10 +261,8 @@ fn Tunnels.deadline(t: Tunnels) -> u64 {
     next
 }
 
-/// Whether forward `f` would take a connection now, but for a rest.
 priv fn Tunnels.accepts(t: Tunnels, f: Forward) -> bool { t.is_online && !f.is_over && f.block is .Some(_) && t.room > 0 }
 
-/// Dials, writes, closes and says what to wait for.
 fn Tunnels.turn(
     mut t: Tunnels,
     mut poller: std.sys.Poller,
@@ -313,7 +296,6 @@ fn Tunnels.turn(
     for connection in mut t.connections { connection.watch(mut poller, opening) }
 }
 
-/// Writes to both sides as much as the kernel takes.
 priv fn Tunnels.pump(mut t: Tunnels, i: u64, now: u64) needs { std.sys.Net, std.os.Libc } {
     t.connections[i].write_to_host()
     while !t.connections[i].is_leaving() && !t.connections[i].relay.for_program().is_empty() {
@@ -330,18 +312,18 @@ priv fn Tunnels.pump(mut t: Tunnels, i: u64, now: u64) needs { std.sys.Net, std.
     let _ = (try std.sys.Net.shutdown_write(t.connections[i].program)).is_ok()
 }
 
-/// If the program `had_ended` its direction before, the host still gets all of that. The kernel tells it by EPIPE in place of
-/// ECONNRESET, even if there is more to read before that end, and only once.
+/// A program that `had_ended` its direction before said all it wanted, and the host still gets that. The kernel tells so by
+/// EPIPE in place of ECONNRESET, even if there is more to read before that end, and only once.
 priv fn Tunnels.on_program_lost(mut t: Tunnels, i: u64, had_ended: bool, now: u64) needs { std.sys.Net, std.os.Libc } {
     if had_ended || t.connections[i].relay.local_ended { t.detach_program(i, now) }
     else if !t.connections[i].is_leaving() { t.connections[i].relay.abort_and_drop(mut t.rng) }
 }
 
-/// Goes on without the program. If too many do, the one whose host has taken nothing for longest ends.
+/// If too many go on without their program, the one whose host has taken nothing for longest ends.
 priv fn Tunnels.detach_program(mut t: Tunnels, i: u64, now: u64) needs { std.sys.Net, std.os.Libc } {
     if t.connections[i].is_leaving() { return }
     t.connections[i].stage = .Leaving { since: now, left: t.connections[i].left_for_host() }
-    t.connections[i].look_at = now + END_TIME
+    t.connections[i].look_at = now + LOOK_FOR_PROGRESS_EVERY
     t.room += 1
     if t.connections.count({ c => c.is_leaving() && !c.relay.is_over() }) <= MAX_LEAVING { return }
     let (longest, oldest) = (std.u64.MAX, i)
@@ -371,8 +353,8 @@ fn Tunnels.on_ready(mut t: Tunnels, event: std.sys.PollEvent, mut buffer: std.by
     if end == PROGRAM && t.connections[i].program_watched == ONLY_ITS_END {
         // A hangup without an error is both sides' end, and the host may still be taking what the program said.
         if event.error {
-            let had_ended = (try std.os.get_option(t.connections[i].program, std.os.SOL_SOCKET, std.os.SO_ERROR)) == .Ok(std.os.EPIPE)
-            t.on_program_lost(i, had_ended, now)
+            let error = try std.os.get_option(t.connections[i].program, std.os.SOL_SOCKET, std.os.SO_ERROR)
+            t.on_program_lost(i, error == .Ok(std.os.EPIPE), now)
         } else if event.hangup { t.detach_program(i, now) }
         return
     }

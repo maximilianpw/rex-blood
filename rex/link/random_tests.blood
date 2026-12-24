@@ -1,0 +1,134 @@
+namespace rex.link
+
+priv const LONGEST_WAIT: u64 = 8 * SECOND
+
+priv fn disturb_socket(mut w: World, mut t: std.Tape) {
+    if w.server.sockets.is_empty() { return }
+    let i = t.pick(w.server.sockets.len())
+    match t.pick(9) {
+        0 | 1 => w.drop_socket(i),
+        2 => w.server.sockets[i].is_silently_cut = true,
+        3 => w.server.sockets[i].server_reads_nothing = true,
+        4 => w.server.sockets[i].client_sends_nothing = true,
+        5 | 6 => w.server.sockets[i].most_per_step = .Some(t.uint_span(0, 40)),
+        7 => w.server.babble(i, t.pick(5)),
+        _ => {
+            w.server.sockets[i].client_sends_nothing = false
+            w.server.sockets[i].most_per_step = .None
+        }
+    }
+}
+
+priv fn disturb_server(mut w: World, mut t: std.Tape) {
+    match t.pick(10) {
+        0 => w.server.sends_no_output = !w.server.sends_no_output,
+        1 => w.server.is_not_rex = !w.server.is_not_rex,
+        2 => w.server_is_down = !w.server_is_down,
+        3 | 4 => for stream in mut w.server.streams { if t.draw<bool>() { stream.kept = false } },
+        5 | 6 => w.server.destroy_and_restore(if t.draw<bool>() { "session:one" } else { "session:two" }),
+        _ => {
+            w.server.replace()
+            let i: u64 = 0
+            while i < w.server.sockets.len() {
+                if w.server.sockets[i].is_control || t.draw<bool>() { w.drop_socket(i) } else { i += 1 }
+            }
+        }
+    }
+}
+
+priv fn disturb_answers(mut w: World, mut t: std.Tape) {
+    let count = w.server.held_answers.len()
+    match t.pick(4) {
+        0 => w.server.holds_answers = !w.server.holds_answers,
+        1 | 2 => if count > 0 { w.server.let_go(t.pick(count)) },
+        _ => if count > 0 { let _ = w.server.held_answers.try_remove(t.pick(count)) },
+    }
+}
+
+priv fn disturb_window(mut w: World, mut t: std.Tape) {
+    match t.pick(4) {
+        0 => w.holds_snapshots = !w.holds_snapshots,
+        1 => if w.undecoded.len() > 0 { w.decode(t.pick(w.undecoded.len())) },
+        2 => w.byte_weight = if w.byte_weight is .None { .Some(MAX_UNREAD_PER_PANE / 200) } else { .None },
+        _ => {
+            w.command(.Detach { pane: PaneId { raw: 1 } })
+            w.attach_again(0)
+        }
+    }
+}
+
+priv fn mend(mut w: World) {
+    w.holds_snapshots = false
+    w.byte_weight = .None
+    w.server_is_down = false
+    w.server.sends_no_output = false
+    w.server.is_not_rex = false
+    w.server.holds_answers = false
+    w.server.let_go_of_all()
+}
+
+priv fn attach_ended(mut w: World) {
+    for i in 0..w.shown.len() { if w.shown[i].state.starts_with("ended") { w.attach_again(i) } }
+}
+
+priv fn World.have_one_answer(w: World, ids: Vec<u64>) -> bool { ids.all({ id => w.answers(id).len() == 1 }) }
+
+test "through any trouble a pane shows each byte once and in order, and all is well soon after it" {
+    verify.property(seed: 4501, trials: 3000) { mut t =>
+        let w = world(fake_server(["block:a", "block:b"]))
+        w.server.blocks[1].session = "session:two"
+        w.server.resumes_clients = t.draw<bool>()
+        w.server.snapshots_are_unreadable = t.pick(5) == 0
+        w.attach(1, "session:one", "block:a")
+        w.attach(2, "session:two", "block:b")
+        // The fake server hands out text in very small parts.
+        let longest_line: u64 = if w.server.snapshots_are_unreadable { 1 } else { 60 }
+        let (typed, refused, given_up, calls): (Vec<u64>, Vec<u64>, Vec<u64>, Vec<u64>) = ([], [], [], [])
+        let in_order = true
+        for n in 0u64..t.uint_span(0, 70) {
+            match t.pick(17) {
+                0 | 1 | 2 => w.server.print("block:a", "a$n "),
+                3 | 4 => w.server.print("block:b", "b$n ".repeat(t.uint_span(1, longest_line))),
+                5 | 6 => disturb_socket(mut w, mut t),
+                7 => disturb_server(mut w, mut t),
+                8 | 9 => disturb_answers(mut w, mut t),
+                10 | 11 => disturb_window(mut w, mut t),
+                12 => w.chat(t.uint_span(1, 30)),
+                13 => calls.push(w.call(if t.pick(4) == 0 { question() } else { rex.wire.ask.list_sessions() })),
+                _ => {
+                    let i = t.pick(2)
+                    let is_live = w.online && w.shown[i].state == "live"
+                    let id = w.type_in(i)
+                    if is_live { typed.push(id) } else { refused.push(id) }
+                }
+            }
+            attach_ended(mut w)
+            w.advance(t.uint_span(0, 3 * SECOND), t.uint_span(1, 400))
+            if !w.server.snapshots_are_unreadable && !w.is_in_order() { in_order = false }
+            for id in typed {
+                if w.answers(id) == ["lost"] && !w.server.typed.contains("$id") && !given_up.contains(id) { given_up.push(id) }
+            }
+        }
+        mend(mut w)
+        // Either the network tells which connections are gone, or the machine has to find out.
+        let is_told = t.draw<bool>()
+        if is_told { while w.server.sockets.len() > 0 { w.drop_socket(0) } }
+        let is_quick = is_told && !w.server.snapshots_are_unreadable
+        for _ in 0u64..(if is_quick { (LONGEST_WAIT + 2 * SECOND) / (SECOND / 10) } else { 300 }) {
+            attach_ended(mut w)
+            w.advance(if is_quick { SECOND / 10 } else { SECOND / 2 }, 100_000)
+        }
+        let is_well = w.online && if w.server.snapshots_are_unreadable { w.is_complete() } else { w.is_right() }
+        w.wait(70)
+        let still_well = if w.server.snapshots_are_unreadable { w.is_complete() } else { w.is_right() }
+        // Nobody may ever answer a question, but no call outlives its connection.
+        let is_settled = !is_told || w.have_one_answer(typed) && w.have_one_answer(calls)
+        let is_clean = w.leaves_nothing() && w.have_one_answer(typed) && w.have_one_answer(calls)
+        let kept_back = refused.all({ id => w.answers(id) == ["not sent"] && !w.server.typed.contains("$id") })
+        let never_late = given_up.all({ id => !w.server.typed.contains("$id") })
+        let once = typed.all({ id =>
+            w.answers(id) != ["not sent"] && w.server.typed.count({ text => text == "$id" }) <= 1
+        })
+        in_order && is_well && still_well && is_settled && is_clean && kept_back && never_late && once
+    }
+}

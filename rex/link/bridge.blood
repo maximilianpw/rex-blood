@@ -4,18 +4,14 @@ priv struct Mailbox {
     orders: Vec<Order> = [],
     jobs: Vec<Job> = [],
     events: Vec<Event> = [],
-    /// How many bytes of terminal contents and output wait in `events`, by pane.
     unread: Vec<(PaneId, u64)> = [],
-    /// The doorbell rang and nobody drained since.
     rung: bool = false,
-    /// A pane has so much unread output that its socket isn't read.
-    choked: bool = false,
+    is_held_back: bool = false,
     helpers: u64 = 0,
     looking_up: u64 = 0,
     decoding: u64 = 0,
     closing: bool = false,
     poller: Option<std.sys.Poller>,
-    /// Where the servers are that are online now, except those behind a socket file.
     online: Vec<(rex.wire.Endpoint, std.sys.SocketAddr)> = [],
 }
 
@@ -27,12 +23,10 @@ priv enum Order {
     Decoded { opening: u64, pane: PaneId, attempt: u64, contents: Result<rex.native.Restored, rex.native.Rejected> },
 }
 
-/// Joins `Rex.Live` to the threads behind it: one that runs `work` and some that run `help`.
-// Its parts are linear, so it is too. Saying so would stop it from crossing to another thread (Blood 0.0.19).
+// Linear like its parts. Saying so would stop it from crossing to another thread (Blood 0.0.19).
 pub struct Bridge {
     priv mailbox: std.sync.Shared<std.sync.Mutex<Mailbox>>,
     priv waker: std.sys.Waker,
-    /// Wakes one helper for each thing sent, which stands for one of `Mailbox.jobs`.
     priv job_bell: std.sync.Shared<std.sync.Channel<()>>,
 }
 
@@ -60,19 +54,16 @@ pub fn Bridge.release(move b: Bridge) {
     std.sync.Shared.release_with(move job_bell) { move bell => bell.release() }
 }
 
-/// Tells the worker to say goodbye to every host, and the helpers to take no more jobs.
 pub fn Bridge.close(b: Bridge) {
     std.sync.Shared.with_mutex(b.mailbox) { mut mail => mail.closing = true }
     b.waker.wake()
     b.job_bell.with { bell => bell.close() }
 }
 
-/// Whether a helper is inside a job, so that joining it would take a while.
 pub fn Bridge.is_busy(b: Bridge) -> bool {
     std.sync.Shared.with_mutex(b.mailbox) { mut mail => mail.looking_up + mail.decoding > 0 }
 }
 
-/// The address that the server at `endpoint` answers on. Nothing unless it is online, and for a socket file.
 pub fn Bridge.address_of(b: Bridge, endpoint: rex.wire.Endpoint) -> Option<std.sys.SocketAddr> {
     std.sync.Shared.with_mutex(b.mailbox) { mut mail =>
         for (known, address) in mail.online { if known == endpoint { return .Some(address) } }
@@ -92,12 +83,12 @@ pub layer Rex.Live(bridge: Bridge): Rex {
     fn close(host: HostId) { bridge.order(.Close { host }) }
     fn send(host: HostId, move command: Command) { bridge.order(.Command { host, command: move command }) }
     fn drain(mut events: Vec<Event>) {
-        let was_choked = std.sync.Shared.with_mutex(bridge.mailbox) { mut mail =>
+        let was_held_back = std.sync.Shared.with_mutex(bridge.mailbox) { mut mail =>
             events.append_move(std.mem.take(mut mail.events))
             mail.unread.clear()
             mail.rung = false
-            std.mem.replace(mut mail.choked, false)
+            std.mem.replace(mut mail.is_held_back, false)
         }
-        if was_choked { bridge.waker.wake() }
+        if was_held_back { bridge.waker.wake() }
     }
 }

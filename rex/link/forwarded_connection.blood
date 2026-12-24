@@ -1,6 +1,5 @@
 namespace rex.link
 
-/// A connection that came in on a forwarded port, and the data socket that carries it.
 struct ForwardedConnection {
     number: u64,
     forward: ForwardId,
@@ -12,7 +11,6 @@ struct ForwardedConnection {
     is_connected: bool = false,
     dial_at: Option<u64> = .None,
     open_by: u64,
-    /// When to look again whether the program is still there, or whether the host takes what it said.
     look_at: u64 = 0,
     relay: Relay = Relay {},
 }
@@ -20,24 +18,19 @@ struct ForwardedConnection {
 @derive(Copy, Eq)
 priv enum Stage {
     Open,
-    /// The program was told that the host won't say more.
     ProgramToldEnd,
-    /// The program has closed after it had said all, or it has heard all too. The host still takes what it said, but others get
-    /// the place. At `since` that much of it was left here and in the kernel, and it hasn't become less since then.
+    /// The host still takes what the program said. `left` of it was here and in the kernel at `since`, and no less since then.
     Leaving { since: u64, left: (u64, u64) },
 }
 
-// The last two bits of a poller's token.
 priv const LISTENER: u64 = 0
 priv const PROGRAM: u64 = 1
 priv const HOST: u64 = 2
-/// Tells the tunnels' sockets from a machine's in the lower half of a poller's token.
+/// In the lower half of a poller's token, this bit tells the tunnels' sockets from a machine's.
 priv const TUNNEL_SOCKETS: u64 = 1 << 31
 priv const REDIAL_EVERY: u64 = SECOND / 20
-/// How long a host may take to close once both sides have said all they wanted.
-priv const END_TIME: u64 = 5 * SECOND
-/// How long it may take nothing while it hasn't got all of that.
-priv const SLOW_END_TIME: u64 = 120 * SECOND
+priv const LOOK_FOR_PROGRESS_EVERY: u64 = 5 * SECOND
+priv const MAX_STILL_TIME: u64 = 120 * SECOND
 
 fn token_of(opening: u64, number: u64, end: u64) -> std.sys.Token {
     std.sys.Token { raw: (opening << 32) | TUNNEL_SOCKETS | (number << 2) | end }
@@ -49,17 +42,21 @@ fn ForwardedConnection.release(move c: ForwardedConnection) needs { std.sys.Net 
     if move host is .Some(fd) { std.sys.Net.close_quiet(move fd) }
 }
 
-/// Whether the program could be gone without a word, because it has said all or isn't read.
-fn ForwardedConnection.may_be_deserted(c: ForwardedConnection) -> bool { c.relay.is_live() && !c.relay.hears_program() && !c.is_leaving() }
+/// Its socket tells nothing of a program that has said all or isn't read.
+fn ForwardedConnection.may_be_deserted(c: ForwardedConnection) -> bool {
+    c.relay.is_live() && !c.relay.hears_program() && !c.is_leaving()
+}
 
 fn ForwardedConnection.is_leaving(c: ForwardedConnection) -> bool { c.stage is .Leaving { .. } }
 
-/// Whether it is over, and the program has all that came before.
 fn ForwardedConnection.is_done(c: ForwardedConnection) -> bool { c.relay.is_over() && c.relay.for_program().is_empty() }
 
-fn ForwardedConnection.dial(mut c: ForwardedConnection, endpoint: rex.wire.Endpoint, address: Option<std.sys.SocketAddr>, now: u64)
-    needs { std.sys.Net, std.os.Libc }
-{
+fn ForwardedConnection.dial(
+    mut c: ForwardedConnection,
+    endpoint: rex.wire.Endpoint,
+    address: Option<std.sys.SocketAddr>,
+    now: u64,
+) needs { std.sys.Net, std.os.Libc } {
     c.dial_at = .None
     if c.relay.is_over() { return }
     match move start_connecting(endpoint, address) {
@@ -75,7 +72,6 @@ priv fn ForwardedConnection.set_host(mut c: ForwardedConnection, move fd: std.os
     c.is_connected = is_connected
 }
 
-/// Returns how much came.
 fn ForwardedConnection.hear_host(mut c: ForwardedConnection, mut buffer: std.bytes.Bytes, mut rng: std.rand.Rng) -> u64
     needs { std.sys.Net }
 {
@@ -108,13 +104,13 @@ fn ForwardedConnection.write_to_host(mut c: ForwardedConnection) needs { std.sys
     }
 }
 
-/// Goes without the host's close once the host has taken nothing more for long. That it has all doesn't count: a program there
-/// may not have read it yet, and Rex drops that with the connection.
+/// That the host has taken all doesn't count: a program there may not have read it yet, and Rex drops that with the
+/// connection.
 fn ForwardedConnection.close_when_stuck(mut c: ForwardedConnection, mut rng: std.rand.Rng, now: u64) needs { std.os.Libc } {
     if !c.is_leaving() || now < c.look_at { return }
-    c.look_at = now + END_TIME
+    c.look_at = now + LOOK_FOR_PROGRESS_EVERY
     c.look_for_progress(now)
-    if c.stage is .Leaving { since, .. } && now >= since + SLOW_END_TIME { c.relay.close(mut rng) }
+    if c.stage is .Leaving { since, .. } && now >= since + MAX_STILL_TIME { c.relay.close(mut rng) }
 }
 
 fn ForwardedConnection.look_for_progress(mut c: ForwardedConnection, now: u64) needs { std.os.Libc } {
@@ -122,9 +118,7 @@ fn ForwardedConnection.look_for_progress(mut c: ForwardedConnection, now: u64) n
     if c.stage is .Leaving { left, .. } && still < left { c.stage = .Leaving { since: now, left: still } }
 }
 
-/// How much of what the program said is still here, and how much memory the kernel holds for the host. For a socket file that
-/// is more than what is in it, so only that it shrinks says something. Replies to pings make it grow, but they don't bring it
-/// below where it was.
+/// For a socket file the kernel counts more than is in it, so only that it shrinks says something.
 fn ForwardedConnection.left_for_host(c: ForwardedConnection) -> (u64, u64) needs { std.os.Libc } {
     (c.relay.unsent_payload, match c.host { .Some(fd) => held_by_kernel(fd), .None => 0 })
 }

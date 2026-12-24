@@ -1,36 +1,35 @@
 namespace rex.link
 
-/// By when the message that is coming in over a WebSocket must be there.
-///
-/// Every 16 KiB that come give it all of its time again: a slow line may take long over something big, but a server that sends a
-/// byte now and then can't keep anyone waiting.
+/// A message that is coming in has its time anew with every 16 KiB of it: a slow line may take long over something big, but a
+/// server that sends a byte now and then keeps nobody waiting.
 struct MessageDeadline {
-    count: u64 = 0
-    /// How much of the empty line that ends the HTTP response came last.
-    blank: u64 = 0
+    byte_count: u64 = 0
+    http_end_len: u64 = 0
     head: [u8; 10] = [0u8; 10]
     head_len: u64 = 0
     payload_left: u64 = 0
-    /// Where the unfinished message began. Pings can come between its frames.
-    start: Option<u64> = .None
+    /// Pings can come between the frames of the message that began here.
+    message_start: Option<u64> = .None
     is_split: bool = false
     due: Option<Due> = .None
 }
 
 @derive(Copy)
-priv struct Due { start: u64, until: u64, counted: u64 }
+priv struct Due { message_start: u64, until: u64, counted: u64 }
 
 priv const MESSAGE_TIME: u64 = 20 * SECOND
 priv const CONTENTS_TIME: u64 = 30 * SECOND
-priv const PIECE: u64 = 16_384
+priv const PROGRESS_BYTES: u64 = 16_384
 priv const HEAD_END: str = "\r\n\r\n"
 priv const FIRST_CONTROL_OPCODE: u8 = 8
 
 fn MessageDeadline.take(mut d: MessageDeadline, bytes: [u8]) {
     let at: u64 = 0
     while at < bytes.len() {
-        if d.blank < HEAD_END.len() {
-            d.blank = if bytes[at] == HEAD_END.byte(d.blank) { d.blank + 1 } else if bytes[at] == '\r' { 1 } else { 0 }
+        if d.http_end_len < HEAD_END.len() {
+            d.http_end_len = if bytes[at] == HEAD_END.byte(d.http_end_len) { d.http_end_len + 1 }
+                else if bytes[at] == '\r' { 1 }
+                else { 0 }
             at += 1
             continue
         }
@@ -39,7 +38,7 @@ fn MessageDeadline.take(mut d: MessageDeadline, bytes: [u8]) {
             d.payload_left -= some
             at += some
         } else {
-            if d.start is .None { d.start = .Some(d.count + at) }
+            if d.message_start is .None { d.message_start = .Some(d.byte_count + at) }
             d.head[d.head_len] = bytes[at]
             d.head_len += 1
             at += 1
@@ -47,10 +46,9 @@ fn MessageDeadline.take(mut d: MessageDeadline, bytes: [u8]) {
         }
         if d.payload_left == 0 { d.end_frame() }
     }
-    d.count += bytes.len()
+    d.byte_count += bytes.len()
 }
 
-/// Nothing while the start of the frame isn't complete.
 priv fn MessageDeadline.payload_length(d: MessageDeadline) -> Option<u64> {
     if d.head_len < 2 { return .None }
     let short = d.head[1] & 0x7F
@@ -64,24 +62,22 @@ priv fn MessageDeadline.payload_length(d: MessageDeadline) -> Option<u64> {
 priv fn MessageDeadline.end_frame(mut d: MessageDeadline) {
     let is_last = d.head[0] & 0x80 != 0
     if d.head[0] & 0x0F < FIRST_CONTROL_OPCODE { d.is_split = !is_last }
-    if !d.is_split { d.start = .None }
+    if !d.is_split { d.message_start = .None }
     d.head_len = 0
 }
 
-/// Sets the time for what isn't complete yet, once `take` has seen all there is.
 fn MessageDeadline.expect(mut d: MessageDeadline, awaits_contents: bool, now: u64) {
-    let (start, time): (u64, u64) = if awaits_contents { (0, CONTENTS_TIME) } else {
-        let .Some(start) = d.start else {
+    let (message_start, time): (u64, u64) = if awaits_contents { (0, CONTENTS_TIME) } else {
+        let .Some(message_start) = d.message_start else {
             d.due = .None
             return
         }
-        (start, MESSAGE_TIME)
+        (message_start, MESSAGE_TIME)
     }
-    if d.due is .Some(due) && due.start == start && d.count - due.counted < PIECE { return }
-    d.due = .Some(Due { start, until: now + time, counted: d.count })
+    if d.due is .Some(due) && due.message_start == message_start && d.byte_count - due.counted < PROGRESS_BYTES { return }
+    d.due = .Some(Due { message_start, until: now + time, counted: d.byte_count })
 }
 
-/// Counts anew after a time in which nobody read the socket.
 fn MessageDeadline.expect_again(mut d: MessageDeadline, awaits_contents: bool, now: u64) {
     d.due = .None
     d.expect(awaits_contents, now)

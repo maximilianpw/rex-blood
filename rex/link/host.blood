@@ -1,9 +1,8 @@
 namespace rex.link
 
-/// One host the worker looks after, with its open sockets.
 struct Host {
     id: HostId,
-    /// Tells this host from an earlier one with the same `id`.
+    /// Tells it from an earlier host with the same `id`.
     opening: u64,
     endpoint: rex.wire.Endpoint,
     machine: Machine,
@@ -12,12 +11,10 @@ struct Host {
     addresses: HostAddresses,
     tunnels: Tunnels,
     closing: bool,
-    /// Until when the goodbye waits for the server to close the tunnels.
     goodbye_at: Option<u64>,
 }
 
 struct Socket {
-    /// What `Machine` calls it.
     number: u64,
     fd: std.os.Fd,
     address: Option<std.sys.SocketAddr>,
@@ -25,8 +22,7 @@ struct Socket {
     watched: u8,
 }
 
-/// How much one socket may bring before the others get a turn.
-priv const READ_TURN: u64 = 262_144
+priv const MAX_READ_PER_TURN: u64 = 262_144
 
 fn Host.new(id: HostId, opening: u64, move endpoint: rex.wire.Endpoint, identity: Identity, preferred: Option<str>) -> Host
     needs { std.sys.Random }
@@ -79,13 +75,11 @@ fn Host.has_left(h: Host) -> bool {
     h.closing && h.goodbye_at is .None && h.sockets.is_empty() && h.tunnels.connections.is_empty() && h.machine.has_left()
 }
 
-/// When `turn` next has something to do by itself.
 fn Host.deadline(h: Host) -> Option<u64> {
     let next = std.num.min(std.num.min(h.machine.deadline() ?? std.u64.MAX, h.tunnels.deadline()), h.goodbye_at ?? std.u64.MAX)
     if next == std.u64.MAX { .None } else { .Some(next) }
 }
 
-/// Does what the machine asks for. Returns a name to look up when it needs one.
 fn Host.turn(mut h: Host, mut poller: std.sys.Poller, unread: Vec<(PaneId, u64)>, now: u64) -> Option<str>
     needs { std.sys.Poll, std.sys.Net, std.os.Libc }
 {
@@ -101,22 +95,24 @@ fn Host.turn(mut h: Host, mut poller: std.sys.Poller, unread: Vec<(PaneId, u64)>
     h.judge_addresses()
     h.close_sockets(mut poller)
     for s in mut h.sockets {
-        let wants = if s.connected { interest(h.machine.reads(s.number), !h.machine.unsent(s.number).is_empty()) } else { WRITES }
+        let wants = if !s.connected { WRITES } else {
+            interest(h.machine.reads(s.number), !h.machine.unsent(s.number).is_empty())
+        }
         s.watch(mut poller, h.opening, wants)
     }
     h.tunnels.turn(mut poller, h.opening, h.endpoint, h.online_address(), now)
     wanted
 }
 
-/// Passes on what the machine heard for the tunnels, and what they ask. What the window may hear stays in the machine's `events`.
 fn Host.join_tunnels(mut h: Host, now: u64) {
     h.tunnels.on_tick(now)
     let kept: Vec<Event> = Vec.new()
     loop {
         for event in move std.mem.take(mut h.machine.events) { h.overhear(move event, mut kept, now) }
         if h.tunnels.requests.is_empty() { break }
-        // One that can't be sent is answered at once.
-        for (id, request) in move std.mem.take(mut h.tunnels.requests) { h.machine.command(.Call { id, request: move request }, now) }
+        for (id, request) in move std.mem.take(mut h.tunnels.requests) {
+            h.machine.command(.Call { id, request: move request }, now)
+        }
     }
     for (forward, event) in move std.mem.take(mut h.tunnels.events) {
         if !h.closing { kept.push(.Forward { host: h.id, forward, event: move event }) }
@@ -136,7 +132,7 @@ priv fn Host.overhear(mut h: Host, move event: Event, mut kept: Vec<Event>, now:
         .Server { event: .Session { event: .BlockClosed { block_id }, .. }, .. } => h.tunnels.on_block_closed(block_id),
         .Server { .. } | .Pane { .. } | .Forward { .. } => {}
     }
-    // Nobody may hear from a host that is closed, whose ID can be another's by now, except for what they asked before.
+    // A closed host's ID can be another's by now, so nobody hears from it, except for what they asked before.
     if !h.closing || event is .Answered { .. } { kept.push(move event) }
 }
 
@@ -174,7 +170,6 @@ priv fn Host.dial(mut h: Host, number: u64, address: Option<std.sys.SocketAddr>,
     }
 }
 
-/// The host's name was looked up. Sockets may have stopped waiting for it.
 fn Host.on_found(mut h: Host, found: Result<Vec<str>, str>, now: u64) needs { std.sys.Net, std.os.Libc } {
     let .Tcp { host: name, port } = h.endpoint else { return }
     let (addresses, why): (Vec<std.sys.SocketAddr>, str) = match found {
@@ -211,7 +206,6 @@ priv fn Host.close_sockets(mut h: Host, mut poller: std.sys.Poller) needs { std.
 
 priv fn Host.socket_index(h: Host, number: u64) -> Option<u64> { h.sockets.find_index { s => s.number == number } }
 
-/// Where the server is that gives out the tickets for terminals.
 fn Host.online_address(h: Host) -> Option<std.sys.SocketAddr> {
     if !(h.machine.control.phase is .Online { .. }) { return .None }
     h.sockets[h.socket_index(h.machine.control.socket)?].address
@@ -235,7 +229,7 @@ fn Host.on_ready(mut h: Host, event: std.sys.PollEvent, mut buffer: std.bytes.By
     }
     if !event.readable && !event.hangup && !event.error { return }
     let read = 0u64
-    while read < READ_TURN {
+    while read < MAX_READ_PER_TURN {
         match read_some(h.sockets[i].fd, mut buffer) {
             .WouldBlock => return,
             .Bytes { count: 0 } | .Broken { .. } => {
@@ -250,7 +244,7 @@ fn Host.on_ready(mut h: Host, event: std.sys.PollEvent, mut buffer: std.bytes.By
     }
 }
 
-/// Writes what the machine has to say. A broken socket shows up when it is read.
+/// A broken socket shows up when it is read.
 priv fn Host.flush(mut h: Host, i: u64) needs { std.sys.Net } {
     let number = h.sockets[i].number
     while write_some(h.sockets[i].fd, h.machine.unsent(number)) is .Bytes { count } { h.machine.sent(number, count) }

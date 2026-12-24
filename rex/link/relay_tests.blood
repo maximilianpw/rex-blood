@@ -1,28 +1,33 @@
 namespace rex.link
 
-/// The host's half of a data socket, as a Rex server speaks it.
-struct FarEnd { from: Vec<u8>, to: Vec<u8>, is_upgraded: bool, is_welcome: bool, got: Vec<u8>, is_ended: bool, was_closed: Option<u16> }
+struct FarEnd {
+    from: Vec<u8> = [],
+    to: Vec<u8> = [],
+    is_upgraded: bool = false,
+    is_welcome: bool = false,
+    got: Vec<u8> = [],
+    is_ended: bool = false,
+    was_closed: Option<u16> = .None,
+}
 
-fn FarEnd.new() -> FarEnd { FarEnd { from: Vec.new(), to: Vec.new(), is_upgraded: false, is_welcome: false, got: Vec.new(), is_ended: false, was_closed: .None } }
-
-fn FarEnd.say(mut f: FarEnd, opcode: u8, payload: [u8]) { f.to.push_bytes(http.ws_encode_frame(true, opcode, payload, .None).view_of()) }
+fn FarEnd.say(mut f: FarEnd, opcode: u8, payload: [u8]) {
+    f.to.push_bytes(http.ws_encode_frame(true, opcode, payload, .None).view_of())
+}
 
 fn FarEnd.close(mut f: FarEnd, code: u16) { f.say(8, [(code >> 8).to_u8(), (code & 0xFF).to_u8()]) }
 
-/// The first byte of the ticket, once there is one.
 fn FarEnd.hear(mut f: FarEnd, bytes: [u8]) -> Option<u8> {
     f.from.push_bytes(bytes)
     if !f.is_upgraded {
         let head = str.from_utf8_lossy(f.from)
         let end = head.find("\r\n\r\n") ?? return .None
-        assert head.starts_with("GET /api/data ") && field(head, "Sec-WebSocket-Protocol: ") == "rex.data.bytes.v1"
-        f.to.push_str("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nSec-Websocket-Accept: ${http.websocket_accept_key(field(head, "Sec-WebSocket-Key: "))}\r\nSec-Websocket-Protocol: rex.data.bytes.v1\r\nUpgrade: websocket\r\n\r\n")
+        assert head.starts_with("GET /api/data ")
+        f.to.push_str(upgrade_answer(head, "rex.data.bytes.v1"))
         f.from.consume(end + 4)
         f.is_upgraded = true
     }
-    let ticket: Option<u8> = .None
-    while http.ws_decode_frame(f.from, 65_537) is .Frame { frame, consumed } {
-        f.from.consume(consumed)
+    let secret: Option<u8> = .None
+    while next_frame(mut f.from, 65_537) is .Some(frame) {
         if frame.opcode == 8 { f.was_closed = .Some(std.bytes.load_u16_be(frame.payload, 0)) }
         if frame.opcode != 2 { continue }
         if f.is_welcome {
@@ -31,16 +36,15 @@ fn FarEnd.hear(mut f: FarEnd, bytes: [u8]) -> Option<u8> {
             continue
         }
         assert frame.payload.len() == 17 && frame.payload[0] == 1
-        ticket = .Some(frame.payload[1])
+        secret = .Some(frame.payload[1])
         let welcome: Vec<u8> = [0x81u8]
         welcome.push_bytes([7u8; 31])
         f.say(2, welcome)
         f.is_welcome = true
     }
-    ticket
+    secret
 }
 
-/// Carries what both say until `relay` is let in.
 fn FarEnd.let_in(mut f: FarEnd, mut relay: Relay, mut rng: std.rand.Rng) {
     for _ in 0u64..2 {
         let _ = f.hear(relay.for_host().to_vec())
@@ -51,19 +55,27 @@ fn FarEnd.let_in(mut f: FarEnd, mut relay: Relay, mut rng: std.rand.Rng) {
     assert f.is_welcome && relay.phase is .Live
 }
 
-priv fn some_bytes(count: u64, mut rng: std.rand.Rng) -> Vec<u8> { [(rng.next() & 0xFF).to_u8() for _ in 0u64..count] }
+priv fn a_live_relay(mut rng: std.rand.Rng) -> (Relay, FarEnd) {
+    let relay = Relay {}
+    relay.open("localhost", a_ticket(), mut rng)
+    let far = FarEnd {}
+    far.let_in(mut relay, mut rng)
+    (move relay, move far)
+}
 
-priv fn a_ticket() -> rex.wire.Ticket fails { rex.wire.Malformed } { rex.wire.Ticket.parse(std.enc.base64_str([9u8; 16], .UrlNoPad))? }
+fn some_bytes(count: u64, mut rng: std.rand.Rng) -> Vec<u8> { [(rng.next() & 0xFF).to_u8() for _ in 0u64..count] }
 
-priv fn below(mut rng: std.rand.Rng, bound: u64) -> u64 { rng.next() % bound }
+priv fn a_ticket() -> rex.wire.Ticket { rex.wire.Ticket { bytes: [9u8; 16] } }
+
+fn below(mut rng: std.rand.Rng, bound: u64) -> u64 { rng.next() % bound }
 
 test "bytes cut into any pieces arrive whole both ways, and each side hears of the other's end" {
     for seed in 0u64..60 {
         let rng = std.rand.seeded(seed)
         let (up, down) = (some_bytes(below(mut rng, 90_000), mut rng), some_bytes(below(mut rng, 90_000), mut rng))
         let relay = Relay {}
-        relay.open("localhost", a_ticket()?, mut rng)
-        let far = FarEnd.new()
+        relay.open("localhost", a_ticket(), mut rng)
+        let far = FarEnd {}
         let (sent, told, far_done, got): (u64, u64, bool, Vec<u8>) = (0, 0, false, Vec.new())
         let steps = 0u64
         while !relay.is_over() || !relay.for_program().is_empty() {
@@ -91,7 +103,11 @@ test "bytes cut into any pieces arrive whole both ways, and each side hears of t
                     let count = std.num.min(far.to.len(), 1 + below(mut rng, 40_000))
                     let part = far.to[..count].to_vec()
                     far.to.consume(count)
-                    if relay.hears_host() { relay.on_host(part, mut rng) } else { assert part.is_empty() || relay.is_over() || relay.for_program().len() >= MAX_HELD }
+                    if relay.hears_host() {
+                        relay.on_host(part, mut rng)
+                    } else {
+                        assert part.is_empty() || relay.is_over() || relay.for_program().len() >= MAX_HELD
+                    }
                 }
                 _ => {
                     let count = std.num.min(relay.for_program().len(), 1 + below(mut rng, 40_000))
@@ -111,8 +127,8 @@ test "whatever a host sends, a connection ends and nothing traps" {
     for seed in 0u64..300 {
         let rng = std.rand.seeded(seed)
         let relay = Relay {}
-        relay.open("localhost", a_ticket()?, mut rng)
-        let far = FarEnd.new()
+        relay.open("localhost", a_ticket(), mut rng)
+        let far = FarEnd {}
         if seed % 2 == 0 { far.let_in(mut relay, mut rng) } else { let _ = far.hear(relay.for_host().to_vec()) }
         for _ in 0u64..20 {
             match below(mut rng, 6) {
@@ -135,10 +151,7 @@ test "whatever a host sends, a connection ends and nothing traps" {
 
 test "a host that wants more replies than it takes has to wait" {
     let rng = std.rand.seeded(1)
-    let relay = Relay {}
-    relay.open("localhost", a_ticket()?, mut rng)
-    let far = FarEnd.new()
-    far.let_in(mut relay, mut rng)
+    let (relay, far) = a_live_relay(mut rng)
     let pings = 0u64
     while relay.hears_host() && pings < 100_000 {
         far.say(9, [7u8; 100])
@@ -153,10 +166,7 @@ test "a host that wants more replies than it takes has to wait" {
 
 test "answers to pings aren't taken for more of what a program said" {
     let rng = std.rand.seeded(1)
-    let relay = Relay {}
-    relay.open("localhost", a_ticket()?, mut rng)
-    let far = FarEnd.new()
-    far.let_in(mut relay, mut rng)
+    let (relay, far) = a_live_relay(mut rng)
     relay.on_program([7u8; 1000], mut rng)
     relay.on_program([], mut rng)
     let said = relay.for_host().len()
@@ -171,10 +181,7 @@ test "answers to pings aren't taken for more of what a program said" {
 
 test "a program that takes its time gets all there is, but isn't told so when the rest is dropped" {
     let rng = std.rand.seeded(1)
-    let relay = Relay {}
-    relay.open("localhost", a_ticket()?, mut rng)
-    let far = FarEnd.new()
-    far.let_in(mut relay, mut rng)
+    let (relay, far) = a_live_relay(mut rng)
     far.say(2, b"the whole answer")
     far.say(2, [])
     far.close(1000)

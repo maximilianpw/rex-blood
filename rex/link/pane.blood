@@ -2,7 +2,7 @@ namespace rex.link
 
 struct Pane {
     id: PaneId,
-    /// Which try at a stream this is, of all panes. What was asked for an earlier one is ignored.
+    /// Answers to what an earlier attempt asked for are ignored.
     attempt: u64,
     session: str,
     block: str,
@@ -10,23 +10,20 @@ struct Pane {
     socket: u64 = 0,
     ws: http.WsClient = http.WsClient.closed(),
     incoming: MessageDeadline = MessageDeadline {},
-    /// Bytes of the stream taken so far, its own messages included.
-    received: u64 = 0,
+    /// The server's own messages in the stream count too.
+    received_bytes: u64 = 0,
     stream: rex.wire.TerminalStream = rex.wire.TerminalStream.new(0),
-    /// `received` when a message didn't finish.
-    stuck_at: Option<u64> = .None,
-    /// How often in a row it had to start over, and how often of those the server was to blame.
+    stuck_at_byte: Option<u64> = .None,
     restarts: u32 = 0,
     refusals: u32 = 0,
     contents: Contents = .Missing,
-    /// What the stream brought since the snapshot, while `contents` are on their way, and how many of its bytes that stands for.
+    /// Waits until `contents` are shown. `later_len` counts the bytes of the stream that it stands for.
     later: Vec<PaneEvent> = [],
     later_len: u64 = 0,
 }
 
 @derive(Copy)
 priv enum PanePhase {
-    /// Until the control connection can ask for a ticket.
     Idle,
     AwaitingSession,
     AwaitingTicket,
@@ -39,7 +36,6 @@ priv enum PanePhase {
     Ended,
 }
 
-/// What a socket begins with.
 @derive(Copy)
 priv enum Opening {
     New(rex.wire.Ticket),
@@ -64,15 +60,16 @@ fn Machine.detach(mut m: Machine, id: PaneId, now: u64) {
     m.say_goodbye(socket, move ws, now)
 }
 
-/// Whether a person who acts on this pane sees what they act on, and what comes of it.
+/// A person who acts on a live pane sees what they act on, and what comes of it.
 fn Machine.is_live(m: Machine, id: PaneId) -> bool {
     m.panes.any({ p => p.id == id && p.phase is .Live { .. } && p.contents is .Shown })
 }
 
 fn Machine.pane(m: Machine, id: PaneId) -> Option<u64> { m.panes.find_index { p => p.id == id } }
 
-/// The pane, unless it has given up on try `attempt`.
-fn Machine.pane_at(m: Machine, id: PaneId, attempt: u64) -> Option<u64> { m.panes.find_index { p => p.id == id && p.attempt == attempt } }
+fn Machine.pane_at(m: Machine, id: PaneId, attempt: u64) -> Option<u64> {
+    m.panes.find_index { p => p.id == id && p.attempt == attempt }
+}
 
 fn Machine.pane_on(m: Machine, socket: u64) -> Option<u64> {
     if socket == 0 { .None } else { m.panes.find_index { p => p.socket == socket } }
@@ -111,7 +108,6 @@ fn Machine.on_pane_due(mut m: Machine, i: u64, now: u64) {
     }
 }
 
-/// Asks for a ticket, and for the session first when this client hasn't attached to it yet.
 fn Machine.ask_ticket(mut m: Machine, i: u64, now: u64) {
     if !(m.control.phase is .Online { .. }) {
         m.panes[i].phase = .Idle
@@ -141,14 +137,13 @@ fn Machine.on_ticket(mut m: Machine, i: u64, result: Result<std.json.Value, rex.
             m.dial_pane(i, .New(ticket), now)
         }
         .Err(e) => {
-            // This is how it says that it no longer counts this client as attached.
+            // This is how the server says that it no longer counts this client as attached.
             if e.code == "conflict" { m.left_session(m.panes[i].session) }
             m.refuse(i, e, now)
         }
     }
 }
 
-/// The server wouldn't take a step towards the pane's stream.
 fn Machine.refuse(mut m: Machine, i: u64, e: rex.wire.ServerError, now: u64) {
     if e.status == 404 { m.end(i, "") } else { m.restart(i, e.message, now) }
 }
@@ -187,7 +182,10 @@ priv fn Machine.on_pane_event(mut m: Machine, i: u64, move event: http.WsEvent, 
                 m.restart(i, "The Rex server doesn't stream terminals the way rex-blood expects.", now)
                 return
             }
-            let hello = match opening { .New(ticket) => ticket.hello(), .Resume { mark, .. } => mark.resume(m.panes[i].received) }
+            let hello = match opening {
+                .New(ticket) => ticket.hello(),
+                .Resume { mark, .. } => mark.resume(m.panes[i].received_bytes),
+            }
             if (try m.panes[i].ws.send_binary(hello, next_mask(mut m.rng))).is_err() { m.restart(i, "", now) }
         }
         .Message(.Binary(bytes)) => match m.panes[i].phase {
@@ -198,7 +196,10 @@ priv fn Machine.on_pane_event(mut m: Machine, i: u64, move event: http.WsEvent, 
         .Message(.Text(_)) | .Ping(_) | .Pong(_) => {}
         .Closed(.Abnormal) => m.interrupt(i, now),
         .Closed(.Clean(close)) => {
-            let (code, reason): (u16, str) = match close { .Status { code, reason } => (code, reason.clone()), .NoStatus => (1005, "") }
+            let (code, reason): (u16, str) = match close {
+                .Status { code, reason } => (code, reason.clone()),
+                .NoStatus => (1005, ""),
+            }
             match code {
                 1000 | 4000 => m.end(i, ""),
                 1001 if reason.contains("keepalive") => m.interrupt(i, now),
@@ -218,7 +219,7 @@ priv fn Machine.on_greeting(mut m: Machine, i: u64, message: Vec<u8>, opening: O
     }
     match (greeting, opening) {
         (.Welcome(mark), .New(_)) => {
-            m.panes[i].received = 0
+            m.panes[i].received_bytes = 0
             m.panes[i].stream = rex.wire.TerminalStream.new(mark.nonce)
             m.panes[i].phase = .Live { mark, pulse: .Some(Pulse.new(now)) }
         }
@@ -232,7 +233,6 @@ priv fn Machine.on_greeting(mut m: Machine, i: u64, message: Vec<u8>, opening: O
     }
 }
 
-/// The socket is gone. Goes on with the stream when the server still has it.
 fn Machine.interrupt(mut m: Machine, i: u64, now: u64) {
     let (at, mark, give_up_at) = match m.panes[i].phase {
         // The first try is at once: most drops are over by then.
@@ -253,18 +253,16 @@ fn Machine.interrupt(mut m: Machine, i: u64, now: u64) {
     m.panes[i].phase = .RetryResume { at, mark, give_up_at }
 }
 
-/// The contents or a message didn't come in time, though the server is alive.
 priv fn Machine.on_stuck(mut m: Machine, i: u64, now: u64) {
     // When going on with the stream has brought nothing, only a new one can help.
-    if m.panes[i].contents is .Missing || m.panes[i].stuck_at == .Some(m.panes[i].received) {
+    if m.panes[i].contents is .Missing || m.panes[i].stuck_at_byte == .Some(m.panes[i].received_bytes) {
         m.restart(i, "", now)
         return
     }
-    m.panes[i].stuck_at = .Some(m.panes[i].received)
+    m.panes[i].stuck_at_byte = .Some(m.panes[i].received_bytes)
     m.interrupt(i, now)
 }
 
-/// Another server took the place of the one this stream is from.
 fn Machine.start_over(mut m: Machine, i: u64) {
     if m.panes[i].phase is .Idle | .Ended { return }
     m.forget_stream(i)
@@ -274,8 +272,7 @@ fn Machine.start_over(mut m: Machine, i: u64) {
     m.report(m.panes[i].id, .Attaching)
 }
 
-/// Gives up on this stream and asks for a new one, from the contents on. `why` says what the server did wrong; when the network
-/// is to blame it is empty, and there is no limit to the tries.
+/// An empty `why` blames the network, for which there is no limit to the tries.
 fn Machine.restart(mut m: Machine, i: u64, why: str, now: u64) {
     m.forget_stream(i)
     if !why.is_empty() {
@@ -294,11 +291,11 @@ fn Machine.restart(mut m: Machine, i: u64, why: str, now: u64) {
 priv fn Machine.forget_stream(mut m: Machine, i: u64) {
     m.hang_up(i)
     m.panes[i].attempt = m.new_attempt()
-    m.panes[i].stuck_at = .None
+    m.panes[i].stuck_at_byte = .None
     m.forget_contents(i)
 }
 
-/// Nothing more comes. What came before is still shown first, when only its decoding is missing.
+/// What came before is still shown first, when only its decoding is missing.
 fn Machine.end(mut m: Machine, i: u64, why: str) {
     m.hang_up(i)
     m.panes[i].phase = .Ended

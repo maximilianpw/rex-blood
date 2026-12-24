@@ -1,0 +1,290 @@
+namespace rex.link
+
+priv const TCP_LINGER2: i32 = 8
+
+test "a connection keeps no place once both sides have said all they wanted, and goes in time if the host never closes it" {
+    provide { ThisComputer } {
+        let b = Bench.open()?
+        defer b.release()
+        let port = b.forward(1, ENDS_AT_ONCE)
+        let caller = call_port(port, b"question", true)?
+        defer caller.release()
+        b.run_with(50, mut caller)
+        assert caller.end == .Some("done") && b.far.lines[1].end.got == b"question".to_vec()
+        assert b.places() == 0 && b.worker.hosts[0].tunnels.deadline() == b.now + LOOK_FOR_PROGRESS_EVERY
+        // Its program may not have read that yet, although its kernel has it.
+        b.pass_ends()
+        assert b.carried() == 1 && !b.far.lines[1].is_dead
+        for _ in 0u64..2 { b.pass_ends() }
+        assert b.carried() == 0 && b.far.lines[1].end.was_closed == .Some(1000)
+
+        let talker = call_port(port, b"", false)?
+        b.run_with(50, mut talker)
+        assert talker.end == .Some("done")
+        b.far.lines[2].is_dead = true
+        while b.worker.hosts[0].tunnels.connections[0].relay.for_host().len() < MAX_HELD {
+            if talker.unsent.is_empty() { talker.unsent = [7u8; 65_536].to_vec() }
+            b.step()
+            talker.step(mut b.buffer)
+        }
+        while !talker.unsent.is_empty() { talker.step(mut b.buffer) }
+        talker.release()
+        b.run(5)
+        let since = b.now
+        for _ in 0u64..200 {
+            if b.carried() == 0 { break }
+            since = if b.worker.hosts[0].tunnels.connections[0].stage is .Leaving { since: at, .. } { at } else { 0 }
+            b.now += LOOK_FOR_PROGRESS_EVERY
+            b.run(2)
+        }
+        assert since > 0 && b.now == since + MAX_STILL_TIME
+        assert b.carried() == 0
+    }
+}
+
+test "a program that is gone keeps no place, and its host may end in its own time" {
+    provide { ThisComputer } {
+        let b = Bench.open()?
+        defer b.release()
+        let port = b.forward(1, NEVER_ANSWERS)
+        let waits = call_port(port, b"hello?", true)?
+        defer waits.release()
+        let others: Vec<Caller> = Vec.new()
+        defer { for other in move others { other.release() } }
+        for _ in 0u64..2 { others.push(call_port(port, b"hello?", true)?) }
+        for _ in 0u64..50 {
+            b.step()
+            waits.step(mut b.buffer)
+            for other in mut others { other.step(mut b.buffer) }
+        }
+        assert b.far.lines[1..].all({ line => line.end.is_ended }) && b.places() == 3
+        // The host's kernel takes 40 ms to confirm the last of it.
+        b.run(100)
+        discard_unsent(others[0].fd)
+        b.run(5)
+        assert b.places() == 2
+        if others.try_pop() is .Some(closes) { closes.release() }
+        b.now += LOOK_EVERY
+        b.run(5)
+        assert b.places() == 1
+        // Its program may still be reading, and Rex drops what it hasn't read when the connection goes.
+        b.pass_ends()
+        assert b.carried() == 3 && b.far.lines.all({ line => !line.is_dead })
+        b.far.lines[2].end.say(2, [])
+        b.far.lines[2].end.close(1000)
+        b.run(10)
+        assert b.carried() == 2
+        for _ in 0u64..3 { b.pass_ends() }
+        waits.step(mut b.buffer)
+        assert waits.end is .None && b.carried() == 1 && b.places() == 1
+    }
+}
+
+test "a program that is gone is noticed without the kernel's word for it too, only later" {
+    provide { ThisComputer } {
+        let b = Bench.open()?
+        defer b.release()
+        let caller = call_port(b.forward(1, NEVER_ANSWERS), b"hello?", true)?
+        b.run_with(50, mut caller)
+        let keepalive =
+            try std.os.get_option(b.worker.hosts[0].tunnels.connections[0].program, std.os.SOL_SOCKET, SO_KEEPALIVE)
+        assert (try std.os.set_option(caller.fd, std.os.IPPROTO_TCP, TCP_LINGER2, 1)).is_ok()
+        probe(b.worker.hosts[0].tunnels.connections[0].program, 1)
+        caller.release()
+        // No second goes by for `is_deserted`, which was asked once already.
+        for _ in 0u64..20_000 {
+            if b.places() == 0 { break }
+            b.step()
+        }
+        assert keepalive == .Ok(1) && b.places() == 0
+        b.pass_ends()
+        assert b.carried() == 1 && !b.far.lines[1].is_dead
+    }
+}
+
+test "a host that answers a program that is gone still gets the rest of what that had said" {
+    provide { ThisComputer } {
+        let b = Bench.open()?
+        defer b.release()
+        let talker = call_port(b.forward(1, NEVER_ANSWERS), b"", false)?
+        b.run(50)
+        b.far.lines[1].is_dead = true
+        let rng = std.rand.seeded(1)
+        let said: Vec<u8> = Vec.new()
+        while b.worker.hosts[0].tunnels.connections[0].relay.hears_program() {
+            if talker.unsent.is_empty() {
+                talker.unsent = some_bytes(65_536, mut rng)
+                said.push_bytes(talker.unsent)
+            }
+            b.step()
+            talker.step(mut b.buffer)
+        }
+        // This stays in the kernel until the host takes more.
+        let last = some_bytes(65_536, mut rng)
+        talker.unsent.push_bytes(last)
+        said.push_bytes(last)
+        while !talker.unsent.is_empty() { talker.step(mut b.buffer) }
+        // `is_deserted` is asked while the program is there, and then not before a second has gone by.
+        b.step()
+        talker.release()
+        // The kernel takes the answer in parts, and after the first it knows that nobody is there.
+        std.os.set_option(b.worker.hosts[0].tunnels.connections[0].program, std.os.SOL_SOCKET, std.os.SO_SNDBUF, 4096)?
+        for _ in 0u64..8 { b.far.lines[1].end.say(2, [5u8; 60_000]) }
+        b.far.lines[1].is_dead = false
+        b.run(2000)
+        assert b.far.lines[1].end.got == said && b.far.lines[1].end.is_ended
+    }
+}
+
+test "a host that speaks to a program that is gone may still read what that had said" {
+    provide { ThisComputer } {
+        let b = Bench.open()?
+        defer b.release()
+        let caller = call_port(b.forward(1, NEVER_STOPS), b"question", true)?
+        b.run_with(50, mut caller)
+        caller.release()
+        b.run(200)
+        assert b.places() == 0 && b.carried() == 1 && !b.far.lines[1].is_dead
+        assert b.far.lines[1].end.got == b"question".to_vec() && b.far.lines[1].end.is_ended
+        for _ in 0u64..3 { b.pass_ends() }
+        assert b.carried() == 0 && b.far.lines[1].is_dead
+    }
+}
+
+test "no more than 128 connections go on after their end here, and the one that was still for longest ends first" {
+    provide { ThisComputer } {
+        let b = Bench.open()?
+        defer b.release()
+        let port = b.forward(1, NEVER_ANSWERS)
+        let talker = call_port(port, b"", false)?
+        b.run(50)
+        b.far.lines[1].is_dead = true
+        while b.worker.hosts[0].tunnels.connections[0].relay.for_host().is_empty() {
+            if talker.unsent.is_empty() { talker.unsent = [7u8; 65_536].to_vec() }
+            b.step()
+            talker.step(mut b.buffer)
+        }
+        while !talker.unsent.is_empty() {
+            b.step()
+            talker.step(mut b.buffer)
+        }
+        talker.release()
+        for _ in 0..MAX_LEAVING - 1 { call_port(port, b"", false)?.release() }
+        b.run(100)
+        b.now += LOOK_EVERY
+        b.run(5)
+        b.now += LOOK_FOR_PROGRESS_EVERY
+        b.run(5)
+        assert b.carried() == MAX_LEAVING && b.places() == 0
+        // Only the first one's host still had something to take, and does now.
+        b.far.lines[1].is_dead = false
+        b.run(50)
+        b.now += LOOK_EVERY
+        call_port(port, b"", false)?.release()
+        b.run(100)
+        b.now += LOOK_EVERY
+        b.run(5)
+        assert b.far.lines.len() == MAX_LEAVING + 2 && b.far.lines[2].end.was_closed == .Some(1000)
+        for i in 1u64..b.far.lines.len() { assert b.far.lines[i].is_dead == (i == 2) }
+        assert b.carried() == MAX_LEAVING && b.places() == 0
+    }
+}
+
+test "a slow host still gets all that a program said before it closed" {
+    provide { ThisComputer } {
+        let b = Bench.open()?
+        defer b.release()
+        let port = b.forward(1, NEVER_ANSWERS)
+        for more in [0u64, 400_000] {
+            let talker = call_port(port, b"", false)?
+            b.run(50)
+            let line = b.far.lines.len() - 1
+            b.far.lines[line].is_dead = true
+            let said = 0u64
+            while b.worker.hosts[0].tunnels.connections[0].relay.for_host().is_empty() {
+                if talker.unsent.is_empty() {
+                    talker.unsent = [7u8; 65_536].to_vec()
+                    said += 65_536
+                }
+                b.step()
+                talker.step(mut b.buffer)
+            }
+            talker.unsent.push_bytes(Vec.filled<u8>(more, 7))
+            said += more
+            while !talker.unsent.is_empty() {
+                b.step()
+                talker.step(mut b.buffer)
+            }
+            talker.release()
+            for _ in 0u64..3 {
+                b.now += LOOK_EVERY
+                b.run(5)
+            }
+            assert b.places() == 0 && b.carried() == 1
+            assert b.worker.hosts[0].tunnels.connections[0].relay.local_ended == (more == 0)
+            let began = b.now
+            for _ in 0u64..5000 {
+                if b.far.lines[line].end.got.len() == said { break }
+                b.far.lines[line].is_dead = false
+                b.step()
+                b.far.lines[line].is_dead = true
+                b.now += LOOK_FOR_PROGRESS_EVERY
+                b.step()
+            }
+            assert b.far.lines[line].end.got.len() == said && b.now > began + MAX_STILL_TIME
+            b.far.lines[line].is_dead = false
+            b.far.lines[line].end.say(2, [])
+            b.far.lines[line].end.close(1000)
+            b.run(10)
+            assert b.carried() == 0
+        }
+    }
+}
+
+test "a slow host behind a socket file gets all that a program said in small pieces" {
+    provide { ThisComputer } {
+        let b = Bench.open()?
+        defer b.release()
+        let talker = call_port(b.forward(1, NEVER_ANSWERS), b"", false)?
+        defer talker.release()
+        b.run(50)
+        let (near, far) = std.os.unix_pair_nonblocking()?
+        std.sys.Net.close_quiet(std.mem.replace(mut b.far.lines[1].fd, move far))
+        b.far.lines[1].is_dead = true
+        let before = std.mem.replace(mut b.worker.hosts[0].tunnels.connections[0].host, .Some(move near))
+        if move before is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+        b.worker.hosts[0].tunnels.connections[0].host_watched = 0
+        // The kernel counts far more memory for such pieces than there is in them.
+        for _ in 0u64..200 {
+            talker.unsent = [7u8; 100].to_vec()
+            talker.step(mut b.buffer)
+            b.step()
+        }
+        talker.hangs_up = true
+        for _ in 0u64..5 {
+            talker.step(mut b.buffer)
+            b.step()
+        }
+        discard_unsent(talker.fd)
+        b.run(5)
+        assert b.places() == 0
+        let began = b.now
+        while b.far.lines[1].end.got.len() < 20_000 && b.carried() == 1 {
+            b.now += LOOK_FOR_PROGRESS_EVERY
+            b.step()
+            b.buffer.clear()
+            let _ = (try std.sys.Net.recv_upto(b.far.lines[1].fd, mut b.buffer, 300)).is_ok()
+            b.far.hear(1, b.buffer.view_of())
+        }
+        assert b.far.lines[1].end.got.len() == 20_000 && b.now > began + 2 * MAX_STILL_TIME
+        // Nothing more happens, except that it wants to know whether anybody is there.
+        let ended = b.now
+        while b.carried() == 1 && b.now < ended + 2 * MAX_STILL_TIME {
+            let ping = http.ws_encode_frame(true, 9, b"", .None)
+            assert std.sys.Net.send_vectored2(b.far.lines[1].fd, ping.view_of(), [])? > 0
+            b.now += LOOK_FOR_PROGRESS_EVERY
+            b.run(3)
+        }
+        assert b.carried() == 0
+    }
+}

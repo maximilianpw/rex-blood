@@ -5,11 +5,10 @@ priv struct Control {
     socket: u64 = 0
     ws: http.WsClient = http.WsClient.closed()
     incoming: MessageDeadline = MessageDeadline {}
-    /// Secret. Lets a new connection go on as the same client.
-    token: Option<str> = .None
+    reconnect_token: Option<str> = .None
     failures: u32 = 0
     max_message: u64 = 65536
-    /// The newest request that the server has read for sure, because it answered it or a ping behind it.
+    /// The newest request that the server has read for sure.
     last_read: u64 = 0
     last_pinged: u64 = 0
 }
@@ -24,7 +23,6 @@ priv enum ControlPhase {
     Stopped,
 }
 
-/// A request that the server owes an answer.
 priv struct Call { id: u64, purpose: Purpose, sent_at: u64, waits_for_person: bool }
 
 @derive(Eq, Show)
@@ -46,7 +44,6 @@ fn Machine.dial_control(mut m: Machine, now: u64) {
     m.emit(.Connecting)
 }
 
-/// Drops the control connection and tries again later.
 fn Machine.lose_control(mut m: Machine, why: str, now: u64) {
     m.drop_control(now)
     let wait = match m.control.failures {
@@ -137,7 +134,6 @@ fn Machine.call(mut m: Machine, id: u64, request: rex.wire.Request, now: u64) {
     }
 }
 
-/// Only while the control socket is open.
 fn Machine.ask(mut m: Machine, move purpose: Purpose, request: rex.wire.Request, now: u64) {
     let id = m.next_request
     m.next_request += 1
@@ -146,8 +142,7 @@ fn Machine.ask(mut m: Machine, move purpose: Purpose, request: rex.wire.Request,
 }
 
 priv fn Machine.say(mut m: Machine, text: str) {
-    // It fails only between the server's goodbye and the end of the `on_control_bytes` that brought it, which settles every
-    // request.
+    // It fails only while the bytes that brought the server's goodbye are worked off, and those settle every request.
     let _ = (try m.control.ws.send_text(text, next_mask(mut m.rng))).is_ok()
 }
 
@@ -159,7 +154,6 @@ fn Machine.fail_calls(mut m: Machine) {
     for call in std.mem.take(mut m.calls) { if call.purpose is .Caller { id } { m.answer(id, .Err(.Lost)) } }
 }
 
-/// The request that is next to have waited too long for its answer, and when.
 fn Machine.next_lapse(m: Machine) -> Option<(u64, u64)> {
     let next: Option<(u64, u64)> = .None
     let person_first = false
@@ -179,8 +173,7 @@ fn Machine.next_lapse(m: Machine) -> Option<(u64, u64)> {
     next
 }
 
-/// Forgets call `i`, which the server may still answer. When it is still on its way there, the connection has to go: the person
-/// would have given up on it and maybe done it again.
+/// A request that may still be on its way must not be carried out later: the person was told that it is lost.
 fn Machine.lapse(mut m: Machine, i: u64, now: u64) {
     if m.calls[i].id > m.control.last_read {
         m.lose_control("The Rex server stopped taking requests.", now)
@@ -193,13 +186,12 @@ fn Machine.lapse(mut m: Machine, i: u64, now: u64) {
     }
 }
 
-/// When to find out whether the server has read the oldest request that nothing is known about.
 priv fn Machine.next_probe(m: Machine) -> Option<u64> {
     let known = std.num.max(m.control.last_read, m.control.last_pinged)
     .Some(m.calls[m.calls.find_index({ call => call.id > known })?].sent_at + PING_AFTER)
 }
 
-/// Sends a ping, whose answer proves that the server has read every request so far.
+/// The answer to this ping proves that the server has read every request so far.
 priv fn Machine.probe(mut m: Machine, now: u64) {
     m.control.last_pinged = m.next_request - 1
     let request: Vec<u8> = Vec.new()
@@ -214,7 +206,7 @@ priv fn Machine.on_control_event(mut m: Machine, move event: http.WsEvent, now: 
                 m.stop_control("There is no Rex server at this address.", now)
                 return
             }
-            m.say(rex.wire.hello(m.identity.name, m.identity.version, m.identity.label, m.control.token))
+            m.say(rex.wire.hello(m.identity.name, m.identity.version, m.identity.label, m.control.reconnect_token))
         }
         .Message(.Text(text)) => {
             let frame = try { rex.wire.read_frame(text)? } catch {
@@ -225,7 +217,9 @@ priv fn Machine.on_control_event(mut m: Machine, move event: http.WsEvent, now: 
             }
             m.on_frame(move frame, now)
         }
-        .Pong(request) => if request.len() == 8 { m.control.last_read = std.num.max(m.control.last_read, std.bytes.load_u64_le(request, 0)) },
+        .Pong(request) => if request.len() == 8 {
+            m.control.last_read = std.num.max(m.control.last_read, std.bytes.load_u64_le(request, 0))
+        }
         .Message(.Binary(_)) | .Ping(_) => {}
         .Closed(.Clean(.Status { code: 1008, reason })) if reason.contains("API revision") =>
             m.stop_control("rex-blood needs Rex 1.0.1 or newer on this host.", now),
@@ -238,7 +232,7 @@ priv fn Machine.on_frame(mut m: Machine, move frame: rex.wire.Frame, now: u64) {
         .Welcome(welcome) => {
             if !(m.control.phase is .Greeting { .. }) { return }
             m.verdicts.push((m.control.socket, true))
-            m.control.token = .Some(welcome.reconnect_token.clone())
+            m.control.reconnect_token = .Some(welcome.reconnect_token.clone())
             m.control.max_message = welcome.max_message_bytes
             m.control.phase = .Bootstrapping { until: now + REPLY_TIMEOUT }
             m.attached_sessions.clear()
@@ -259,7 +253,13 @@ priv fn Machine.on_frame(mut m: Machine, move frame: rex.wire.Frame, now: u64) {
     }
 }
 
-priv fn Machine.on_answer(mut m: Machine, purpose: Purpose, seq: u64, move result: Result<std.json.Value, rex.wire.ServerError>, now: u64) {
+priv fn Machine.on_answer(
+    mut m: Machine,
+    purpose: Purpose,
+    seq: u64,
+    move result: Result<std.json.Value, rex.wire.ServerError>,
+    now: u64,
+) {
     match purpose {
         .Caller { id } => m.answer(id, match move result {
             .Ok(value) => .Ok(move value),
@@ -283,7 +283,6 @@ priv fn Machine.on_event(mut m: Machine, move event: rex.wire.Event) {
     m.events.push(.Server { host: m.host, event: move event })
 }
 
-/// The server no longer counts this client as attached to `session`, even if it still exists.
 fn Machine.left_session(mut m: Machine, session: str) { m.attached_sessions.retain({ s => s != session }) }
 
 priv fn Machine.on_bootstrap(mut m: Machine, seq: u64, move result: Result<std.json.Value, rex.wire.ServerError>, now: u64) {
@@ -314,7 +313,8 @@ priv fn Machine.on_bootstrap(mut m: Machine, seq: u64, move result: Result<std.j
 priv fn broken_socket(e: http.WsError) -> str {
     match e {
         .BadUpgrade { status: 403, .. } => "The Rex server doesn't let this user in.",
-        .BadUpgrade { .. } | .BadAcceptKey | .BadHeader { .. } | .HeaderTooLarge { .. } => "There is no Rex server at this address.",
+        .BadUpgrade { .. } | .BadAcceptKey | .BadHeader { .. } | .HeaderTooLarge { .. } =>
+            "There is no Rex server at this address.",
         _ => "The Rex server sent something rex-blood can't read.",
     }
 }

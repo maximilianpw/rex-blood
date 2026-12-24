@@ -1,0 +1,242 @@
+namespace rex.link
+
+struct World {
+    machine: Machine,
+    server: FakeServer,
+    now: u64 = SECOND,
+    online: bool = false,
+    shown: Vec<Shown> = [],
+    log: Vec<Event> = [],
+    holds_snapshots: bool = false,
+    undecoded: Vec<Undecoded> = [],
+    /// When set, the window reads nothing and each byte that waits counts as this many.
+    byte_weight: Option<u64> = .None,
+    next_call: u64 = 1,
+    server_is_down: bool = false,
+}
+
+struct Shown { id: PaneId, block: str, text: Vec<u8> = [], state: str = "asked", restores: u64 = 0, unread: u64 = 0 }
+
+fn world(move server: FakeServer) -> World {
+    World { machine: Machine.new(HostId { raw: 1 }, "localhost", me(), .None, 7), server: move server }
+}
+
+fn one_live_pane() -> World {
+    let w = world(fake_server(["block:a"]))
+    w.attach(1, "session:one", "block:a")
+    w.run(20)
+    w
+}
+
+fn World.attach(mut w: World, id: u64, session: str, block: str) {
+    w.shown.push(Shown { id: PaneId { raw: id }, block: block.clone() })
+    w.command(.Attach { pane: PaneId { raw: id }, session: session.clone(), block: block.clone() })
+}
+
+fn World.attach_again(mut w: World, i: u64) {
+    let (id, block) = (w.shown[i].id, w.shown[i].block.clone())
+    let session = match w.server.blocks.find({ b => b.id == block }) { .Some(b) => b.session.clone(), .None => "session:one" }
+    w.shown[i].state = "asked"
+    w.command(.Attach { pane: id, session, block })
+}
+
+fn World.command(mut w: World, move command: Command) {
+    w.machine.command(move command, w.now)
+    w.listen()
+}
+
+fn World.call(mut w: World, request: rex.wire.Request) -> u64 {
+    let id = w.next_call
+    w.next_call += 1
+    w.command(.Call { id, request: request.clone() })
+    id
+}
+
+fn World.type_in(mut w: World, i: u64) -> u64 {
+    let id = w.next_call
+    w.next_call += 1
+    let args = "{\"data\":\"$id\"}"
+    let (pane, block) = (w.shown[i].id, w.shown[i].block.clone())
+    let asked: Option<rex.wire.Request> =
+        try rex.wire.ask.client_action("com.superlogical.terminal.write", args, .Key, "session:one", .Some(block), [], .None)
+    let .Some(request) = asked else {
+        assert false
+        return id
+    }
+    w.command(.Input { pane, id, request })
+    id
+}
+
+fn question() -> rex.wire.Request { rex.wire.Request { method: "client.action", payload: r#"{"action":"pick_a_colour"}"# } }
+
+fn World.answers(w: World, id: u64) -> Vec<str> {
+    let answers: Vec<str> = Vec.new()
+    for event in w.log {
+        let .Answered { id: other, result, .. } = event else { continue }
+        if other != id { continue }
+        answers.push(match result { .Ok(_) => "ok", .Err(.NotSent) => "not sent", .Err(.Lost) => "lost", .Err(_) => "refused" })
+    }
+    answers
+}
+
+fn World.drop_socket(mut w: World, i: u64) {
+    let id = w.server.sockets[i].id
+    let _ = w.server.sockets.try_remove(i)
+    w.machine.on_closed(id, "", w.now)
+    w.listen()
+}
+
+fn World.wait(mut w: World, seconds: u64) { for _ in 0..seconds { w.advance(SECOND, 100_000) } }
+
+fn World.chat(mut w: World, seconds: u64) {
+    for _ in 0u64..seconds {
+        w.server.event(r#"{"type":"hosts_changed","payload":{"hash":"h"}}"#)
+        w.advance(SECOND, 100_000)
+    }
+}
+
+fn World.decode(mut w: World, k: u64) {
+    let .Some(Undecoded { pane, attempt, snapshot }) = w.undecoded.try_remove(k) else { return }
+    provide { rex.native.Snapshots.Plain } {
+        w.machine.on_decoded(pane, attempt, try rex.native.Snapshots.decode(snapshot), w.now)
+    }
+    w.listen()
+}
+
+fn World.advance(mut w: World, elapsed: u64, most: u64) {
+    w.now += elapsed
+    if w.byte_weight is .None { for s in mut w.shown { s.unread = 0 } }
+    w.machine.on_unread([(s.id, s.unread * (w.byte_weight ?? 1)) for s in w.shown], w.now)
+    w.machine.on_tick(w.now)
+    // A dropped stream is taken up again at once, which makes a second round.
+    if w.machine.deadline() == .Some(w.now) { w.machine.on_tick(w.now) }
+    let due = w.machine.deadline() ?? std.u64.MAX
+    assert due > w.now
+    w.machine.verdicts.clear()
+    for id in std.mem.take(mut w.machine.dials) {
+        if w.server_is_down {
+            w.machine.on_closed(id, "The host can't be reached.", w.now)
+            continue
+        }
+        w.server.sockets.push(FakeSocket { id })
+        w.machine.on_open(id, w.now)
+    }
+    w.server.stream_on(most)
+    for id in [s.id for s in w.server.sockets] {
+        let .Some(i) = w.server.at(id) else { continue }
+        if w.server.sockets[i].is_silently_cut {
+            w.machine.sent(id, w.machine.unsent(id).len())
+            continue
+        }
+        if !w.server.sockets[i].client_sends_nothing {
+            let unsent = w.machine.unsent(id)
+            let up = unsent[..std.num.min(unsent.len(), most)].to_vec()
+            w.machine.sent(id, up.len())
+            w.server.receive(id, up)
+        }
+        if !w.machine.reads(id) { continue }
+        let count = std.num.min(w.server.sockets[i].to_client.len(), std.num.min(most, w.server.sockets[i].most_per_step ?? most))
+        let down = w.server.sockets[i].to_client[..count].to_vec()
+        w.server.sockets[i].to_client.consume(count)
+        if count > 0 { w.machine.on_bytes(id, down, w.now) }
+    }
+    for close in std.mem.take(mut w.machine.closes) {
+        if w.server.at(close.socket) is .Some(i) { let _ = w.server.sockets.try_remove(i) }
+    }
+    w.undecoded.append_move(std.mem.take(mut w.machine.undecoded))
+    w.listen()
+    while !w.holds_snapshots && w.undecoded.len() > 0 { w.decode(0) }
+    assert w.owns_its_sockets()
+}
+
+fn World.listen(mut w: World) {
+    for event in move std.mem.take(mut w.machine.events) {
+        match event {
+            .Pane { pane, event: pane_event } => w.show(pane, pane_event),
+            .Host { state, .. } => w.online = state is .Online(_),
+            _ => {}
+        }
+        w.log.push(move event)
+    }
+}
+
+fn World.show(mut w: World, id: PaneId, event: PaneEvent) {
+    for i in 0..w.shown.len() {
+        if w.shown[i].id != id { continue }
+        let before = w.shown[i].state.clone()
+        match event {
+            .Restored { vt, .. } => {
+                assert before == "attaching"
+                w.shown[i].text = vt.clone()
+                w.shown[i].state = "live"
+                w.shown[i].restores += 1
+                w.shown[i].unread += vt.len()
+            }
+            .Output(bytes) => {
+                assert before == "live"
+                w.shown[i].text.push_bytes(bytes)
+                w.shown[i].unread += bytes.len()
+            }
+            .Resized(_) | .Exited { .. } => assert before == "live",
+            .Attaching => {
+                assert !before.starts_with("ended")
+                w.shown[i].state = "attaching"
+            }
+            .Interrupted => {
+                assert before == "live"
+                w.shown[i].state = "interrupted"
+            }
+            .Resumed => {
+                assert before == "interrupted"
+                w.shown[i].state = "live"
+            }
+            .Ended { why } => {
+                assert !before.starts_with("ended")
+                w.shown[i].state = "ended $why"
+            }
+        }
+    }
+}
+
+fn World.run(mut w: World, steps: u64) {
+    for _ in 0u64..steps { w.advance(SECOND / 10, 100_000) }
+}
+
+/// Weaker than `is_right`, for contents that were fetched as text: these can repeat what arrived meanwhile.
+fn World.is_complete(w: World) -> bool {
+    for s in w.shown {
+        let shown = str.from_utf8_lossy(s.text)
+        let whole = w.server.text_of(s.block)
+        if s.state != "live" { return false }
+        for word in whole.split(" ") { if !shown.contains(word) { return false } }
+    }
+    true
+}
+
+fn World.is_right(w: World) -> bool {
+    for s in w.shown { if s.state != "live" || str.from_utf8_lossy(s.text) != w.server.text_of(s.block) { return false } }
+    true
+}
+
+/// A pane shows a beginning of what its terminal held on one run of the server. One that takes input shows this run.
+fn World.is_in_order(w: World) -> bool {
+    w.shown.all({ s =>
+        let text = str.from_utf8_lossy(s.text)
+        let is_past = w.server.past_blocks.any({ b => b.id == s.block && b.text.starts_with(text) })
+        w.server.text_of(s.block).starts_with(text) || is_past && !(w.online && s.state == "live")
+    })
+}
+
+fn World.owns_its_sockets(w: World) -> bool {
+    let m = w.machine
+    w.server.sockets.all({ s =>
+        s.id == m.control.socket || m.pane_on(s.id) is .Some(_) || m.leaving_on(s.id) is .Some(_)
+            || m.closes.any({ c => c.socket == s.id })
+    })
+}
+
+fn World.leaves_nothing(mut w: World) -> bool {
+    w.machine.leave(w.now)
+    w.run(15)
+    w.machine.has_left() && w.server.sockets.is_empty() && w.machine.deadline() is .None
+}

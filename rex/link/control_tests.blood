@@ -1,0 +1,136 @@
+namespace rex.link
+
+test "every call is answered once, whatever happens to the connection" {
+    let w = world(fake_server([]))
+    let early = w.call(rex.wire.ask.list_sessions())
+    w.run(20)
+    let answered = w.call(rex.wire.ask.list_sessions())
+    w.run(3)
+    let cut = w.call(rex.wire.ask.list_sessions())
+    w.drop_socket(0)
+    let offline = w.call(rex.wire.ask.list_sessions())
+    w.run(20)
+    assert w.answers(early) == ["not sent"]
+    assert w.answers(answered) == ["ok"]
+    assert w.answers(cut) == ["lost"]
+    assert w.answers(offline) == ["not sent"]
+}
+
+test "events from before the bootstrap answer are left out" {
+    let w = world(fake_server([]))
+    while !(w.machine.control.phase is .Bootstrapping { .. }) { w.advance(SECOND / 100, 100_000) }
+    w.server.event(r#"{"type":"session_destroyed","payload":{"session_id":"session:old"}}"#)
+    w.run(5)
+    w.server.event(r#"{"type":"session_destroyed","payload":{"session_id":"session:new"}}"#)
+    w.run(5)
+    let gone: Vec<str> = Vec.new()
+    for e in w.log { if e is .Server { event: .SessionDestroyed { session_id }, .. } { gone.push(session_id.clone()) } }
+    assert gone == ["session:new"]
+}
+
+test "a host that goes silent is given up and found again" {
+    let w = one_live_pane()
+    for socket in mut w.server.sockets { socket.is_silently_cut = true }
+    w.wait(60)
+    w.server.print("block:a", "back")
+    w.run(30)
+    assert w.log.any({ e => e is .Host { state: .Waiting { .. }, .. } })
+    assert w.is_right()
+}
+
+test "trying again starts over at once, also while the last attempt still waits for an answer" {
+    let w = world(fake_server([]))
+    while !(w.machine.control.phase is .Greeting { .. }) { w.advance(SECOND / 100, 100_000) }
+    for socket in mut w.server.sockets { socket.is_silently_cut = true }
+    w.machine.command(.Reconnect, w.now)
+    let begun = w.now
+    while !w.online { w.run(1) }
+    assert w.now - begun < SECOND
+    assert !w.log.any({ e => e is .Host { state: .Waiting { .. }, .. } })
+    let before = w.machine.control.socket
+    w.machine.command(.Reconnect, w.now)
+    assert w.machine.control.socket == before
+}
+
+test "leaving closes every socket with a goodbye" {
+    let w = one_live_pane()
+    w.machine.leave(w.now)
+    assert !w.machine.has_left()
+    w.run(3)
+    assert w.machine.has_left()
+    assert w.server.sockets.is_empty()
+    assert w.machine.deadline() is .None
+}
+
+test "a request the server never answers is lost after a minute" {
+    let w = world(fake_server(["block:a"]))
+    w.run(10)
+    w.server.holds_answers = true
+    let ignored = w.call(rex.wire.ask.list_sessions())
+    w.attach(1, "session:one", "block:a")
+    w.run(10)
+    w.server.held_answers.clear()
+    w.server.holds_answers = false
+    w.wait(70)
+    assert w.answers(ignored) == ["lost"]
+    assert w.is_right()
+}
+
+test "a request that is given up is never carried out later" {
+    for cannot_send in [false, true] {
+        let w = world(fake_server(["block:a"]))
+        w.attach(1, "session:one", "block:a")
+        w.run(20)
+        w.server.sockets[0].client_sends_nothing = cannot_send
+        w.server.sockets[0].server_reads_nothing = !cannot_send
+        let typed = w.type_in(0)
+        w.chat(59)
+        assert w.answers(typed).is_empty()
+        w.chat(3)
+        assert w.answers(typed) == ["lost"]
+        for socket in mut w.server.sockets {
+            socket.client_sends_nothing = false
+            socket.server_reads_nothing = false
+        }
+        w.chat(20)
+        assert w.is_right()
+        assert w.server.typed == []
+    }
+}
+
+test "a server that only never answers keeps its connection" {
+    let w = world(fake_server([]))
+    w.run(20)
+    w.server.holds_answers = true
+    let ignored = w.call(rex.wire.ask.list_sessions())
+    w.chat(70)
+    assert w.answers(ignored) == ["lost"]
+    assert w.server.requests == ["session.bootstrap", "session.list"]
+}
+
+test "what a person is asked has no time limit, and neither has what waits behind it" {
+    let w = world(fake_server([]))
+    w.run(10)
+    let asked = w.call(question())
+    w.server.holds_answers = true
+    let behind = w.call(rex.wire.ask.list_sessions())
+    w.wait(100)
+    assert w.answers(asked).is_empty()
+    assert w.answers(behind).is_empty()
+    w.server.let_go(0)
+    w.wait(50)
+    assert w.answers(asked) == ["ok"]
+    assert w.answers(behind).is_empty()
+    w.wait(15)
+    assert w.answers(behind) == ["lost"]
+}
+
+test "calls are turned away when the server owes too many answers" {
+    let w = world(fake_server([]))
+    w.run(10)
+    w.server.holds_answers = true
+    for _ in 0u64..MAX_CALLS { let _ = w.call(rex.wire.ask.list_sessions()) }
+    let first = w.next_call - 1
+    assert w.answers(first).is_empty()
+    assert w.answers(w.call(rex.wire.ask.list_sessions())) == ["not sent"]
+}
