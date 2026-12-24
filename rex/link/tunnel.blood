@@ -62,10 +62,14 @@ priv struct Link {
     dial_at: Option<u64>,
     /// By when the host has to have let the connection in.
     open_by: u64,
-    /// Since when neither side has more to say.
+    /// Since when neither side has more to say, or since the host last got more of what had been said by then.
     ended_at: Option<u64>,
     /// When to see whether the host has it all, once it `ended_at`.
     ends_at: u64,
+    /// How much the kernel took for the host.
+    passed: u64,
+    /// How much of that the host had at the last look, once it `ended_at`.
+    arrived: u64,
     relay: Relay,
 }
 
@@ -96,7 +100,7 @@ priv const LINK_TIMEOUT: u64 = 20 * SECOND
 priv const REDIAL_EVERY: u64 = SECOND / 20
 /// How long a host may take to close once both sides have said all they wanted.
 priv const END_TIME: u64 = 5 * SECOND
-/// How long it may take while it hasn't got all of that.
+/// How long it may take nothing while it hasn't got all of that.
 priv const SLOW_END_TIME: u64 = 120 * SECOND
 /// Has a program's socket watched for nothing but its end. The poller says it once.
 priv const ONLY_ITS_END: u8 = 4
@@ -344,10 +348,7 @@ fn Tunnels.turn(mut t: Tunnels, mut poller: std.sys.Poller, opening: u64, endpoi
         let id = t.links[i].forward
         if t.forward(id) is .None { t.links[i].relay.cut(mut t.rng) }
         if t.links[i].dial_at is .Some(at) && now >= at { t.dial(i, endpoint, address, now) }
-        if t.links[i].ended_at is .Some(at) && now >= t.links[i].ends_at {
-            t.links[i].ends_at = now + END_TIME
-            if now >= at + SLOW_END_TIME || t.links[i].host_has_all() { t.links[i].relay.part(mut t.rng) }
-        }
+        t.links[i].see_to_its_end(mut t.rng, now)
         t.pump(i, now)
         if t.links[i].relay.has_ended() { t.links[i].on_ended(now) }
     }
@@ -382,15 +383,33 @@ fn Tunnels.turn(mut t: Tunnels, mut poller: std.sys.Poller, opening: u64, endpoi
 /// Whether it is over, and the program has all that came before.
 priv fn Link.is_done(l: Link) -> bool { l.relay.is_over() && l.relay.for_program().is_empty() }
 
-priv fn Link.on_ended(mut l: Link, now: u64) {
+priv fn Link.on_ended(mut l: Link, now: u64) needs { std.os.Libc } {
     if l.ended_at is .Some(_) { return }
     l.ended_at = .Some(now)
     l.ends_at = now + END_TIME
+    l.arrived = l.on_the_host()
+}
+
+/// Leaves once the host has all that the program said, or takes no more of it.
+priv fn Link.see_to_its_end(mut l: Link, mut rng: std.rand.Rng, now: u64) needs { std.os.Libc } {
+    let .Some(since) = l.ended_at else { return }
+    if now < l.ends_at { return }
+    l.ends_at = now + END_TIME
+    let arrived = l.on_the_host()
+    if l.host_has_all() || arrived == l.arrived && now >= since + SLOW_END_TIME { l.relay.part(mut rng) }
+    if arrived != l.arrived { l.ended_at = .Some(now) }
+    l.arrived = arrived
+}
+
+/// How much has reached the host's computer.
+priv fn Link.on_the_host(l: Link) -> u64 needs { std.os.Libc } {
+    let held = match l.host { .Some(fd) => held_by_kernel(fd), .None => 0 }
+    l.passed - std.num.min(held, l.passed)
 }
 
 /// Whether all that the program said has reached the host's computer.
 priv fn Link.host_has_all(l: Link) -> bool needs { std.os.Libc } {
-    l.relay.has_said_all() && l.relay.for_host().is_empty() && (match l.host { .Some(fd) => held_by_kernel(fd) == 0, .None => true })
+    l.relay.has_said_all() && l.relay.for_host().is_empty() && l.on_the_host() == l.passed
 }
 
 priv fn token_of(opening: u64, number: u64, end: End) -> std.sys.Token {
@@ -453,7 +472,10 @@ priv fn Link.give_host(mut l: Link, move fd: std.os.Fd, is_connected: bool) need
 priv fn Tunnels.pump(mut t: Tunnels, i: u64, now: u64) needs { std.sys.Net, std.os.Libc } {
     while t.links[i].is_connected && !t.links[i].is_host_deaf && t.links[i].relay.for_host().len() > 0 {
         match t.links[i].tell_host() {
-            .Bytes { count } => t.links[i].relay.host_took(count),
+            .Bytes { count } => {
+                t.links[i].relay.host_took(count)
+                t.links[i].passed += count
+            }
             .Later => break,
             .Broken => t.links[i].is_host_deaf = true,
         }
@@ -540,7 +562,7 @@ priv fn Tunnels.accept(mut t: Tunnels, i: u64, now: u64) needs { std.sys.Net, st
                 t.room -= 1
                 t.links.push(Link {
                     number, forward: t.forwards[i].id, program: move program, program_watched: 0, is_program_told: false, is_program_gone: false
-                    host: .None, host_watched: 0, is_connected: false, is_host_deaf: false, dial_at: .None, open_by: now + LINK_TIMEOUT, ended_at: .None, ends_at: 0, relay: Relay.new()
+                    host: .None, host_watched: 0, is_connected: false, is_host_deaf: false, dial_at: .None, open_by: now + LINK_TIMEOUT, ended_at: .None, ends_at: 0, passed: 0, arrived: 0, relay: Relay.new()
                 })
                 if t.forwards[i].block is .Some(block) {
                     let request = rex.wire.ask.tunnel_stream(t.forwards[i].session, block, "$number")

@@ -108,7 +108,8 @@ What we make of it:
 - All forwards of all hosts together carry 256 connections. The next ones wait in the listeners' queues.
   After 1 MiB in one turn of the worker, the terminals come first.
 - A connection gives its place back without the host's close too: 5 seconds after both directions have ended, or
-  120 while the host is still taking what was sent. The client then closes with 1000 itself.
+  later while the host is still taking what was sent. Once it has taken nothing for 120 seconds, that is given up. The
+  client then closes with 1000 itself.
 - A program here that has said all it wanted may still wait for its answer, and to the poller one that has closed
   altogether looks the same. Only what is sent to it tells: the kernel answers with a reset. So TCP keepalive asks every
   10 seconds. A program that has closed is noticed after 60 to 80 seconds, since its kernel answers for it for the first
