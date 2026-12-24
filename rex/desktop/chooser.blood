@@ -1,0 +1,74 @@
+namespace rex.desktop
+
+/// The dialog of the desktop's portal in which the person chooses files.
+@derive(Eq, Show)
+struct Choosing {
+    /// The end of the path of the request that the portal makes for it.
+    token: str
+    /// The portal that has the dialog, once it has answered. Only its word counts.
+    portal: Option<str> = .None
+}
+
+priv const CHOOSER: Target = Target {
+    name: "org.freedesktop.portal.Desktop"
+    path: "/org/freedesktop/portal/desktop"
+    interface: "org.freedesktop.portal.FileChooser"
+}
+const REQUEST: Target = Target { name: "org.freedesktop.portal.Desktop", path: "", interface: "org.freedesktop.portal.Request" }
+
+/// The portal may have to be started first.
+priv const CHOOSER_TIMEOUT: u64 = 20 * SECOND
+
+fn Machine.choose_files(mut m: Machine, title: str, now: u64) {
+    if m.choosing is .Some(_) { return }
+    if !(m.phase is .Online) {
+        m.events.push(.NoChooser)
+        return
+    }
+    if !m.has_watched_choices {
+        m.watch(REQUEST, ",member='Response'")
+        m.has_watched_choices = true
+    }
+    let token = "rex_blood_${m.next_serial}"
+    let options: Vec<Value> = [
+        .Entry(.Text("handle_token"), .Variant(.Text(token.clone()))), .Entry(.Text("multiple"), .Variant(.Bool(true)))
+    ]
+    // The dialog has no parent, because the host doesn't export its window to other programs.
+    m.call(CHOOSER, "OpenFile", [.Text(""), .Text(title.clone()), .Array { of: "{sv}", items: options }], .Choose, .Some(now + CHOOSER_TIMEOUT))
+    m.choosing = .Some(Choosing { token })
+}
+
+fn Machine.on_chooser(mut m: Machine, message: Message) {
+    let .Some(choosing) = m.choosing else { return }
+    if message.kind is .Error { m.no_chooser() } else {
+        let token = choosing.token.clone()
+        m.choosing = .Some(Choosing { token, portal: message.sender.clone() })
+    }
+}
+
+fn Machine.no_chooser(mut m: Machine) {
+    if m.choosing is .None { return }
+    m.choosing = .None
+    m.events.push(.NoChooser)
+}
+
+/// The dialog went with the connection or with the portal.
+fn Machine.stop_choosing(mut m: Machine) {
+    if m.choosing is .Some(_) { m.events.push(.Chosen { addresses: [] }) }
+    m.choosing = .None
+}
+
+fn Machine.on_chosen(mut m: Machine, message: Message) {
+    let .Some(choosing) = m.choosing else { return }
+    if message.sender != choosing.portal || !(message.path ?? "").ends_with("/${choosing.token}") { return }
+    m.choosing = .None
+    let addresses: Vec<str> = []
+    if message.body.get_view(0) is .Some(.Uint32(0)) && message.body.get_view(1) is .Some(.Array { items, .. }) {
+        for item in items {
+            let .Entry(.Text(key), .Variant(.Array { items: found, .. })) = item else { continue }
+            if key != "uris" { continue }
+            for uri in found { if uri is .Text(address) { addresses.push(address.clone()) } }
+        }
+    }
+    m.events.push(.Chosen { addresses })
+}

@@ -7,14 +7,14 @@ namespace rex.desktop
 /// and writes out what `unsent` holds.
 pub struct Machine {
     priv uid: u32,
-    priv phase: Phase,
+    phase: Phase,
     priv socket: u64,
     priv failures: u32,
     /// What came before the end of the bus's first line.
     priv greeting: Vec<u8>,
     priv frames: Frames,
     priv out: Vec<u8>,
-    priv next_serial: u32,
+    next_serial: u32,
     priv calls: Vec<InFlight>,
     priv notices: Vec<Notice>,
     /// The serials of what was asked in vain. A notification that comes of it after all is taken back.
@@ -30,11 +30,14 @@ pub struct Machine {
     priv leave_by: Option<u64>,
     pub scheme: Option<Scheme>,
     priv still: bool = false,
+    choosing: Option<Choosing> = .None,
+    /// The bus passes on what the portal's dialogs say.
+    has_watched_choices: bool = false,
     pub events: Vec<Event>,
 }
 
 @derive(Copy, Eq, Show)
-priv enum Phase {
+enum Phase {
     Waiting { retry_at: u64 },
     Dialing,
     Greeting { until: u64 },
@@ -60,16 +63,17 @@ priv enum Purpose {
     Withdraw,
     Scheme { method: SchemeMethod },
     Motion,
+    Choose,
 }
 
 /// An object to call, and who has it.
-priv struct Target { name: str, path: str, interface: str }
+struct Target { name: str, path: str, interface: str }
 
 priv const BUS: Target = Target { name: "org.freedesktop.DBus", path: "/org/freedesktop/DBus", interface: "org.freedesktop.DBus" }
 
-priv const SECOND: u64 = 1_000_000_000
+const SECOND: u64 = 1_000_000_000
 priv const GREETING_TIMEOUT: u64 = 10 * SECOND
-priv const ANSWER_TIMEOUT: u64 = 5 * SECOND
+const ANSWER_TIMEOUT: u64 = 5 * SECOND
 priv const LEAVE_TIMEOUT: u64 = SECOND
 priv const MAX_GREETING: u64 = 4096
 /// A bus that doesn't read gets nothing more to read.
@@ -135,6 +139,8 @@ pub fn Machine.on_closed(mut m: Machine, now: u64) {
     m.forget_shown()
     m.server = .None
     m.portal = .None
+    m.stop_choosing()
+    m.has_watched_choices = false
 }
 
 pub fn Machine.on_bytes(mut m: Machine, bytes: [u8], now: u64) {
@@ -234,6 +240,7 @@ fn Machine.on_answer(mut m: Machine, message: Message, now: u64) {
         .Withdraw => {}
         .Scheme { method } => m.on_scheme(method, message),
         .Motion => m.on_motion(message),
+        .Choose => m.on_chooser(message),
     }
 }
 
@@ -250,7 +257,7 @@ fn Machine.on_named(mut m: Machine) {
 }
 
 /// Asks the bus to pass on what `source` signals.
-priv fn Machine.watch(mut m: Machine, source: Target, more: str) {
+fn Machine.watch(mut m: Machine, source: Target, more: str) {
     m.tell(BUS, "AddMatch", [.Text("type='signal',sender='${source.name}',interface='${source.interface}'$more")])
 }
 
@@ -260,6 +267,7 @@ fn Machine.on_signal(mut m: Machine, message: Message, now: u64) {
     let member = message.member ?? ""
     if message.sender == .Some(BUS.name) && member == "NameOwnerChanged" { m.on_owner(message) }
     if message.sender == m.server && message.interface == .Some(NOTIFICATIONS.interface) { m.on_notice(member, message, now) }
+    if message.interface == .Some(REQUEST.interface) && member == "Response" { m.on_chosen(message) }
     if message.sender == m.portal && member == "SettingChanged" { m.on_setting(message) }
 }
 
@@ -276,6 +284,7 @@ priv fn Machine.on_owner(mut m: Machine, message: Message) {
         if !is_first { m.forget_shown() }
     } else if name == SETTINGS.name {
         m.portal = owner
+        if !is_first { m.stop_choosing() }
         if !is_first { m.calls.retain({ call => !(call.purpose is .Scheme { .. } | .Motion) }) }
         if m.portal is .Some(_) && !m.calls.any({ call => call.purpose is .Scheme { .. } }) {
             m.ask_scheme(.ReadOne)
