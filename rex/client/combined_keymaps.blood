@@ -1,0 +1,128 @@
+namespace rex.client
+
+/// Another host's shortcuts, when this computer's server puts its own above them.
+priv const HOST_LAYER: str = "host"
+
+/// This computer's server, when its config counts in sessions on the host at `i` too.
+fn Client.local_server_for(c: Client, i: u64) -> Option<u64> {
+    if c.hosts[i].local || !c.config.client.local_rex_config { return .None }
+    c.hosts.find_index { host => host.local && host.is_online() }
+}
+
+/// Asks this computer's server to put its config above what the host at `i` answered. Whose a function is can be told only
+/// with this computer's own answer, so that has to be there too.
+fn Client.join(mut c: Client, i: u64) needs { rex.link.Rex } {
+    let .Some(local) = c.local_server_for(i) else { return }
+    let .Some(base) = c.hosts[i].keys.base else { return }
+    let waits = c.hosts[local].connection.keymap.awaited is .Some(_)
+        || c.calls.any({ asked => c.hosts[i].connection.keymap.awaited == .Some(asked.id) && asked.purpose is .Keymap { step, .. } && step == .Host })
+    if waits || !c.hosts[i].is_online() { return }
+    let below = rex.keys.veil(base)
+    // The request has these above that layer anyway.
+    below.bindings.retain { binding => !is_client_layer(binding.source) }
+    c.ask_keymap(i, local, .Local, [rex.keys.as_layer(below, HOST_LAYER)])
+}
+
+fn Client.take_combined(mut c: Client, i: u64, move keymap: rex.wire.Keymap) {
+    let .Some(base) = c.hosts[i].keys.base.clone() else { return }
+    rex.keys.unveil(mut keymap, base)
+    take_by_name(mut keymap)
+    keep_what_is_new(mut keymap, base, c.own_layers())
+    for lacking in take_unknown(mut keymap) { if !c.hosts[i].keys.unknown_modes.contains(lacking) { c.hosts[i].keys.unknown_modes.push(lacking.clone()) } }
+    add_what_layers_lose(mut keymap, base, c.empty_local_modes())
+    c.use_keymap(i, keymap, .Local)
+}
+
+/// This computer's config can take away what an action has by the action's name, and its server saw only the name that stands
+/// for it. It says of each such removal that it took nothing.
+priv fn take_by_name(mut answer: rex.wire.Keymap) {
+    for problem in answer.diagnostics.clone() {
+        if is_client_layer(problem.source) || !is_about_nothing(problem.message) || problem.action.is_empty() { continue }
+        let place = spot(problem.key.split(" "), problem.mode)
+        answer.bindings.retain { binding => binding.source != HOST_LAYER || binding.action != problem.action || spot(binding.keys, binding.mode) != place }
+    }
+}
+
+/// This computer's server says of its own config what it has said already, and it knows the config of the other host only as
+/// one layer. `base` is what that host answered, which can have the same problem.
+priv fn keep_what_is_new(mut answer: rex.wire.Keymap, base: rex.wire.Keymap, ours: Vec<rex.wire.KeyLayer>) {
+    let by_keys = places_in(base, ours) { binding => spot(binding.keys, binding.mode) }
+    for problem in std.mem.take(mut answer.diagnostics) {
+        if is_client_layer(problem.source) { answer.diagnostics.push(problem.clone()) }
+        if problem.source != HOST_LAYER { continue }
+        let .Some(at) = by_keys.lookup(spot(problem.key.split(" "), problem.mode)) else { continue }
+        let meant = base.bindings[at].clone()
+        let message = problem.message.replace("($HOST_LAYER)", "(${meant.source})")
+        let named = rex.wire.Diagnostic { message, source: meant.source, action: meant.action, ..problem.clone() }
+        if base.diagnostics.contains(named) { continue }
+        // Both computers can have an init.lua.
+        named.message = problem.message.replace(" ($HOST_LAYER)", "").replace(" above it (", " above it on this computer (")
+        answer.diagnostics.push(named)
+    }
+}
+
+/// The places of a host's own shortcuts in what it answered. Of those with the same name the first counts, which is tried first.
+priv fn places_in(base: rex.wire.Keymap, ours: Vec<rex.wire.KeyLayer>, name: |rex.wire.Binding| -> str) -> Map<str, u64> {
+    let places: Map<str, u64> = Map.new()
+    for i in 0..base.bindings.len() {
+        let binding = base.bindings[i].clone()
+        if is_client_layer(binding.source) || ours.any({ layer => layer.name == binding.source }) { continue }
+        let named = name(binding)
+        if !places.contains(named) { places.insert(named, i) }
+    }
+    places
+}
+
+/// `keymap`, which this computer's server put together, without what is in the Rex config of this computer, and with the
+/// names from `base` for what is in that of the other host.
+fn part_of_host(keymap: rex.wire.Keymap, base: rex.wire.Keymap, ours: Vec<rex.wire.KeyLayer>) -> rex.wire.Keymap {
+    let places = places_in(base, ours) { binding => whole(binding) }
+    let part = rex.wire.Keymap { bindings: [], modes: base.modes.clone(), ..keymap.clone() }
+    for binding in keymap.bindings {
+        if is_client_layer(binding.source) { part.bindings.push(binding.clone()) }
+        if binding.source != HOST_LAYER { continue }
+        let known = binding.clone()
+        if places.lookup(whole(binding)) is .Some(at) { known.source = base.bindings[at].source.clone() }
+        part.bindings.push(known)
+    }
+    part
+}
+
+priv fn whole(binding: rex.wire.Binding) -> str { "${spot(binding.keys, binding.mode)}\n${binding.action}\n${binding.args}" }
+
+/// Stands for the keys, however they are written, in their mode.
+priv fn spot(keys: Vec<str>, mode: Option<str>) -> str { "${mode ?? ""}/${std.text.join(rex.keys.standard_keys(keys), " ")}" }
+
+/// What Rex says only of a mode that its config makes with `rex.mode`.
+priv const DECLARED: str = " is declared but nothing is bound in it"
+
+/// The modes that this computer's Rex config makes and binds nothing in. One where rex-blood's config binds a key, or
+/// where a key is taken away, may be there for that alone.
+priv fn Client.empty_local_modes(c: Client) -> Vec<str> {
+    let .Some(i) = c.hosts.find_index({ host => host.local }) else { return [] }
+    let .Some(keymap) = c.hosts[i].keys.base else { return [] }
+    [
+        mode.name.clone()
+        for mode in keymap.modes
+        if keymap.diagnostics.any({ problem => problem.mode == .Some(mode.name.clone()) && problem.message.ends_with(DECLARED) })
+            || mode.blocked.is_empty() && !keymap.bindings.any({ binding => binding.mode == .Some(mode.name.clone()) })
+    ]
+}
+
+/// A layer can't say that a mode is exclusive, nor that there is one without shortcuts, and an answer lists only the
+/// answering server's own actions. This computer's Rex config decides over the modes that it makes.
+priv fn add_what_layers_lose(mut keymap: rex.wire.Keymap, base: rex.wire.Keymap, empty_local_modes: Vec<str>) {
+    keymap.is_cut = keymap.is_cut || base.is_cut
+    for mode in base.modes {
+        let name: Option<str> = .Some(mode.name.clone())
+        let is_local = empty_local_modes.contains(mode.name) || keymap.bindings.any({ binding => binding.mode == name && binding.source != HOST_LAYER && !is_client_layer(binding.source) })
+        if is_local { continue }
+        if keymap.modes.find_index({ held => held.name == mode.name }) is .Some(m) {
+            keymap.modes[m].exclusive = keymap.modes[m].exclusive || mode.exclusive
+        } else if !base.bindings.any({ binding => binding.mode == name }) { keymap.modes.push(mode.clone()) }
+    }
+    let listed: Map<str, bool> = Map.new()
+    for action in keymap.actions { listed.insert(action.name.clone(), true) }
+    for action in base.actions { if !listed.contains(action.name) { keymap.actions.push(action.clone()) } }
+    for diagnostic in base.diagnostics { if !keymap.diagnostics.contains(diagnostic) { keymap.diagnostics.push(diagnostic.clone()) } }
+}

@@ -1,7 +1,5 @@
 namespace rex.client
 
-priv const MAX_HISTORY: u64 = 64
-
 @derive(Eq, Show)
 pub enum Shown {
     /// No host at all.
@@ -17,16 +15,58 @@ pub fn Client.shown(c: Client) -> Shown {
     .Session { host: id, session: c.hosts[i].sessions[j].id.clone(), window: c.window_on_show() }
 }
 
-/// A pane to go to once it is known which session has it now.
-struct Sought {
-    host: rex.link.HostId
-    block: str
-    /// `Client.moves` when it was asked for. The person who goes somewhere else since no longer wants it.
-    moves: u64
-    until: u64
+/// The host and the session on show.
+fn Client.session_on_show(c: Client) -> Option<(u64, u64)> {
+    let i = c.host_at(c.current?)?
+    let selected = c.hosts[i].selected.clone()?
+    .Some((i, c.session_at(i, selected)?))
 }
 
-priv const SEEK_TIME: u64 = 10 * SECOND
+fn Client.shown_view(c: Client, i: u64, j: u64) -> Option<view rex.wire.View> {
+    match c.hosts[i].sessions[j].shown { .Some(view) => .Some(view), .None => .None }
+}
+
+/// The host, the session and the tab on show.
+fn Client.tab_on_show(c: Client) -> Option<(u64, u64, u64)> {
+    let (i, j) = c.session_on_show()?
+    .Some((i, j, active_tab(c.shown_view(i, j)?)?))
+}
+
+fn Client.window_on_show(c: Client) -> Option<str> {
+    let (i, j, k) = c.tab_on_show()?
+    .Some(c.shown_view(i, j)?.tabs[k].window_id.clone())
+}
+
+/// The spot of the focused pane, terminal or not.
+fn Client.focus(c: Client) -> Option<Spot> {
+    let (i, j, k) = c.tab_on_show()?
+    let tab = c.shown_view(i, j)?.tabs[k]
+    let block = tab.focused_block_id.clone()?
+    .Some(Spot { host: c.hosts[i].id, session: c.hosts[i].sessions[j].id.clone(), block })
+}
+
+/// Where a person was when they asked for something. It says what "this pane" meant to them.
+@derive(Eq, Show)
+struct Here {
+    host: rex.link.HostId
+    session: str
+    window: Option<str> = .None
+    block: Option<str> = .None
+}
+
+fn Client.here(c: Client) -> Option<Here> { c.here_at(c.host_at(c.current?)?) }
+
+/// The same for a host that need not be on show: its session that was on show last.
+fn Client.here_at(c: Client, i: u64) -> Option<Here> {
+    let session = c.hosts[i].selected.clone()?
+    let here = Here { host: c.hosts[i].id, session }
+    let view = c.shown_view(i, c.session_at(i, here.session)?)
+    if view is .Some(shown) && active_tab(shown) is .Some(k) {
+        here.window = .Some(shown.tabs[k].window_id.clone())
+        here.block = shown.tabs[k].focused_block_id.clone()
+    }
+    .Some(here)
+}
 
 /// Goes to a session, and in it to a tab or a pane. A pane is found wherever it has been moved to since. One
 /// that has closed changes nothing.
@@ -45,6 +85,17 @@ pub fn Client.show(
     } else { c.go_to(host, session, window, .None) }
     c.finish(mut effects)
 }
+
+/// A pane to go to once it is known which session has it now.
+struct Sought {
+    host: rex.link.HostId
+    block: str
+    /// `Client.moves` when it was asked for. The person who goes somewhere else since no longer wants it.
+    moves: u64
+    until: u64
+}
+
+priv const SEEK_TIME: u64 = 10 * SECOND
 
 /// Goes to the pane that is sought when it is known where it is, and gives up when it is nowhere.
 fn Client.pursue(mut c: Client) needs { rex.link.Rex } {
@@ -93,34 +144,60 @@ fn Client.go_to(
     }
 }
 
-/// The host and the session on show.
-fn Client.session_on_show(c: Client) -> Option<(u64, u64)> {
-    let i = c.host_at(c.current?)?
-    let selected = c.hosts[i].selected.clone()?
-    .Some((i, c.session_at(i, selected)?))
+pub fn Client.focus_pane(mut c: Client, pane: rex.link.PaneId, now: u64, mut effects: Vec<Effect>) needs { rex.link.Rex } {
+    c.now = now
+    if c.spot_of(pane) is .Some(spot) { let _ = c.focus_spot(spot, c.now, mut effects) }
 }
 
-fn Client.shown_view(c: Client, i: u64, j: u64) -> Option<view rex.wire.View> {
-    match c.hosts[i].sessions[j].shown { .Some(view) => .Some(view), .None => .None }
+/// The pointer has moved over a pane, which gets the focus but stays with whoever owns it. Nothing
+/// changes while another pane is on its way.
+pub fn Client.hover(mut c: Client, pane: rex.link.PaneId, now: u64, mut effects: Vec<Effect>) needs { rex.link.Rex } {
+    c.now = now
+    let waits = c.awaiting is .Some(_)
+    if !waits && c.spot_of(pane) is .Some(spot) && c.on_show is .Some(tab) && tab.host == spot.host && tab.session == spot.session {
+        c.focus_block(spot.block, false)
+    }
+    c.finish(mut effects)
 }
 
-/// The host, the session and the tab on show.
-fn Client.tab_on_show(c: Client) -> Option<(u64, u64, u64)> {
-    let (i, j) = c.session_on_show()?
-    .Some((i, j, active_tab(c.shown_view(i, j)?)?))
+/// Turns to a pane, terminal or not. False when it has gone, and then nothing changes.
+pub fn Client.focus_spot(mut c: Client, spot: Spot, now: u64, mut effects: Vec<Effect>) -> bool needs { rex.link.Rex } {
+    c.now = now
+    if c.place_of(.Pane(spot.clone())) is .Some((i, j)) {
+        if c.session_on_show() == .Some((i, j)) { c.focus_block(spot.block, true) } else {
+            c.go_to(spot.host, spot.session, .None, .Some(spot.block.clone()))
+        }
+    }
+    c.finish(mut effects)
+    c.focus() == .Some(spot.clone())
 }
 
-fn Client.window_on_show(c: Client) -> Option<str> {
-    let (i, j, k) = c.tab_on_show()?
-    .Some(c.shown_view(i, j)?.tabs[k].window_id.clone())
+/// Moves the focus within the session on show. `claims` takes the terminal that gets it from another client.
+fn Client.focus_block(mut c: Client, block: str, claims: bool) needs { rex.link.Rex } {
+    let .Some((i, j)) = c.session_on_show() else { return }
+    let .Some(view) = c.shown_view(i, j) else { return }
+    let .Some((t, _, _)) = find_block(view, block) else { return }
+    let there = active_tab(view) == .Some(t)
+    let focused = there && view.tabs[t].focused_block_id == .Some(block.clone())
+    if !there { c.claim_all = true }
+    if !focused {
+        // Keys typed so far were meant for the other pane.
+        c.matcher.cancel_sequence()
+        c.wish_focus(i, j, block)
+    } else { c.awaiting = .None }
+    if claims && c.focused && c.pane_of(c.hosts[i].id, block) is .Some(p) { c.claim_pane(p) }
 }
 
-/// The spot of the focused pane, terminal or not.
-fn Client.focus(c: Client) -> Option<Spot> {
-    let (i, j, k) = c.tab_on_show()?
-    let tab = c.shown_view(i, j)?.tabs[k]
-    let block = tab.focused_block_id.clone()?
-    .Some(Spot { host: c.hosts[i].id, session: c.hosts[i].sessions[j].id.clone(), block })
+/// Focus alone leaves a floating layer behind the ones that cover it.
+priv fn Client.wish_focus(mut c: Client, i: u64, j: u64, block: str) needs { rex.link.Rex } {
+    if c.shown_view(i, j) is .Some(view) && find_block(view, block) is .Some((t, l, _)) {
+        let layer = view.tabs[t].layers[l].clone()
+        if layer.kind == .Floating && l + 1 < view.tabs[t].layers.len() {
+            c.wish(i, j, .Restore { layer: layer.layer_id.clone() })
+            if layer.blocks.len() == 1 { return }
+        }
+    }
+    c.wish(i, j, .Focus { block: block.clone() })
 }
 
 /// Sees to it that the host on show has a session on show, if it has any.
@@ -168,31 +245,4 @@ fn Client.attach(mut c: Client, i: u64, j: u64) needs { rex.link.Rex } {
     c.hosts[i].sessions[j].attached = .Asked
     let session = c.hosts[i].sessions[j].id.clone()
     let _ = c.ask(i, .Attach { session: session.clone() }, rex.wire.ask.attach_session(session))
-}
-
-fn Client.remember(mut c: Client, address: str, session: str) {
-    if c.history.get_view(0) is .Some(newest) && newest.0 == address && newest.1 == session { return }
-    c.history.retain { shown => shown.0 != address }
-    c.history.insert(0, (address.clone(), session.clone())) catch { NotFound { .. } => return }
-    c.history.truncate(MAX_HISTORY)
-    c.dirty = true
-}
-
-/// For the state file: the session shown last on each host, newest first.
-pub fn Client.history(c: Client) -> Vec<(str, str)> { c.history.clone() }
-
-/// How much of the top of a pane its header takes.
-fn Client.header_of(c: Client, placement: rex.model.Placement, pane: rex.model.Placed) -> f32 {
-    let .Some(stage) = c.stage else { return 0.0 }
-    if pane.place is .Floating { .. } { return stage.headers.floating }
-    let tiled = placement.panes.filter({ placed => !(placed.place is .Floating { .. }) }).len()
-    let alone = tiled == 1 && !c.is_zoomed(pane.block_id)
-    if alone { stage.headers.alone } else { stage.headers.split }
-}
-
-/// Where everything in the tab on show goes.
-pub fn Client.placement(c: Client) -> rex.model.Placement {
-    let stage = c.stage ?? Stage { area: rex.model.Area { w: 1000.0, h: 1000.0 }, gap: 0.0, headers: Headers {}, cells: Cells { width: 10.0, height: 20.0, pad_x: 0.0, pad_y: 0.0, width_px: 10u16, height_px: 20u16 } }
-    if c.tab_on_show() is .Some((i, j, k)) && c.shown_view(i, j) is .Some(view) { return rex.model.place(view.tabs[k], stage.area, stage.gap) }
-    rex.model.Placement { panes: [], dividers: [], frames: [], minimized: [] }
 }

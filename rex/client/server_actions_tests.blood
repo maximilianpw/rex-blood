@@ -1,0 +1,147 @@
+namespace rex.client
+
+test "an action runs on the host it was chosen on, and leaves the one on show alone" {
+    provide { rex.link.Rex.Memory } {
+        let w = two_configs()
+        w.follow_up(["pane.split.right"])
+        w.log = []
+        w.client.invoke("greet", "{}", w.now, mut w.effects, .Some(w.servers[0].host))
+        w.run()
+        let sent = w.asked("")
+        assert sent.len() == 1 && sent[0].contains("greet") && sent[0].contains("\"session_id\":\"work\"") && sent[0].contains("\"block_id\":\"a\"")
+        assert w.said() == ["Greet left something out, because the pane it was started in isn't on show any more."]
+        assert w.focused() == "z"
+        w.client.invoke("com.superlogical.terminal.scroll", "{}", w.now, mut w.effects, .Some(w.servers[0].host))
+        w.run()
+        assert w.asked("").is_empty() && w.said() == ["com.superlogical.terminal.scroll can't run now, because desk isn't on show any more."]
+    }
+}
+
+/// A custom action that asks for these when it is done, one after the other.
+fn World.follow_up(mut w: World, actions: [str]) {
+    let queued = std.text.join(["{\"action\":\"$action\",\"args\":{}}" for action in actions], ",")
+    w.servers[0].answers = [("client.action", "{\"client_actions\":[$queued]}")]
+}
+
+test "what a custom action closes is what the person was at when they started it" {
+    provide { rex.link.Rex.Memory } {
+        let w = world(three_tabs())
+        w.asks = true
+        w.servers[0].slow = ["client.action"]
+        w.follow_up(["pane.close", "client.tab.close", "session.close"])
+        w.client.invoke("tidy", "{}", w.now, mut w.effects)
+        w.go("notes", .None)
+        w.effects = []
+        w.release(0)
+        assert w.to_close() == [.Pane(w.pane_spot("a")), w.a_tab_of("w1"), w.a_whole("work")]
+        assert w.said().is_empty()
+    }
+}
+
+test "what a custom action wanted of a pane is left out when the pane or the person has gone" {
+    provide { rex.link.Rex.Memory } {
+        let w = world(three_tabs())
+        w.servers[0].slow = ["client.action"]
+        w.follow_up(["pane.split.right", "client.tab.close"])
+        w.client.invoke("tidy", "{}", w.now, mut w.effects)
+        w.other(0, rex.wire.ask.close_tab("work", "w1", .No))
+        w.log = []
+        w.release(0)
+        assert w.asked("session.").is_empty() && w.windows() == "w2 w3"
+        assert w.said() == ["tidy left something out, because the pane it was started in isn't on show any more."]
+        w.servers[0].slow = ["client.action"]
+        w.follow_up(["pane.split.right"])
+        w.client.invoke("tidy", "{}", w.now, mut w.effects)
+        w.go("work", .Some("w3"))
+        w.release(0)
+        assert w.client.panes().len() == 1 && w.said().len() == 1
+        // Someone who comes back is where they were.
+        w.servers[0].slow = ["client.action"]
+        w.client.invoke("tidy", "{}", w.now, mut w.effects)
+        w.go("work", .Some("w2"))
+        w.go("work", .Some("w3"))
+        w.release(0)
+        assert w.client.panes().len() == 2 && w.said().is_empty()
+    }
+}
+
+test "a custom action goes on in the tab that it opens" {
+    provide { rex.link.Rex.Memory } {
+        let w = world(three_tabs())
+        w.follow_up(["client.tab.new", "pane.split.right", "client.sidebar.toggle"])
+        w.effects = []
+        w.client.invoke("tidy", "{}", w.now, mut w.effects)
+        w.run()
+        assert w.windows() == "w1 w2 w3 window-new-1" && w.client.panes().len() == 2 && w.focused() != "a"
+        assert w.effects.any({ effect => effect is .Window { command: .ToggleSidebar, .. } })
+        assert w.said().is_empty()
+    }
+}
+
+test "an action on this computer calls other hosts through the window, and no other host may" {
+    provide { rex.link.Rex.Memory } {
+        let w = two_configs()
+        w.log = []
+        let there = "${w.servers[1].host.raw}"
+        w.servers[1].answers = [("session.view", "{\"fine\":true}")]
+        w.happen(0, .CallRequested(rex.wire.ForeignCall { call_id: "f1", server: there.clone(), method: "session.view", args: "{\"session_id\":\"build\"}" }))
+        let asked = w.asked("")
+        assert asked[0] == "session.view {\"session_id\":\"build\"}"
+        assert asked[1].starts_with("client.reply") && asked[1].contains("{\"fine\":true}")
+        w.servers[1].answers = []
+        w.servers[1].broken = [("session.view", "no")]
+        w.happen(0, .CallRequested(rex.wire.ForeignCall { call_id: "f2", server: there.clone(), method: "session.view", args: "{}" }))
+        assert w.asked("client.reply")[0].contains("\"message\":\"no\"")
+        w.happen(0, .CallRequested(rex.wire.ForeignCall { call_id: "f3", server: "99", method: "session.view", args: "{}" }))
+        assert w.asked("client.reply")[0].contains("That host isn't connected.")
+        let here = "${w.servers[0].host.raw}"
+        w.happen(1, .CallRequested(rex.wire.ForeignCall { call_id: "f4", server: here, method: "session.view", args: "{}" }))
+        let refused = w.asked("")
+        assert refused.len() == 1 && refused[0].contains("refused")
+    }
+}
+
+test "arguments that aren't JSON are said to be wrong" {
+    provide { rex.link.Rex.Memory } {
+        let w = world(two_panes())
+        w.log = []
+        w.client.invoke("tidy", "{oops", w.now, mut w.effects)
+        w.run()
+        assert w.asked("client.action").is_empty()
+        assert w.said() == ["The arguments for tidy can't be read."]
+    }
+}
+
+test "an action of this computer's config can reach the other hosts from a session here too" {
+    provide { rex.link.Rex.Memory } {
+        let w = two_configs()
+        w.go("work", .None)
+        w.log = []
+        let _ = w.type_key("f6")
+        let here = w.asked("client.action")
+        assert here.len() == 1 && here[0].contains("\"servers\":[{\"name\":\"forge\",\"id\":\"${w.servers[1].host.raw}\"}]") && !here[0].contains("\"server\":")
+        w.disconnect(1)
+        w.log = []
+        let _ = w.type_key("f6")
+        assert !w.asked("client.action")[0].contains("servers")
+    }
+}
+
+test "of two hosts with one name an action runs on the one on show" {
+    provide { rex.link.Rex.Memory } {
+        let twins = setup(["desk", "forge", "annex"])
+        twins.hosts[2].name = "forge"
+        let w = world_with(twins)
+        w.servers[0].keymap = a_keymap([a_binding("f6", "greet", "{}", .None)])
+        w.servers[0].keymap.actions = [rex.wire.ActionInfo { name: "greet", title: "Greet", kind: .Lua }]
+        w.start(0, two_panes())
+        w.start(1, [a_session("build", [a_tab("w8", leaf("y"))])])
+        w.start(2, [a_session("attic", [a_tab("w9", leaf("z"))])])
+        w.client.show(w.servers[2].host, "attic", .None, .None, w.now, mut w.effects)
+        w.run()
+        w.log = []
+        let _ = w.type_key("f6")
+        let asked = w.asked("client.action")
+        assert asked.len() == 1 && asked[0].contains("\"servers\":[{\"name\":\"forge\",\"id\":\"${w.servers[2].host.raw}\"}],\"server\":\"forge\"")
+    }
+}

@@ -1,0 +1,143 @@
+namespace rex.client
+
+fn World.notified(mut w: World) -> Vec<str> {
+    let told: Vec<str> = []
+    for effect in w.effects { if effect is .Notify { spot, notice } { told.push("${spot.block}: ${notice.summary}") } }
+    w.effects = []
+    told
+}
+
+/// The panes whose notification was taken back since the last call.
+fn World.withdrawn(mut w: World) -> str {
+    let found: Vec<str> = []
+    for effect in w.effects { if effect is .Withdraw { spot } { found.push(spot.block.clone()) } }
+    w.effects = []
+    std.text.join(found, " ")
+}
+
+/// What a notification about another tab says below its title.
+priv fn note_below(move setup: Setup) -> str needs { rex.link.Rex, rex.link.RexControl } {
+    let w = world_with(move setup)
+    w.start(0, two_sessions())
+    w.block_event("notes", "d", .TitleChanged { title: "deploy" })
+    w.pass(SECOND)
+    w.status("notes", "d", .Blocked, "May I?")
+    for effect in w.effects { if effect is .Notify { notice, .. } { return notice.body.clone() } }
+    ""
+}
+
+test "someone who looks elsewhere is told, once per pane every two seconds" {
+    provide { rex.link.Rex.Memory } {
+        let w = world(two_sessions())
+        w.pass(SECOND)
+        w.effects = []
+        w.status("work", "a", .Blocked, "May I?")
+        assert w.notified().is_empty()
+        w.status("work", "c", .Blocked, "May I?")
+        assert w.notified().len() == 1
+        w.status("work", "c", .Working, "")
+        w.status("work", "c", .Done, "Built")
+        assert w.notified().is_empty()
+        w.pass(3 * SECOND)
+        assert w.notified().len() == 1
+        // What no longer holds isn't told late.
+        w.status("work", "c", .Working, "")
+        w.status("work", "c", .Blocked, "Again?")
+        w.status("work", "c", .Working, "")
+        w.pass(3 * SECOND)
+        assert w.notified().len() <= 1
+        w.client.set_focused(false, w.now)
+        w.status("work", "a", .Working, "")
+        w.pass(3 * SECOND)
+        w.status("work", "a", .Blocked, "And now?")
+        assert w.notified().any({ text => text.starts_with("a: ") })
+    }
+}
+
+test "many at once end in one that counts the others" {
+    provide { rex.link.Rex.Memory } {
+        let w = world([a_session("work", [a_tab("w$n", leaf("b$n")) for n in 0..20])])
+        w.pass(2 * SECOND)
+        w.effects = []
+        for n in 1..20 { w.status("work", "b$n", .Blocked, "May I?") }
+        assert w.notified().len() == 8
+        w.pass(61 * SECOND)
+        assert w.notified() == ["b19: 11 more notifications from desk"]
+        w.pass(61 * SECOND)
+        assert w.notified().is_empty()
+    }
+}
+
+test "without system notifications nobody is told, but tabs still say it" {
+    provide { rex.link.Rex.Memory } {
+        let quiet = talkative()
+        quiet.config.notifications.desktop = false
+        let w = world_with(quiet)
+        w.start(0, two_sessions())
+        w.status("work", "c", .Blocked, "May I?")
+        assert w.notified().is_empty() && w.tab_word("work", "w2") == .Some(.NeedsInput)
+    }
+}
+
+test "a notification is taken back once the person looks, the program stops asking or the pane goes" {
+    provide { rex.link.Rex.Memory } {
+        let w = world(two_sessions())
+        w.pass(SECOND)
+        w.status("work", "c", .Blocked, "May I?")
+        assert w.withdrawn() == ""
+        w.go("work", .Some("w2"))
+        assert w.withdrawn() == "c"
+        w.go("work", .Some("w1"))
+        w.pass(3 * SECOND)
+        assert w.withdrawn() == ""
+        w.status("work", "c", .Working, "")
+        w.status("work", "c", .Blocked, "Again?")
+        w.status("work", "c", .Working, "")
+        assert w.withdrawn() == "c"
+        w.pass(3 * SECOND)
+        w.status("work", "c", .Done, "Built")
+        w.status("work", "c", .Idle, "")
+        assert w.withdrawn() == ""
+        w.happen(0, .Session { session_id: "work", event: .BlockClosed { block_id: "c" } })
+        assert w.withdrawn() == "c"
+        w.block_event("notes", "d", .Notification { title: "Lunch", body: "" })
+        w.effects = []
+        w.other(0, rex.wire.ask.close_session("notes", .No))
+        assert w.withdrawn() == "d"
+    }
+}
+
+test "a notification stays when its tab moves to another session, and goes with its host" {
+    provide { rex.link.Rex.Memory } {
+        let w = world(two_sessions())
+        w.pass(SECOND)
+        w.status("work", "c", .Blocked, "May I?")
+        w.effects = []
+        w.servers[0].answers = [("com.superlogical.terminal.program_status", "{\"records\":[{\"state\":\"blocked\"}]}")]
+        w.other(0, rex.wire.ask.move_tab_to_session("work", "w2", "notes", false))
+        w.pass(SECOND)
+        assert w.withdrawn() == ""
+        w.client.configure(setup(["forge"]), w.now, mut w.effects)
+        assert w.withdrawn() == "c"
+    }
+}
+
+test "a notification that waited isn't sent once the person has looked" {
+    provide { rex.link.Rex.Memory } {
+        let w = world(two_sessions())
+        w.pass(SECOND)
+        w.status("work", "c", .Blocked, "May I?")
+        w.status("work", "c", .Working, "")
+        w.status("work", "c", .Blocked, "Again?")
+        w.effects = []
+        w.go("work", .Some("w2"))
+        w.go("work", .Some("w1"))
+        w.pass(5 * SECOND)
+        assert w.notified().is_empty()
+    }
+}
+
+test "a notification names its tab, and its host when there are several" {
+    provide { rex.link.Rex.Memory } { assert note_below(talkative()) == "May I?\ndeploy · notes" }
+    provide { rex.link.Rex.Memory } { assert note_below(setup(["desk", "forge"])) == "May I?\ndeploy · notes · desk" }
+}

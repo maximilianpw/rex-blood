@@ -1,0 +1,111 @@
+namespace rex.client
+
+test "a new tab starts where the focused terminal is" {
+    provide { rex.link.Rex.Memory } {
+        let w = world(three_tabs())
+        w.block_event("work", "a", .PwdChanged { pwd: "file://desk/srv/site" })
+        w.log = []
+        w.run_command(.NewTab)
+        assert w.asked("session.new_window")[0].contains("\"cwd\":\"/srv/site\"")
+        assert w.focused() == "block-new-2" && w.windows() == "w1 w2 w3 window-new-1"
+    }
+}
+
+test "new terminals start at home when the config says so" {
+    provide { rex.link.Rex.Memory } {
+        let homely = setup(["desk"])
+        homely.config.tabs.new_tab_directory = .Home
+        let w = world_with(homely)
+        w.start(0, three_tabs())
+        w.block_event("work", "a", .PwdChanged { pwd: "file://desk/srv/site" })
+        w.log = []
+        w.run_command(.NewTab)
+        assert !w.asked("session.new_window")[0].contains("cwd")
+    }
+}
+
+test "new terminals start in the folder that the config names" {
+    provide { rex.link.Rex.Memory } {
+        let fixed = setup(["desk"])
+        fixed.config.tabs.new_tab_directory = .Folder("/srv/site")
+        let w = world_with(fixed)
+        w.start(0, three_tabs())
+        w.log = []
+        w.run_command(.NewTab)
+        assert w.asked("session.new_window")[0].contains("\"cwd\":\"/srv/site\"")
+    }
+}
+
+test "a folder at home is named with the home folder of the host" {
+    provide { rex.link.Rex.Memory } {
+        let own = setup(["desk"])
+        own.config.tabs.new_tab_directory = .Folder("~/src")
+        let w = world_with(own.clone())
+        w.start(0, three_tabs())
+        w.log = []
+        w.run_command(.NewTab)
+        assert !w.asked("session.new_window")[0].contains("cwd")
+        w.client.hosts[0].home = "/home/ada"
+        w.log = []
+        w.run_command(.NewTab)
+        assert w.asked("session.new_window")[0].contains("\"cwd\":\"/home/ada/src\"")
+
+        // No terminal has said yet where home is on this computer.
+        own.hosts[0] = HostSetup { home: "/home/ada", local: true, endpoint: .Unix { path: "/run/rex.sock" }, ..own.hosts[0].clone() }
+        let first = world_with(own)
+        first.start(0, [])
+        first.log = []
+        first.client.new_session(first.servers[0].host, .None, first.now)
+        first.run()
+        assert first.asked("session.create")[0].contains("\"cwd\":\"/home/ada/src\"")
+    }
+}
+
+test "every new terminal on this computer runs the startup command, and none elsewhere or in between" {
+    provide { rex.link.Rex.Memory } {
+        // The last is another computer, by a socket that SSH forwards.
+        for (name, forwarded, runs) in [("desk", false, true), ("box", false, false), ("box", true, false)] {
+            let own = setup([name.clone()])
+            if forwarded { own.hosts[0].endpoint = .Unix { path: "/run/box.sock" } }
+            own.config.terminal.startup_command = .Some(rex.config.StartupCommand { argv: ["fish", "--private"] })
+            let w = world_with(own)
+            w.start(0, three_tabs())
+            w.log = []
+            for command in [rex.keys.Command.NewTab, .SplitPane { side: .Right }, .NewFloatingPane, .NewSession] { w.run_command(command) }
+            let made = [line.clone() for line in w.asked("session.") if line.contains("\"flavor\"")]
+            assert made.len() == 4 && made.all({ line => line.contains("\"command\":[\"fish\",\"--private\"]") == runs })
+            w.log = []
+            w.run_command(.SplitPane { side: .Right })
+            w.run_command(.MovePaneToNewTab)
+            // The shell that only makes room for the pane.
+            assert !w.asked("session.new_window")[0].contains("command")
+        }
+    }
+}
+
+test "a new session is on show when the server has made it" {
+    provide { rex.link.Rex.Memory } {
+        let w = world(three_tabs())
+        w.client.new_session(w.servers[0].host, .Some("plans"), w.now)
+        w.run()
+        assert w.client.hosts()[0].sessions.len() == 3
+        assert w.client.hosts()[0].sessions[2].name == "plans" && w.client.hosts()[0].sessions[2].current
+        assert w.client.panes().len() == 1
+        w.disconnect(0)
+        w.run_command(.NewSession)
+        assert w.said().any({ text => text == "desk isn't connected, so it can't have a new session now." })
+    }
+}
+
+test "a pane gets a tab of its own" {
+    provide { rex.link.Rex.Memory } {
+        let w = world(three_panes())
+        w.run_command(.MovePaneToNewTab)
+        assert w.windows() == "w1 window-new-1" && w.window() == "window-new-1"
+        assert w.layout() == "a@0,0" && w.owner("a") == "client:me"
+        assert w.said().is_empty()
+        w.log = []
+        let _ = w.type_key("x")
+        assert w.asked("client.key").len() == 1
+    }
+}

@@ -1,0 +1,107 @@
+namespace rex.client
+
+/// Problems with shortcuts and with the servers' configs, each with where it comes from.
+pub fn Client.diagnostics(c: Client) -> Vec<rex.wire.Diagnostic> {
+    let found: Vec<rex.wire.Diagnostic> = []
+    let layers = c.config.shortcuts.layers()
+    for host in c.hosts {
+        for (mode, problem) in host.keys.unknown_modes { if !c.is_mode_there(host, mode, is_client_layer(problem.source)) { add_problem(mut found, host, problem, layers) } }
+        let .Some(keymap) = host.keys.keymap else { continue }
+        for problem in keymap.diagnostics { add_problem(mut found, host, problem, layers) }
+        if keymap.is_cut {
+            found.push(rex.wire.Diagnostic { severity: .Warning, message: "Only the first ${rex.wire.MAX_BINDINGS} shortcuts work here, and there are more.", source: host.name.clone() })
+        }
+    }
+    if found.is_empty() { found = c.own_keys.table.diagnostics.clone() }
+    for binding in c.unknown_bindings() {
+        found.push(rex.wire.Diagnostic {
+            severity: .Warning
+            message: "No command and no connected Rex server has an action called “${rex.model.clean_text(binding.action, 80)}”, so this shortcut does nothing."
+            source: binding.source.clone()
+            key: std.text.join(binding.keys, " ")
+        })
+    }
+    found
+}
+
+/// Whether all is well with a shortcut that enters a mode which one server lacks.
+priv fn Client.is_mode_there(c: Client, host: Host, name: str, is_own: bool) -> bool {
+    // A shortcut of ours is there on every host, and that of a host only on that one.
+    if c.hosts.any({ other => (is_own || other.id == host.id) && other.keys.keymap is .Some(keymap) && has_mode(keymap, name) }) { return true }
+    // One that ours takes away is gone on purpose.
+    !is_own && c.config.shortcuts.removals.any({ removal => removal.keys.is_empty() && removal.mode == .Some(name.clone()) })
+}
+
+/// A file on another computer is named with that computer, and our own with the line.
+priv fn add_problem(mut found: Vec<rex.wire.Diagnostic>, host: Host, problem: rex.wire.Diagnostic, ours: Vec<rex.wire.KeyLayer>) {
+    // The shortcut to take away isn't there, so all is as the person wants it.
+    if is_client_layer(problem.source) && is_about_nothing(problem.message) { return }
+    let source = rex.model.clean_text(problem.source, 200)
+    let (is_ours, is_spelled) = (false, false)
+    for layer in ours {
+        if layer.name != problem.source { continue }
+        for binding in layer.bindings {
+            if !is_at(problem, binding.keys, binding.mode) { continue }
+            if binding.action != problem.action && !problem.action.is_empty() { continue }
+            // Of those spelled as the server says it the last counts, or else of all.
+            let is_exact = std.text.join(rex.keys.standard_keys(binding.keys), " ") == problem.key
+            if is_spelled && !is_exact { continue }
+            is_spelled = is_exact
+            is_ours = true
+            source = binding.source.clone()
+        }
+    }
+    let named = rex.wire.Diagnostic {
+        severity: problem.severity
+        message: rex.model.clean_text(problem.message, 400)
+        source: if source.is_empty() { host.name.clone() } else if host.local || is_ours { source } else { "${host.name} $source" }
+        key: rex.model.clean_text(problem.key, 60)
+        action: rex.model.clean_text(problem.action, 200)
+        mode: problem.mode.clone()
+    }
+    if !found.contains(named) { found.push(named) }
+}
+
+/// What Rex says of a removal that takes nothing away.
+fn is_about_nothing(message: str) -> bool { message.starts_with("nothing is bound to ") || message.contains("\" is not bound to \"") }
+
+/// Whether the problem is about these keys, which the server may spell in another way.
+priv fn is_at(problem: rex.wire.Diagnostic, keys: Vec<str>, mode: Option<str>) -> bool {
+    problem.mode == mode && rex.config.same_chords(keys, problem.key.split(" "))
+}
+
+priv fn has_mode(keymap: rex.wire.Keymap, name: str) -> bool { keymap.modes.any { mode => mode.name == name } }
+
+/// Whether a host has said that it has this action.
+priv fn Client.is_had(c: Client, action: str) -> bool {
+    c.hosts.any { host => host.keys.base is .Some(base) && base.actions.any({ known => known.name == action }) }
+}
+
+/// Our own shortcuts for actions that nobody has, once every server that is connected has said what it has.
+priv fn Client.unknown_bindings(c: Client) -> Vec<rex.wire.Binding> {
+    let ours = [known.name.clone() for known in rex.keys.catalogue()]
+    if c.hosts.any({ host => host.is_online() && host.keys.base is .None && !host.keys.alone }) { return [] }
+    if !c.hosts.any({ host => host.keys.base is .Some(_) }) { return [] }
+    let unknown: Vec<rex.wire.Binding> = []
+    for layer in c.config.shortcuts.layers() {
+        for binding in layer.bindings { if !ours.contains(binding.action) && !c.is_had(binding.action) { unknown.push(binding.clone()) } }
+    }
+    unknown
+}
+
+/// Of `mode "resize" is not defined`, as Rex says it.
+priv fn missing_mode(message: str) -> Option<str> {
+    try { .Some(std.text.strip_suffix(std.text.strip_prefix(message, "mode \"")?, "\" is not defined")?) } catch { std.NotFound { .. } => .None }
+}
+
+/// Takes out of an answer what its server says only because it lacks what another one may have: a mode, given back with the
+/// problem, or the action of a shortcut of ours. Whether anybody has that is told once, see `unknown_bindings`.
+fn take_unknown(mut answer: rex.wire.Keymap) -> Vec<(str, rex.wire.Diagnostic)> {
+    let lacking: Vec<(str, rex.wire.Diagnostic)> = []
+    for problem in std.mem.take(mut answer.diagnostics) {
+        if missing_mode(problem.message) is .Some(mode) {
+            lacking.push((mode, problem.clone()))
+        } else if !is_client_layer(problem.source) || !problem.message.starts_with("unknown action ") { answer.diagnostics.push(problem.clone()) }
+    }
+    lacking
+}

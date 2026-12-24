@@ -1,0 +1,134 @@
+namespace rex.client
+
+/// A port that a program in a terminal listens on.
+@derive(Eq, Show)
+pub struct PortRow {
+    pub port: u16
+    /// Empty when unknown.
+    pub program: str = ""
+    /// Whether the terminal is the pane that was asked about, and not another one of its host.
+    pub here: bool = false
+}
+
+@derive(Eq, Show)
+pub struct PortsFound {
+    /// Those of the pane first, then by number.
+    pub ports: Vec<PortRow>
+    /// Some terminals haven't answered yet.
+    pub searching: bool
+}
+
+/// The ports of the terminals on a pane's host, for as long as somebody looks at them. The pane's own come first.
+struct PortSearch { pane: rex.link.PaneId, host: rex.link.HostId, terminals: Vec<Searched> }
+
+priv struct Searched {
+    session: str
+    block: str
+    state: SearchState = .Due
+    ports: Vec<rex.wire.Port> = []
+    /// Why they can't be read, or empty.
+    failure: str = ""
+}
+
+@derive(Copy, Eq)
+priv enum SearchState {
+    Due
+    Asked
+    /// Its ports changed since it was asked.
+    Outdated
+    Known
+}
+
+/// Another terminal's ports aren't looked for. They can be typed.
+priv const MAX_SEARCHED: u64 = 100
+
+/// Looks for the ports that programs in the terminals of the pane's host listen on, and goes on looking until
+/// `leave_ports`. `Effect.Ports` tells each time more is known.
+pub fn Client.read_ports(mut c: Client, pane: rex.link.PaneId, now: u64, mut effects: Vec<Effect>) needs { rex.link.Rex } {
+    c.now = now
+    c.port_search = .None
+    match c.reachable(pane) {
+        .Ok((i, spot)) => {
+            c.port_search = .Some(PortSearch { pane, host: spot.host, terminals: c.terminals_to_search(i, spot) })
+            c.ask_ports()
+        }
+        .Err(why) => c.effects.push(.Ports { pane, result: .Err(why) })
+    }
+    c.finish(mut effects)
+}
+
+pub fn Client.leave_ports(mut c: Client) { c.port_search = .None }
+
+priv fn Client.terminals_to_search(c: Client, i: u64, first: Spot) -> Vec<Searched> {
+    let found = [Searched { session: first.session.clone(), block: first.block.clone() }]
+    for j in 0..c.hosts[i].sessions.len() {
+        let .Some(view) = c.shown_view(i, j) else { continue }
+        for tab in view.tabs {
+            for block in terminals_of(tab) {
+                if found.len() >= MAX_SEARCHED { return found }
+                if !found.any({ one => one.block == block }) { found.push(Searched { session: view.session_id.clone(), block: block.clone() }) }
+            }
+        }
+    }
+    found
+}
+
+priv fn Client.ask_ports(mut c: Client) needs { rex.link.Rex } {
+    let .Some(search) = c.port_search.take() else { return }
+    if c.host_at(search.host) is .Some(i) {
+        for one in mut search.terminals {
+            if one.state != .Due { continue }
+            one.state = .Asked
+            let _ = c.ask(i, .Ports { pane: search.pane, block: one.block.clone() }, rex.wire.ask.ports(one.session, one.block))
+        }
+    }
+    c.port_search = .Some(move search)
+}
+
+fn Client.on_ports(mut c: Client, i: u64, pane: rex.link.PaneId, block: str, result: Result<std.json.Value, rex.link.CallError>) needs { rex.link.Rex } {
+    let failure = ""
+    let ports: Vec<rex.wire.Port> = match result {
+        .Ok(answer) => try { rex.wire.read_ports(answer)? } catch {
+            rex.wire.Malformed { .. } => {
+                failure = "The server's answer can't be read."
+                []
+            }
+        }
+        .Err(error) => {
+            failure = "The ports can't be read: ${c.reason(i, error)}"
+            []
+        }
+    }
+    let .Some(search) = c.port_search.take() else { return }
+    if search.pane == pane && search.terminals.find_index({ one => one.block == block }) is .Some(at) {
+        search.terminals[at].state = if search.terminals[at].state == .Outdated { .Due } else { .Known }
+        search.terminals[at].ports = move ports
+        search.terminals[at].failure = move failure
+        c.effects.push(.Ports { pane, result: search.found() })
+    }
+    c.port_search = .Some(move search)
+    c.ask_ports()
+}
+
+fn Client.on_ports_changed(mut c: Client, block: str) needs { rex.link.Rex } {
+    let .Some(search) = c.port_search.take() else { return }
+    if search.terminals.find_index({ one => one.block == block }) is .Some(at) {
+        search.terminals[at].state = if search.terminals[at].state is .Asked | .Outdated { .Outdated } else { .Due }
+    }
+    c.port_search = .Some(move search)
+    c.ask_ports()
+}
+
+priv fn PortSearch.found(search: PortSearch) -> Result<PortsFound, str> {
+    let searching = search.terminals.any { one => one.state != .Known }
+    let ports: Vec<PortRow> = []
+    for i in 0..search.terminals.len() {
+        let one = search.terminals[i]
+        for port in one.ports {
+            if ports.len() < rex.wire.MAX_PORTS && !ports.any({ row => row.port == port.number }) { ports.push(PortRow { port: port.number, program: port.program.clone(), here: i == 0 }) }
+        }
+    }
+    if ports.is_empty() && !searching && search.terminals.all({ one => !one.failure.is_empty() }) { return .Err(search.terminals[0].failure.clone()) }
+    ports.sort_by { a, b => if a.here != b.here { b.here.cmp(a.here) } else { a.port.cmp(b.port) } }
+    .Ok(PortsFound { ports, searching })
+}

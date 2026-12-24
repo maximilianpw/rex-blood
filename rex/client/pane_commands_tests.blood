@@ -1,0 +1,279 @@
+namespace rex.client
+
+/// Left "a", right "b" above "c".
+fn three_panes() -> Vec<rex.wire.View> { [a_session("work", [a_tab("w1", beside("s", leaf("a"), above("t", leaf("b"), leaf("c"))))])] }
+
+/// The blocks of the tab on show from left to right and top to bottom, with where each begins.
+fn World.layout(w: World) -> str {
+    let places = [(pane.area.y.to_i64(), pane.area.x.to_i64(), pane.spot.block.clone()) for pane in w.client.panes()]
+    places.sort()
+    std.text.join(["${place.2}@${place.1},${place.0}" for place in places], " ")
+}
+
+test "a pane is split on each side" {
+    provide { rex.link.Rex.Memory } {
+        let setup = setup(["desk"])
+        setup.config.panes.autobalance = false
+        let w = world_with(move setup)
+        w.start(0, [a_session("work", [a_tab("w1", leaf("a"))])])
+        w.run_command(.SplitPane { side: .Right })
+        assert w.layout() == "a@0,0 block-new-1@500,0" && w.focused() == "block-new-1"
+        w.run_command(.SplitPane { side: .Up })
+        assert w.layout() == "a@0,0 block-new-2@500,0 block-new-1@500,300"
+        w.client.focus_pane(w.pane("a"), w.now, mut w.effects)
+        w.run_command(.SplitPane { side: .Left })
+        assert w.layout() == "block-new-3@0,0 a@250,0 block-new-2@500,0 block-new-1@500,300"
+        // The longer side of a pane 250 wide and 600 high.
+        w.run_command(.SplitPane { side: .Auto })
+        assert w.layout() == "block-new-3@0,0 a@250,0 block-new-2@500,0 block-new-4@0,300 block-new-1@500,300"
+    }
+}
+
+test "the focus moves to the pane on that side" {
+    provide { rex.link.Rex.Memory } {
+        let w = world(three_panes())
+        w.run_command(.FocusPane { to: .Right, wrap: false })
+        assert w.focused() == "b"
+        w.run_command(.FocusPane { to: .Down, wrap: false })
+        assert w.focused() == "c"
+        w.run_command(.FocusPane { to: .Down, wrap: false })
+        assert w.focused() == "c"
+        w.run_command(.FocusPane { to: .Down, wrap: true })
+        assert w.focused() == "b"
+        w.run_command(.FocusPane { to: .Left, wrap: false })
+        assert w.focused() == "a"
+    }
+}
+
+test "the focus reaches floating panes and leaves them again" {
+    provide { rex.link.Rex.Memory } {
+        let w = world([a_session("work", [with_float(a_tab("w1", beside("s", leaf("a"), leaf("b"))), "f")])])
+        w.run_command(.FocusNextPane)
+        w.run_command(.FocusNextPane)
+        assert w.focused() == "f"
+        w.run_command(.FocusPane { to: .Right, wrap: false })
+        assert w.focused() == "b"
+        w.run_command(.FocusPreviousPane)
+        w.run_command(.FocusPreviousPane)
+        assert w.focused() == "f"
+        w.run_command(.FocusNextPane)
+        assert w.focused() == "a"
+    }
+}
+
+test "a floating pane in focus comes to the front" {
+    provide { rex.link.Rex.Memory } {
+        let w = world([a_session("work", [with_float(with_float(a_tab("w1", leaf("a")), "f"), "g")])])
+        w.servers[0].slow = ["session.set_layer_state"]
+        w.client.focus_pane(w.pane("f"), w.now, mut w.effects)
+        assert [pane.spot.block.clone() for pane in w.client.panes()] == ["a", "g", "f"] && w.focused() == "f"
+        w.release(0)
+        assert [pane.spot.block.clone() for pane in w.client.panes()] == ["a", "g", "f"]
+        w.log = []
+        w.client.focus_pane(w.pane("a"), w.now, mut w.effects)
+        w.client.focus_pane(w.pane("f"), w.now, mut w.effects)
+        w.run()
+        assert w.asked("session.set_layer_state").is_empty() && w.focused() == "f"
+    }
+}
+
+test "the only pane that shows can't be put away" {
+    provide { rex.link.Rex.Memory } {
+        let w = world([a_session("work", [a_tab("w1", leaf("a"))])])
+        w.run_command(.NewFloatingPane)
+        assert w.client.can(.MinimizeFloatingPane)
+        w.client.focus_pane(w.pane("a"), w.now, mut w.effects)
+        w.run_command(.ClosePane)
+        assert w.focused() == "block-new-1" && !w.client.can(.MinimizeFloatingPane)
+        let _ = w.said()
+        w.run_command(.FloatPane)
+        assert w.said() == ["There is no pane below to put this one beside."]
+    }
+}
+
+test "panes change places" {
+    provide { rex.link.Rex.Memory } {
+        let w = world(three_panes())
+        w.run_command(.MovePane { to: .Right })
+        assert w.layout() == "b@0,0 a@500,0 c@500,300" && w.focused() == "a"
+        assert w.streamed(0) == "a b c"
+    }
+}
+
+test "borders move by keys and by the pointer, and all come back to the middle" {
+    provide { rex.link.Rex.Memory } {
+        let w = world(three_panes())
+        w.run_command(.ResizePane { to: .Right, percent: 10.0 })
+        assert w.layout().contains("b@600,0")
+        w.log = []
+        w.servers[0].slow = ["session.resize_pane"]
+        for step in 1..=30 {
+            w.now += SECOND / 1000
+            let divider = w.client.placement().dividers[0].clone()
+            w.client.drag_divider(divider, 0.6 + step.to_f64() * 0.01, w.now)
+            w.run()
+            assert w.client.placement().area_of("a") is .Some(area) && std.f32.abs(area.w - 600.0 - step.to_f32() * 10.0) < 1.0
+        }
+        // One request at a time, and then where the pointer is by now.
+        assert w.asked("session.resize_pane").len() == 1
+        w.release(0)
+        w.pass(SECOND / 10)
+        assert w.asked("session.resize_pane").len() == 1
+        assert w.layout().contains("b@900,0")
+        w.run_command(.BalancePanes)
+        assert w.layout() == "a@0,0 b@500,0 c@500,300"
+        assert w.client.hosts[0].sessions[0].wishes.is_empty()
+    }
+}
+
+test "a pane fills the tab and goes back, and another in focus ends that" {
+    provide { rex.link.Rex.Memory } {
+        let w = world(three_panes())
+        w.servers[0].slow = ["session.zoom_block"]
+        w.run_command(.ZoomPane)
+        assert w.layout() == "a@0,0" && w.client.panes()[0].zoomed && w.client.panes()[0].area.w == 1000.0
+        w.release(0)
+        assert w.layout() == "a@0,0"
+        w.run_command(.ZoomPane)
+        assert w.client.panes().len() == 3
+        w.run_command(.ZoomPane)
+        w.run_command(.FocusNextPane)
+        assert w.client.panes().len() == 3 && w.focused() == "b"
+    }
+}
+
+test "a pane is closed, and the last one takes its tab with it" {
+    provide { rex.link.Rex.Memory } {
+        let w = world(three_tabs())
+        w.run_command(.SplitPane { side: .Right })
+        w.run_command(.ClosePane)
+        assert w.layout() == "a@0,0" && w.streamed(0) == "a"
+        w.run_command(.ClosePane)
+        assert w.windows() == "w2 w3" && w.focused() == "b"
+    }
+}
+
+test "a pane floats and goes back beside the one below it" {
+    provide { rex.link.Rex.Memory } {
+        let w = world(three_panes())
+        w.run_command(.FloatPane)
+        assert w.focused() == "a"
+        let rows = w.client.panes()
+        assert rows[2].spot.block == "a" && rows[2].place is .Floating { .. }
+        assert rows[0].area.w == 1000.0
+        w.run_command(.FloatPane)
+        assert w.client.panes().all({ row => row.place == .Tiled })
+        assert w.streamed(0) == "a b c"
+    }
+}
+
+test "a new floating pane is in front, and can be moved, sized and put away" {
+    provide { rex.link.Rex.Memory } {
+        let w = world([a_session("work", [a_tab("w1", leaf("a"))])])
+        w.run_command(.NewFloatingPane)
+        assert w.focused() == "block-new-1" && w.client.panes().len() == 2
+        w.run_command(.NewFloatingPane)
+        let frames = w.client.placement().frames
+        assert frames.len() == 2 && frames[0].area.x != frames[1].area.x
+        w.client.place_layer(frames[1].layer_id, rex.wire.Frac { x: 0.9, y: -0.5, w: 0.5, h: 0.01 }, w.now)
+        let moved = w.client.placement().frames[1].area
+        assert moved.x == 500.0 && moved.y == 0.0 && moved.w == 500.0 && moved.h < 60.0
+        w.run()
+        w.run_command(.MinimizeFloatingPane)
+        assert w.client.panes().len() == 2 && w.focused() == "a"
+        assert !w.client.can(.MinimizeFloatingPane)
+        assert w.client.placement().minimized.len() == 1
+        w.client.restore_layer(w.client.placement().minimized[0].layer_id, w.now)
+        w.run()
+        assert w.client.panes().len() == 3
+    }
+}
+
+test "a pane goes to another tab, which is then on show" {
+    provide { rex.link.Rex.Memory } {
+        let w = world(three_tabs())
+        w.run_command(.SplitPane { side: .Right })
+        w.client.move_pane_to_tab("w2", w.now, mut w.effects)
+        w.run()
+        assert w.window() == "w2" && w.layout() == "b@0,0 block-new-1@500,0" && w.focused() == "block-new-1"
+        assert w.owner("b") == "client:me"
+    }
+}
+
+test "all floating panes are put away at once, and come back" {
+    provide { rex.link.Rex.Memory } {
+        let w = world(two_panes())
+        assert !w.client.can(.MinimizeAllFloating)
+        w.run_command(.NewFloatingPane)
+        w.run_command(.NewFloatingPane)
+        w.run_command(.NewFloatingPane)
+        let front = w.focused()
+        let count = w.client.panes().len()
+        w.run_command(.MinimizeAllFloating)
+        assert w.client.panes().len() == count - 3 && w.client.placement().minimized.len() == 3
+        w.run_command(.MinimizeAllFloating)
+        assert w.client.panes().len() == count && w.focused() == front
+        w.run_command(.MinimizeFloatingPane)
+        w.run_command(.MinimizeAllFloating)
+        assert w.client.placement().minimized.len() == 3
+    }
+}
+
+test "a pane goes to a tab that has only a floating one" {
+    provide { rex.link.Rex.Memory } {
+        let w = world(three_tabs())
+        w.run_command(.FloatPane)
+        w.run_command(.NextTab)
+        w.client.move_pane_to_tab("w1", w.now, mut w.effects)
+        w.run()
+        assert w.window() == "w1" && w.focused() == "b" && w.client.panes().len() == 2
+    }
+}
+
+test "minimising with no floating pane in sight brings back the one that was put away last" {
+    provide { rex.link.Rex.Memory } {
+        let w = world(three_tabs())
+        assert !w.client.can(.MinimizeFloatingPane)
+        w.run_command(.NewFloatingPane)
+        let first = w.focused()
+        w.run_command(.NewFloatingPane)
+        let second = w.focused()
+        w.run_command(.MinimizeFloatingPane)
+        w.client.focus_pane(w.pane(first), w.now, mut w.effects)
+        w.run()
+        w.run_command(.MinimizeFloatingPane)
+        assert w.focused() == "a" && w.client.minimized().len() == 2
+        // The first lies below the second and was put away after it.
+        w.run_command(.MinimizeFloatingPane)
+        assert w.focused() == first && w.client.minimized().len() == 1
+        w.client.focus_pane(w.pane("a"), w.now, mut w.effects)
+        w.run()
+        assert !w.client.can(.MinimizeFloatingPane)
+        // Turning to a pane that was put away shows it again, as the real server does.
+        assert w.client.focus_spot(Spot { host: w.servers[0].host, session: "work", block: second.clone() }, w.now, mut w.effects)
+        w.run()
+        assert w.focused() == second && w.client.minimized().is_empty()
+    }
+}
+
+test "a terminal is cleared by its own action, in line with the keys typed before" {
+    provide { rex.link.Rex.Memory } {
+        let w = world(three_tabs())
+        w.log = []
+        let _ = w.type_key("x")
+        w.run_command(.ClearPane)
+        let asked = w.asked("client.")
+        assert asked[0].starts_with("client.key ")
+        assert asked[1].starts_with("client.action ") && asked[1].contains("com.superlogical.terminal.clear") && asked[1].contains("\"block_id\":\"a\"")
+    }
+}
+
+test "a shortcut can press another key in the terminal" {
+    provide { rex.link.Rex.Memory } {
+        let w = world(three_tabs())
+        w.log = []
+        w.act("pane.send_key", "{\"key\":\"ctrl+l\"}")
+        let asked = w.asked("block.event")
+        assert asked.len() == 1 && asked[0].contains("\"key\":\"key_l\",\"mods\":\"ctrl\"")
+    }
+}

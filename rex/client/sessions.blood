@@ -1,9 +1,5 @@
 namespace rex.client
 
-/// How long a wish is shown when the server doesn't answer.
-priv const WISH_TIMEOUT: u64 = 8 * SECOND
-/// How far apart the requests of one drag are.
-priv const DRAG_GAP: u64 = SECOND / 60
 /// The longest between two attempts to read a view.
 priv const LONGEST_WAIT: u64 = 30 * SECOND
 
@@ -39,63 +35,6 @@ struct Session {
 @derive(Copy, Eq, Show)
 enum Attachment { No, Asked, Yes, Refused }
 
-/// What a terminal is called and where it is. The times are the host's clock at the last word about it on
-/// this connection. With a time of 0 what is kept is only for show.
-@derive(Eq, Show)
-struct Facts {
-    title: str = ""
-    /// The process that set the title, and the shell that the terminal began with.
-    title_owner: Option<u64> = .None
-    shell: Option<u64> = .None
-    program: str = ""
-    /// Where the shell says it is.
-    pwd: str = ""
-    /// Where the program in the foreground is.
-    cwd: str = ""
-    title_at: u64 = 0
-    program_at: u64 = 0
-    /// The records of its status that an event told about, with the host's clock then.
-    told: Vec<(str, u64)> = []
-    /// The program that the terminal began with has ended.
-    ended: bool = false
-    /// Whether what happened before this connection has been asked for.
-    read: bool = false
-}
-
-/// Something asked of the server that is shown before the server did it.
-@derive(Eq, Show)
-enum Wish {
-    ShowTab { window: str }
-    Focus { block: str }
-    Zoom { block: str, on: bool }
-    /// Brings a layer to the front, minimized or not, and gives one of its panes the focus.
-    Restore { layer: str }
-    Divide { split_id: str, direction: rex.wire.Direction, before: str, after: str, ratio: f64 }
-    Place { layer: str, bounds: rex.wire.Frac }
-}
-
-/// Which wishes replace each other while a drag goes on.
-fn Wish.same_thing(a: Wish, b: Wish) -> bool {
-    match a {
-        .Divide { split_id, .. } => b is .Divide { split_id: other, .. } && split_id == other
-        .Place { layer, .. } => b is .Place { layer: other, .. } && layer == other
-        .ShowTab { .. } | .Focus { .. } | .Zoom { .. } | .Restore { .. } => false
-    }
-}
-
-struct Wished {
-    wish: Wish
-    /// `.None` once it is answered.
-    call: Option<u64>
-    sent_at: u64
-    /// The view that has it.
-    revision: Option<u64> = .None
-    /// Where a drag has got to since `wish` was sent.
-    next: Option<Wish> = .None
-}
-
-fn Wished.latest(w: Wished) -> view Wish { match w.next { .Some(wish) => wish, .None => w.wish } }
-
 fn Session.new(name: rex.wire.SessionName) -> Session {
     Session { id: name.session_id.clone(), label: name.label.clone(), owners: Map.new(), facts: Map.new(), status: rex.model.StatusBook.new() }
 }
@@ -119,51 +58,6 @@ fn Session.forget_connection(mut s: Session) {
     s.show()
 }
 
-/// An event about one of its terminals may have been missed, so they are all read again.
-fn Session.doubt(mut s: Session) {
-    s.facts.for_each_mut { _block, mut facts =>
-        facts.title_at = 0
-        facts.program_at = 0
-        facts.read = false
-    }
-}
-
-/// Works out what to show from the server's view and the wishes.
-fn Session.show(mut s: Session) {
-    let .Some(view) = s.view.clone() else {
-        s.shown = .None
-        return
-    }
-    for wished in s.wishes { grant(mut view, wished.latest()) }
-    s.shown = .Some(move view)
-}
-
-/// Lets go of the wishes that the view of this revision has.
-priv fn Session.fulfil(mut s: Session, revision: u64) {
-    s.wishes.retain { wished => wished.next.is_some() || !(wished.revision is .Some(at) && at <= revision) }
-}
-
-/// True when that changes what is shown.
-priv fn Session.give_up(mut s: Session, now: u64) -> bool {
-    let count = s.wishes.len()
-    s.wishes.retain { wished => now < wished.sent_at + WISH_TIMEOUT }
-    if s.wishes.len() == count { return false }
-    s.show()
-    true
-}
-
-/// `revision` is that of the view which has the change. True when that changes what is shown.
-priv fn Session.answered(mut s: Session, call: u64, revision: Option<u64>) -> bool {
-    let .Some(w) = s.wishes.find_index { wished => wished.call == .Some(call) } else { return false }
-    s.wishes[w].call = .None
-    s.wishes[w].revision = revision
-    let is_coming = revision is .Some(at) && s.view is .Some(view) && view.revision < at
-    if is_coming || s.wishes[w].next is .Some(_) { return false }
-    let _ = s.wishes.try_remove(w)
-    s.show()
-    true
-}
-
 /// The tab, the layer and the block's place in it.
 fn find_block(view: rex.wire.View, block: str) -> Option<(u64, u64, u64)> {
     for t in 0..view.tabs.len() {
@@ -181,68 +75,11 @@ fn active_tab(view: rex.wire.View) -> Option<u64> {
     if view.tabs.is_empty() { .None } else { .Some(0) }
 }
 
-fn grant(mut view: rex.wire.View, wish: Wish) {
-    match wish {
-        .ShowTab { window } => if tab_index(view, window) is .Some(_) { view.active_window_id = .Some(window.clone()) },
-        .Focus { block } => grant_focus(mut view, block),
-        .Zoom { block, on } => grant_zoom(mut view, block, on),
-        .Divide { split_id, ratio, .. } => {
-            for t in 0..view.tabs.len() {
-                for l in 0..view.tabs[t].layers.len() {
-                    if view.tabs[t].layers[l].layout.clone() is .Some(node) { view.tabs[t].layers[l].layout = .Some(divided(node, split_id, ratio)) }
-                }
-            }
-        }
-        .Place { layer, bounds } => if layer_index(view, layer) is .Some((t, l)) { view.tabs[t].layers[l].bounds = bounds },
-        .Restore { layer } => if layer_index(view, layer) is .Some((t, l)) && view.tabs[t].layers.try_remove(l) is .Some(raised) {
-            let first = raised.blocks.get_cloned(0)
-            view.tabs[t].layers.push(move raised)
-            if first is .Some(block) { grant_focus(mut view, block.block_id) }
-        },
-    }
-}
-
 fn layer_index(view: rex.wire.View, layer: str) -> Option<(u64, u64)> {
     for t in 0..view.tabs.len() {
         if view.tabs[t].layers.find_index({ held => held.layer_id == layer }) is .Some(l) { return .Some((t, l)) }
     }
     .None
-}
-
-/// Focus on another tiled pane ends the zoom. A floating one goes above it and leaves it alone.
-priv fn grant_focus(mut view: rex.wire.View, block: str) {
-    let .Some((t, l, _)) = find_block(view, block) else { return }
-    view.active_window_id = .Some(view.tabs[t].window_id.clone())
-    view.tabs[t].layers[l].minimized = false
-    if view.tabs[t].focused_block_id == .Some(block.clone()) { return }
-    view.tabs[t].focused_block_id = .Some(block.clone())
-    if view.tabs[t].layers[l].kind == .Floating {
-        view.tabs[t].zoomed_block_id = .None
-        return
-    }
-    let zoomed = view.tabs[t].tiled_zoomed_block_id == .Some(block.clone())
-    view.tabs[t].tiled_zoomed_block_id = if zoomed { .Some(block.clone()) } else { .None }
-    view.tabs[t].zoomed_block_id = view.tabs[t].tiled_zoomed_block_id.clone()
-}
-
-priv fn grant_zoom(mut view: rex.wire.View, block: str, on: bool) {
-    let .Some((t, l, _)) = find_block(view, block) else { return }
-    if on { view.tabs[t].focused_block_id = .Some(block.clone()) }
-    view.tabs[t].zoomed_block_id = if on { .Some(block.clone()) } else { .None }
-    if view.tabs[t].layers[l].kind == .Tiled { view.tabs[t].tiled_zoomed_block_id = view.tabs[t].zoomed_block_id.clone() }
-}
-
-priv fn divided(node: rex.wire.Node, wanted: str, wanted_ratio: f64) -> rex.wire.Node {
-    match node {
-        .Leaf { block_id } => .Leaf { block_id: block_id.clone() }
-        .Split { split_id, direction, ratio, before, after } => .Split {
-            split_id: split_id.clone()
-            direction
-            ratio: if split_id == wanted { wanted_ratio } else { ratio }
-            before: Box.new(divided(before.view(), wanted, wanted_ratio))
-            after: Box.new(divided(after.view(), wanted, wanted_ratio))
-        }
-    }
 }
 
 fn Client.session_at(c: Client, i: u64, id: str) -> Option<u64> {
@@ -396,7 +233,7 @@ fn Client.on_owner(mut c: Client, i: u64, j: u64, block: str, owner: Option<str>
     c.touch()
 }
 
-fn Session.set_owner(mut s: Session, block: str, owner: Option<str>) {
+priv fn Session.set_owner(mut s: Session, block: str, owner: Option<str>) {
     let .Some(view) = s.view.take() else { return }
     put_owner(mut view, block, owner)
     s.view = .Some(move view)
@@ -431,97 +268,10 @@ priv fn Session.forget_blocks(mut s: Session, before: rex.wire.View, after: rex.
     }
 }
 
-/// The path in what a shell reports as `file://host/path`.
-fn local_path(url: str) -> str {
-    let scheme = "file://"
-    if !url.starts_with(scheme) { return if url.starts_with("/") { url.clone() } else { "" } }
-    let rest = std.text.strip_prefix(url, scheme) ?? ""
-    let slash = std.text.skip_bytes(rest, 0, { b => b != '/' })
-    let path = ""
-    std.enc.push_percent_decode_lossy(mut path, rest[slash..])
-    path
-}
-
-/// Asks for something about a session and shows it at once.
-fn Client.wish(mut c: Client, i: u64, j: u64, move wish: Wish) needs { rex.link.Rex } {
-    if !c.hosts[i].is_online() { return }
-    // The person has turned to another pane than the one that is on its way.
-    if wish is .ShowTab { .. } | .Focus { .. } | .Restore { .. } {
-        c.awaiting = .None
-        c.moves += 1
-    }
-    for w in 0..c.hosts[i].sessions[j].wishes.len() {
-        if !c.hosts[i].sessions[j].wishes[w].latest().same_thing(wish) { continue }
-        c.hosts[i].sessions[j].wishes[w].next = .Some(move wish)
-        c.hosts[i].sessions[j].show()
-        c.touch()
-        c.pace_wishes()
-        return
-    }
-    let session = c.hosts[i].sessions[j].id.clone()
-    let request = wish_request(session, wish)
-    let call = c.ask(i, .Wish { session: move session }, move request)
-    c.hosts[i].sessions[j].wishes.push(Wished { wish: move wish, call: .Some(call), sent_at: c.now })
-    c.hosts[i].sessions[j].show()
-    c.touch()
-}
-
-priv fn wish_request(session: str, wish: Wish) -> rex.wire.Request {
-    match wish {
-        .ShowTab { window } => rex.wire.ask.focus_tab(session, window)
-        .Focus { block } => rex.wire.ask.focus_block(session, block)
-        .Zoom { block, on } => rex.wire.ask.zoom(session, block, .Some(on))
-        .Divide { direction, before, after, ratio, .. } => rex.wire.ask.resize_pane(session, direction, before, after, ratio)
-        .Place { layer, bounds } => rex.wire.ask.resize_layer(session, layer, bounds)
-        .Restore { layer } => rex.wire.ask.set_layer_state(session, layer, .Focused)
-    }
-}
-
-fn Client.on_wish(mut c: Client, i: u64, session: str, call: u64, result: Result<std.json.Value, rex.link.CallError>) needs { rex.link.Rex } {
-    let .Some(j) = c.session_at(i, session) else { return }
-    if !c.hosts[i].sessions[j].wishes.any({ wished => wished.call == .Some(call) }) { return }
-    let revision: Option<u64> = match result { .Ok(value) => c.heard_revision(i, j, value), .Err(_) => .None }
-    if c.hosts[i].sessions[j].answered(call, revision) { c.touch() }
-    if result is .Err(.Refused(_)) { c.reread(i, j) }
-    c.pace_wishes()
-}
-
 /// Most answers say which revision has the change, often before the event that announces it.
 fn Client.heard_revision(mut c: Client, i: u64, j: u64, answer: std.json.Value) -> Option<u64> needs { rex.link.Rex } {
     let revision = rex.wire.read_revision(answer)?
     c.hosts[i].sessions[j].announced = std.num.max(c.hosts[i].sessions[j].announced, revision)
     c.want_view(i, j)
     .Some(revision)
-}
-
-/// Sends on what a drag has got to, and lets go of wishes nobody answered.
-fn Client.pace_wishes(mut c: Client) needs { rex.link.Rex } {
-    for i in 0..c.hosts.len() {
-        for j in 0..c.hosts[i].sessions.len() {
-            if c.hosts[i].sessions[j].give_up(c.now) { c.touch() }
-            for w in 0..c.hosts[i].sessions[j].wishes.len() { c.send_next(i, j, w) }
-        }
-    }
-}
-
-priv fn Client.send_next(mut c: Client, i: u64, j: u64, w: u64) needs { rex.link.Rex } {
-    let wished = c.hosts[i].sessions[j].wishes[w]
-    if wished.call.is_some() || c.now < wished.sent_at + DRAG_GAP { return }
-    let .Some(wish) = wished.next.clone() else { return }
-    let session = c.hosts[i].sessions[j].id.clone()
-    let request = wish_request(session, wish)
-    let call = c.ask(i, .Wish { session: move session }, move request)
-    c.hosts[i].sessions[j].wishes[w] = Wished { wish: move wish, call: .Some(call), sent_at: c.now }
-}
-
-fn Client.wishes_due(c: Client) -> Option<u64> {
-    let next: Option<u64> = .None
-    for host in c.hosts {
-        for session in host.sessions {
-            for wished in session.wishes {
-                next = earliest(next, .Some(wished.sent_at + if wished.next.is_some() && wished.call.is_none() { DRAG_GAP } else { WISH_TIMEOUT }))
-            }
-        }
-    }
-    next
 }

@@ -1,0 +1,68 @@
+namespace rex.client
+
+priv fn ports_answer(port: u16, program: str) -> str { many_ports(port, port, program) }
+
+priv fn many_ports(first: u16, last: u16, program: str) -> str {
+    let entries = ["{\"port\":$port,\"address\":\"::\",\"protocol\":\"tcp\",\"pid\":7}" for port in first..=last]
+    "{\"status\":\"ok\",\"ports\":[${std.text.join(entries, ",")}],\"processes\":[{\"pid\":7,\"name\":\"$program\"}]}"
+}
+
+/// The last word on the ports.
+priv fn World.ports(mut w: World) -> Option<Result<PortsFound, str>> {
+    let last: Option<Result<PortsFound, str>> = .None
+    for effect in w.effects { if effect is .Ports { result, .. } { last = .Some(result.clone()) } }
+    w.effects = []
+    last
+}
+
+test "the ports of every terminal on the host are found, the pane's own first, and again when they change" {
+    provide { rex.link.Rex.Memory } {
+        let w = two_places()
+        w.servers[1].slow = ["com.superlogical.terminal.ports"]
+        w.client.read_ports(w.pane("b"), w.now, mut w.effects)
+        w.run()
+        assert w.servers[1].held.len() == 2 && w.ports() is .None
+        // What changes meanwhile is asked for once more, and not at once.
+        for _ in 0..5 { w.happen(1, .Session { session_id: "play", event: .Block { block_id: "c", event: .Other { name: "ports_changed" } } }) }
+        assert w.servers[1].held.len() == 2
+        w.servers[1].answers = [("com.superlogical.terminal.ports", ports_answer(3000, "node"))]
+        w.log = []
+        w.release(1)
+        assert w.asked("terminal.ports").len() == 1
+        assert w.ports() == Option.Some(Result.Ok(PortsFound { ports: [PortRow { port: 3000, program: "node", here: true }], searching: false }))
+        w.servers[1].answers = [("com.superlogical.terminal.ports", ports_answer(80, "nginx"))]
+        w.happen(1, .Session { session_id: "play", event: .Block { block_id: "c", event: .Other { name: "ports_changed" } } })
+        assert w.ports() == Option.Some(Result.Ok(PortsFound { ports: [PortRow { port: 3000, program: "node", here: true }, PortRow { port: 80, program: "nginx" }], searching: false }))
+        w.client.leave_ports()
+        w.log = []
+        w.happen(1, .Session { session_id: "play", event: .Block { block_id: "c", event: .Other { name: "ports_changed" } } })
+        assert w.asked("terminal.ports") == []
+    }
+}
+
+test "however many ports a server lists, only so many are there to choose from, and the pane's own first" {
+    provide { rex.link.Rex.Memory } {
+        let w = two_places()
+        w.servers[1].answers = [("com.superlogical.terminal.ports", many_ports(1001, 1200, "node"))]
+        w.client.read_ports(w.pane("b"), w.now, mut w.effects)
+        w.run()
+        w.servers[1].answers = [("com.superlogical.terminal.ports", many_ports(1, 200, "nginx"))]
+        w.happen(1, .Session { session_id: "play", event: .Block { block_id: "c", event: .Other { name: "ports_changed" } } })
+        let .Some(.Ok(found)) = w.ports() else { assert false; return }
+        assert found.ports.len() == rex.wire.MAX_PORTS && found.ports[0].port == 1001 && found.ports[200].port == 1
+    }
+}
+
+test "ports that can't be read say why" {
+    provide { rex.link.Rex.Memory } {
+        let w = two_places()
+        w.servers[1].broken = [("com.superlogical.terminal.ports", "it is too old")]
+        w.client.read_ports(w.pane("b"), w.now, mut w.effects)
+        w.run()
+        assert w.ports() == Option.Some(Result.Err("The ports can't be read: it is too old."))
+        w.disconnect(1)
+        w.effects = []
+        w.client.read_ports(w.pane("b"), w.now, mut w.effects)
+        assert w.ports() == Option.Some(Result.Err("This terminal's host isn't connected."))
+    }
+}

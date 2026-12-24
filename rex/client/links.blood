@@ -1,0 +1,67 @@
+namespace rex.client
+
+struct LinkOffers {
+    /// The pane that the person pressed the mouse or a key in last, and when.
+    touched: Option<(Spot, u64)> = .None
+    /// From when on a server may offer a link again that nobody clicked.
+    next_at: u64 = 0
+}
+
+/// How soon after a press its server can say that it was on a link.
+priv const CLICK_TIME: u64 = 2 * SECOND
+priv const OFFER_GAP: u64 = 10 * SECOND
+
+/// A server says that the person clicked a link. That counts once for each press in the pane. Without one the person is
+/// asked, but not over and over.
+fn Client.on_url_clicked(mut c: Client, move spot: Spot, url: str) {
+    if !c.focused || c.focus() != .Some(spot.clone()) { return }
+    let is_meant = c.link_offers.touched is .Some((touched, at)) && touched == spot && c.now <= at + CLICK_TIME
+    if is_meant { c.link_offers.touched = .None } else {
+        if c.now < c.link_offers.next_at { return }
+        c.link_offers.next_at = c.now + OFFER_GAP
+    }
+    c.effects.push(.OpenUrl { url: url.clone(), spot, unasked: !is_meant })
+}
+
+/// An address of the web whose host is the computer that reads it.
+@derive(Eq, Show)
+struct LocalLink {
+    /// With the user name, if there is one.
+    before: str
+    host: str
+    port: u16
+    after: str
+}
+
+fn LocalLink.at(link: LocalLink, port: u16) -> str { "${link.before}${link.host}:$port${link.after}" }
+
+priv const LONGEST_LINK: u64 = 8192
+
+fn read_local(address: str) -> Option<LocalLink> {
+    if address.len() > LONGEST_LINK || std.bytes.of_str(address).any({ b => b < 32 || b == 127 }) { return .None }
+    let start = (address.find("://") ?? return .None) + 3
+    let default: u16 = match std.text.ascii_lower_str(address[..start - 3].clone()) { "http" => 80, "https" => 443, _ => return .None }
+    // Browsers take a backslash for a slash.
+    let end = start + std.text.skip_bytes(address[start..], 0, { b => b != '/' && b != '?' && b != '#' && b != '\\' })
+    let authority = address[start..end]
+    let from = if (try std.text.rfind(authority, "@")).ok() is .Some(at) { at + 1 } else { 0 }
+    let place = authority[from..]
+    let host_end = if place.starts_with("[") { (place.find("]") ?? return .None) + 1 } else { place.find(":") ?? place.len() }
+    let port = default
+    if host_end < place.len() {
+        if !place[host_end..].starts_with(":") { return .None }
+        let digits = place[host_end + 1..]
+        if !digits.is_empty() {
+            let number = if std.text.skip_bytes(digits, 0, { b => std.text.is_ascii_digit(b) }) == digits.len() { std.num.parse_u64(digits) ?? 0 } else { 0 }
+            if number == 0 || number > 65535 { return .None }
+            port = number.to_u16()
+        }
+    }
+    // It listens on 127.0.0.1. "localhost" stays, because sites and certificates tell the two apart.
+    let host = match std.text.ascii_lower_str(place[..host_end].clone()) {
+        "localhost" => "localhost"
+        "127.0.0.1" | "0.0.0.0" | "[::1]" | "[::]" => "127.0.0.1"
+        _ => return .None
+    }
+    .Some(LocalLink { before: address[..start + from].clone(), host, port, after: address[end..].clone() })
+}

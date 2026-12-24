@@ -1,0 +1,134 @@
+namespace rex.client
+
+fn World.tab_word(w: World, session: str, window: str) -> Option<rex.model.Word> {
+    for host in w.client.hosts() { for row in host.sessions { for tab in row.tabs { if row.session == session && tab.window == window { return tab.word } } } }
+    .None
+}
+
+test "a tab says what goes on in it until it was seen" {
+    provide { rex.link.Rex.Memory } {
+        let w = world_with(talkative())
+        w.start(0, two_sessions())
+        w.pass(SECOND)
+        w.status("work", "c", .Blocked, "May I?")
+        w.status("notes", "d", .Done, "Built")
+        assert w.tab_word("work", "w2") == .Some(.NeedsInput) && w.tab_word("notes", "w3") == .Some(.Done)
+        assert w.client.needs_you() == 1
+        assert w.client.hosts()[0].sessions[0].word == .Some(.NeedsInput)
+        w.run_command(.GoToNextActivity)
+        // It is on show, so there is nothing left to go to for it.
+        assert w.window() == "w2" && w.client.needs_you() == 0
+        w.run_command(.GoToNextActivity)
+        assert w.window() == "w3" && w.client.needs_you() == 1
+        // Seen, and there is nothing more to say about it.
+        w.go("work", .Some("w1"))
+        assert w.tab_word("notes", "w3") == .None
+        // It still waits, seen or not.
+        assert w.client.needs_you() == 1
+        w.disconnect(0)
+        assert w.client.needs_you() == 0
+    }
+}
+
+test "rows say what a program says about itself, which one it is and since when" {
+    provide { rex.link.Rex.Memory } {
+        let w = world_with(talkative())
+        w.start(0, two_panes())
+        w.pass(SECOND)
+        let then = w.now
+        w.status("work", "b", .Blocked, "May I?")
+        w.pass(SECOND)
+        let tab = w.client.hosts()[0].sessions[0].tabs[0].clone()
+        assert tab.says == "May I?" && tab.agents[0].since == then
+        let panes = w.client.panes()
+        assert panes[0].says.is_empty()
+        assert panes[1].says == "May I?" && panes[1].word == .Some(.NeedsInput)
+    }
+}
+
+test "a floating pane that was put away still says what it wants" {
+    provide { rex.link.Rex.Memory } {
+        let w = world_with(talkative())
+        w.start(0, two_panes())
+        w.run_command(.NewFloatingPane)
+        w.run_command(.MinimizeFloatingPane)
+        w.pass(SECOND)
+        assert w.client.minimized().len() == 1 && w.client.minimized()[0].word is .None
+        w.status("work", "block-new-1", .Blocked, "May I?")
+        assert w.client.minimized()[0].word == .Some(.NeedsInput) && w.client.minimized()[0].says == "May I?"
+    }
+}
+
+test "a title that the shell set gives way to the program and its folder, when the config wants that" {
+    provide { rex.link.Rex.Memory } {
+        let w = world([a_session("work", [a_tab("w1", leaf("a"))])])
+        w.block_event("work", "a", .ProgramChanged { name: "vim", cwd: "/srv/app", shell: .Some(5) })
+        w.block_event("work", "a", .TitleChanged { title: "me@desk: ~", owner: .Some(5) })
+        assert w.client.panes()[0].name == "vim - app"
+        w.block_event("work", "a", .TitleChanged { title: "notes.md", owner: .Some(9) })
+        assert w.client.panes()[0].name == "notes.md"
+        // Back at the prompt that title is no longer true.
+        w.block_event("work", "a", .ProgramChanged { name: "zsh", cwd: "/srv/app", shell: .Some(5) })
+        assert w.client.panes()[0].name == "zsh - app"
+        w.client.config.tabs.prefer_generated_titles = false
+        assert w.client.panes()[0].name == "notes.md"
+    }
+}
+
+test "every pane of a tab whose program reports its status is told of, also when it is idle" {
+    provide { rex.link.Rex.Memory } {
+        let w = world_with(talkative())
+        w.start(0, two_sessions())
+        w.pass(SECOND)
+        assert w.client.hosts()[0].sessions[0].tabs[0].agents.is_empty()
+        w.status("work", "a", .Working, "")
+        w.status("work", "b", .Idle, "Ready")
+        let tab = w.client.hosts()[0].sessions[0].tabs[0].clone()
+        assert tab.agents.len() == 2
+        assert tab.agents[0] == Agent { block: "a", name: "helper", word: .Some(.Working), says: "", since: w.now, idle: false }
+        assert tab.agents[1] == Agent { block: "b", name: "helper", word: .None, says: "Ready", since: w.now, idle: true }
+        // Done in the tab on show, so it has been seen.
+        w.status("work", "a", .Done, "")
+        assert w.client.hosts()[0].sessions[0].tabs[0].agents.all({ agent => agent.word is .None })
+        w.run_command(.MuteTab { window_id: .None, muted: .Some(true) })
+        assert w.client.hosts()[0].sessions[0].tabs[0].agents.is_empty()
+    }
+}
+
+test "without marks on tabs the rows still know what goes on" {
+    provide { rex.link.Rex.Memory } {
+        let quiet = setup(["desk"])
+        quiet.config.notifications.show_in_tabs = false
+        let w = world_with(move quiet)
+        w.start(0, two_sessions())
+        w.pass(SECOND)
+        w.status("work", "c", .Blocked, "May I?")
+        let tab = w.client.hosts()[0].sessions[0].tabs[1].clone()
+        assert tab.word is .None && !tab.unread
+        assert tab.says == "May I?" && tab.agents[0].since == w.now && tab.doing == .Some(.NeedsInput) && tab.agents[0].says == "May I?"
+        w.go("work", .Some("w2"))
+        assert w.client.panes()[0].word is .None && w.client.panes()[0].says == "May I?"
+    }
+}
+
+test "a tab is called what the person called it, or else what runs in it" {
+    provide { rex.link.Rex.Memory } {
+        let w = world(two_sessions())
+        w.block_event("work", "a", .ProgramChanged { name: "fish", cwd: "/srv/site" })
+        assert w.client.hosts()[0].sessions[0].tabs[0].name == "fish - site"
+        w.block_event("work", "a", .PwdChanged { pwd: "file://desk/srv/caf%C3%A9" })
+        assert w.client.hosts()[0].sessions[0].tabs[0].name == "fish - café"
+        assert w.client.cwd_of(w.pane("a")) == "/srv/café"
+        w.block_event("work", "a", .TitleChanged { title: "vim \u{202e}notes" })
+        assert w.client.hosts()[0].sessions[0].tabs[0].name == "vim notes"
+        assert w.client.panes()[0].name == "vim notes"
+        w.client.rename(.Pane(w.pane("a")), "editor", w.now)
+        w.run()
+        assert w.client.hosts()[0].sessions[0].tabs[0].name == "editor"
+        w.client.rename(.Tab { host: w.servers[0].host, session: "work", window: "w1" }, "mine", w.now)
+        w.client.rename(.Session { host: w.servers[0].host, session: "work" }, "main", w.now)
+        w.run()
+        let session = w.client.hosts()[0].sessions[0].clone()
+        assert session.name == "main" && session.tabs[0].name == "mine" && w.client.panes()[0].name == "editor"
+    }
+}

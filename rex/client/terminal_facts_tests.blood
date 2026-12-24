@@ -1,0 +1,139 @@
+namespace rex.client
+
+test "every terminal is asked once what went on before, three at a time" {
+    provide { rex.link.Rex.Memory } {
+        let w = world_with(setup(["desk"]))
+        w.servers[0].slow = ["com.superlogical.terminal.program_status", "com.superlogical.terminal.title", "com.superlogical.terminal.process"]
+        w.start(0, two_sessions())
+        w.pass(SECOND)
+        assert w.servers[0].held.len() == 3
+        w.release(0)
+        w.pass(2 * SECOND)
+        for part in ["program_status", "superlogical.terminal.title", "terminal.process"] { assert w.log.count({ line => line.contains(part) }) == 4 }
+        w.other(0, rex.wire.ask.rename_tab("work", "w1", "first"))
+        w.log = []
+        w.pass(SECOND)
+        assert w.log.is_empty()
+        w.disconnect(0)
+        w.connect(0)
+        w.pass(2 * SECOND)
+        assert w.asked("program_status").len() == 4
+    }
+}
+
+test "an answer that is older than an event is dropped" {
+    provide { rex.link.Rex.Memory } {
+        let w = world_with(talkative())
+        w.servers[0].slow = ["com.superlogical.terminal.program_status"]
+        w.servers[0].answers = [("com.superlogical.terminal.program_status", "{\"records\":[{\"state\":\"working\",\"msg\":\"old\"}]}")]
+        w.start(0, two_sessions())
+        w.status("work", "a", .Blocked, "new")
+        w.status("work", "b", .Error, "new")
+        w.pass(SECOND)
+        w.release(0)
+        w.pass(SECOND)
+        assert w.tab_word("work", "w1") is .Some(word) && word == .NeedsInput
+        assert w.client.hosts()[0].sessions[0].tabs[0].says == "new"
+    }
+}
+
+test "after a break in the connection nobody knows what a pane runs until it is read again" {
+    provide { rex.link.Rex.Memory } {
+        let w = world(two_panes())
+        w.block_event("work", "a", .ProgramChanged { name: "bash" })
+        w.block_event("work", "a", .TitleChanged { title: "shell here" })
+        w.pass(SECOND)
+        w.settings(.IfProgram, .Seconds(60u32))
+        assert w.client.question(.Pane(w.pane_spot("a"))) == .None
+        w.disconnect(0)
+        let program = rex.wire.ask.program("work", "a").method.clone()
+        let title = rex.wire.ask.title("work", "a").method.clone()
+        w.servers[0].slow = [program.clone(), title.clone()]
+        w.connect(0)
+        w.pass(SECOND)
+        assert w.body_of(.Pane(w.pane_spot("a"))).starts_with("Whatever runs in it")
+        // It keeps its name on show meanwhile.
+        assert w.client.panes()[0].name == "shell here"
+        w.servers[0].answers = [(program, "{\"foreground\":{\"name\":\"vi\",\"cwd\":\"/srv\"}}"), (title, "{\"title\":\"editor\"}")]
+        w.release(0)
+        w.pass(SECOND)
+        assert w.body_of(.Pane(w.pane_spot("a"))).starts_with("vi will be stopped.")
+        assert w.client.panes()[0].name == "editor" && w.client.cwd_of(w.pane("a")) == "/srv"
+    }
+}
+
+test "a read that comes after an event about another record still tells the rest" {
+    provide { rex.link.Rex.Memory } {
+        let w = world_with(talkative())
+        w.start(0, two_sessions())
+        w.pass(SECOND)
+        w.status("work", "c", .Blocked, "May I?")
+        w.block_event("work", "c", .StatusChanged(rex.wire.StatusRecord { id: "build", state: .Working, app: "make", message: "1 of 9" }))
+        w.disconnect(0)
+        w.servers[0].slow = ["com.superlogical.terminal.program_status"]
+        w.servers[0].answers = [("com.superlogical.terminal.program_status", "{\"records\":[{\"id\":\"build\",\"state\":\"working\",\"msg\":\"1 of 9\"}]}")]
+        w.connect(0)
+        w.pass(SECOND)
+        w.block_event("work", "c", .StatusChanged(rex.wire.StatusRecord { id: "build", state: .Working, app: "make", message: "2 of 9" }))
+        assert w.client.needs_you() == 1
+        w.release(0)
+        w.pass(SECOND)
+        assert w.client.needs_you() == 0
+        assert w.client.hosts()[0].sessions[0].tabs[1].says == "2 of 9"
+    }
+}
+
+test "a status that couldn't be read is asked for again" {
+    provide { rex.link.Rex.Memory } {
+        let w = world_with(talkative())
+        w.start(0, two_sessions())
+        w.pass(SECOND)
+        w.status("work", "c", .Blocked, "May I?")
+        w.disconnect(0)
+        w.servers[0].broken = [("com.superlogical.terminal.program_status", "try later")]
+        w.connect(0)
+        w.pass(SECOND)
+        assert w.client.needs_you() == 1
+        w.servers[0].broken = []
+        w.pass(5 * SECOND)
+        assert w.client.needs_you() == 0
+        w.log = []
+        w.pass(60 * SECOND)
+        assert w.asked("program_status").is_empty()
+    }
+}
+
+test "after events were left out every status is read again" {
+    provide { rex.link.Rex.Memory } {
+        let w = world_with(talkative())
+        w.start(0, two_sessions())
+        w.pass(SECOND)
+        w.status("work", "c", .Blocked, "May I?")
+        w.happen(0, .Dropped { session_id: .Some("work"), event_type: "x" })
+        w.pass(SECOND)
+        assert w.client.needs_you() == 0
+    }
+}
+
+test "a program in a block that closed asks for nothing more" {
+    provide { rex.link.Rex.Memory } {
+        let w = world_with(talkative())
+        w.start(0, two_sessions())
+        w.status("work", "c", .Blocked, "May I?")
+        w.servers[0].slow = ["session.view"]
+        w.happen(0, .Session { session_id: "work", event: .BlockClosed { block_id: "c" } })
+        assert w.client.needs_you() == 0
+    }
+}
+
+test "the home folder that one terminal tells of is known for the others" {
+    provide { rex.link.Rex.Memory } {
+        let w = world_with(setup(["desk"]))
+        w.servers[0].answers = [(rex.wire.ask.program("work", "a").method.clone(), "{\"foreground\":{\"name\":\"vi\",\"cwd\":\"/srv\"},\"home\":\"/home/ada\"}")]
+        w.start(0, two_panes())
+        w.pass(SECOND)
+        w.run_command(.SplitPane { side: .Right })
+        w.block_event("work", "block-new-1", .ProgramChanged { name: "fish", cwd: "/home/ada" })
+        assert w.client.panes().any({ pane => pane.name == "fish - ~" })
+    }
+}
