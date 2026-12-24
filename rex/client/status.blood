@@ -1,0 +1,224 @@
+namespace rex.client
+
+/// How far apart reads are on one host, and how many of them may wait for an answer.
+priv const READ_GAP: u64 = 25_000_000
+priv const MAX_READS: u64 = 3
+priv const READ_TIMEOUT: u64 = 8_000_000_000
+
+/// What is read from a terminal once, because it may have happened before this client was there.
+@derive(Copy, Eq, Ord, Show)
+enum Fact { Status, Title, Program }
+
+@derive(Eq, Show)
+struct Read { session: str, block: str, fact: Fact }
+
+struct Reads {
+    waiting: Vec<Read> = []
+    /// The calls without an answer, and when they were made.
+    open: Vec<(u64, u64)> = []
+    next_at: u64 = 0
+}
+
+/// Lines up the reads for terminals nobody has asked about on this connection.
+fn Client.line_up(mut c: Client, i: u64, j: u64, view: rex.wire.View) {
+    let session = c.hosts[i].sessions[j].id.clone()
+    for tab in view.tabs {
+        for block in terminals_of(tab) {
+            let at = c.hosts[i].sessions[j].facts.ensure_str(block, Facts {})
+            let is_new = false
+            c.hosts[i].sessions[j].facts.with_value_mut(at) { mut facts =>
+                is_new = !facts.read
+                facts.read = true
+            }
+            if !is_new { continue }
+            for fact in [Fact.Status, .Title, .Program] {
+                c.hosts[i].reads.waiting.push(Read { session: session.clone(), block: block.clone(), fact })
+            }
+        }
+    }
+}
+
+/// Status first, and the session on show before the others.
+priv fn Client.next_read(c: Client, i: u64) -> Option<u64> {
+    let on_show = c.hosts[i].selected.clone() ?? ""
+    let best: Option<(u64, u64)> = .None
+    for r in 0..c.hosts[i].reads.waiting.len() {
+        let read = c.hosts[i].reads.waiting[r]
+        let rank = (if read.fact == .Status { 0 } else { 2 }) + (if read.session == on_show { 0 } else { 1 })
+        if best is .None || best is .Some((least, _)) && rank < least { best = .Some((rank, r)) }
+    }
+    match best { .Some((_, r)) => .Some(r), .None => .None }
+}
+
+fn Client.pump_reads(mut c: Client, now: u64) needs { rex.link.Rex } {
+    for i in 0..c.hosts.len() {
+        if !c.hosts[i].is_online() { continue }
+        c.hosts[i].reads.expire(now)
+        while now >= c.hosts[i].reads.next_at && c.hosts[i].reads.open.len() < MAX_READS {
+            let .Some(r) = c.next_read(i) else { break }
+            let .Some(read) = c.hosts[i].reads.waiting.try_remove(r) else { break }
+            if c.is_known(i, read) { continue }
+            let request = match read.fact {
+                .Status => rex.wire.ask.program_status(read.session, read.block)
+                .Title => rex.wire.ask.title(read.session, read.block)
+                .Program => rex.wire.ask.program(read.session, read.block)
+            }
+            let call = c.ask(i, .Read(move read), move request, now)
+            c.hosts[i].reads.open.push((call, now))
+            c.hosts[i].reads.next_at = now + READ_GAP
+        }
+    }
+}
+
+priv fn Reads.expire(mut r: Reads, now: u64) { r.open.retain { open => now < open.1 + READ_TIMEOUT } }
+
+/// Whether an event already told, or there is nobody left to ask about.
+priv fn Client.is_known(c: Client, i: u64, read: Read) -> bool {
+    let .Some(j) = c.session_at(i, read.session) else { return true }
+    let .Some(facts) = c.hosts[i].sessions[j].facts.get_view(read.block) else { return true }
+    match read.fact { .Status => false, .Title => facts.title_at > 0, .Program => facts.program_at > 0 }
+}
+
+fn Client.reads_due(c: Client) -> Option<u64> {
+    let next: Option<u64> = .None
+    for host in c.hosts {
+        if !host.is_online() || host.reads.waiting.is_empty() { continue }
+        if host.reads.open.len() < MAX_READS { next = sooner(next, host.reads.next_at) } else {
+            for open in host.reads.open { next = sooner(next, open.1 + READ_TIMEOUT) }
+        }
+    }
+    next
+}
+
+/// Drops an answer that is older than an event about the same thing.
+fn Client.on_read(
+    mut c: Client,
+    i: u64,
+    call: u64,
+    read: Read,
+    clock: u64,
+    result: Result<std.json.Value, rex.link.CallError>,
+    now: u64,
+) needs { rex.link.Rex } {
+    c.hosts[i].reads.close(call)
+    if c.session_at(i, read.session) is .Some(j) && c.hosts[i].sessions[j].facts.contains(read.block) && result is .Ok(value) {
+        c.hosts[i].sessions[j].learn(read, clock, value)
+        c.dirty = true
+    }
+    c.pump_reads(now)
+}
+
+priv fn Reads.close(mut r: Reads, call: u64) { r.open.retain { open => open.0 != call } }
+
+priv fn Session.learn(mut s: Session, read: Read, clock: u64, answer: std.json.Value) {
+    let at = s.facts.ensure_str(read.block, Facts {})
+    let known = s.facts.get_view(read.block)
+    let newest = match known {
+        .Some(facts) => match read.fact { .Status => facts.status_at, .Title => facts.title_at, .Program => facts.program_at }
+        .None => 0
+    }
+    if newest > clock { return }
+    match read.fact {
+        .Status => {
+            let records = try { rex.wire.read_status(answer)? } catch { rex.wire.Malformed { .. } => return }
+            s.status.replace(read.block, records)
+        }
+        .Title => {
+            let title = try { rex.wire.read_title(answer)? } catch { rex.wire.Malformed { .. } => return }
+            s.facts.with_value_mut(at) { mut facts => facts.title = title.clone() }
+        }
+        .Program => {
+            let program = try { rex.wire.read_program(answer)? } catch { rex.wire.Malformed { .. } => return }
+            s.facts.with_value_mut(at) { mut facts =>
+                facts.program = program.name.clone()
+                facts.cwd = program.cwd.clone()
+            }
+            s.status.apply(read.block, .ProgramChanged { name: program.name.clone(), cwd: "" }, false)
+        }
+    }
+}
+
+/// Something happened in a terminal.
+fn Client.on_block(mut c: Client, i: u64, j: u64, block: str, event: rex.wire.BlockEvent, now: u64) needs { rex.link.Rex } {
+    let clock = c.hosts[i].clock
+    let at = c.hosts[i].sessions[j].facts.ensure_str(block, Facts {})
+    c.hosts[i].sessions[j].facts.with_value_mut(at) { mut facts => facts.take(event, clock) }
+    let before = c.hosts[i].sessions[j].status.pane(block)
+    c.hosts[i].sessions[j].status.apply(block, event, true)
+    let after = c.hosts[i].sessions[j].status.pane(block)
+    c.announce(i, j, block, before, after, event, now)
+    c.see()
+    match event {
+        .ClipboardWritten(copied) => c.on_copied(i, j, block, copied, now)
+        .UrlClicked { url } => {
+            let spot = Spot { host: c.hosts[i].id, session: c.hosts[i].sessions[j].id.clone(), block: block.clone() }
+            if c.focused && c.focus() == .Some(spot.clone()) { c.effects.push(.OpenUrl { url: url.clone(), spot }) }
+        }
+        .TitleChanged { .. } | .PwdChanged { .. } | .ProgramChanged { .. } | .Bell | .Notification { .. } | .StatusChanged(_)
+            | .StatusRemoved { .. } | .Progress { .. } | .SelectionCopied(_) | .ChildExited { .. } => c.dirty = true
+        .Other { .. } => {}
+    }
+}
+
+priv fn Facts.take(mut facts: Facts, event: rex.wire.BlockEvent, clock: u64) {
+    match event {
+        .TitleChanged { title } => {
+            facts.title = title.clone()
+            facts.title_at = clock
+        }
+        .PwdChanged { pwd } => facts.pwd = local_path(pwd)
+        .ProgramChanged { name, cwd } => {
+            facts.program = name.clone()
+            facts.cwd = cwd.clone()
+            facts.program_at = clock
+        }
+        .StatusChanged(_) | .StatusRemoved { .. } => facts.status_at = clock
+        .Bell | .Notification { .. } | .Progress { .. } | .ClipboardWritten(_) | .SelectionCopied(_) | .UrlClicked { .. }
+            | .ChildExited { .. } | .Other { .. } => {}
+    }
+}
+
+/// What the person has on show in the focused window counts as seen.
+fn Client.see(mut c: Client) {
+    if !c.focused { return }
+    let .Some((i, j, k)) = c.tab_on_show() else { return }
+    let .Some(view) = c.shown_view(i, j) else { return }
+    let tab = view.tabs[k].clone()
+    c.hosts[i].sessions[j].status.seen(tab)
+}
+
+fn Session.activities(s: Session) -> Vec<rex.model.Activity> {
+    let .Some(view) = s.shown else { return [] }
+    [s.status.tab(tab, false) for tab in view.tabs]
+}
+
+/// Tabs that wait for the person, on every host that is online.
+pub fn Client.needs_you(c: Client) -> u64 {
+    let count: u64 = 0
+    for host in c.hosts {
+        if !host.is_online() { continue }
+        for session in host.sessions { count += rex.model.needs_you(session.activities()) }
+    }
+    count
+}
+
+/// The next tab, going round every host, where a program waits, failed or finished unseen.
+fn Client.next_activity(c: Client) -> Option<Tabspot> {
+    let spots: Vec<Tabspot> = []
+    let activities: Vec<rex.model.Activity> = []
+    let current: Option<u64> = .None
+    for host in c.hosts {
+        if !host.is_online() { continue }
+        for session in host.sessions {
+            let .Some(view) = session.shown else { continue }
+            for tab in view.tabs {
+                let spot = Tabspot { host: host.id, session: session.id.clone(), window: tab.window_id.clone() }
+                if c.on_show == .Some(spot.clone()) { current = .Some(spots.len()) }
+                spots.push(move spot)
+                activities.push(session.status.tab(tab, false))
+            }
+        }
+    }
+    let .Some(next) = rex.model.next_needing(activities, current) else { return .None }
+    .Some(spots[next].clone())
+}

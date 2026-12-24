@@ -1,0 +1,193 @@
+namespace rex.client
+
+/// Whether what a person types into this pane reaches its program now.
+fn Client.takes_input(c: Client, p: u64) -> bool {
+    c.panes[p].stream is .Live && c.host_at(c.panes[p].spot.host) is .Some(i) && c.hosts[i].is_online()
+}
+
+/// Sends what the person did in a pane. Everything goes out in the order it was done.
+fn Client.send_input(mut c: Client, p: u64, move purpose: Purpose, move request: rex.wire.Request) needs { rex.link.Rex } {
+    let spot = c.panes[p].spot.clone()
+    let .Some(i) = c.host_at(spot.host) else { return }
+    let id = c.next_call
+    c.next_call += 1
+    c.calls.push(Asked { id, host: spot.host, purpose: move purpose, clock: c.hosts[i].clock })
+    rex.link.Rex.send(spot.host, .Input { pane: c.panes[p].id, id, request: move request })
+}
+
+/// The pane, taken over by this window, or `.None` when it can't take input now.
+fn Client.ready_pane(mut c: Client, pane: rex.link.PaneId, claims: bool, now: u64) -> Option<u64> needs { rex.link.Rex } {
+    let .Some(p) = c.pane_at(pane) else { return .None }
+    if !c.takes_input(p) {
+        if claims { c.reopen(p, now) }
+        return .None
+    }
+    if claims { c.claim_pane(p, now) }
+    .Some(p)
+}
+
+/// Typing into a terminal whose stream failed opens it again.
+priv fn Client.reopen(mut c: Client, p: u64, now: u64) needs { rex.link.Rex } {
+    if !(c.panes[p].stream is .Ended { why } && !why.is_empty()) { return }
+    let spot = c.panes[p].spot.clone()
+    c.drop_pane(p)
+    c.open_pane(spot, 0u32, now)
+}
+
+/// Text from the clipboard. False when the pane can't take input now; nothing is kept for later.
+pub fn Client.paste(mut c: Client, pane: rex.link.PaneId, text: str, now: u64) -> bool needs { rex.link.Rex } {
+    let .Some(p) = c.ready_pane(pane, true, now) else { return false }
+    let spot = c.panes[p].spot.clone()
+    c.send_input(p, .Typed { failed: "The text couldn't be pasted" }, rex.wire.ask.paste(spot.session, spot.block, text))
+    true
+}
+
+/// A press claims the pane, as a click is meant for it. Moving over it doesn't.
+pub fn Client.mouse(
+    mut c: Client,
+    pane: rex.link.PaneId,
+    action: rex.wire.ask.MouseAction,
+    col: u16,
+    row: u16,
+    mods: str,
+    now: u64,
+) -> bool needs { rex.link.Rex } {
+    let .Some(p) = c.ready_pane(pane, action is .Press(_), now) else { return false }
+    let spot = c.panes[p].spot.clone()
+    c.send_input(p, .Nothing, rex.wire.ask.mouse(spot.session, spot.block, action, col, row, mods))
+    true
+}
+
+pub fn Client.wheel(
+    mut c: Client,
+    pane: rex.link.PaneId,
+    col: u16,
+    row: u16,
+    delta_x: i32,
+    delta_y: i32,
+    now: u64,
+) -> bool needs { rex.link.Rex } {
+    let .Some(p) = c.ready_pane(pane, false, now) else { return false }
+    let spot = c.panes[p].spot.clone()
+    c.send_input(p, .Nothing, rex.wire.ask.wheel(spot.session, spot.block, col, row, delta_x, delta_y))
+    true
+}
+
+/// An action keeps its place among keys. The method of the same name may overtake them.
+priv const WRITE: str = "com.superlogical.terminal.write"
+
+/// Bytes that an ordinary key press can't express, such as text from an input method. Ordered with keys.
+pub fn Client.write(mut c: Client, pane: rex.link.PaneId, text: str, now: u64) -> bool needs { rex.link.Rex } {
+    if c.awaiting is .Some(_) && c.focused_pane() == .Some(pane) { return false }
+    let .Some(p) = c.ready_pane(pane, true, now) else { return false }
+    let spot = c.panes[p].spot.clone()
+    let w = std.json.Writer.new()
+    w.object() { mut w => w.field_str("data", text) }
+    let request = try { rex.wire.ask.client_action(WRITE, w.finish(), .Key, spot.session, .Some(spot.block), [], .None)? } catch {
+        std.json.Bad { .. } => return false
+    }
+    c.send_input(p, .Typed { failed: "The text couldn't be typed" }, request)
+    true
+}
+
+/// What became of a key.
+@derive(Copy, Eq, Show)
+pub enum Pressed {
+    /// It ran something or waits for more keys, or there is no terminal to take it.
+    Taken
+    /// It went to the terminal.
+    Sent
+    /// Copy mode or Find is on and no shortcut took it.
+    CopyMode
+}
+
+pub fn Client.press(
+    mut c: Client,
+    press: rex.keys.Press,
+    context: rex.keys.Context,
+    now: u64,
+    mut effects: Vec<Effect>,
+) -> Pressed needs { rex.link.Rex } {
+    c.now = now
+    let able = c.able()
+    let matcher = std.mem.replace(mut c.matcher, rex.keys.Matcher.new())
+    let before = matcher.pending_keys().len()
+    let outcome = matcher.press(c.table(), press, rex.keys.Context { has_pane: context.has_pane && able.terminal, ..context }, { command => able.allows(command) })
+    if before != 0 || !matcher.pending_keys().is_empty() { c.dirty = true }
+    c.matcher = move matcher
+    let pressed: Pressed = match move outcome {
+        .CopyMode => .CopyMode
+        .Pending | .Consumed => .Taken
+        .Forward { prefix } => if c.forward(press, prefix, now) { .Sent } else { .Taken }
+        .Perform { command } => {
+            // The window asks first and then calls `run`.
+            if c.confirm_for(command) is .Some(_) { c.effects.push(.Window { command: move command, pane: c.focused_pane() }) } else {
+                c.perform(move command, now)
+            }
+            .Taken
+        }
+        .Invoke { action, args, kind } => {
+            c.invoke_here(action, args, kind, .Key, now)
+            .Taken
+        }
+    }
+    c.finish(now, mut effects)
+    pressed
+}
+
+/// Sends a key to the server, which runs a Lua function bound to it or hands it to the program.
+priv fn Client.forward(mut c: Client, press: rex.keys.Press, prefix: Vec<str>, now: u64) -> bool needs { rex.link.Rex } {
+    if c.awaiting is .Some(_) { return false }
+    let .Some(pane) = c.focused_pane() else { return false }
+    let .Some(p) = c.ready_pane(pane, true, now) else { return false }
+    let spot = c.panes[p].spot.clone()
+    let key = press.to_wire()
+    if key.key == "unidentified" && key.text.is_empty() { return false }
+    c.send_input(p, .Key, rex.wire.ask.client_key(spot.session, spot.block, key, prefix[..]))
+    true
+}
+
+/// Presses a key in the focused terminal for the person. It skips the shortcuts, or it could run itself.
+fn Client.send_chord(mut c: Client, chord: rex.keys.Chord, now: u64) needs { rex.link.Rex } {
+    let .Some(pane) = c.focused_pane() else { return }
+    let .Some(p) = c.ready_pane(pane, true, now) else { return }
+    let spot = c.panes[p].spot.clone()
+    c.send_input(p, .Nothing, rex.wire.ask.key_event(spot.session, spot.block, rex.keys.Press.from_chord(chord).to_wire()))
+}
+
+/// The answer to a key or a paste. A pane that is gone needs no words, but a Lua function that
+/// failed does.
+fn Client.on_typed(mut c: Client, failed: str, result: Result<std.json.Value, rex.link.CallError>) {
+    match result {
+        .Err(.Refused(error)) => if error.status != 404 {
+            c.say(.Error, "$failed: ${rex.model.clean_text(error.message, 300)}")
+        }
+        .Err(.TooLong) => c.say(.Error, "$failed, because it is too long.")
+        .Ok(_) | .Err(.Lost) | .Err(.NotSent) => {}
+    }
+}
+
+pub fn Client.focus_pane(mut c: Client, pane: rex.link.PaneId, now: u64, mut effects: Vec<Effect>) needs { rex.link.Rex } {
+    if c.spot_of(pane) is .Some(spot) {
+        if c.on_show is .Some(tab) && tab.session == spot.session && tab.host == spot.host { c.focus_block(spot.block, now) } else {
+            c.go_to(spot.host, spot.session, .None, .Some(spot.block), now)
+        }
+    }
+    c.finish(now, mut effects)
+}
+
+/// Moves the focus within the session on show, and claims the terminal that gets it.
+fn Client.focus_block(mut c: Client, block: str, now: u64) needs { rex.link.Rex } {
+    let .Some((i, j)) = c.session_on_show() else { return }
+    let .Some(view) = c.shown_view(i, j) else { return }
+    let .Some((t, _, _)) = find_block(view, block) else { return }
+    let there = active_tab(view) == .Some(t)
+    let focused = there && view.tabs[t].focused_block_id == .Some(block.clone())
+    if !there { c.claim_all = true }
+    if !focused {
+        // Keys typed so far were meant for the other pane.
+        c.matcher.cancel_sequence()
+        c.wish(i, j, .Focus { block: block.clone() }, now)
+    }
+    if c.focused && c.pane_of(c.hosts[i].id, block) is .Some(p) { c.claim_pane(p, now) }
+}

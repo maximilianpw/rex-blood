@@ -1,0 +1,170 @@
+namespace rex.client
+
+priv const NOTICE_GAP: u64 = 2_000_000_000
+priv const MINUTE: u64 = 60_000_000_000
+priv const MAX_A_MINUTE: u64 = 8
+/// The most of a copied text that is read when it didn't fit into the event.
+priv const MAX_COPY: u64 = 8 * 1024 * 1024
+priv const COPY_PART: u64 = 512 * 1024
+
+/// A notification that came too soon after another of the same pane.
+struct Late {
+    spot: Spot
+    notice: rex.model.Notice
+    at: u64
+    /// What the pane was doing. It is only worth telling while that is still so.
+    state: rex.wire.ProgramState
+}
+
+/// What one host has announced lately.
+struct Notices {
+    /// When each of the last minute was sent.
+    sent: Vec<u64> = []
+    /// The last one of each pane.
+    last: Map<str, u64>
+    late: Vec<Late> = []
+    left_out: u64 = 0
+    /// Where the last one that was left out came from.
+    left_at: Option<Spot> = .None
+}
+
+fn Notices.new() -> Notices { Notices { last: Map.new() } }
+
+priv fn is_wanted(config: rex.config.Config) -> bool { config.notifications.system_notifications }
+
+priv fn switches(config: rex.config.Config) -> rex.model.Switches {
+    let n = config.notifications
+    rex.model.Switches { blocked: n.blocked, error: n.error, done: n.done, working: n.working, messages: n.program_messages }
+}
+
+/// Turns an event into a desktop notification when the person isn't looking at the pane.
+fn Client.announce(
+    mut c: Client,
+    i: u64,
+    j: u64,
+    block: str,
+    before: rex.model.PaneStatus,
+    after: rex.model.PaneStatus,
+    event: rex.wire.BlockEvent,
+    now: u64,
+) {
+    if !is_wanted(c.config) { return }
+    let audience: rex.model.Audience = if c.is_watched(i, j, block) { .Looking } else { .Away }
+    let origin = c.origin(i, j, block)
+    let notice = match event {
+        .Notification { title, body } => rex.model.message_notice(title, body, origin, audience, switches(c.config))
+        _ => rex.model.notice(before, after, origin, audience, switches(c.config))
+    }
+    let .Some(told) = notice else { return }
+    let spot = Spot { host: c.hosts[i].id, session: c.hosts[i].sessions[j].id.clone(), block: block.clone() }
+    let last = c.hosts[i].notices.last.get_cloned(block) ?? 0
+    if last != 0 && now < last + NOTICE_GAP {
+        c.hosts[i].notices.postpone(Late { spot, notice: told, at: last + NOTICE_GAP, state: after.state() })
+        return
+    }
+    c.notify(i, spot, told, now)
+}
+
+/// Whether the pane's tab is on show in the focused window.
+priv fn Client.is_watched(c: Client, i: u64, j: u64, block: str) -> bool {
+    if !c.focused { return false }
+    let .Some((shown_host, shown_session, k)) = c.tab_on_show() else { return false }
+    if shown_host != i || shown_session != j { return false }
+    c.shown_view(i, j) is .Some(view) && find_block(view, block) is .Some((t, _, _)) && t == k
+}
+
+priv fn Client.origin(c: Client, i: u64, j: u64, block: str) -> rex.model.Origin {
+    let s = c.hosts[i].sessions[j]
+    let tab = "Terminal"
+    if s.shown is .Some(view) && find_block(view, block) is .Some((t, _, _)) { tab = s.tab_name(view.tabs[t]) }
+    rex.model.Origin { tab, session: s.name(), host: if c.hosts[i].local { "" } else { c.hosts[i].name.clone() } }
+}
+
+/// The newest of a pane replaces what waited before.
+priv fn Notices.postpone(mut n: Notices, late: Late) {
+    n.late.retain { held => held.spot.block != late.spot.block }
+    n.late.push(Late { spot: late.spot.clone(), notice: late.notice.clone(), at: late.at, state: late.state })
+}
+
+priv fn Notices.forget_old(mut n: Notices, now: u64) {
+    n.sent.retain { at => now < at + MINUTE }
+    n.last.retain { _block, at => now < at + NOTICE_GAP }
+}
+
+priv fn Client.notify(mut c: Client, i: u64, spot: Spot, notice: rex.model.Notice, now: u64) {
+    c.hosts[i].notices.forget_old(now)
+    let _ = c.hosts[i].notices.last.put(spot.block.clone(), now)
+    if c.hosts[i].notices.sent.len() >= MAX_A_MINUTE {
+        c.hosts[i].notices.left_out += 1
+        c.hosts[i].notices.left_at = .Some(spot.clone())
+        return
+    }
+    c.hosts[i].notices.sent.push(now)
+    c.effects.push(.Notify { spot: spot.clone(), notice: notice.clone() })
+}
+
+/// Sends what waited, and says how many were left out once there is room again.
+fn Client.pump_notices(mut c: Client, now: u64) {
+    for i in 0..c.hosts.len() {
+        while c.hosts[i].notices.late.find_index({ late => now >= late.at }) is .Some(at) {
+            let .Some(late) = c.hosts[i].notices.late.try_remove(at) else { break }
+            let .Some(j) = c.session_at(i, late.spot.session) else { continue }
+            let same = c.hosts[i].sessions[j].status.pane(late.spot.block).state() == late.state
+            if same && !c.is_watched(i, j, late.spot.block) { c.notify(i, late.spot, late.notice, now) }
+        }
+        if c.hosts[i].notices.left_out == 0 { continue }
+        c.hosts[i].notices.forget_old(now)
+        if c.hosts[i].notices.sent.len() >= MAX_A_MINUTE { continue }
+        let count = c.hosts[i].notices.left_out
+        let .Some(spot) = std.mem.replace(mut c.hosts[i].notices.left_at, .None) else { continue }
+        c.hosts[i].notices.left_out = 0
+        c.hosts[i].notices.sent.push(now)
+        let summary = if count == 1 { "1 more notification from ${c.hosts[i].name}" } else { "$count more notifications from ${c.hosts[i].name}" }
+        c.effects.push(.Notify { spot, notice: rex.model.Notice { word: .None, summary, body: "They were left out because there were so many at once." } })
+    }
+}
+
+fn Client.notices_due(c: Client) -> Option<u64> {
+    let next: Option<u64> = .None
+    for host in c.hosts {
+        for late in host.notices.late { next = sooner(next, late.at) }
+        if host.notices.left_out > 0 { for at in host.notices.sent { next = sooner(next, at + MINUTE) } }
+    }
+    next
+}
+
+// The clipboard
+
+/// A program copied something. Only the pane the person works in may, and only in this window.
+fn Client.on_copied(mut c: Client, i: u64, j: u64, block: str, copied: rex.wire.Copied, now: u64) needs { rex.link.Rex } {
+    let spot = Spot { host: c.hosts[i].id, session: c.hosts[i].sessions[j].id.clone(), block: block.clone() }
+    if !c.focused || c.focus() != .Some(spot.clone()) { return }
+    if copied.text is .Some(text) {
+        c.effects.push(.Copy { text: text.clone(), spot })
+        return
+    }
+    let .Some(id) = copied.id else { return }
+    if copied.bytes > MAX_COPY {
+        c.say(.Warning, "A program copied more text than fits on the clipboard here, so it was left out.")
+        return
+    }
+    c.read_copy(i, spot, id, "", now)
+}
+
+priv fn Client.read_copy(mut c: Client, i: u64, spot: Spot, id: u64, so_far: str, now: u64) needs { rex.link.Rex } {
+    let request = rex.wire.ask.clipboard_read(spot.session, spot.block, id, so_far.len(), COPY_PART)
+    let _ = c.ask(i, .CopyPart { spot: spot.clone(), id, so_far: so_far.clone() }, move request, now)
+}
+
+fn Client.on_copy_part(mut c: Client, i: u64, spot: Spot, id: u64, so_far: str, result: Result<std.json.Value, rex.link.CallError>, now: u64) needs { rex.link.Rex } {
+    let .Ok(answer) = result else {
+        c.say(.Warning, "The text that a program copied couldn't be read.")
+        return
+    }
+    let part = try { rex.wire.read_blob(answer)? } catch { rex.wire.Malformed { .. } => return }
+    let text = so_far.clone()
+    text.push(part.data)
+    if part.eof {
+        c.effects.push(.Copy { text, spot: spot.clone() })
+    } else if !part.data.is_empty() && text.len() <= MAX_COPY { c.read_copy(i, spot, id, text, now) }
+}

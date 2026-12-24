@@ -30,6 +30,22 @@ struct Host {
     suggested: Option<str> = .None
     /// Counts what the server told, so that an answer can be told from newer events.
     clock: u64 = 1
+    keys: Keys = Keys {}
+    reads: Reads = Reads {}
+    notices: Notices
+}
+
+fn Host.new(id: rex.link.HostId, name: str, endpoint: Option<rex.wire.Endpoint>) -> Host {
+    Host {
+        id
+        name: rex.model.clean_text(name, 64)
+        endpoint: endpoint.clone()
+        local: false
+        remote_control: false
+        configured: false
+        phase: .Connecting
+        notices: Notices.new()
+    }
 }
 
 fn Host.is_online(host: Host) -> bool { host.phase is .Online }
@@ -44,16 +60,12 @@ fn Client.add_host(mut c: Client, setup: HostSetup, configured: bool) needs { re
     let id = rex.link.HostId { raw: c.next_host }
     c.next_host += 1u32
     let remembered = c.remembered(setup.endpoint.format())
-    c.hosts.push(Host {
-        id
-        name: rex.model.clean_text(setup.name, 64)
-        endpoint: .Some(setup.endpoint.clone())
-        local: setup.local
-        remote_control: setup.remote_control
-        configured
-        phase: .Connecting
-        selected: remembered.clone()
-    })
+    let host = Host.new(id, setup.name, .Some(setup.endpoint.clone()))
+    host.local = setup.local
+    host.remote_control = setup.remote_control
+    host.configured = configured
+    host.selected = remembered.clone()
+    c.hosts.push(move host)
     rex.link.Rex.open(id, setup.endpoint, remembered)
     c.dirty = true
 }
@@ -108,6 +120,7 @@ fn Client.remove_host(mut c: Client, i: u64) needs { rex.link.Rex } {
     let id = c.hosts[i].id
     c.drop_panes_of(id)
     if c.hosts[i].endpoint is .Some(_) { rex.link.Rex.close(id) }
+    c.end_prompts(id)
     let _ = c.hosts.try_remove(i)
     c.calls.retain { asked => asked.host != id }
     c.dirty = true
@@ -115,6 +128,7 @@ fn Client.remove_host(mut c: Client, i: u64) needs { rex.link.Rex } {
 
 fn Client.on_host(mut c: Client, id: rex.link.HostId, move state: rex.link.HostState, now: u64) needs { rex.link.Rex } {
     let .Some(i) = c.host_at(id) else { return }
+    if !(state is .Online(_)) { c.end_prompts(id) }
     match move state {
         .Connecting => c.hosts[i].phase = .Connecting,
         .Waiting { retry_at, why } => c.hosts[i].phase = .Waiting { retry_at, why: rex.model.clean_text(why, 300) },
@@ -140,10 +154,15 @@ fn Client.on_online(mut c: Client, i: u64, bootstrap: rex.wire.Bootstrap, now: u
         } else { c.hosts[i].sessions.push(Session.new(name)) }
     }
     c.forget_sizes(c.hosts[i].id)
+    c.hosts[i].reads = Reads {}
+    c.hosts[i].keys.call = .None
     let clock = c.hosts[i].clock
     if bootstrap.selected is .Some(view) { c.on_attached(i, view, clock) }
     for view in bootstrap.attached { c.on_attached(i, view, clock) }
     for j in 0..c.hosts[i].sessions.len() { c.want_view(i, j, now) }
+    // This computer's server has a say in the shortcuts of every host.
+    if c.hosts[i].local { c.want_keymaps(now) } else { c.want_keymap(i, now) }
+    c.want_listed(i, now)
 }
 
 fn Client.on_server(mut c: Client, id: rex.link.HostId, move event: rex.wire.Event, now: u64) needs { rex.link.Rex } {
@@ -154,6 +173,7 @@ fn Client.on_server(mut c: Client, id: rex.link.HostId, move event: rex.wire.Eve
             if c.session_at(i, name.session_id) is .Some(_) { return }
             c.hosts[i].sessions.push(Session.new(name))
             c.want_view(i, c.hosts[i].sessions.len() - 1, now)
+            c.on_arrival(id, name.session_id, now)
             c.touch()
         }
         .SessionDestroyed { session_id } => c.on_session_gone(i, session_id),
@@ -168,9 +188,31 @@ fn Client.on_server(mut c: Client, id: rex.link.HostId, move event: rex.wire.Eve
             if c.session_at(i, session_id) is .Some(j) { c.on_session_event(i, j, move happened, now) }
         }
         .Dropped { session_id, .. } => c.on_dropped(i, session_id, now),
-        .KeymapChanged { .. } | .HostsChanged { .. } | .PerformRequested(_) | .PromptRequested(_) | .PromptUnknown { .. }
-            | .PromptEnded { .. } | .CallRequested(_) | .Other { .. } => {}
+        .KeymapChanged { hash } => c.on_keymap_changed(i, hash, now),
+        .HostsChanged { .. } => c.want_listed(i, now),
+        .PerformRequested(perform) => c.on_perform(i, perform, now),
+        .PromptRequested(prompt) => c.on_prompt(i, prompt),
+        .PromptUnknown { call_id } => {
+            let _ = c.ask(i, .Nothing, rex.wire.ask.reply_error(call_id, "not_supported", "rex-blood doesn't know this kind of question."), now)
+        }
+        .PromptEnded { call_id } => c.on_prompt_ended(call_id),
+        .CallRequested(call) => c.on_foreign_call(i, call, now),
+        .Other { .. } => {}
     }
+}
+
+/// The answer to `session.list`, for when an event went missing.
+fn Client.on_sessions(mut c: Client, i: u64, result: Result<std.json.Value, rex.link.CallError>, now: u64) needs { rex.link.Rex } {
+    let .Ok(answer) = result else { return }
+    let names = try { rex.wire.read_sessions(answer)? } catch { rex.wire.Malformed { .. } => return }
+    let gone = [session.id.clone() for session in c.hosts[i].sessions if !names.any({ name => name.session_id == session.id })]
+    for id in gone { c.on_session_gone(i, id) }
+    for name in names {
+        if c.session_at(i, name.session_id) is .Some(_) { continue }
+        c.hosts[i].sessions.push(Session.new(name))
+        c.want_view(i, c.hosts[i].sessions.len() - 1, now)
+    }
+    c.touch()
 }
 
 /// An event didn't fit into a message, so what it was about is read again.
@@ -180,4 +222,5 @@ fn Client.on_dropped(mut c: Client, i: u64, session_id: Option<str>, now: u64) n
         c.hosts[i].sessions[j].stale = true
         c.want_view(i, j, now)
     }
+    if session_id is .None { let _ = c.ask(i, .Sessions, rex.wire.ask.list_sessions(), now) }
 }
