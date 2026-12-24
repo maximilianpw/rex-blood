@@ -1,0 +1,350 @@
+namespace rex.client
+
+/// How many terminals stay attached. Going back to one of them is instant.
+priv const MAX_PANES: u64 = 24
+/// How far apart the sizes for one terminal are while the window is dragged larger.
+priv const SIZE_GAP: u64 = 1_000_000_000 / 25
+/// Opening takes a moment. Longer than this and the pane says so.
+priv const OPENING_GRACE: u64 = 700_000_000
+priv const MAX_TRIES: u32 = 3u32
+
+/// A terminal this client streams, or did until it ended.
+struct Pane {
+    id: rex.link.PaneId
+    spot: Spot
+    stream: Stream = .Opening
+    /// The program ended, but its terminal is still there.
+    exited: bool = false
+    opened_at: u64
+    /// It has been opening for long enough to say so.
+    slow: bool = false
+    /// The turn it was last on show.
+    used: u64
+    claim: Claim = .None
+    /// The size the server was asked for last, while this client owns it.
+    size: Option<Grid> = .None
+    sizing: bool = false
+    sized_at: u64 = 0
+    /// It needs another size, but not yet.
+    resize_later: bool = false
+    themed: bool = false
+    /// How often it was opened again after it ended for no reason.
+    tries: u32 = 0u32
+}
+
+@derive(Eq, Show)
+enum Stream { Opening, Live, Interrupted, Ended { why: str } }
+
+@derive(Copy, Eq, Show)
+enum Claim { None, Asked, Refused }
+
+@derive(Copy, Eq, Show)
+struct Grid { cols: u16, rows: u16, width_px: u16, height_px: u16 }
+
+fn Client.pane_at(c: Client, id: rex.link.PaneId) -> Option<u64> { c.panes.find_index { pane => pane.id == id } }
+
+fn Client.pane_of(c: Client, host: rex.link.HostId, block: str) -> Option<u64> {
+    c.panes.find_index { pane => pane.spot.block == block && pane.spot.host == host }
+}
+
+pub fn Client.focused_pane(c: Client) -> Option<rex.link.PaneId> {
+    let spot = c.focus()?
+    .Some(c.panes[c.pane_of(spot.host, spot.block)?].id)
+}
+
+pub fn Client.spot_of(c: Client, pane: rex.link.PaneId) -> Option<Spot> { .Some(c.panes[c.pane_at(pane)?].spot.clone()) }
+
+/// Where the pane is, or empty when nobody said.
+pub fn Client.cwd_of(c: Client, pane: rex.link.PaneId) -> str {
+    let .Some(p) = c.pane_at(pane) else { return "" }
+    c.directory(c.panes[p].spot)
+}
+
+fn Client.directory(c: Client, spot: Spot) -> str {
+    let .Some(i) = c.host_at(spot.host) else { return "" }
+    let .Some(j) = c.session_at(i, spot.session) else { return "" }
+    match c.hosts[i].sessions[j].facts.get_view(spot.block) { .Some(facts) => facts.directory(), .None => "" }
+}
+
+fn Facts.directory(facts: Facts) -> str { if facts.pwd.is_empty() { facts.cwd.clone() } else { facts.pwd.clone() } }
+
+fn is_terminal(block: rex.wire.Block) -> bool { block.creator_name == rex.wire.TERMINAL_CREATOR }
+
+fn terminals_of(tab: rex.wire.Tab) -> Vec<str> {
+    let blocks: Vec<str> = []
+    for layer in tab.layers { for block in layer.blocks { if is_terminal(block) { blocks.push(block.block_id.clone()) } } }
+    blocks
+}
+
+/// Attaches the terminals of the tab on show, and lets go of those that are gone or were on show
+/// too long ago.
+fn Client.keep_panes(mut c: Client, now: u64) needs { rex.link.Rex } {
+    let p: u64 = 0
+    while p < c.panes.len() { if c.is_gone(p) { c.drop_pane(p) } else { p += 1 } }
+    let .Some((i, j, k)) = c.tab_on_show() else { return }
+    let .Some(view) = c.shown_view(i, j) else { return }
+    let blocks = terminals_of(view.tabs[k])
+    let host = c.hosts[i].id
+    let session = c.hosts[i].sessions[j].id.clone()
+    let fresh = !c.hosts[i].sessions[j].stale
+    for block in blocks {
+        let tries = 0u32
+        if c.pane_of(host, block) is .Some(at) {
+            c.panes[at].used = c.turn
+            let again = fresh && c.panes[at].stream == .Ended { why: "" } && c.panes[at].tries < MAX_TRIES
+            if !again { continue }
+            tries = c.panes[at].tries + 1u32
+            c.drop_pane(at)
+        }
+        c.open_pane(Spot { host, session: session.clone(), block: block.clone() }, tries, now)
+    }
+    while c.panes.len() > MAX_PANES {
+        let .Some(oldest) = c.least_recent() else { return }
+        c.drop_pane(oldest)
+    }
+}
+
+fn Client.open_pane(mut c: Client, spot: Spot, tries: u32, now: u64) needs { rex.link.Rex } {
+    let id = rex.link.PaneId { raw: c.next_pane }
+    c.next_pane += 1
+    rex.link.Rex.send(spot.host, .Attach { pane: id, session: spot.session.clone(), block: spot.block.clone() })
+    c.panes.push(Pane { id, spot: spot.clone(), opened_at: now, used: c.turn, tries })
+    c.dirty = true
+}
+
+/// Whether the server no longer has the terminal, as far as is known.
+priv fn Client.is_gone(c: Client, p: u64) -> bool {
+    let .Some(i) = c.host_at(c.panes[p].spot.host) else { return true }
+    let .Some(j) = c.session_at(i, c.panes[p].spot.session) else { return true }
+    let s = c.hosts[i].sessions[j]
+    !s.stale && s.view is .Some(view) && find_block(view, c.panes[p].spot.block) is .None
+}
+
+/// The pane that was on show longest ago, but never one that is.
+priv fn Client.least_recent(c: Client) -> Option<u64> {
+    let oldest: Option<u64> = .None
+    for p in 0..c.panes.len() {
+        if c.panes[p].used == c.turn { continue }
+        if oldest is .None || oldest is .Some(at) && c.panes[p].used < c.panes[at].used { oldest = .Some(p) }
+    }
+    oldest
+}
+
+fn Client.drop_pane(mut c: Client, p: u64) needs { rex.link.Rex } {
+    let .Some(pane) = c.panes.try_remove(p) else { return }
+    rex.link.Rex.send(pane.spot.host, .Detach { pane: pane.id })
+    c.effects.push(.Drop { pane: pane.id })
+    c.dirty = true
+}
+
+fn Client.drop_panes_of(mut c: Client, host: rex.link.HostId) needs { rex.link.Rex } {
+    while c.panes.find_index({ pane => pane.spot.host == host }) is .Some(p) { c.drop_pane(p) }
+}
+
+fn Client.on_pane(mut c: Client, id: rex.link.PaneId, move event: rex.link.PaneEvent, now: u64) needs { rex.link.Rex } {
+    let .Some(p) = c.pane_at(id) else { return }
+    if event is .Output(_) | .Resized(_) {
+        c.effects.push(.Pane { pane: id, event: move event })
+        return
+    }
+    match event {
+        .Attaching => {
+            c.panes[p].stream = .Opening
+            c.panes[p].opened_at = now
+            c.panes[p].slow = false
+        }
+        .Restored { .. } | .Resumed => c.panes[p].stream = .Live,
+        .Interrupted => c.panes[p].stream = .Interrupted,
+        .Exited { .. } => c.panes[p].exited = true,
+        .Ended { why } => c.on_ended(p, why, now),
+        .Output(_) | .Resized(_) => {}
+    }
+    c.effects.push(.Pane { pane: id, event: move event })
+    c.touch()
+}
+
+/// A terminal that ends for no reason has closed, and the next view says so. When it is still in it,
+/// it is opened again.
+priv fn Client.on_ended(mut c: Client, p: u64, why: str, now: u64) needs { rex.link.Rex } {
+    c.panes[p].stream = .Ended { why: rex.model.clean_text(why, 300) }
+    let .Some(i) = c.host_at(c.panes[p].spot.host) else { return }
+    let .Some(j) = c.session_at(i, c.panes[p].spot.session) else { return }
+    c.hosts[i].sessions[j].stale = true
+    c.want_view(i, j, now)
+}
+
+fn Client.owner_of(c: Client, i: u64, j: u64, block: str) -> Option<str> {
+    let .Some(view) = c.shown_view(i, j) else { return .None }
+    let (t, l, b) = find_block(view, block)?
+    view.tabs[t].layers[l].blocks[b].owner.clone()
+}
+
+/// The terminals in the tab on show that can be seen: not minimized and not behind a zoomed one.
+fn Client.visible_panes(c: Client) -> Vec<(u64, rex.model.Area)> {
+    let .Some(id) = c.current else { return [] }
+    [(p, placed.area) for placed in c.placement().panes if c.pane_of(id, placed.block_id) is .Some(p)]
+}
+
+/// Takes the terminals that the person now looks at. One that another client took since is left to it
+/// until a key, a click or a paste asks for it, or two windows would fight.
+fn Client.claim_visible(mut c: Client, now: u64) needs { rex.link.Rex } {
+    if !c.focused { return }
+    let .Some((i, j, _)) = c.tab_on_show() else { return }
+    if !c.hosts[i].is_online() || c.hosts[i].sessions[j].attached != .Yes { return }
+    let blocks: Vec<str> = []
+    for (p, _) in c.visible_panes() {
+        if c.panes[p].claim == .Asked { continue }
+        let block = c.panes[p].spot.block.clone()
+        match c.owner_of(i, j, block) {
+            .Some(owner) => if owner == c.hosts[i].client_id || !c.claim_all { continue }
+            .None => if c.panes[p].claim == .Refused && !c.claim_all { continue }
+        }
+        c.panes[p].claim = .Asked
+        blocks.push(move block)
+    }
+    c.claim_all = false
+    c.take(i, c.hosts[i].sessions[j].id, blocks, now)
+}
+
+priv fn Client.take(mut c: Client, i: u64, session: str, blocks: Vec<str>, now: u64) needs { rex.link.Rex } {
+    if rex.wire.ask.own_blocks(session, blocks[..], .Take) is .Some(request) {
+        let _ = c.ask(i, .Own { session: session.clone(), blocks: blocks.clone() }, request.clone(), now)
+    }
+}
+
+/// Takes one terminal because the person does something in it.
+fn Client.claim_pane(mut c: Client, p: u64, now: u64) needs { rex.link.Rex } {
+    let spot = c.panes[p].spot.clone()
+    let .Some(i) = c.host_at(spot.host) else { return }
+    let .Some(j) = c.session_at(i, spot.session) else { return }
+    if c.panes[p].claim == .Asked || c.hosts[i].sessions[j].attached != .Yes { return }
+    if c.owner_of(i, j, spot.block) == .Some(c.hosts[i].client_id.clone()) { return }
+    c.panes[p].claim = .Asked
+    c.take(i, spot.session, [spot.block.clone()], now)
+}
+
+fn Client.on_owned(mut c: Client, i: u64, session: str, blocks: Vec<str>, result: Result<std.json.Value, rex.link.CallError>) {
+    let host = c.hosts[i].id
+    for block in blocks {
+        if c.pane_of(host, block) is .Some(p) { c.panes[p].claim = if result.is_ok() { .None } else { .Refused } }
+    }
+    let .Some(j) = c.session_at(i, session) else { return }
+    let .Ok(answer) = result else { return }
+    let owned = try { rex.wire.read_owned(answer)? } catch { rex.wire.Malformed { .. } => return }
+    for block in owned { c.on_owner(i, j, block.block_id, block.owner) }
+}
+
+/// Sends every visible terminal of ours the size of its pane, and then the colours.
+fn Client.fit_panes(mut c: Client, now: u64) needs { rex.link.Rex } {
+    let .Some(stage) = c.stage else { return }
+    let .Some((i, j, _)) = c.tab_on_show() else { return }
+    if !c.hosts[i].is_online() { return }
+    for (p, area) in c.visible_panes() {
+        let spot = c.panes[p].spot.clone()
+        if c.owner_of(i, j, spot.block) != .Some(c.hosts[i].client_id.clone()) { continue }
+        let grid = grid_for(area, stage)
+        c.panes[p].resize_later = false
+        if c.panes[p].size != .Some(grid) && !c.panes[p].sizing {
+            if c.panes[p].size.is_some() && now < c.panes[p].sized_at + SIZE_GAP { c.panes[p].resize_later = true } else {
+                c.panes[p].size = .Some(grid)
+                c.panes[p].sizing = true
+                c.panes[p].sized_at = now
+                let request = rex.wire.ask.resize(spot.session, spot.block, grid.cols, grid.rows, grid.width_px, grid.height_px)
+                let _ = c.ask(i, .Resize { pane: c.panes[p].id }, move request, now)
+            }
+        }
+        if !c.panes[p].themed && c.colors is .Some(colors) {
+            c.panes[p].themed = true
+            let _ = c.ask(i, .Nothing, rex.wire.ask.set_theme(spot.session, spot.block, colors), now)
+        }
+    }
+}
+
+/// The cells that fit into a pane beside its header and padding.
+fn grid_for(area: rex.model.Area, stage: Stage) -> Grid {
+    let cells = stage.cells
+    Grid {
+        cols: cells_in(area.w - 2.0 * cells.pad_x, cells.width, 2.0)
+        rows: cells_in(area.h - stage.header - 2.0 * cells.pad_y, cells.height, 1.0)
+        width_px: cells.width_px
+        height_px: cells.height_px
+    }
+}
+
+priv fn cells_in(length: f32, cell: f32, least: f32) -> u16 {
+    if !(cell > 0.0) { return least.to_u16() }
+    // Lengths made of whole cells come out a hair short.
+    let count = std.f32.floor(length / cell + 0.001)
+    std.f32.min(std.f32.max(count, least), 1000.0).to_u16()
+}
+
+fn Client.on_resized(mut c: Client, id: rex.link.PaneId, now: u64) needs { rex.link.Rex } {
+    let .Some(p) = c.pane_at(id) else { return }
+    c.panes[p].sizing = false
+    c.fit_panes(now)
+}
+
+fn Client.pace_sizes(mut c: Client, now: u64) needs { rex.link.Rex } {
+    if c.sizes_due() is .Some(at) && now >= at { c.fit_panes(now) }
+}
+
+fn Client.sizes_due(c: Client) -> Option<u64> {
+    let next: Option<u64> = .None
+    for pane in c.panes { if pane.resize_later && !pane.sizing { next = sooner(next, pane.sized_at + SIZE_GAP) } }
+    next
+}
+
+/// Says so of terminals on show that take long to open.
+fn Client.notice_slow(mut c: Client, now: u64) {
+    if c.opening_due() is .None { return }
+    for p in 0..c.panes.len() {
+        if c.panes[p].stream is .Opening && !c.panes[p].slow && now >= c.panes[p].opened_at + OPENING_GRACE {
+            c.panes[p].slow = true
+            c.dirty = true
+        }
+    }
+}
+
+fn Client.opening_due(c: Client) -> Option<u64> {
+    let next: Option<u64> = .None
+    for pane in c.panes { if pane.stream is .Opening && !pane.slow { next = sooner(next, pane.opened_at + OPENING_GRACE) } }
+    next
+}
+
+/// Another client sizes the terminal now, so what was asked for no longer holds.
+fn Client.forget_size(mut c: Client, host: rex.link.HostId, block: str) {
+    let .Some(p) = c.pane_of(host, block) else { return }
+    c.panes[p].size = .None
+    c.panes[p].themed = false
+}
+
+/// A new connection owns nothing and has asked for nothing.
+fn Client.forget_sizes(mut c: Client, host: rex.link.HostId) {
+    for p in 0..c.panes.len() {
+        if c.panes[p].spot.host != host { continue }
+        c.panes[p].size = .None
+        c.panes[p].sizing = false
+        c.panes[p].themed = false
+        c.panes[p].claim = .None
+    }
+}
+
+priv fn add_owned(mut blocks: Vec<str>, tab: rex.wire.Tab, owner: str) {
+    for layer in tab.layers {
+        for block in layer.blocks { if block.owner is .Some(held) && held == owner { blocks.push(block.block_id.clone()) } }
+    }
+}
+
+fn Client.disown_all(mut c: Client) needs { rex.link.Rex } {
+    for i in 0..c.hosts.len() {
+        if !c.hosts[i].is_online() { continue }
+        for session in c.hosts[i].sessions {
+            let .Some(view) = session.view else { continue }
+            let ours: Vec<str> = []
+            for tab in view.tabs { add_owned(mut ours, tab, c.hosts[i].client_id) }
+            if rex.wire.ask.disown_blocks(session.id, ours[..]) is .Some(request) {
+                rex.link.Rex.send(c.hosts[i].id, .Call { id: 0, request: request.clone() })
+            }
+        }
+    }
+}
