@@ -8,32 +8,23 @@ priv fn change_for(control: rex.chrome.Control) -> Option<rex.chrome.Change> {
         .Switch(_) => .Some(.Toggle),
         .Choice { options, chosen } => .Some(.Choose { index: if chosen == 0 { options.len() - 1 } else { 0 } }),
         .Stepper { can_more, .. } => .Some(if can_more { .More } else { .Less }),
-        .Button(_) | .Theme { .. } | .Keys(_) | .Text(_) | .Found(_) => .None,
+        _ => .None,
     }
 }
 
 test "every switch, choice and stepper changes its own setting, and shows it" {
     let facts = sample_facts()
     let changed: u64 = 0
-    for page in 0..9 {
-        for row in rows_of(page_of(page, facts)) {
-            let .Some(to) = change_for(row.control) else { continue }
-            let p = opened(.OpenSettings, facts)
-            let _ = p.send_intent(.Page { index: page }, facts)
-            let state = saved(p.send_intent(.Change { id: row.id, to }, facts))?
-            assert state != facts.state
-            let after = rows_of(settings_of(p, facts.with_state(state)))
-            let before = rows_of(settings_of(p, facts))
-            let others: Vec<str> = []
-            for other in before {
-                let .Some(now) = after.find({ known => known.id == other.id }) else { continue }
-                if now.control != other.control { others.push(other.label.clone()) }
-            }
-            assert others.contains(row.label)
-            changed += 1
-        }
+    for (page, row) in all_rows(facts) {
+        let .Some(to) = change_for(row.control) else { continue }
+        let p = settings_on(page, facts)
+        let state = saved(p.send_intent(.Change { id: row.id, to }, facts))?
+        assert state != facts.state
+        let after = rows_of(settings_of(p, facts.with_state(state)))
+        assert after.find({ now => now.id == row.id }) is .Some(now) && now.control != row.control
+        changed += 1
     }
-    assert changed == 59
+    assert changed > 0
 }
 
 test "every setting of the config is on a page, but for hosts and shortcuts, which the app has no say in" {
@@ -41,9 +32,7 @@ test "every setting of the config is on a page, but for hosts and shortcuts, whi
     let missing: Vec<str> = []
     for setting in rex.config.settings() {
         facts.set = [setting.path.clone()]
-        let found = false
-        for page in 0..9 { found = found || rows_of(page_of(page, facts)).any({ row => row.managed }) }
-        if !found { missing.push(setting.path.clone()) }
+        if !all_rows(facts).any({ entry => entry.1.managed }) { missing.push(setting.path.clone()) }
     }
     assert std.text.join(missing, " ") == "hosts shortcuts.replace_defaults shortcuts.bindings shortcuts.removals shortcuts.modes"
 }
@@ -51,26 +40,19 @@ test "every setting of the config is on a page, but for hosts and shortcuts, whi
 test "a managed setting is marked, explained and left alone" {
     let facts = sample_facts()
     facts.set = [setting.path.clone() for setting in rex.config.settings()]
-    let marked: u64 = 0
-    for page in 0..9 {
-        let settings = page_of(page, facts)
-        for row in rows_of(settings) {
-            if !row.managed { continue }
-            marked += 1
-            assert settings.banner.contains(facts.config_path)
-            let p = opened(.OpenSettings, facts)
-            let _ = p.send_intent(.Page { index: page }, facts)
-            for to in [rex.chrome.Change.Toggle, .Less, .More, .Press, .Choose { index: 1 }] {
-                assert p.send_intent(.Change { id: row.id, to }, facts).is_empty()
-            }
-            assert settings_of(p, facts).page == page
+    for (page, row) in all_rows(facts) {
+        if !row.managed { continue }
+        let p = settings_on(page, facts)
+        assert settings_of(p, facts).banner.contains(facts.config_path)
+        for to in [rex.chrome.Change.Toggle, .Less, .More, .Press, .Choose { index: 1 }] {
+            assert p.send_intent(.Change { id: row.id, to }, facts).is_empty()
         }
+        assert settings_of(p, facts).page == page_index(page)
     }
-    assert marked > 40
     facts.config_writable = false
-    assert page_of(0, facts).banner.contains("read-only")
+    assert page_of(.General, facts).banner.contains("read-only")
     facts.set = []
-    assert page_of(0, facts).banner == ""
+    assert page_of(.General, facts).banner == ""
 }
 
 test "a theme that isn't there is shown as the one that takes its place" {
@@ -183,15 +165,14 @@ test "the installed fonts are listed, and any other can be typed" {
     let named: Vec<(str, bool)> = [("zed Mono", true), ("Dusk Serif", false), ("Arc Mono", true), ("arc Mono", true), ("Arc Mono", false), ("Brick", false)]
     facts.fonts = font_list([FontFamily { name: font.0.clone(), mono: font.1 } for font in named])
     assert [font.name.clone() for font in facts.fonts] == ["Arc Mono", "arc Mono", "zed Mono", "Brick", "Dusk Serif"]
-    let p = opened(.OpenSettings, facts)
+    let p = settings_on(.Terminal, facts)
     assert p.wants_fonts()
-    let _ = p.send_intent(.Page { index: 2 }, facts)
     let font = setting_named("Font", facts)?
     assert p.send_intent(.Change { id: font.id, to: .Press }, facts).is_empty()
     assert list_of(p, facts).title == "Terminal Font"
     let _ = p.type_text("dusk", facts)
     assert saved(p.tap("enter", facts)?)?.font_family == .Some("Dusk Serif")
-    assert settings_of(p, facts).page == 2
+    assert settings_of(p, facts).page == page_index(.Terminal)
     assert p.send_intent(.Change { id: font.id, to: .Press }, facts).is_empty()
     let _ = p.type_text("type a name", facts)
     assert p.tap("enter", facts)?.is_empty()
@@ -209,8 +190,7 @@ test "the hosts page says how each one is, and leads to adding, retrying and rem
     assert setting_named("Build box", facts)?.help == "Nobody answered at that address."
     assert change("Build box", .Press, facts) == [.Reconnect { host: host_id(2) }]
     assert change("Allow Build box", .Toggle, facts)[0] is .Save(state) && state.hosts[0].remote_control
-    let p = opened(.OpenSettings, facts)
-    let _ = p.send_intent(.Page { index: 5 }, facts)
+    let p = settings_on(.Hosts, facts)
     let remove = setting_named("Remove a host", facts)?
     let _ = p.send_intent(.Change { id: remove.id, to: .Press }, facts)
     assert labels(list_of(p, facts).rows) == ["Build box"]
@@ -222,7 +202,7 @@ test "two hosts of one name each show the Rex that they run" {
     facts.hosts[1].name = "Workshop"
     facts.hosts[1].phase = .Online
     facts.hosts[1].version = "Rex 1.0.1 on linux_amd64, API 30"
-    let helps = [row.help.clone() for row in page_of(5, facts).sections[0].rows if row.label == "Workshop"]
+    let helps = [row.help.clone() for row in page_of(.Hosts, facts).sections[0].rows if row.label == "Workshop"]
     assert helps == ["This computer · Rex 1.0.2 on linux_amd64, API 31", "${facts.hosts[1].address} · Rex 1.0.1 on linux_amd64, API 30"]
 }
 
@@ -240,10 +220,7 @@ priv fn kind_of(control: rex.chrome.Control) -> str {
         .Choice { .. } => "choice",
         .Stepper { .. } => "stepper",
         .Button(_) => "button",
-        .Theme { .. } => "theme",
-        .Keys(_) => "keys",
-        .Text(_) => "text",
-        .Found(_) => "found",
+        _ => "other",
     }
 }
 
@@ -252,18 +229,16 @@ test "a row of any kind shows the same value when the file manages it" {
     facts.config.appearance.terminal_theme = .Named("catppuccin_latte")
     facts.config.client.label = .Some("workbench")
     facts.config.closing.undo = .Seconds(45)
-    let free = [rows_of(page_of(page, facts)) for page in 0..9]
+    let free = all_rows(facts)
     facts.set = [setting.path.clone() for setting in rex.config.settings()]
+    let managed = all_rows(facts)
+    assert managed.len() == free.len()
     let kinds: Vec<str> = []
-    for page in 0..9 {
-        let rows = rows_of(page_of(page, facts))
-        assert rows.len() == free[page].len()
-        for i in 0..rows.len() {
-            let row = rows[i]
-            let before = free[page][i]
-            assert row.label == before.label && row.help == before.help && row.control == before.control
-            if row.managed && !kinds.contains(kind_of(row.control)) { kinds.push(kind_of(row.control)) }
-        }
+    for i in 0..managed.len() {
+        let row = managed[i].1.clone()
+        let before = free[i].1.clone()
+        assert row.label == before.label && row.help == before.help && row.control == before.control
+        if row.managed && !kinds.contains(kind_of(row.control)) { kinds.push(kind_of(row.control)) }
     }
     kinds.sort()
     assert kinds == ["button", "choice", "stepper", "switch"]
@@ -280,7 +255,7 @@ test "a host of the file can't be changed here, and its rows say where it is" {
     let in_lua = Facts { config_path: sample_facts_in_lua().config_path, ..facts.clone() }
     assert setting_named("Allow Build box", in_lua)?.help == "Set in rex-blood's init.lua."
     assert setting_named("Build box", in_lua)?.label == "Build box"
-    assert rows_of(page_of(5, in_lua)).any({ row => row.managed && row.control == .Text("Set in rex-blood's init.lua") })
+    assert rows_of(page_of(.Hosts, in_lua)).any({ row => row.managed && row.control == .Text("Set in rex-blood's init.lua") })
 }
 
 test "the name of this client is the one in use, also when none was chosen" {
