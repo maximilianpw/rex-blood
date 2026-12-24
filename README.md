@@ -98,43 +98,43 @@ If you come from [Rex Rune](https://github.com/shuv1337/rex-rune), `rex-blood im
 
 ## Compared with the official client
 
-The state is measured against the documentation of Rex 1.0.1 for the Mac. [docs/parity.md](docs/parity.md) goes through
-all 380 entries one by one, and names the tests that cover them. "Looked at" means tried in the running window against a real
-Rex 1.0.1 server.
+The state is measured against the documentation of Rex 1.0.1 for the Mac. [docs/parity.md](docs/parity.md) has all 178
+features one by one, what each of them lacks, and the tests that cover them. Each state here links to its section there.
 
-| Feature | State | Evidence | What is missing |
-|---|---|---|---|
-| Hosts over Unix sockets and plain HTTP, several at once | done | [worker](rex/link/worker_tests.blood), [shown](rex/client/shown_tests.blood); looked at | |
-| Hosts over HTTPS or SSH | missing | | Left out on purpose |
-| Reconnecting, with input paused and a clear offline state | done | [machine](rex/link/machine_tests.blood), [app](rex/app/app_tests.blood); looked at | |
-| Sessions, tabs, splits, zoom, floating panes, in step with other clients | done | [commands](rex/client/commands_tests.blood), [other clients](rex/client/shown_tests.blood), [panes](rex/app/panes_tests.blood); looked at | |
-| Sidebar with folding, filter, order by dragging, menus | done | [sidebar](rex/app/sidebar_tests.blood), [menus](rex/panels/menus_tests.blood); looked at | |
-| Tabs in the sidebar or on top, dragging them, icons, names | partial | [view](rex/chrome/view_tests.blood), [dragging](rex/app/activity_tests.blood); looked at | Tabs below or on the right, an icon for each agent |
-| Dragging a pane by its header to another place | done | [carrying](rex/app/carry_tests.blood), [landing](rex/chrome/carry_tests.blood); looked at | |
-| Closing with a question, and undoing it | done | [closing](rex/client/closing_tests.blood); looked at | |
-| Status of programs (OSC 7501, OSC 9;4) on tabs and sessions, "needs you" count, activity view | done | [status](rex/model/status_tests.blood), [status](rex/client/status_tests.blood); looked at | |
-| Desktop notifications that lead to the pane | partial | [status](rex/model/status_tests.blood), [app](rex/app/app_tests.blood), [attention](rex/client/attention_tests.blood); looked at | Sounds, a notification for the bell |
-| Command palette, Go to Anything, list of sessions | done | [palette](rex/panels/palette_tests.blood), [anywhere](rex/panels/anywhere_tests.blood), [switcher](rex/panels/switcher_tests.blood); looked at | |
-| Shortcuts, key sequences and modes from `init.lua` and the config | done | [table](rex/keys/table_tests.blood), [matcher](rex/keys/matcher_tests.blood), [keymaps](rex/client/keymaps_tests.blood); looked at | |
-| Changing shortcuts in the app | done | [recording](rex/panels/recording_tests.blood); looked at | |
-| Actions written in Lua, their questions, `rex do` | done | [actions](rex/client/actions_tests.blood), [questions](rex/panels/questions_tests.blood); looked at | |
-| Settings in the app and in a file, in TOML or Lua | partial | [settings](rex/panels/settings_tests.blood), [config](rex/config/config_tests.blood), [Lua](rex/app/lua_config_tests.blood); looked at | About half of the Mac's settings, among them animations and cursor shaders |
-| Themes, following the desktop's light and dark | partial | [themes](rex/panels/themes_tests.blood), [theme files](rex/app/theme_files_tests.blood); looked at | An editor for themes |
-| Fonts, weights, ligatures, fallbacks, line height | partial | [fonts](rex/app/fonts_tests.blood); looked at | Faces by name, letter spacing |
-| Search in the history | done | [search](rex/screen/search_tests.blood); looked at | |
-| Copy mode with the Mac's keys | partial | [copy mode](rex/screen/copy_mode_tests.blood); looked at | Changing its keys, running its steps as actions |
-| Selection, clipboard, programs that use the clipboard (OSC 52) | done | [pointer](rex/screen/pointer_tests.blood), [clipboard](rex/app/clipboard_tests.blood); looked at | |
-| Links to pages and files | partial | [links](rex/screen/links_tests.blood); looked at | A list of trusted links |
-| Images | partial | [images](rex/screen/images_tests.blood), [pictures](rex/native/pictures_tests.blood); Kitty graphics looked at | Sixel |
-| Pasting and dropping files, uploads and downloads | partial | [transfers](rex/app/transfers_tests.blood), [haul](rex/transfer/haul_tests.blood); looked at | Folders for other hosts, downloading by path |
-| Forwarding ports of another host | done | [forwards](rex/client/forwards_tests.blood), [tunnel](rex/link/tunnel_tests.blood); looked at | |
-| Compose key, dead keys and input methods | done | [keyboard](rex/app/keyboard_tests.blood), [input methods](rex/app/pointer_tests.blood); looked at with fcitx5 | |
-| Opening where you were | partial | [state](rex/config/state_tests.blood), [shown](rex/client/shown_tests.blood); looked at | The font size changed with keys |
-| Drop-down terminal | partial | [docs/desktop.md](docs/desktop.md); looked at in Hyprland and Sway | The compositor shows and hides it, not the app |
-| Several windows | partial | looked at | Moving a tab into a window of its own |
-| Smooth scrolling, animations, touchpad gestures | missing | | |
-| Screen readers | missing | | The window library's bridge is switched off |
-| Managing the server: updates, pairing, Tailscale | missing | | Use the `rex` command |
+| Feature | State | What is missing |
+|---|---|---|
+| Hosts over Unix sockets and plain HTTP, several at once | [done](docs/parity.md#hosts) | |
+| Hosts over HTTPS or SSH | [missing](docs/parity.md#hosts) | Left out on purpose |
+| Reconnecting, with input paused and a clear offline state | [done](docs/parity.md#hosts) | |
+| Forwarding ports of another host | [done](docs/parity.md#hosts) | |
+| Sidebar with sessions, folding, a filter, order by dragging, menus | [done](docs/parity.md#sessions-and-sidebar) | |
+| Opening where you were | [partial](docs/parity.md#sessions-and-sidebar) | The font size changed with keys |
+| Tabs in the sidebar or on top, dragging them, icons, names | [partial](docs/parity.md#tabs) | Tabs below or on the right, an icon for each agent |
+| Sessions, tabs, splits, zoom, floating panes, in step with other clients | [done](docs/parity.md#panes) | |
+| Dragging a pane by its header to another place | [done](docs/parity.md#panes) | |
+| Closing with a question, and undoing it | [done](docs/parity.md#closing) | |
+| Status of programs (OSC 7501, OSC 9;4) on tabs and sessions, "needs you" count, activity view | [partial](docs/parity.md#status-and-notifications) | A program's message on the tab itself |
+| Desktop notifications that lead to the pane | [partial](docs/parity.md#status-and-notifications) | Sounds, a notification for the bell |
+| Command palette, Go to Anything, list of sessions | [done](docs/parity.md#command-palette-and-menus) | |
+| Shortcuts, key sequences and modes from `init.lua` and the config | [done](docs/parity.md#shortcuts) | |
+| Changing shortcuts in the app | [done](docs/parity.md#shortcuts) | |
+| Actions written in Lua, their questions, `rex do` | [done](docs/parity.md#actions-in-lua) | |
+| Settings in the app and in a file, in TOML or Lua | [partial](docs/parity.md#settings) | About half of the Mac's settings, among them animations and cursor shaders |
+| Themes, following the desktop's light and dark | [partial](docs/parity.md#themes) | An editor for themes |
+| Fonts, weights, ligatures, fallbacks, line height | [partial](docs/parity.md#fonts-and-cursor) | Faces by name, letter spacing |
+| Search in the history | [done](docs/parity.md#terminal) | |
+| Scrolling through the history | [partial](docs/parity.md#terminal) | Smooth scrolling |
+| Copy mode with the Mac's keys | [partial](docs/parity.md#terminal) | Changing its keys, running its steps as actions |
+| Selection, clipboard, programs that use the clipboard (OSC 52) | [done](docs/parity.md#terminal) | |
+| Images | [partial](docs/parity.md#terminal) | Sixel |
+| Compose key, dead keys and input methods | [done](docs/parity.md#terminal) | |
+| Links to pages and files | [partial](docs/parity.md#links-and-files) | A list of trusted links |
+| Pasting and dropping files, uploads and downloads | [partial](docs/parity.md#links-and-files) | Folders for other hosts, downloading by path |
+| Drop-down terminal | [partial](docs/parity.md#windows) | The compositor shows and hides it, not the app |
+| Several windows | [partial](docs/parity.md#windows) | Moving a tab into a window of its own |
+| Animations, touchpad gestures | [missing](docs/parity.md#windows) | |
+| Screen readers | [missing](docs/parity.md#windows) | The window library's bridge is switched off |
+| Managing the server: updates, pairing, Tailscale | [missing](docs/parity.md#managing-the-server) | Use the `rex` command |
 
 ## On your desktop
 
