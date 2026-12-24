@@ -1,0 +1,151 @@
+namespace rex.link
+
+priv fn interruptions(w: World) -> u64 { w.log.count({ e => e is .Pane { event: .Interrupted, .. } }) }
+
+test "output that comes in drop by drop is asked for again, however alive its socket looks" {
+    provide { rex.native.Snapshots.Plain } {
+        let w = world(peer(["block:a"]))
+        w.attach(1, "session:one", "block:a")
+        w.run(20)
+        w.peer.print("block:a", "x".repeat(1000))
+        w.peer.sockets[1].rate = .Some(1)
+        for _ in 0u64..2 { w.advance(9 * SECOND, 100_000) }
+        assert w.shown[0].state == "live"
+        for _ in 0u64..2 { w.advance(9 * SECOND, 100_000) }
+        w.run(5)
+        assert interruptions(w) == 1
+        assert w.is_right()
+        assert w.shown[0].restores == 1
+    }
+}
+
+test "a stream that stays stuck where it was is replaced by a new one" {
+    provide { rex.native.Snapshots.Plain } {
+        let w = world(peer(["block:a"]))
+        w.attach(1, "session:one", "block:a")
+        w.run(20)
+        w.peer.print("block:a", "x".repeat(1000))
+        for _ in 0u64..120 {
+            for s in mut w.peer.sockets { if s.stream == .Some(0) && s.streamed > 0 && w.peer.streams.len() == 1 { s.rate = .Some(1) } }
+            w.advance(SECOND, 100_000)
+        }
+        assert w.is_right()
+        assert interruptions(w) == 1
+        assert w.shown[0].restores == 2
+    }
+}
+
+test "contents that never come are asked for again, though the server answers every ping" {
+    provide { rex.native.Snapshots.Plain } {
+        let w = world(peer(["block:a"]))
+        w.peer.is_mute = true
+        w.peer.print("block:a", "here")
+        w.attach(1, "session:one", "block:a")
+        w.run(20)
+        for _ in 0u64..27 { w.advance(SECOND, 100_000) }
+        assert w.peer.streams.len() == 1
+        w.run(50)
+        assert w.peer.streams.len() == 2
+        w.peer.is_mute = false
+        w.run(50)
+        assert w.is_right()
+        assert w.shown[0].restores == 1
+    }
+}
+
+test "a slow line has the time it needs, for the contents and for what follows" {
+    provide { rex.native.Snapshots.Plain } {
+        let w = world(peer(["block:a"]))
+        w.run(10)
+        w.peer.print("block:a", "x".repeat(200_000))
+        w.attach(1, "session:one", "block:a")
+        while w.peer.sockets.len() < 2 { w.run(1) }
+        w.peer.sockets[1].rate = .Some(1500)
+        for _ in 0u64..150 { w.advance(SECOND, 65_536) }
+        assert w.is_right()
+        w.peer.print("block:a", "y".repeat(60_000))
+        for _ in 0u64..50 { w.advance(SECOND, 65_536) }
+        assert w.is_right()
+        assert w.peer.streams.len() == 1
+        assert interruptions(w) == 0
+    }
+}
+
+test "the time for a message stands still while the window has too much to read" {
+    provide { rex.native.Snapshots.Plain } {
+        let w = world(peer(["block:a"]))
+        w.attach(1, "session:one", "block:a")
+        w.run(20)
+        w.byte_weight = .Some(MAX_UNREAD / 100)
+        w.peer.print("block:a", "x".repeat(200))
+        w.advance(SECOND / 10, 100_000)
+        w.peer.print("block:a", "y".repeat(200))
+        w.peer.sockets[1].rate = .Some(50)
+        w.byte_weight = .None
+        w.advance(SECOND / 10, 100_000)
+        w.shown[0].unread = 1
+        w.byte_weight = .Some(MAX_UNREAD)
+        for _ in 0u64..100 { w.advance(SECOND, 100_000) }
+        assert w.shown[0].text.len() == 200
+        w.byte_weight = .None
+        w.run(10)
+        assert w.is_right()
+        assert interruptions(w) == 0
+    }
+}
+
+test "a control message that comes in drop by drop costs the connection" {
+    provide { rex.native.Snapshots.Plain } {
+        let w = world(peer([]))
+        w.run(20)
+        w.peer.sockets[0].rate = .Some(1)
+        w.peer.event("{\"type\":\"hosts_changed\",\"payload\":{\"hash\":\"h\"}}")
+        for _ in 0u64..2 { w.advance(9 * SECOND, 100_000) }
+        assert w.online
+        for _ in 0u64..2 { w.advance(9 * SECOND, 100_000) }
+        assert w.log.any({ e => e is .Host { state: .Waiting { .. }, .. } })
+        w.run(20)
+        assert w.online
+    }
+}
+
+test "a long answer to the first request may take its time" {
+    provide { rex.native.Snapshots.Plain } {
+        let w = world(peer([]))
+        while !(w.machine.control.phase is .Bootstrapping { .. }) { w.advance(SECOND / 100, 100_000) }
+        w.peer.sockets[0].rate = .Some(25)
+        for _ in 0u64..18 { w.advance(SECOND, 100_000) }
+        assert w.online
+        assert !w.log.any({ e => e is .Host { state: .Waiting { .. }, .. } })
+    }
+}
+
+test "frames are told apart however they are cut" {
+    verify.property(seed: 3301, trials: 500) { mut t =>
+        let stream = std.bytes.of_str("HTTP/1.1 101 Switching Protocols\r\nA: b\r\r\n\r\n")
+        // Where messages begin and end.
+        let messages: Vec<(u64, u64)> = Vec.new()
+        for _ in 0..t.pick(5) {
+            let from = stream.len()
+            let parts = t.uint_span(1, 3)
+            for part in 0..parts {
+                let payload = Vec.filled<u8>([0u64, 5, 125, 126, 300, 65_535, 65_536][t.pick(7)], 7)
+                stream.push_bytes(http.ws_encode_frame(part + 1 == parts, if part == 0 { 2 } else { 0 }, payload, .None).view_of())
+                if part + 1 < parts && t.draw<bool>() { stream.push_bytes(http.ws_encode_frame(true, 9, b"ping", .None).view_of()) }
+            }
+            messages.push((from, stream.len()))
+        }
+        let incoming = Incoming {}
+        let at: u64 = 0
+        let is_right = true
+        while at < stream.len() {
+            let to = std.num.min(at + t.uint_span(1, if t.draw<bool>() { 12 } else { 40_000 }), stream.len())
+            incoming.take(stream[at..to])
+            at = to
+            let inside = messages.find_index({ m => m.0 < at && at < m.1 })
+            let start: Option<u64> = match inside { .Some(i) => .Some(messages[i].0), .None => .None }
+            if incoming.start != start { is_right = false }
+        }
+        is_right
+    }
+}
