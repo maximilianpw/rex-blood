@@ -1,6 +1,5 @@
 namespace rex.app
 
-/// A window of the desktop and what it is drawn with. It belongs to the thread that opened it.
 struct Window {
     host: ui.Window
     scene: ui.Scene<rex.chrome.Intent>
@@ -8,34 +7,28 @@ struct Window {
     composed: buf<u8> = std.buf.filled(MAX_COMPOSED, 0u8)
     faces: rex.chrome.Faces
     chrome_memory: rex.chrome.Memory = rex.chrome.Memory.new()
-    /// The size when it last wasn't full screen.
     windowed_size: (f32, f32)
-    /// What was said last about a font that isn't installed.
     font_notice: Option<str> = .None
-    /// What another window of this program is started with.
     options: Vec<str>
     cursor: ui.PointerCursor = .Default
     caret: Option<rex.model.Area> = .None
     presented_at: Option<u64> = .None
-    /// An address that waits for the token with which its program can come to the front, but not past this time.
     pending_link: Option<(str, u64)> = .None
-    /// When the compositor last had no frame of this window that it hadn't shown.
-    last_seen_at: u64 = 0
+    could_present_at: u64 = 0
     is_shown: bool = false
 }
 
 priv const MAX_EVENTS: u64 = 128
 priv const MAX_COMPOSED: u64 = 4096
-/// Output alone draws no more often than this.
-priv const FRAME: u64 = 8_000_000
-/// A window that can't be seen turns its spinners no more often than this.
-priv const UNSEEN: u64 = 1_000_000_000
+priv const FRAME_INTERVAL: u64 = 8_000_000
+priv const UNSEEN_FRAME_INTERVAL: u64 = 1_000_000_000
 /// A compositor shows a frame of a window that can be seen sooner than this.
 priv const IN_FLIGHT: u64 = 250_000_000
 priv const MILLISECOND: u64 = 1_000_000
 
-/// `.None` when this computer can't open one.
-fn Window.open(width: f32, height: f32, dark: bool, app_id: str, move options: Vec<str>) -> Option<Window> needs { ui.WindowHost, ui.LinuxHost } {
+fn Window.open(width: f32, height: f32, dark: bool, app_id: str, move options: Vec<str>) -> Option<Window>
+    needs { ui.WindowHost, ui.LinuxHost }
+{
     let mode = ui.SurfaceMode.Standard { start_hidden: true, min_w_pt: 480.0, min_h_pt: 320.0 }
     let host = ui.Window.open(width, height, "rex-blood", if dark { .Dark } else { .Light }, mode)
     if !host.is_open() { return .None }
@@ -57,7 +50,6 @@ fn Window.close(mut w: Window) needs { ui.WindowHost } {
     w.host.close()
 }
 
-/// Binds and measures the font, with a sentence when it isn't the one asked for and that wasn't said last time.
 fn Window.bind_font(mut w: Window, font: rex.config.Font, config: rex.config.Config, theme: rex.look.Theme) -> (rex.screen.Look, Option<str>)
     needs { ui.WindowHost, ui.LinuxHost }
 {
@@ -79,7 +71,6 @@ fn Window.bind_font(mut w: Window, font: rex.config.Font, config: rex.config.Con
     (look, fonts.missing)
 }
 
-/// Waits until something happens or `until` comes, then hands what the window heard to the app.
 fn Window.handle_events(mut w: Window, mut app: App, mut files: Files, until: u64)
     needs { ui.WindowHost, ui.LinuxHost, rex.link.Rex, rex.desktop.Desktop, rex.transfer.Carrier, LuaRunner, std.sys.Clock, std.sys.Fs }
 {
@@ -101,12 +92,13 @@ fn Window.handle_events(mut w: Window, mut app: App, mut files: Files, until: u6
         app.fonts = .Some(installed_fonts())
         app.stale = true
     }
-    if w.host.can_present() { w.last_seen_at = now }
+    if w.host.can_present() { w.could_present_at = now }
     if w.tick(mut app, now) || count > 0 { w.sync_cursor(app) }
 }
 
-/// Gives an event to the app, and to the picture when it has a part in it.
-fn Window.dispatch(mut w: Window, mut app: App, event: ui.engine.HostEvent, text: str, now: u64) needs { rex.link.Rex, rex.desktop.Desktop } {
+fn Window.dispatch(mut w: Window, mut app: App, event: ui.engine.HostEvent, text: str, now: u64)
+    needs { rex.link.Rex, rex.desktop.Desktop }
+{
     if event.kind == ui.engine.EV_KEY || event.kind == ui.engine.EV_TEXT { w.chrome_memory.hush(mut app.picture, mut w.scene) }
     if app.on_window_event(event, text, now) == .App && event.kind != ui.engine.EV_RESIZE { return }
     let (x, y) = app.pointer ?? (0.0, 0.0)
@@ -118,7 +110,6 @@ fn Window.dispatch(mut w: Window, mut app: App, event: ui.engine.HostEvent, text
     if w.chrome_memory.take_picked() is .Some(picked) { app.select_edited_text(picked) }
 }
 
-/// What the picture does by itself. True when a header came out or went away.
 fn Window.tick(mut w: Window, mut app: App, now: u64) -> bool needs { rex.link.Rex, rex.desktop.Desktop } {
     // The scene lets go of a row that has moved away from under the pointer only when it hears the time, and asks for
     // frames until then.
@@ -128,7 +119,9 @@ fn Window.tick(mut w: Window, mut app: App, now: u64) -> bool needs { rex.link.R
     }
     if w.chrome_memory.deadline() is .Some(at) && at <= now {
         // The picture stays as it is, so there is nothing to put together anew.
-        if now >= w.last_seen_at + IN_FLIGHT { w.chrome_memory.put_off(now + UNSEEN) } else { rex.chrome.settle(mut w.chrome_memory, mut app.picture, mut w.scene, now) }
+        if now >= w.could_present_at + IN_FLIGHT { w.chrome_memory.put_off(now + UNSEEN_FRAME_INTERVAL) } else {
+            rex.chrome.settle(mut w.chrome_memory, mut app.picture, mut w.scene, now)
+        }
     }
     let peeked = rex.chrome.peek(mut w.chrome_memory, mut app.picture, app.pointer, !(app.drag is .None), now)
     if peeked { w.scene.invalidate() }
@@ -156,13 +149,11 @@ priv fn take_intent(mut app: App, move intent: rex.chrome.Intent, move cmds: ui.
     cmds
 }
 
-/// When the next frame is due.
 fn Window.next_frame_at(w: Window, app: App) -> Option<u64> {
     let dirty = app.terminals.any { t => t.screen.is_dirty() && app.is_pane_shown(t.id) }
-    if app.stale || dirty || w.scene.wants_frame() { .Some((w.presented_at ?? 0) + FRAME) } else { .None }
+    if app.stale || dirty || w.scene.wants_frame() { .Some((w.presented_at ?? 0) + FRAME_INTERVAL) } else { .None }
 }
 
-/// Draws what changed and hands it to the compositor.
 fn Window.present(mut w: Window, mut app: App, now: u64) needs { ui.WindowHost } {
     let waiting = w.host.has_pending_submit()
     let stale = app.stale
@@ -177,7 +168,7 @@ fn Window.present(mut w: Window, mut app: App, now: u64) needs { ui.WindowHost }
         if app.terminals[i].screen.is_dirty() { changed = true }
     }
     if !changed && !waiting && !w.scene.wants_frame() { return }
-    if !waiting && now < (w.presented_at ?? 0) + FRAME {
+    if !waiting && now < (w.presented_at ?? 0) + FRAME_INTERVAL {
         app.stale = stale
         return
     }
@@ -189,7 +180,7 @@ fn Window.present(mut w: Window, mut app: App, now: u64) needs { ui.WindowHost }
         if app.has_new_landing() { app.stale = true }
     }
     if kind is .Idle && !waiting { return }
-    // `next_frame` says when the next one is due, so the host need not wake up for it by itself.
+    // `next_frame_at` says when the next one is due, so the host need not wake up for it by itself.
     let _ = w.host.present(mut w.scene, kind, false)
     w.presented_at = .Some(now)
     if w.host.has_pending_submit() { return }
@@ -198,7 +189,6 @@ fn Window.present(mut w: Window, mut app: App, now: u64) needs { ui.WindowHost }
     w.sync_cursor(app)
 }
 
-/// Puts the pointer's shape and the input method where the app wants them.
 priv fn Window.sync_cursor(mut w: Window, app: App) needs { ui.WindowHost } {
     let (x, y) = app.pointer ?? (-1.0, -1.0)
     let cursor = app.pointer_shape() ?? rex.chrome.pointer(app.picture, w.scene, x, y)

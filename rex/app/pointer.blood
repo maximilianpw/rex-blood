@@ -1,17 +1,12 @@
 namespace rex.app
 
-/// What the pointer holds on to until the button is up.
 enum Drag {
     None
-    /// The chrome, which sees every move until then.
     Chrome
     Terminal(rex.link.PaneId)
     Divider { split_id: str, direction: rex.wire.Direction }
-    /// A side of a floating layer. `area` is where the layer was when the button went down at `x`, `y`.
     Edge { layer_id: str, area: rex.model.Area, side: rex.chrome.Side, x: f32, y: f32 }
-    /// A floating pane's header, which moves its layer once the pointer has left the spot.
     Header { layer_id: str, area: rex.model.Area, x: f32, y: f32, moving: bool }
-    /// The header of a pane that doesn't float.
     Pane(PaneDrag)
 }
 
@@ -22,7 +17,9 @@ fn App.on_pointer(mut a: App, event: ui.engine.HostEvent, now: u64) -> EventTarg
     heard
 }
 
-priv fn App.move_pointer(mut a: App, event: ui.engine.HostEvent, now: u64) -> EventTarget needs { rex.link.Rex, rex.desktop.Desktop } {
+priv fn App.move_pointer(mut a: App, event: ui.engine.HostEvent, now: u64) -> EventTarget
+    needs { rex.link.Rex, rex.desktop.Desktop }
+{
     let x = event.a.to_f32() / 16.0
     let y = event.b.to_f32() / 16.0
     a.pointer = .Some((x, y))
@@ -43,7 +40,7 @@ priv fn App.move_pointer(mut a: App, event: ui.engine.HostEvent, now: u64) -> Ev
             return .App
         }
         .Edge { layer_id, area, side, x: from_x, y: from_y } => {
-            a.client.place_layer(layer_id, a.stage_fractions(rex.chrome.pulled(area, side, x - from_x, y - from_y, LEAST)), now)
+            a.client.place_layer(layer_id, a.stage_fractions(rex.chrome.pulled(area, side, x - from_x, y - from_y, LEAST_LAYER_SIZE)), now)
             a.stale = true
             return .App
         }
@@ -79,31 +76,7 @@ priv fn App.on_button_down(mut a: App, button: rex.screen.Button, x: f32, y: f32
     // The first click went to a row and ended the filter, so another row is there by now.
     if again && a.pressed_in_filter && a.filter is .None { return .App }
     a.pressed_in_filter = false
-    match rex.chrome.spot_at(a.picture, x, y) {
-        .Chrome => {
-            a.pressed_in_filter = a.filter is .Some(_)
-            a.drag = .Chrome
-            return .Chrome
-        }
-        .Header { id } => {
-            a.drag = if button == .Left && a.layer_around(id) is .Some((layer_id, area)) {
-                .Header { layer_id, area, x, y, moving: false }
-            } else if button == .Left { a.start_pane_drag(id, x, y) } else { .Chrome }
-            if button != .Middle { a.focus_picture_pane(id, now) }
-            return .Chrome
-        }
-        .Edge { id, side } if button == .Left && !a.is_on_scrollbar(x, y) => if a.floating_layer(id) is .Some((layer_id, area)) {
-            a.drag = .Edge { layer_id, area, side, x, y }
-            return .App
-        }
-        .Divider { index } if button == .Left && !a.is_on_scrollbar(x, y) => if a.client.placement().dividers.get_cloned(index) is .Some(divider) {
-            // After a double click a shaky hand would drag the split away from the middle again.
-            if a.divider_clicks.record(.Left, x, y, now) == .Double { a.client.drag_divider(divider, 0.5, now) } else { a.drag = .Divider { split_id: divider.split_id.clone(), direction: divider.direction } }
-            a.stale = true
-            return .App
-        }
-        _ => {}
-    }
+    if a.press_beside_terminals(button, x, y, now) is .Some(target) { return target }
     let .Some(pane) = a.pane_at(x, y) else {
         if button != .Middle && a.picture_pane_at(x, y) is .Some(id) {
             a.close_filter(now)
@@ -119,20 +92,61 @@ priv fn App.on_button_down(mut a: App, button: rex.screen.Button, x: f32, y: f32
     let mods = mods_of(event)
     let .Some(i) = a.terminal_at(pane) else { return .App }
     if button == .Right && !a.terminals[i].screen.wants_mouse(mods) {
-        let selection = a.terminals[i].screen.has_selection()
-        let (px, py) = a.to_pane(pane, x, y)
-        // A path is on the pane's computer, so it is no address that this one could open.
-        let link: Option<str> = if a.terminals[i].screen.link_at(px, py) is .Some(.Url(address)) { .Some(address.clone()) } else { .None }
-        a.send_pointer(pane, .Left, mods, now)
-        let facts = a.facts_now()
-        a.panels.open_menu(.Pane { selection, link }, x, y, facts)
-        a.stale = true
+        a.open_terminal_menu(i, x, y, mods, now)
         return .App
     }
     a.drag = .Terminal(pane)
     let (px, py) = a.to_pane(pane, x, y)
     a.send_pointer(pane, .Pressed { button, x: px, y: py }, mods, now)
     .App
+}
+
+priv fn App.press_beside_terminals(mut a: App, button: rex.screen.Button, x: f32, y: f32, now: u64) -> Option<EventTarget>
+    needs { rex.link.Rex, rex.desktop.Desktop }
+{
+    match rex.chrome.spot_at(a.picture, x, y) {
+        .Chrome => {
+            a.pressed_in_filter = a.filter is .Some(_)
+            a.drag = .Chrome
+            return .Some(.Chrome)
+        }
+        .Header { id } => {
+            a.drag = if button != .Left { .Chrome } else if a.layer_around(id) is .Some((layer_id, area)) {
+                .Header { layer_id, area, x, y, moving: false }
+            } else { a.start_pane_drag(id, x, y) }
+            if button != .Middle { a.focus_picture_pane(id, now) }
+            return .Some(.Chrome)
+        }
+        .Edge { id, side } if button == .Left && !a.is_on_scrollbar(x, y) => if a.floating_layer(id) is .Some((layer_id, area)) {
+            a.drag = .Edge { layer_id, area, side, x, y }
+            return .Some(.App)
+        }
+        .Divider { index } if button == .Left && !a.is_on_scrollbar(x, y) => {
+            let divider = a.client.placement().dividers.get_cloned(index)?
+            // After a double click a shaky hand would drag the split away from the middle again.
+            if a.divider_clicks.record(.Left, x, y, now) == .Double { a.client.drag_divider(divider, 0.5, now) } else {
+                a.drag = .Divider { split_id: divider.split_id.clone(), direction: divider.direction }
+            }
+            a.stale = true
+            return .Some(.App)
+        }
+        _ => {}
+    }
+    .None
+}
+
+priv fn App.open_terminal_menu(mut a: App, i: u64, x: f32, y: f32, mods: rex.keys.Mods, now: u64)
+    needs { rex.link.Rex, rex.desktop.Desktop }
+{
+    let pane = a.terminals[i].pane
+    let selection = a.terminals[i].screen.has_selection()
+    let (px, py) = a.to_pane(pane, x, y)
+    // A path is on the pane's computer, so it is no address that this one could open.
+    let link: Option<str> = if a.terminals[i].screen.link_at(px, py) is .Some(.Url(address)) { .Some(address.clone()) } else { .None }
+    a.send_pointer(pane, .Left, mods, now)
+    let facts = a.facts_now()
+    a.panels.open_menu(.Pane { selection, link }, x, y, facts)
+    a.stale = true
 }
 
 priv fn App.on_button_up(mut a: App, button: rex.screen.Button, x: f32, y: f32, event: ui.engine.HostEvent, now: u64) -> EventTarget
@@ -160,7 +174,6 @@ priv fn App.on_button_up(mut a: App, button: rex.screen.Button, x: f32, y: f32, 
     }
 }
 
-/// A header that is held moves its layer. The chrome hears about it until then.
 priv fn App.drag_header(mut a: App, x: f32, y: f32, now: u64) -> EventTarget needs { rex.link.Rex } {
     let .Header { layer_id, area, x: from_x, y: from_y, moving } = std.mem.replace(mut a.drag, .None) else { return .App }
     let dx = x - from_x
@@ -187,7 +200,7 @@ fn App.on_wheel(mut a: App, event: ui.engine.HostEvent, now: u64) -> EventTarget
     .App
 }
 
-/// Ctrl shows links, and Shift selects text where a program follows the mouse, also while the pointer rests.
+/// Ctrl shows links and Shift selects text, also while the pointer rests.
 fn App.on_modifiers(mut a: App, mods: rex.keys.Mods, now: u64) needs { rex.link.Rex, rex.desktop.Desktop } {
     let under: Option<rex.link.PaneId> = match a.drag { .Terminal(pane) => .Some(pane), .None => a.pointed_terminal(), _ => .None }
     let (.Some(pane), .Some((x, y))) = (under, a.pointer) else { return }
@@ -202,12 +215,10 @@ priv fn App.send_pointer(mut a: App, pane: rex.link.PaneId, pointer: rex.screen.
     a.with_screen(i, now) { mut screen, mut acts => screen.pointer(pointer, mods, now, mut acts) }
 }
 
-/// The terminal at a point.
 fn App.pane_at(a: App, x: f32, y: f32) -> Option<rex.link.PaneId> {
     if a.ids.item(a.picture_pane_at(x, y)?) is .Some(.Pane(id)) { .Some(id) } else { .None }
 }
 
-/// The topmost pane at a point, as the picture numbers it.
 priv fn App.picture_pane_at(a: App, x: f32, y: f32) -> Option<u64> {
     for i in 0..a.picture.panes.len() {
         let pane = a.picture.panes[a.picture.panes.len() - 1 - i]
@@ -216,33 +227,27 @@ priv fn App.picture_pane_at(a: App, x: f32, y: f32) -> Option<u64> {
     .None
 }
 
-/// A point in the window as the terminal of `pane` counts it.
 priv fn App.to_pane(a: App, pane: rex.link.PaneId, x: f32, y: f32) -> (f32, f32) {
     match a.shown_pane(pane) { .Some(shown) => (x - shown.body.x, y - shown.body.y), .None => (x, y) }
 }
 
-/// Whether the pointer was on a terminal's scrollbar when it last moved, which lies next to a border or an edge.
 priv fn App.is_on_scrollbar(a: App, x: f32, y: f32) -> bool {
     a.pane_at(x, y) is .Some(pane) && a.terminal_at(pane) is .Some(i) && a.terminals[i].screen.is_on_thumb()
 }
 
-/// The pane whose terminal the pointer was over when it last moved.
 priv fn App.pointed_terminal(a: App) -> Option<rex.link.PaneId> {
     let (x, y) = a.pointer?
     if a.pointer_over_chrome { .None } else { a.pane_at(x, y) }
 }
 
-/// The smallest a floating layer gets by dragging, in points.
-priv const LEAST: f32 = 120.0
+priv const LEAST_LAYER_SIZE: f32 = 120.0
 
-/// A floating layer of the picture, and where it is.
 priv fn App.floating_layer(a: App, id: u64) -> Option<(str, rex.model.Area)> {
     let .Some(.Layer(layer_id)) = a.ids.item(id) else { return .None }
     for layer in a.picture.layers { if layer.id == id { return .Some((layer_id, layer.area)) } }
     .None
 }
 
-/// The floating layer that a pane of the picture is in.
 priv fn App.layer_around(a: App, pane: u64) -> Option<(str, rex.model.Area)> {
     for shown in a.picture.panes {
         if shown.id != pane || !shown.floating { continue }
@@ -254,17 +259,18 @@ priv fn App.layer_around(a: App, pane: u64) -> Option<(str, rex.model.Area)> {
     .None
 }
 
-/// An area of the window as shares of the space for the panes.
 priv fn App.stage_fractions(a: App, area: rex.model.Area) -> rex.wire.Frac {
     let stage = a.stage()
     let w = std.f32.max(stage.w, 1.0)
     let h = std.f32.max(stage.h, 1.0)
     rex.wire.Frac {
-        x: ((area.x - stage.x) / w).to_f64(), y: ((area.y - stage.y) / h).to_f64(), w: (area.w / w).to_f64(), h: (area.h / h).to_f64()
+        x: ((area.x - stage.x) / w).to_f64()
+        y: ((area.y - stage.y) / h).to_f64()
+        w: (area.w / w).to_f64()
+        h: (area.h / h).to_f64()
     }
 }
 
-/// The shape of the pointer over the terminals and what is between them. The picture looks after the rest.
 fn App.pointer_shape(a: App) -> Option<ui.PointerCursor> {
     match a.drag {
         .Divider { direction, .. } => return .Some(divider_cursor(direction)),
@@ -286,9 +292,10 @@ fn App.pointer_shape(a: App) -> Option<ui.PointerCursor> {
     .Some(a.terminals[i].screen.cursor_shape())
 }
 
-priv fn divider_cursor(direction: rex.wire.Direction) -> ui.PointerCursor { if direction == .Horizontal { .ResizeEW } else { .ResizeNS } }
+priv fn divider_cursor(direction: rex.wire.Direction) -> ui.PointerCursor {
+    if direction == .Horizontal { .ResizeEW } else { .ResizeNS }
+}
 
-/// The pane under the pointer, which shows its buttons. A drag that began in a terminal stays with it.
 fn App.pointed_pane(a: App) -> Option<u64> {
     let (x, y) = a.pointer?
     if a.pointer_over_chrome || a.panels.is_open() { return .None }
@@ -296,7 +303,6 @@ fn App.pointed_pane(a: App) -> Option<u64> {
     .Some(a.shown_pane(pane)?.id)
 }
 
-/// The border that a press would take hold of, as the picture counts them.
 fn App.pointed_divider(a: App) -> Option<u64> {
     let (x, y) = a.pointer?
     if !(a.drag is .None) || a.pointer_over_chrome { return .None }
@@ -314,8 +320,12 @@ priv fn button_of(event: ui.engine.HostEvent) -> rex.screen.Button {
     }
 }
 
-/// A turn of the wheel at a point of a terminal. The window says where the contents go, a terminal
-/// where the view goes.
 priv fn wheel_of(event: ui.engine.HostEvent, x: f32, y: f32) -> rex.screen.Pointer {
-    .Wheel { x, y, delta_x: 0.0 - event.a.to_f32() / 16.0, delta_y: 0.0 - event.b.to_f32() / 16.0, steps: !ui.engine.wheel_precise(event.mods) }
+    .Wheel {
+        x
+        y
+        delta_x: 0.0 - event.a.to_f32() / 16.0
+        delta_y: 0.0 - event.b.to_f32() / 16.0
+        steps: !ui.engine.wheel_precise(event.mods)
+    }
 }
