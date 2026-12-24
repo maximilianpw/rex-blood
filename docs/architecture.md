@@ -91,6 +91,8 @@ What Rex does, as tried with 1.0.1:
   followed at once by the end of the connection isn't carried out. So the goodbye waits for the answer, for a
   second at most. What a killed rex-blood left is closed with the next forward in that session. That may be
   the block of one that is only away, but it makes a new one anyway.
+- The same `idempotency_key` gives the same block again for a short time. A client that comes back with its
+  reconnect token still owns it. Another one can't use it, so the client's ID is part of the key.
 
 What we make of it:
 
