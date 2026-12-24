@@ -1,0 +1,249 @@
+namespace rex.desktop
+
+/// A session bus in memory, with a program that shows notifications and a portal on it.
+pub struct Bus {
+    from_client: Vec<u8> = Vec.new(),
+    to_client: Vec<u8> = Vec.new(),
+    frames: Frames = Frames.new(),
+    /// Whether the client may speak D-Bus yet.
+    is_in: bool = false,
+    lets_in: bool = true,
+    serial: u32 = 1,
+    starts: u64 = 0,
+    server: Option<str> = .None,
+    portal: Option<str> = .None,
+    /// Whether a call starts the server when it isn't there.
+    starts_servers: bool = true,
+    /// Answers wait in `held` while this is on.
+    is_slow: bool = false,
+    held: Vec<Message> = Vec.new(),
+    words: Vec<str> = ["body", "body-markup", "actions"],
+    shown: Vec<ShownNote> = Vec.new(),
+    next_id: u32 = 10,
+    refuses: bool = false,
+    scheme: Option<u32> = .None,
+    has_read_one: bool = true,
+    /// The members called so far.
+    calls: Vec<str> = Vec.new(),
+    answers: Vec<Message> = Vec.new(),
+}
+
+@derive(Eq, Show)
+pub struct ShownNote { id: u32, summary: str, body: str, actions: u64, urgency: u8 }
+
+/// Sends `message` if the client is there.
+pub fn Bus.post(mut b: Bus, move message: Message) {
+    if !b.is_in { return }
+    message.serial = b.serial
+    b.serial += 1
+    b.to_client.push_bytes(message.encode())
+}
+
+pub fn Bus.signal(mut b: Bus, sender: str, interface: str, member: str, move body: Vec<Value>) {
+    b.post(Message {
+        kind: .Signal, serial: 1, path: .Some("/org/example"), interface: .Some(interface.clone())
+        member: .Some(member.clone()), sender: .Some(sender.clone()), body: move body
+    })
+}
+
+pub fn Bus.owner(mut b: Bus, name: str, before: Option<str>, after: Option<str>) {
+    b.signal(BUS.name, BUS.interface, "NameOwnerChanged", [.Text(name.clone()), .Text(before.clone() ?? ""), .Text(after.clone() ?? "")])
+}
+
+pub fn Bus.start_server(mut b: Bus) {
+    b.starts += 1
+    let name = ":1.${b.starts + 50}"
+    b.owner(NOTIFICATIONS.name, b.server, .Some(name.clone()))
+    b.server = .Some(name)
+    b.shown.clear()
+}
+
+pub fn Bus.stop_server(mut b: Bus) {
+    b.owner(NOTIFICATIONS.name, b.server, .None)
+    b.server = .None
+    b.shown.clear()
+    b.held.clear()
+}
+
+pub fn Bus.start_portal(mut b: Bus, scheme: Option<u32>) {
+    b.starts += 1
+    let name = ":1.${b.starts + 50}"
+    b.owner(SETTINGS.name, b.portal, .Some(name.clone()))
+    b.portal = .Some(name)
+    b.scheme = scheme
+}
+
+pub fn Bus.change_scheme(mut b: Bus, scheme: u32) {
+    b.scheme = .Some(scheme)
+    b.signal(b.portal ?? "", SETTINGS.interface, "SettingChanged", [.Text(APPEARANCE), .Text(SCHEME_KEY), .Variant(.Uint32(scheme))])
+}
+
+pub fn Bus.click(mut b: Bus, id: u32, token: Option<str>) {
+    let server = b.server ?? ""
+    if token is .Some(text) { b.signal(server, NOTIFICATIONS.interface, "ActivationToken", [.Uint32(id), .Text(text.clone())]) }
+    b.signal(server, NOTIFICATIONS.interface, "ActionInvoked", [.Uint32(id), .Text("default")])
+}
+
+pub fn Bus.close(mut b: Bus, id: u32, reason: u32) {
+    b.shown.retain({ s => s.id != id })
+    b.signal(b.server ?? "", NOTIFICATIONS.interface, "NotificationClosed", [.Uint32(id), .Uint32(reason)])
+}
+
+pub fn Bus.catch_up(mut b: Bus) {
+    b.is_slow = false
+    let held = std.mem.replace(mut b.held, Vec.new())
+    for message in move held { b.post(move message) }
+}
+
+pub fn Bus.receive(mut b: Bus, bytes: [u8]) {
+    let messages: Vec<Message> = Vec.new()
+    if b.is_in {
+        assert (try b.frames.receive(bytes, mut messages)).is_ok()
+    } else {
+        b.from_client.push_bytes(bytes)
+        if b.from_client == std.bytes.of_str("\0AUTH EXTERNAL 31303030\r\n") {
+            b.from_client.clear()
+            b.to_client.push_str(if b.lets_in { "OK 0123456789abcdef0123456789abcdef\r\n" } else { "REJECTED EXTERNAL\r\n" })
+        } else if b.from_client.view_of().starts_with(b"BEGIN\r\n") {
+            b.is_in = true
+            let rest = b.from_client[7..].to_vec()
+            assert (try b.frames.receive(rest, mut messages)).is_ok()
+        }
+    }
+    for message in messages {
+        if message.kind is .Call { b.on_call(message) } else { b.answers.push(message.clone()) }
+    }
+}
+
+priv fn Bus.answer(mut b: Bus, call: Message, sender: Option<str>, move result: Result<Vec<Value>, str>) {
+    if call.quiet { return }
+    let answer = Message { kind: .Answer, serial: 1, answers: .Some(call.serial), sender: sender.clone(), destination: .Some(":1.7") }
+    match move result {
+        .Ok(body) => answer.body = body,
+        .Err(name) => {
+            answer.kind = .Error
+            answer.error = .Some(name)
+        }
+    }
+    if b.is_slow && call.destination != .Some(BUS.name) { b.held.push(answer) } else { b.post(answer) }
+}
+
+pub fn Bus.on_call(mut b: Bus, call: Message) {
+    let member = call.member ?? ""
+    b.calls.push(member.clone())
+    let destination = call.destination ?? ""
+    if destination == NOTIFICATIONS.name && b.server is .None && b.starts_servers { b.start_server() }
+    let owner: Option<str> = match destination {
+        "org.freedesktop.Notifications" => b.server.clone(),
+        "org.freedesktop.portal.Desktop" => b.portal.clone(),
+        _ => .Some(BUS.name),
+    }
+    if owner is .None {
+        b.answer(call, .Some(BUS.name), .Err("org.freedesktop.DBus.Error.ServiceUnknown"))
+        return
+    }
+    let scheme = Value.Variant(.Uint32(b.scheme ?? 0))
+    match member {
+        "Hello" => b.answer(call, owner, .Ok([.Text(":1.7")])),
+        "GetCapabilities" => {
+            let words: Vec<Value> = [Value.Text(word.clone()) for word in b.words]
+            b.answer(call, owner, .Ok([.Array { of: "s", items: words }]))
+        }
+        "Notify" => if b.refuses { b.answer(call, owner, .Err("org.example.Error.Busy")) } else {
+            let id = b.show(call.body)
+            b.answer(call, owner, .Ok([.Uint32(id)]))
+        },
+        "CloseNotification" => {
+            if call.body[0] is .Uint32(id) { b.close(id, 3) }
+            b.answer(call, owner, .Ok(Vec.new()))
+        }
+        "ReadOne" if !b.has_read_one => b.answer(call, owner, .Err("org.freedesktop.DBus.Error.UnknownMethod")),
+        "ReadOne" | "Read" if b.scheme is .None => b.answer(call, owner, .Err("org.freedesktop.portal.Error.NotFound")),
+        "ReadOne" => b.answer(call, owner, .Ok([move scheme])),
+        "Read" => b.answer(call, owner, .Ok([.Variant(move scheme)])),
+        _ => b.answer(call, owner, .Ok(Vec.new())),
+    }
+}
+
+priv fn Bus.show(mut b: Bus, arguments: Vec<Value>) -> u32 {
+    let shown = ShownNote { id: b.next_id, summary: "", body: "", actions: 0, urgency: 9 }
+    if arguments[1] is .Uint32(replaced) && b.shown.any({ s => s.id == replaced }) {
+        shown.id = replaced
+        b.shown.retain({ s => s.id != replaced })
+    } else { b.next_id += 1 }
+    if arguments[3] is .Text(summary) { shown.summary = summary.clone() }
+    if arguments[4] is .Text(body) { shown.body = body.clone() }
+    if arguments[5] is .Array { items, .. } { shown.actions = items.len() }
+    if arguments[6] is .Array { items, .. } {
+        for item in items {
+            if item is .Entry(key, .Variant(.Byte(level))) && key == .Text("urgency") { shown.urgency = level }
+        }
+    }
+    let id = shown.id
+    b.shown.push(shown)
+    id
+}
+
+/// A machine, the bus it talks to and what it said.
+pub struct World {
+    machine: Machine,
+    bus: Bus,
+    socket: Option<u64>,
+    /// Whether a bus answers when it is dialed.
+    is_there: bool,
+    now: u64,
+    events: Vec<Event>,
+}
+
+pub fn world(move bus: Bus) -> World {
+    World { machine: Machine.new(1000, true), bus: move bus, socket: .None, is_there: true, now: 1, events: Vec.new() }
+}
+
+pub fn World.drop_connection(mut w: World) {
+    if w.socket is .None { return }
+    w.socket = .None
+    w.bus.is_in = false
+    w.bus.frames = Frames.new()
+    w.bus.from_client.clear()
+    w.bus.to_client.clear()
+    w.bus.held.clear()
+    w.machine.on_closed(w.now)
+}
+
+/// Lets `wait` pass, then moves bytes both ways, at most `chunk` at once, until nobody has more to say.
+pub fn World.advance(mut w: World, wait: u64, chunk: u64) {
+    w.now += wait
+    w.machine.on_tick(w.now)
+    let due = w.machine.deadline() ?? std.u64.MAX
+    assert due > w.now
+    if w.socket != w.machine.socket() {
+        w.drop_connection()
+        w.socket = w.machine.socket()
+        if w.socket is .Some(_) {
+            if w.is_there { w.machine.on_open(w.now) } else { w.drop_connection() }
+        }
+    }
+    while w.socket is .Some(_) && (!w.machine.unsent().is_empty() || !w.bus.to_client.is_empty()) {
+        let up = w.machine.unsent().to_vec()
+        up.truncate(chunk)
+        w.machine.sent(up.len())
+        w.bus.receive(up)
+        let down = w.bus.to_client.clone()
+        down.truncate(chunk)
+        w.bus.to_client.consume(down.len())
+        w.machine.on_bytes(down, w.now)
+        if w.machine.socket() != w.socket { w.drop_connection() }
+    }
+    let fresh = std.mem.replace(mut w.machine.events, Vec.new())
+    for event in move fresh { w.events.push(move event) }
+}
+
+pub fn World.settle(mut w: World) { for _ in 0u64..30 { w.advance(SECOND / 2, 100_000) } }
+
+pub fn World.notify(mut w: World, key: str, summary: str) {
+    w.machine.notify(Note { key: key.clone(), summary: summary.clone(), body: "", urgent: false }, w.now)
+}
+
+pub fn World.shows(w: World) -> Vec<str> { [note.summary.clone() for note in w.bus.shown] }
+
+pub fn World.take_events(mut w: World) -> Vec<Event> { std.mem.replace(mut w.events, Vec.new()) }
