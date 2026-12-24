@@ -1,0 +1,115 @@
+namespace rex.wire
+
+@derive(Eq, Show)
+pub struct SessionName {
+    session_id: str
+    label: str
+}
+
+@derive(Eq, Show)
+pub struct Bootstrap {
+    pub client_id: str
+    /// Differs for each run of the server, even if the sessions and blocks keep their IDs. Empty when unknown.
+    pub instance_id: str = ""
+    /// Such as "2026-01-02 03:04 UTC". Empty when unknown.
+    pub started_at: str = ""
+    pub sessions: Vec<SessionName>
+    /// The session that the server picked.
+    pub selected: Option<View>
+    pub attached: Vec<View>
+}
+
+pub fn read_bootstrap(v: std.json.Value) -> Bootstrap fails { Malformed } {
+    let attached = [read_attached(session)? for session in items(v, "attached_sessions")?]
+    let instance_id = ""
+    let started_at = ""
+    if present(v, "server_status") is .Some(status) {
+        instance_id = opt_str(status, "instance_id")? ?? ""
+        started_at = minute_text(opt_str(status, "started_at")? ?? "")
+    }
+    Bootstrap {
+        client_id: need_id(v, "client_id")?
+        instance_id
+        started_at
+        sessions: read_sessions(need(v, "attach_all")?)?
+        selected: match present(v, "selected_session") {
+            .Some(session) => .Some(read_attached(session)?),
+            .None => .None,
+        }
+        attached
+    }
+}
+
+/// Empty unless `time` is an RFC 3339 time.
+priv fn minute_text(time: str) -> str {
+    let utc = try { std.time.format_rfc3339(std.time.parse_rfc3339(time)?) } catch { std.Malformed { .. } => return "" }
+    if utc.len() < 16 { return "" }
+    let day = utc[..10].clone()
+    let minute = utc[11..16].clone()
+    "$day $minute UTC"
+}
+
+pub fn read_attached(v: std.json.Value) -> View fails { Malformed } { read_view(need(v, "view")?)? }
+
+pub fn read_sessions(v: std.json.Value) -> Vec<SessionName> fails { Malformed } {
+    [read_session_name(session)? for session in items(v, "sessions")?]
+}
+
+priv fn read_session_name(v: std.json.Value) -> SessionName fails { Malformed } {
+    SessionName { session_id: need_id(v, "session_id")?, label: opt_str(v, "label")? ?? "" }
+}
+
+/// A new session with its first tab and first pane, or what `undo_close` brought back.
+@derive(Eq, Show)
+pub struct Created {
+    pub session_id: str
+    pub window_id: Option<str>
+    pub block_id: Option<str>
+}
+
+pub fn read_created(v: std.json.Value) -> Created fails { Malformed } {
+    let session_id = need_id(v, "session_id")?
+    let windows = items(v, "initial_windows")?
+    if windows.is_empty() { return Created { session_id, window_id: .None, block_id: .None } }
+    let tab = read_made(windows[0])?
+    Created { session_id, window_id: .Some(tab.window_id), block_id: tab.block_id }
+}
+
+namespace rex.wire.ask
+
+/// Every session's name, and every event of each. `preferred` is attached to if it exists.
+pub fn bootstrap(preferred: Option<str>) -> rex.wire.Request {
+    request("session.bootstrap") { mut w =>
+        w.field_str("event_scope", "all")
+        w.field_opt("preferred_session_id", preferred)
+    }
+}
+
+pub fn list_sessions() -> rex.wire.Request { request("session.list") { mut _w => } }
+
+pub fn attach_session(session: str) -> rex.wire.Request { in_session("session.attach", session) { mut _w => } }
+
+pub fn create_session(
+    label: Option<str>,
+    cwd: Option<str>,
+    idempotency_key: str,
+    command: Vec<str> = [],
+) -> rex.wire.Request {
+    request("session.create") { mut w =>
+        w.field_opt("label", label)
+        w.field_array("initial_windows") { mut w =>
+            w.object() { mut w => put_shell(mut w, cwd, command) }
+        }
+        w.field_str("idempotency_key", idempotency_key)
+    }
+}
+
+/// An empty `label` brings back the server's own name.
+pub fn rename_session(session: str, label: str) -> rex.wire.Request {
+    in_session("session.set_label", session) { mut w => w.field_str("label", label) }
+}
+
+/// To the end when `before` is `.None`.
+pub fn move_session(session: str, before: Option<str>) -> rex.wire.Request {
+    in_session("session.move", session) { mut w => w.field_opt("before_session_id", before) }
+}

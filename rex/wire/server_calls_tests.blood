@@ -1,0 +1,84 @@
+namespace rex.wire
+
+priv fn asked_by(requester: str) -> str fails { Malformed } {
+    let event = event("{\"type\":\"client_perform_requested\",\"payload\":{\"call_id\":\"c\",\"action\":\"pane.zoom\",\"requester\":$requester}}")?
+    let .PerformRequested(perform) = event else { fail Malformed { why: "not a request to perform" } }
+    assert perform.args == "{}" && perform.session_id == .None && perform.block_id == .None
+    perform.requester
+}
+
+test "a request to perform an action" {
+    assert event(r#"{"type":"client_perform_requested","payload":{"call_id":"c","action":"client.url.open","args":{"url":"https://example.com/"},"session_id":"s","block_id":"b","origin":"cli","requester":{"client_id":"client:2","info":{"kind":"cli","name":"rex"},"principal":{"display":"uid 1000"}}}}"#)? == .PerformRequested(Perform {
+        call_id: "c"
+        action: "client.url.open"
+        args: r#"{"url":"https://example.com/"}"#
+        session_id: .Some("s")
+        block_id: .Some("b")
+        requester: "rex"
+    })
+    assert asked_by(r#"{"client_id":"client:2","info":{"name":"rex","label":"desk"}}"#)? == "desk"
+    assert asked_by(r#"{"client_id":"client:2","principal":{"display":"uid 1000"}}"#)? == "uid 1000"
+    assert asked_by(r#"{"client_id":"client:2"}"#)? == "client:2"
+    assert asked_by("null")? == ""
+}
+
+test "arguments as deep as a message may be are kept" {
+    let args = "{\"a\":${"[".repeat(140)}${"]".repeat(140)}}"
+    let perform = event("{\"type\":\"client_perform_requested\",\"payload\":{\"call_id\":\"c\",\"action\":\"a\",\"args\":$args}}")?
+    assert perform == .PerformRequested(Perform { call_id: "c", action: "a", args, session_id: .None, block_id: .None, requester: "" })
+}
+
+priv const PICK_FILES: str = r#"{"kind":"pick","title":"Stage files","placeholder":"Filter","value":"no","confirm":"Stage","multiple":true,"items":[{"id":"README.md","title":"README.md","icon":"document","detail":"??","selected":true},{"id":"docs/notes.md","title":"notes.md","subtitle":"docs"}]}"#
+
+priv fn prompt_event(prompt: str) -> Event fails { Malformed } {
+    event("{\"type\":\"client_prompt_requested\",\"payload\":{\"call_id\":\"c\",\"timeout_ms\":300000,\"prompt\":$prompt}}")?
+}
+
+test "prompts" {
+    assert prompt_event(r#"{"kind":"input","title":"New branch","placeholder":"name","value":"fix-","confirm":"Create"}"#)? == .PromptRequested(Prompt {
+        call_id: "c", title: "New branch", placeholder: "name", confirm: "Create", kind: .Input { value: "fix-" }
+    })
+    let files: Vec<PromptItem> = [
+        PromptItem { id: "README.md", title: "README.md", detail: "??", selected: true, icon: "document" },
+        PromptItem { id: "docs/notes.md", title: "notes.md", subtitle: "docs" },
+    ]
+    assert prompt_event(PICK_FILES)? == .PromptRequested(Prompt {
+        call_id: "c", title: "Stage files", placeholder: "Filter", confirm: "Stage", filter: "no"
+        kind: .Pick { items: files, multiple: true, allow_other: false }
+    })
+    assert prompt_event(r#"{"kind":"pick","title":"T","items":null,"allow_other":true}"#)? == .PromptRequested(Prompt {
+        call_id: "c", title: "T", placeholder: "", confirm: "", kind: .Pick { items: [], multiple: false, allow_other: true }
+    })
+}
+
+test "a prompt that can't be shown is known by its call" {
+    for prompt in [
+        r#"{"kind":"slider","title":"T"}"#
+        r#"{"kind":"input"}"#
+        "null"
+        r#"{"kind":"pick","title":"T","items":[{"id":"a","title":"1"},{"id":"a","title":"2"}]}"#
+        r#"{"kind":"pick","title":"T","items":[{"id":"","title":"1"}]}"#
+        r#"{"kind":"pick","title":"T","items":{}}"#
+    ] {
+        assert prompt_event(prompt)? == .PromptUnknown { call_id: "c" }
+    }
+    let without_call = "{\"type\":\"client_prompt_requested\",\"payload\":{\"prompt\":$PICK_FILES}}"
+    assert event(without_call)? == .Other { name: "client_prompt_requested" }
+}
+
+namespace rex.wire.ask
+
+test "replies" {
+    assert sends(reply_result("c", "null")?, "client.reply", r#"{"call_id":"c","result":null}"#)
+    assert sends(reply_result("c", r#"{"block_id":"b"}"#)?, "client.reply", r#"{"call_id":"c","result":{"block_id":"b"}}"#)
+    assert sends(reply_error("c", "refused", "Remote control is off."), "client.reply", r#"{"call_id":"c","error":{"code":"refused","message":"Remote control is off."}}"#)
+    assert sends(reply_text("c", " typed "), "client.reply", r#"{"call_id":"c","result":{"text":" typed "}}"#)
+    assert sends(reply_ids("c", ["a", "b"]), "client.reply", r#"{"call_id":"c","result":{"ids":["a","b"]}}"#)
+    assert sends(reply_ids("c", []), "client.reply", r#"{"call_id":"c","result":{"ids":[]}}"#)
+    assert sends(reply_cancelled("c"), "client.reply", r#"{"call_id":"c","result":{"cancelled":true}}"#)
+}
+
+test "a reply that isn't JSON is refused" {
+    assert (try reply_result("c", "")).is_err()
+    assert (try reply_result("c", "1,2")).is_err()
+}

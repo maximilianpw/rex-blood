@@ -1,6 +1,8 @@
 namespace rex.wire
 
-/// A rectangle in fractions of the tab, whatever layer it is in.
+priv const MAX_NESTING: u64 = 64
+
+/// In fractions of the tab, whatever layer it is in.
 @derive(Copy, Eq, Show)
 pub struct Frac {
     x: f64 = 0.0
@@ -45,11 +47,10 @@ pub struct Layer {
     bounds: Frac
     minimized: bool
     layout: Option<Node>
-    /// In layout order.
     blocks: Vec<Block>
 }
 
-/// A tab. Rex's API calls it a window.
+/// Rex's API calls it a window.
 @derive(Eq, Show)
 pub struct Tab {
     window_id: str
@@ -72,8 +73,107 @@ pub struct View {
     tabs: Vec<Tab>
 }
 
-@derive(Eq, Show)
-pub struct SessionName {
-    session_id: str
-    label: str
+pub fn read_view(v: std.json.Value) -> View fails { Malformed } {
+    let tabs = [read_tab(window)? for window in items(v, "windows")?]
+    let ids: Vec<str> = []
+    for tab in tabs {
+        for layer in tab.layers {
+            for block in layer.blocks { ids.push(block.block_id.clone()) }
+        }
+    }
+    refuse_repeats(mut ids, "a block is in the view twice")?
+    let active = opt_id(v, "active_window_id")?
+    if active is .Some(id) && !tabs.any({ tab => tab.window_id == id }) { active = .None }
+    View {
+        revision: need_u64(v, "revision")?
+        session_id: need_id(v, "session_id")?
+        label: opt_str(v, "label")? ?? ""
+        active_window_id: active
+        tabs
+    }
 }
+
+priv fn read_tab(window: std.json.Value) -> Tab fails { Malformed } {
+    let layers = [read_layer(layer)? for layer in items(window, "layers")?]
+    Tab {
+        window_id: need_id(window, "window_id")?
+        label: opt_str(window, "label")? ?? ""
+        focused_block_id: block_in(layers, opt_id(window, "focused_block_id")?, true)
+        zoomed_block_id: block_in(layers, opt_id(window, "zoomed_block_id")?, true)
+        tiled_zoomed_block_id: block_in(layers, opt_id(window, "tiled_zoomed_block_id")?, false)
+        layers
+    }
+}
+
+priv fn block_in(layers: Vec<Layer>, move id: Option<str>, floating: bool) -> Option<str> {
+    let wanted = id?
+    let found = layers.any { layer =>
+        (floating || layer.kind == .Tiled) && layer.blocks.any({ block => block.block_id == wanted })
+    }
+    if found { .Some(wanted) } else { .None }
+}
+
+priv fn read_layer(v: std.json.Value) -> Layer fails { Malformed } {
+    let blocks = [read_block(block)? for block in items(v, "blocks")?]
+    let layout: Option<Node> = match present(v, "layout") {
+        .Some(node) => {
+            let ids: Vec<str> = []
+            let root = read_node(node, 0, mut ids)?
+            refuse_repeats(mut ids, "a block is in the layout twice")?
+            .Some(move root)
+        }
+        .None => .None,
+    }
+    Layer {
+        layer_id: need_id(v, "layer_id")?
+        kind: if need_str(v, "kind")? == "tiled" { .Tiled } else { .Floating }
+        bounds: read_bounds(v)?
+        minimized: (opt_str(v, "state")? ?? "") == "minimized"
+        layout
+        blocks
+    }
+}
+
+priv fn read_block(v: std.json.Value) -> Block fails { Malformed } {
+    Block {
+        block_id: need_id(v, "block_id")?
+        label: opt_str(v, "label")? ?? ""
+        creator_name: opt_str(v, "creator_name")? ?? ""
+        owner: opt_id(v, "owner")?
+    }
+}
+
+priv fn read_bounds(v: std.json.Value) -> Frac fails { Malformed } {
+    let side = [item.as_f64() ?? fail wrong("bounds") for item in items(v, "bounds")?]
+    if side.len() != 4 || side[2] < 0.0 || side[3] < 0.0 { fail wrong("bounds") }
+    // Anything far outside the tab would overflow once it is in pixels.
+    if side.any({ n => n < -100.0 || n > 100.0 }) { fail wrong("bounds") }
+    Frac { x: side[0], y: side[1], w: side[2], h: side[3] }
+}
+
+priv fn read_node(node: std.json.Value, depth: u64, mut ids: Vec<str>) -> Node fails { Malformed } {
+    let leaf = opt_id(node, "block_id")?
+    let .Some(split) = present(node, "split") else {
+        let .Some(block_id) = leaf else { fail Malformed { why: "a layout node has neither a block nor a split" } }
+        ids.push(block_id.clone())
+        return .Leaf { block_id }
+    }
+    if leaf.is_some() { fail Malformed { why: "a layout node has both a block and a split" } }
+    if depth >= MAX_NESTING { fail Malformed { why: "the layout is nested too deeply" } }
+    let ratio = present(split, "ratio").and_then({ move r => r.as_f64() }) ?? 0.0
+    if !(ratio > 0.0 && ratio < 1.0) { fail wrong("ratio") }
+    .Split {
+        split_id: need_id(split, "split_id")?
+        direction: if need_str(split, "direction")? == "vertical" { .Vertical } else { .Horizontal }
+        ratio
+        before: Box.new(read_node(need(split, "before")?, depth + 1, mut ids)?)
+        after: Box.new(read_node(need(split, "after")?, depth + 1, mut ids)?)
+    }
+}
+
+/// The revision of the view that has the change, in the answer to most requests that change a session.
+pub fn read_revision(v: std.json.Value) -> Option<u64> { opt_u64(v, "revision") ?? .None }
+
+namespace rex.wire.ask
+
+pub fn view(session: str) -> rex.wire.Request { in_session("session.view", session) { mut _w => } }

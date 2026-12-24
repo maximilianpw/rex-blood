@@ -1,0 +1,75 @@
+namespace rex.wire
+
+priv const KEYMAP: str = r#"{"bindings":[{"keys":["cmd+e"],"action":"pane.split","source":"settings"},{"keys":["ctrl+b","d"],"action":"pane.split","args":{"direction":"right"},"mode":"resize","source":"init.lua:14"},{"keys":null,"action":"pane.close"}],"diagnostics":[{"severity":"error","message":"m","source":"init.lua:1","key":"ctrl+b z","action":"pane.fly","mode":"resize"},{"severity":"hint","message":"n"}],"actions":[{"name":"dev_layout","kind":"lua","title":"Open Dev Layout","category":"Actions","args":{"type":"object","required":["file"]},"repeats":true},{"name":"com.superlogical.terminal.reset","kind":"block","title":"Reset Terminal","description":"d","keywords":"k"},{"name":"x","kind":"wasm"}],"modes":[{"name":"resize","exclusive":true,"blocked":[["h"],["ctrl+b","x"],null]},{"name":"move","exclusive":false,"blocked":null}],"config":{"path":"/etc/rex/init.lua","exists":true,"generation":1,"instance_id":"i","hash":"h"}}"#
+
+test "a keymap" {
+    assert read_keymap(value(KEYMAP)?)? == Keymap {
+        bindings: [
+            Binding { keys: ["cmd+e"], action: "pane.split", source: "settings" },
+            Binding { keys: ["ctrl+b", "d"], action: "pane.split", args: r#"{"direction":"right"}"#, mode: .Some("resize"), source: "init.lua:14" },
+        ],
+        actions: [
+            ActionInfo { name: "dev_layout", title: "Open Dev Layout", kind: .Lua, category: "Actions", repeats: true, args_schema: r#"{"type":"object","required":["file"]}"#, needs_args: true },
+            ActionInfo { name: "com.superlogical.terminal.reset", title: "Reset Terminal", kind: .Block, description: "d", keywords: "k" },
+        ],
+        modes: [KeyMode { name: "resize", exclusive: true, blocked: [["h"], ["ctrl+b", "x"]] }, KeyMode { name: "move", exclusive: false, blocked: [] }],
+        diagnostics: [Diagnostic { severity: .Error, message: "m", source: "init.lua:1", key: "ctrl+b z", action: "pane.fly", mode: .Some("resize") }, Diagnostic { severity: .Warning, message: "n" }],
+        config_path: "/etc/rex/init.lua",
+        config_hash: "h",
+        instance_id: "i",
+    }
+    let empty = read_keymap(value(r#"{"bindings":null,"diagnostics":null,"config":{"path":"/x","hash":"","instance_id":"i"}}"#)?)?
+    assert empty.bindings.is_empty() && empty.actions.is_empty() && empty.modes.is_empty() && empty.config_hash == ""
+    assert (try read_keymap(value(r#"{"bindings":null}"#)?)).is_err()
+}
+
+test "no more is read of a keymap than a person could have in a config" {
+    let many: u64 = 3000
+    let binding = r#"{"keys":["a"],"action":"pane.close"}"#
+    let config = r#""config":{"path":"/x","hash":"","instance_id":"i"}"#
+    let mode = "{\"name\":\"m\",\"blocked\":${repeated(many, "[\"a\"]")}}"
+    let read = read_keymap(value("{\"bindings\":${repeated(many, binding)},\"actions\":${repeated(many, "{\"name\":\"tidy\",\"kind\":\"lua\"}")},\"modes\":${repeated(200, mode)},\"diagnostics\":${repeated(many, "{\"message\":\"m\"}")},$config}")?)?
+    assert read.bindings.len() == MAX_BINDINGS && read.actions.len() == MAX_ACTIONS && read.modes.len() == MAX_MODES && read.modes[0].blocked.len() == MAX_BLOCKED
+    assert read.diagnostics.len() == MAX_DIAGNOSTICS && read.is_cut
+    let long = read_keymap(value("{\"bindings\":[{\"keys\":${repeated(MAX_SEQUENCE + 1, "\"a\"")},\"action\":\"pane.close\"},$binding],$config}")?)?
+    assert long.bindings.len() == 1 && long.diagnostics.is_empty() && !long.is_cut
+    let filler = std.text.join([" " for _ in 0..2000], "")
+    let wide = read_keymap(value("{\"bindings\":[{\"keys\":[\"a$filler\"],\"action\":\"pane.close\"},{\"keys\":[\"a\"],\"action\":\"pane.close\",\"source\":\"x$filler\"}],$config}")?)?
+    assert wide.bindings.len() == 1 && wide.bindings[0].source.len() == 1000
+    let letters = std.text.repeat("m", 2000)
+    let vast = "{\"name\":\"$letters\",\"blocked\":[[\"a\"]]},{\"name\":\"m\",\"blocked\":[[],[\"a$filler\"],${repeated(MAX_SEQUENCE + 1, "\"a\"")},[\"b\"]]}"
+    let modes = read_keymap(value("{\"bindings\":[{\"keys\":[\"a\"],\"action\":\"pane.close\",\"mode\":\"$letters\"}],\"modes\":[$vast],\"diagnostics\":[{\"message\":\"m\",\"mode\":\"$letters\"}],$config}")?)?
+    assert modes.bindings.is_empty() && modes.modes == [KeyMode { name: "m", exclusive: false, blocked: [["b"]] }]
+    assert modes.diagnostics[0].mode is .Some(name) && name.len() == 200
+    let odd = r#"{"keys":["a"],"action":"pane.close","mode":"a/b"}"#
+    let named = read_keymap(value("{\"bindings\":[$odd,$binding],\"modes\":[{\"name\":\"a/b\"},{\"name\":\"m-1\"}],$config}")?)?
+    assert named.bindings.len() == 1 && named.bindings[0].mode is .None && [known.name.clone() for known in named.modes] == ["m-1"]
+}
+
+namespace rex.wire.ask
+
+test "a keymap request carries actions and layers" {
+    let split = rex.wire.ActionInfo { name: "pane.split", title: "Split Pane", kind: .Client, category: "Pane", repeats: true, args_schema: r#"{"type":"object","required":["direction"]}"#, needs_args: true }
+    let plain = rex.wire.ActionInfo { name: "pane.zoom", title: "", kind: .Client }
+    let linux = rex.wire.KeyLayer {
+        name: "linux",
+        bindings: [
+            rex.wire.Binding { keys: ["ctrl+b", "d"], action: "pane.split", args: r#"{"direction":"right"}"#, source: "here" },
+            rex.wire.Binding { keys: ["h"], action: "pane.zoom", mode: .Some("resize") },
+        ],
+        removals: [],
+    }
+    let settings = rex.wire.KeyLayer {
+        name: "settings",
+        bindings: [],
+        removals: [rex.wire.Removal { keys: ["ctrl+w"] }, rex.wire.Removal { keys: [], action: .Some("a"), mode: .Some("m") }],
+    }
+    assert sends(keymap([split, plain], [linux], [settings])?, "client.keymap", r#"{"actions":[{"name":"pane.split","kind":"client","title":"Split Pane","category":"Pane","repeats":true,"args":{"type":"object","required":["direction"]}},{"name":"pane.zoom","kind":"client"}],"server_actions":"all","defaults":[{"name":"linux","bindings":[{"keys":["ctrl+b","d"],"action":"pane.split","args":{"direction":"right"}},{"keys":["h"],"action":"pane.zoom","mode":"resize"}],"removals":[]}],"overrides":[{"name":"settings","bindings":[],"removals":[{"keys":["ctrl+w"]},{"keys":[],"action":"a","mode":"m"}]}]}"#)
+    assert sends(keymap([], [], [])?, "client.keymap", r#"{"actions":[],"server_actions":"all","defaults":[],"overrides":[]}"#)
+}
+
+test "arguments that aren't JSON are refused" {
+    let broken = rex.wire.KeyLayer { name: "x", bindings: [rex.wire.Binding { keys: ["a"], action: "b", args: "{" }], removals: [] }
+    assert (try keymap([], [broken], [])).is_err()
+    assert (try keymap([rex.wire.ActionInfo { name: "a", title: "", kind: .Client, args_schema: "}" }], [], [])).is_err()
+}

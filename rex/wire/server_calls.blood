@@ -1,0 +1,162 @@
+namespace rex.wire
+
+/// Another client, such as `rex do`, asks this one to perform an action.
+@derive(Eq, Show)
+pub struct Perform {
+    call_id: str
+    action: str
+    args: str
+    session_id: Option<str>
+    block_id: Option<str>
+    requester: str
+}
+
+/// A question from an action of the person's own configuration file.
+@derive(Eq, Show)
+pub struct Prompt {
+    call_id: str
+    title: str
+    placeholder: str
+    confirm: str
+    kind: PromptKind
+    filter: str = ""
+}
+
+@derive(Eq, Show)
+pub enum PromptKind {
+    Input { value: str },
+    Pick { items: Vec<PromptItem>, multiple: bool, allow_other: bool },
+}
+
+@derive(Eq, Show)
+pub struct PromptItem {
+    id: str
+    title: str
+    subtitle: str = ""
+    detail: str = ""
+    selected: bool = false
+    icon: str = ""
+}
+
+/// This computer's action wants a call made on another host this client is connected to.
+@derive(Eq, Show)
+pub struct ForeignCall {
+    call_id: str
+    server: str
+    method: str
+    args: str
+}
+
+priv fn read_perform(p: std.json.Value) -> Perform fails { Malformed } {
+    Perform { call_id: need_id(p, "call_id")?, requester: requester_name(p)?, ..read_wanted(p)? }
+}
+
+priv fn read_wanted(p: std.json.Value) -> Perform fails { Malformed } {
+    Perform {
+        call_id: ""
+        action: need_id(p, "action")?
+        args: json_or(p, "args", "{}")
+        session_id: opt_id(p, "session_id")?
+        block_id: opt_id(p, "block_id")?
+        requester: ""
+    }
+}
+
+/// The client that a `client.perform` request with these arguments is meant for, and what it is to run.
+pub fn read_perform_request(args: str) -> Option<(str, Perform)> {
+    let p = std.json.Value.parse(args) ?? return .None
+    try {
+        let wanted = read_wanted(p)?
+        .Some((need_id(p, "client_id")?, wanted))
+    } catch { Malformed { .. } => .None }
+}
+
+priv fn requester_name(p: std.json.Value) -> str fails { Malformed } {
+    let .Some(requester) = present(p, "requester") else { return "" }
+    if present(requester, "info") is .Some(info) {
+        if opt_id(info, "label")? is .Some(label) { return label }
+        if opt_id(info, "name")? is .Some(name) { return name }
+    }
+    if present(requester, "principal") is .Some(principal) {
+        if opt_id(principal, "display")? is .Some(display) { return display }
+    }
+    opt_str(requester, "client_id")? ?? ""
+}
+
+priv fn read_prompt(call_id: str, p: std.json.Value) -> Prompt fails { Malformed } {
+    let prompt = need(p, "prompt")?
+    let kind: PromptKind = match need_str(prompt, "kind")? {
+        "input" => .Input { value: opt_str(prompt, "value")? ?? "" },
+        "pick" => {
+            let multiple = opt_bool(prompt, "multiple")?
+            .Pick { items: prompt_items(prompt)?, multiple, allow_other: !multiple && opt_bool(prompt, "allow_other")? }
+        }
+        _ => fail Malformed { why: "an unknown kind of prompt" },
+    }
+    Prompt {
+        call_id: call_id.clone()
+        title: need_str(prompt, "title")?
+        placeholder: opt_str(prompt, "placeholder")? ?? ""
+        confirm: opt_str(prompt, "confirm")? ?? ""
+        filter: if kind is .Pick { .. } { opt_str(prompt, "value")? ?? "" } else { "" }
+        kind
+    }
+}
+
+priv fn prompt_items(prompt: std.json.Value) -> Vec<PromptItem> fails { Malformed } {
+    let choices = [read_prompt_item(item)? for item in items(prompt, "items")?]
+    let ids = [choice.id.clone() for choice in choices]
+    refuse_repeats(mut ids, "two choices have the same id")?
+    choices
+}
+
+priv fn read_prompt_item(item: std.json.Value) -> PromptItem fails { Malformed } {
+    PromptItem {
+        id: need_id(item, "id")?
+        title: need_str(item, "title")?
+        subtitle: opt_str(item, "subtitle")? ?? ""
+        detail: opt_str(item, "detail")? ?? ""
+        selected: opt_bool(item, "selected")?
+        icon: opt_str(item, "icon")? ?? ""
+    }
+}
+
+namespace rex.wire.ask
+
+/// Fails when `result` isn't JSON.
+pub fn reply_result(call_id: str, result: str) -> rex.wire.Request fails { std.json.Bad } {
+    request("client.reply") { mut w =>
+        w.field_str("call_id", call_id)
+        w.field_raw("result", result)?
+    }
+}
+
+pub fn reply_error(call_id: str, code: str, message: str) -> rex.wire.Request {
+    request("client.reply") { mut w =>
+        w.field_str("call_id", call_id)
+        w.field_object("error") { mut w =>
+            w.field_str("code", code)
+            w.field_str("message", message)
+        }
+    }
+}
+
+pub fn reply_text(call_id: str, text: str) -> rex.wire.Request {
+    reply_to_prompt(call_id) { mut w => w.field_str("text", text) }
+}
+
+pub fn reply_ids(call_id: str, ids: [str]) -> rex.wire.Request {
+    reply_to_prompt(call_id) { mut w => put_strings(mut w, "ids", ids) }
+}
+
+/// Ends the prompt on every device of the person.
+pub fn reply_cancelled(call_id: str) -> rex.wire.Request {
+    reply_to_prompt(call_id) { mut w => w.field_bool("cancelled", true) }
+}
+
+priv fn reply_to_prompt(call_id: str, answer: (mut std.json.Writer) -> ()) -> rex.wire.Request {
+    request("client.reply") { mut w =>
+        w.field_str("call_id", call_id)
+        w.field_object("result") { mut w => answer(mut w) }
+    }
+}

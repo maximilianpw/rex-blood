@@ -1,117 +1,5 @@
 namespace rex.wire
 
-@derive(Copy, Eq, Ord, Show)
-pub enum ProgramState { Idle, Done, Working, Error, Blocked }
-
-@derive(Copy, Eq, Show)
-pub enum BlockedKind { Permission, Question, Auth, Unstated }
-
-/// One record of OSC 7501. The root record of a terminal has an empty `id`.
-@derive(Eq, Show)
-pub struct StatusRecord {
-    id: str
-    state: ProgramState
-    kind: BlockedKind = .Unstated
-    progress: Option<u8> = .None
-    /// The program's own name, or its nearest ancestor's.
-    app: str = ""
-    title: str = ""
-    message: str = ""
-}
-
-@derive(Copy, Eq, Show)
-pub enum ProgressState { Set, Indeterminate, Paused, Failed, Removed }
-
-/// Text a program copied. `text` is absent when it was too large to send along; `id` then reads it.
-@derive(Eq, Show)
-pub struct Copied {
-    text: Option<str>
-    id: Option<u64>
-    bytes: u64
-}
-
-@derive(Eq, Show)
-pub enum BlockEvent {
-    /// `owner` is the process that set it, when the server knows.
-    TitleChanged { title: str, owner: Option<u64> = .None },
-    PwdChanged { pwd: str },
-    Bell,
-    Notification { title: str, body: str },
-    StatusChanged(StatusRecord),
-    StatusRemoved { ids: Vec<str> },
-    Progress { state: ProgressState, percent: Option<u8> },
-    /// The program in the foreground and its directory; empty when unknown.
-    /// `shell` is the process of the shell that the terminal began with, if it is one.
-    ProgramChanged { name: str, cwd: str = "", shell: Option<u64> = .None },
-    /// A program wrote the clipboard with OSC 52.
-    ClipboardWritten(Copied),
-    /// The server's own mouse selection.
-    SelectionCopied(Copied),
-    UrlClicked { url: str },
-    ChildExited { exit_code: i64 },
-    Other { name: str },
-}
-
-@derive(Eq, Show)
-pub enum SessionEvent {
-    /// Carries no view. Ask for one when `revision` is above the held one.
-    ViewChanged { revision: u64 },
-    OwnerChanged { block_id: str, owner: Option<str> },
-    BlockClosed { block_id: str },
-    Block { block_id: str, event: BlockEvent },
-    Other { name: str },
-}
-
-@derive(Eq, Show)
-pub struct PromptItem {
-    id: str
-    title: str
-    subtitle: str = ""
-    detail: str = ""
-    selected: bool = false
-    /// The name of an icon, such as `folder`, or empty.
-    icon: str = ""
-}
-
-@derive(Eq, Show)
-pub enum PromptKind {
-    Input { value: str },
-    Pick { items: Vec<PromptItem>, multiple: bool, allow_other: bool },
-}
-
-/// A question from a custom action. Every answer goes back with `call_id`.
-@derive(Eq, Show)
-pub struct Prompt {
-    call_id: str
-    title: str
-    placeholder: str
-    confirm: str
-    kind: PromptKind
-    /// What the field that filters a list starts with.
-    filter: str = ""
-}
-
-/// Another client, such as `rex do`, asks this one to perform an action.
-@derive(Eq, Show)
-pub struct Perform {
-    call_id: str
-    action: str
-    /// JSON text of the arguments, `{}` when there are none.
-    args: str
-    session_id: Option<str>
-    block_id: Option<str>
-    requester: str
-}
-
-/// This computer's action wants a call made on another host this client is connected to.
-@derive(Eq, Show)
-pub struct ForeignCall {
-    call_id: str
-    server: str
-    method: str
-    args: str
-}
-
 @derive(Eq, Show)
 pub enum Event {
     SessionCreated(SessionName),
@@ -120,15 +8,158 @@ pub enum Event {
     SessionRenamed { session_id: str, label: str },
     Session { session_id: str, event: SessionEvent },
     KeymapChanged { hash: str },
-    /// The server's own list of hosts changed.
     HostsChanged { hash: str },
     PerformRequested(Perform),
     PromptRequested(Prompt),
-    /// A prompt of a kind this client doesn't know. Answer `not_supported`.
+    /// A prompt of a kind this client doesn't know.
     PromptUnknown { call_id: str },
     PromptEnded { call_id: str },
     CallRequested(ForeignCall),
-    /// An event too large to send. What it was about has to be read again.
+    /// The event was too large to send. What it was about has to be read again.
     Dropped { event_type: str, session_id: Option<str> },
     Other { name: str },
+}
+
+@derive(Eq, Show)
+pub enum SessionEvent {
+    ViewChanged { revision: u64 },
+    OwnerChanged { block_id: str, owner: Option<str> },
+    BlockClosed { block_id: str },
+    Block { block_id: str, event: BlockEvent },
+    Other { name: str },
+}
+
+@derive(Eq, Show)
+pub enum BlockEvent {
+    TitleChanged { title: str, owner: Option<u64> = .None },
+    PwdChanged { pwd: str },
+    Bell,
+    Notification { title: str, body: str },
+    StatusChanged(StatusRecord),
+    StatusRemoved { ids: Vec<str> },
+    Progress { state: ProgressState, percent: Option<u8> },
+    ProgramChanged { name: str, cwd: str = "", shell: Option<u64> = .None },
+    ClipboardWritten(Copied),
+    SelectionCopied(Copied),
+    UrlClicked { url: str },
+    ChildExited { exit_code: i64 },
+    Other { name: str },
+}
+
+@derive(Copy, Eq, Show)
+pub enum ProgressState { Set, Indeterminate, Paused, Failed, Removed }
+
+priv fn read_event(name: str, event: std.json.Value) -> Event {
+    known_event(name, event) ?? .Other { name: name.clone() }
+}
+
+priv fn body(event: std.json.Value) -> view std.json.Value from { event } fails { Malformed } {
+    let p = need(event, "payload")?
+    if !p.is_object() { fail wrong("payload") }
+    p
+}
+
+priv fn known_event(name: str, event: std.json.Value) -> Event fails { Malformed } {
+    let p = body(event)?
+    match name {
+        "session_created" => .SessionCreated(read_session_name(need(p, "session")?)?),
+        "session_destroyed" => .SessionDestroyed { session_id: need_id(p, "session_id")? },
+        "session_moved" => .SessionMoved {
+            session_id: need_id(p, "session_id")?
+            before_session_id: opt_id(p, "before_session_id")?
+        },
+        "session_event" => {
+            let session_id = need_id(p, "session_id")?
+            let inner = need(p, "event")?
+            let inner_name = need_str(inner, "type")?
+            if inner_name == "session_label_changed" && new_label(inner) is .Some(label) {
+                return .SessionRenamed { session_id, label }
+            }
+            .Session { session_id, event: read_session_event(inner_name, inner) }
+        }
+        "keymap_changed" => .KeymapChanged { hash: need_str(p, "hash")? },
+        "hosts_changed" => .HostsChanged { hash: need_str(p, "hash")? },
+        "client_perform_requested" => .PerformRequested(read_perform(p)?),
+        "client_prompt_requested" => {
+            let call_id = need_id(p, "call_id")?
+            try { .PromptRequested(read_prompt(call_id, p)?) } catch { Malformed { .. } => .PromptUnknown { call_id } }
+        }
+        "client_prompt_ended" => .PromptEnded { call_id: need_id(p, "call_id")? },
+        "client_call_requested" => .CallRequested(ForeignCall {
+            call_id: need_id(p, "call_id")?
+            server: need_str(p, "server")?
+            method: need_str(p, "method")?
+            args: json_or(p, "args", "{}")
+        }),
+        "event_dropped" => .Dropped { event_type: need_str(p, "event_type")?, session_id: opt_id(p, "session_id")? },
+        _ => .Other { name: name.clone() },
+    }
+}
+
+priv fn new_label(event: std.json.Value) -> Option<str> { try need_str(body(event) ?? return .None, "label") }
+
+priv fn read_session_event(name: str, event: std.json.Value) -> SessionEvent {
+    known_session_event(name, event) ?? .Other { name: name.clone() }
+}
+
+priv fn known_session_event(name: str, event: std.json.Value) -> SessionEvent fails { Malformed } {
+    let p = body(event)?
+    match name {
+        "session_view_changed" => .ViewChanged { revision: need_u64(p, "revision")? },
+        "block_owner_changed" => .OwnerChanged { block_id: need_id(p, "block_id")?, owner: opt_id(p, "owner")? },
+        "block_closed" => .BlockClosed { block_id: need_id(p, "block_id")? },
+        "block_event" => {
+            let block_name = need_str(p, "name")?
+            let ours = (opt_str(p, "creator_name")? ?? "") == TERMINAL_CREATOR
+            .Block {
+                block_id: need_id(p, "block_id")?
+                event: if ours { read_block_event(block_name, p) } else { .Other { name: block_name } }
+            }
+        }
+        _ => .Other { name: name.clone() },
+    }
+}
+
+priv fn read_block_event(name: str, event: std.json.Value) -> BlockEvent {
+    known_block_event(name, event) ?? .Other { name: name.clone() }
+}
+
+priv fn known_block_event(name: str, event: std.json.Value) -> BlockEvent fails { Malformed } {
+    if name == "bell" { return .Bell }
+    let p = body(event)?
+    match name {
+        "title_changed" => {
+            let read = read_title(p)?
+            .TitleChanged { title: read.title, owner: read.owner }
+        }
+        "pwd_changed" => .PwdChanged { pwd: need_str(p, "pwd")? },
+        "desktop_notification" => .Notification { title: opt_str(p, "title")? ?? "", body: opt_str(p, "body")? ?? "" },
+        "program_status_changed" => {
+            let record = read_record(need(p, "record")?)?
+            if opt_str(p, "id")? is .Some(id) { record.id = id }
+            .StatusChanged(move record)
+        }
+        "program_status_removed" => .StatusRemoved { ids: strings(p, "ids")? },
+        "progress_report" => .Progress { state: progress_state(need_str(p, "state")?)?, percent: percent(p, "progress")? },
+        "process_changed" => {
+            let program = read_program(p)?
+            .ProgramChanged { name: program.name, cwd: program.cwd, shell: program.shell }
+        }
+        "clipboard_written" => .ClipboardWritten(read_copied(p)?),
+        "selection_copied" => .SelectionCopied(read_copied(p)?),
+        "url_clicked" => .UrlClicked { url: need_str(p, "url")? },
+        "child_exited" => .ChildExited { exit_code: need_i64(p, "exit_code")? },
+        _ => .Other { name: name.clone() },
+    }
+}
+
+priv fn progress_state(word: str) -> ProgressState fails { Malformed } {
+    match word {
+        "set" => .Set,
+        "indeterminate" => .Indeterminate,
+        "pause" => .Paused,
+        "error" => .Failed,
+        "remove" => .Removed,
+        _ => fail Malformed { why: "an unknown state of progress" },
+    }
 }

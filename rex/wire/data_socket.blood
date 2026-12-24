@@ -1,0 +1,95 @@
+namespace rex.wire
+
+pub const TERMINAL_PROTOCOL: str = "rex.data.terminal.v1"
+/// Carries a file, or one connection through a tunnel.
+pub const BYTES_PROTOCOL: str = "rex.data.bytes.v1"
+
+/// Proof that a socket may carry one terminal. Secret, and good for one use.
+@derive(Copy)
+pub struct Ticket { bytes: [u8; 16] }
+
+/// Where a stream stopped, so another socket can go on from there.
+@derive(Copy, Eq)
+pub struct StreamMark {
+    /// Secret. Each welcome brings a new one.
+    token: [u8; 16]
+    /// How long the server keeps the stream once its socket is gone.
+    keep_ms: u32
+    nonce: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum Rejection {
+    /// The ticket or the stream is no longer known. A new ticket helps.
+    Expired,
+    AlreadyConnected,
+    /// The terminal has closed, or output was lost while away.
+    Unavailable,
+    Busy,
+    Refused { reason: u8 },
+}
+
+@derive(Copy)
+pub enum Greeting {
+    Welcome(StreamMark),
+    Rejected(Rejection),
+}
+
+/// The text of a `Ticket`.
+pub fn read_ticket(v: std.json.Value) -> str fails { Malformed } {
+    let ticket = need_str(v, "ticket")?
+    let is_base64 = std.bytes.of_str(ticket).all({ b => std.text.is_ascii_alnum(b) || b == '-' || b == '_' })
+    if ticket.len() != 22 || !is_base64 { fail wrong("ticket") }
+    ticket
+}
+
+pub fn Ticket.parse(text: str) -> Ticket fails { Malformed } {
+    let decoded = std.enc.base64_decode_vec(text, .UrlNoPad) ?? fail Malformed { why: "the ticket isn't base64" }
+    if decoded.len() != 16 { fail Malformed { why: "the ticket isn't 16 bytes long" } }
+    Ticket { bytes: sixteen(decoded, 0) }
+}
+
+pub fn Ticket.hello(ticket: Ticket) -> Vec<u8> {
+    let out: Vec<u8> = [1u8]
+    out.push_bytes(ticket.bytes[..])
+    out
+}
+
+/// The first message on a socket that goes on with a stream after `received` of its bytes.
+pub fn StreamMark.resume(mark: StreamMark, received: u64) -> Vec<u8> {
+    let out: Vec<u8> = [2u8]
+    out.push_bytes(mark.token[..])
+    for i in 0u64..8 { out.push(((received >> (i * 8)) & 0xFF).to_u8()) }
+    out
+}
+
+pub fn Greeting.read(message: [u8]) -> Greeting fails { Malformed } {
+    if message.len() == 2 && message[0] == 0x82 {
+        return .Rejected(match message[1] {
+            1 => .Expired,
+            2 => .AlreadyConnected,
+            3 => .Unavailable,
+            4 | 6 => .Busy,
+            reason => .Refused { reason },
+        })
+    }
+    if message.len() != 32 || message[0] != 0x81 { fail Malformed { why: "the terminal socket opened with an unknown message" } }
+    let nonce = std.bytes.load_u64_le(message, 24)
+    if nonce == 0 { fail Malformed { why: "the terminal socket opened without a nonce" } }
+    .Welcome(StreamMark { token: sixteen(message, 1), keep_ms: std.bytes.load_u32_le(message, 20), nonce })
+}
+
+priv fn sixteen(from: [u8], at: u64) -> [u8; 16] {
+    let out: [u8; 16] = [0u8; 16]
+    for i in 0u64..16 { out[i] = from[at + i] }
+    out
+}
+
+namespace rex.wire.ask
+
+pub fn data_connect(session: str, block: str) -> rex.wire.Request {
+    on_block("data.connect", session, block) { mut w =>
+        w.field_str("data_ref_id", "terminal")
+        w.field_str("subprotocol", rex.wire.TERMINAL_PROTOCOL)
+    }
+}

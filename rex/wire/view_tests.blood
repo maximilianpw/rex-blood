@@ -1,0 +1,167 @@
+namespace rex.wire
+
+priv const TILED: str = r#"{"layer_id":"l1","kind":"tiled","bounds":[0,0,1,1],"layout":{"rect":[0,0,1,1],"split":{"split_id":"p1","direction":"horizontal","ratio":0.5,"before":{"rect":[0,0,0.5,1],"block_id":"block:A"},"after":{"rect":[0.5,0,0.5,1],"block_id":"block:B"}}},"blocks":[{"block_id":"block:A","label":"shell","creator_name":"com.superlogical.terminal","flavor":"com.superlogical.terminal.shell","host_id":"h","owner":"client:1"},{"block_id":"block:B","label":"logs","creator_name":"com.superlogical.terminal"}]}"#
+priv const FLOATING: str = r#"{"layer_id":"l2","kind":"hologram","bounds":[0.1,-0.2,0.5,0.25],"state":"minimized","layout":{"rect":[0,0,1,1],"block_id":"block:C","split":null},"blocks":[{"block_id":"block:C"}]}"#
+priv const SPLIT: str = r#"{"split":{"split_id":"p","direction":"vertical","ratio":0.5,"before":{"rect":[0,0,1,1],"block_id":"a"},"after":{"rect":[0,0,1,1],"block_id":"b"}}}"#
+priv const LEAF: str = r#"{"rect":[0,0,1,1],"block_id":"a"}"#
+
+priv fn tab_text(ids: str, layers: str, active: str = "w1") -> str {
+    let tab = "{\"window_id\":\"w1\",\"label\":\"editor\",$ids,\"layers\":[$layers]}"
+    "{\"revision\":7,\"session_id\":\"s\",\"label\":\"work\",\"active_window_id\":\"$active\",\"windows\":[$tab]}"
+}
+
+priv fn view_text() -> str { tab_text(r#""focused_block_id":"block:A""#, TILED) }
+
+priv fn expected_view() -> View {
+    View {
+        revision: 7,
+        session_id: "s",
+        label: "work",
+        active_window_id: .Some("w1"),
+        tabs: [Tab {
+            window_id: "w1",
+            label: "editor",
+            focused_block_id: .Some("block:A"),
+            zoomed_block_id: .None,
+            tiled_zoomed_block_id: .None,
+            layers: [Layer {
+                layer_id: "l1",
+                kind: .Tiled,
+                bounds: Frac { },
+                minimized: false,
+                layout: .Some(.Split {
+                    split_id: "p1",
+                    direction: .Horizontal,
+                    ratio: 0.5,
+                    before: Box.new(Node.Leaf { block_id: "block:A" }),
+                    after: Box.new(Node.Leaf { block_id: "block:B" }),
+                }),
+                blocks: [
+                    Block { block_id: "block:A", label: "shell", creator_name: TERMINAL_CREATOR, owner: .Some("client:1") },
+                    Block { block_id: "block:B", label: "logs", creator_name: TERMINAL_CREATOR },
+                ],
+            }],
+        }],
+    }
+}
+
+priv fn view_from(text: str) -> View fails { Malformed, std.json.Bad } { read_view(value(text)?)? }
+
+test "a view" { assert view_from(view_text())? == expected_view() }
+
+test "a view may have null lists and missing fields" {
+    let empty = View { revision: 1, session_id: "s", label: "", active_window_id: .None, tabs: [] }
+    assert view_from(r#"{"revision":1,"session_id":"s","windows":null}"#)? == empty
+    assert view_from(r#"{"revision":1,"session_id":"s","label":null,"active_window_id":null}"#)? == empty
+    assert view_from(r#"{"revision":1,"session_id":"s","windows":[{"window_id":"a","layers":null}]}"#)?.tabs[0].layers.is_empty()
+    let bare = view_from(layer_text(layout: "null", blocks: "null"))?.tabs[0].layers[0].clone()
+    assert bare.layout.is_none() && bare.blocks.is_empty()
+}
+
+test "ids that aren't in the view become none" {
+    let ids = r#""focused_block_id":"gone","zoomed_block_id":"gone","tiled_zoomed_block_id":"block:C""#
+    let view = view_from(tab_text(ids, "$TILED,$FLOATING", "gone"))?
+    assert view.active_window_id == .None
+    assert view.tabs[0].focused_block_id == .None
+    assert view.tabs[0].zoomed_block_id == .None
+    assert view.tabs[0].tiled_zoomed_block_id == .None
+}
+
+test "zoomed blocks and words from a newer server" {
+    let ids = r#""focused_block_id":"block:C","zoomed_block_id":"block:C","tiled_zoomed_block_id":"block:B""#
+    let layers = "${TILED.replace("horizontal", "diagonal")},$FLOATING"
+    let tab = view_from(tab_text(ids, layers))?.tabs[0].clone()
+    assert tab.focused_block_id == .Some("block:C")
+    assert tab.zoomed_block_id == .Some("block:C")
+    assert tab.tiled_zoomed_block_id == .Some("block:B")
+    assert tab.layers[0].layout is .Some(.Split { direction: .Horizontal, .. })
+    let floating = tab.layers[1].clone()
+    assert floating.kind == .Floating && floating.minimized
+    assert floating.bounds == Frac { x: 0.1, y: -0.2, w: 0.5, h: 0.25 }
+    let shown = view_from(tab_text(ids, FLOATING.replace("minimized", "sideways")))?
+    assert !shown.tabs[0].layers[0].minimized
+}
+
+priv struct LayerFields {
+    bounds: str = "[0,0,1,1]"
+    layout: str = "null"
+    blocks: str = "[]"
+}
+
+priv fn layer_text(with: LayerFields) -> str {
+    let layer = "{\"layer_id\":\"l\",\"kind\":\"tiled\",\"bounds\":${with.bounds},\"layout\":${with.layout},\"blocks\":${with.blocks}}"
+    "{\"revision\":1,\"session_id\":\"s\",\"windows\":[{\"window_id\":\"w\",\"layers\":[$layer]}]}"
+}
+
+priv fn fault(text: str) -> str {
+    try { let _ = view_from(text)?; "" } catch {
+        Malformed { why } => why,
+        std.json.Bad { .. } => "not JSON",
+    }
+}
+
+test "a layout that can't be drawn is malformed" {
+    for ratio in ["0", "1", "1.5", "-0.5", "null", r#""0.5""#] {
+        assert fault(layer_text(layout: SPLIT.replace("0.5", ratio))).contains("ratio")
+    }
+    assert fault(layer_text(layout: r#"{"rect":[0,0,1,1]}"#)).contains("neither")
+    assert fault(layer_text(layout: "[]")).contains("neither")
+    assert fault(layer_text(layout: "{\"block_id\":\"c\",${SPLIT[1..]}")).contains("both")
+    assert fault(layer_text(layout: SPLIT.replace(r#""b""#, r#""a""#))).contains("twice")
+}
+
+test "a block is in a view once" {
+    assert fault(layer_text(layout: LEAF, blocks: r#"[{"block_id":"a"}]"#)) == ""
+    assert fault(layer_text(layout: LEAF, blocks: r#"[{"block_id":"a"},{"block_id":"a"}]"#)).contains("twice")
+    let layers = "[{\"layer_id\":\"l\",\"kind\":\"tiled\",\"bounds\":[0,0,1,1],\"blocks\":[{\"block_id\":\"a\"}]}]"
+    let tabs = "{\"window_id\":\"w\",\"layers\":$layers},{\"window_id\":\"v\",\"layers\":$layers}"
+    assert fault("{\"revision\":1,\"session_id\":\"s\",\"windows\":[$tabs]}").contains("twice")
+}
+
+test "bounds are four numbers near the tab" {
+    for bounds in ["null", "[0,0,1]", "[0,0,1,1,1]", r#"[0,0,1,"1"]"#, "[0,0,-1,1]", "[0,0,1e+300,1]", r#""x""#] {
+        assert fault(layer_text(bounds: bounds.clone())).contains("bounds")
+    }
+}
+
+test "a malformed view says which field is wrong" {
+    for (text, field) in [
+        (r#"{"session_id":"s"}"#, "revision")
+        ("[]", "revision")
+        (r#"{"revision":1.5,"session_id":"s"}"#, "revision")
+        (r#"{"revision":1}"#, "session_id")
+        (r#"{"revision":1,"session_id":"s","windows":{}}"#, "windows")
+        (r#"{"revision":1,"session_id":"s","windows":[null]}"#, "window_id")
+        (r#"{"revision":1,"session_id":"s","windows":[{"layers":[]}]}"#, "window_id")
+    ] {
+        assert fault(text).contains(field)
+    }
+}
+
+priv fn nested(depth: u64) -> str {
+    let open = ""
+    for i in 0..depth {
+        open.push("{\"split\":{\"split_id\":\"p\",\"direction\":\"vertical\",\"ratio\":0.5,\"before\":{\"block_id\":\"b$i\"},\"after\":")
+    }
+    layer_text(layout: "$open{\"block_id\":\"last\"}${"}}".repeat(depth)}")
+}
+
+test "64 splits deep is the limit, in a frame too" {
+    assert fault(nested(64)) == ""
+    assert fault(nested(65)).contains("deep")
+    assert broken("{\"type\":\"response\",\"id\":\"1\",\"payload\":{\"client_id\":\"c\",\"selected_session\":{\"view\":${nested(64)}}}}") == ""
+    let deep = "[".repeat(100000)
+    assert broken("{\"type\":\"response\",\"id\":\"1\",\"payload\":$deep").contains("JSON")
+}
+
+test "the revision that has a change" {
+    assert read_revision(value(r#"{"block_id":"b","revision":7}"#)?) == .Some(7)
+    assert read_revision(value("{}")?) == .None
+    assert read_revision(value(r#"{"revision":"7"}"#)?) == .None
+}
+
+namespace rex.wire.ask
+
+test "asking for a view" {
+    assert sends(view("s"), "session.view", r#"{"session_id":"s"}"#)
+}

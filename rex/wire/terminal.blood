@@ -1,0 +1,233 @@
+namespace rex.wire
+
+/// The type of the blocks that are terminals.
+pub const TERMINAL_CREATOR: str = "com.superlogical.terminal"
+
+@derive(Copy, Eq, Ord, Show)
+pub enum ProgramState { Idle, Done, Working, Error, Blocked }
+
+@derive(Copy, Eq, Show)
+pub enum BlockedKind { Permission, Question, Auth, Unstated }
+
+/// What a program reports about itself with OSC 7501.
+@derive(Eq, Show)
+pub struct StatusRecord {
+    /// Empty for the root record of a terminal.
+    id: str
+    state: ProgramState
+    kind: BlockedKind = .Unstated
+    progress: Option<u8> = .None
+    app: str = ""
+    title: str = ""
+    message: str = ""
+}
+
+pub fn read_status(v: std.json.Value) -> Vec<StatusRecord> fails { Malformed } {
+    [read_record(record)? for record in items(v, "records")?]
+}
+
+priv fn read_record(v: std.json.Value) -> StatusRecord fails { Malformed } {
+    let state: ProgramState = match need_str(v, "state")? {
+        "done" => .Done,
+        "working" => .Working,
+        "error" => .Error,
+        "blocked" => .Blocked,
+        _ => .Idle,
+    }
+    let kind: BlockedKind = match opt_str(v, "kind")? ?? "" {
+        "permission" => .Permission,
+        "question" => .Question,
+        "auth" => .Auth,
+        _ => .Unstated,
+    }
+    StatusRecord {
+        id: opt_str(v, "id")? ?? ""
+        state
+        kind
+        progress: percent(v, "progress")?
+        app: opt_str(v, "effective_app")? ?? opt_str(v, "app")? ?? ""
+        title: opt_str(v, "title")? ?? ""
+        message: opt_str(v, "msg")? ?? ""
+    }
+}
+
+@derive(Eq, Show)
+pub struct Title {
+    pub title: str
+    /// The process that set it.
+    pub owner: Option<u64> = .None
+}
+
+pub fn read_title(v: std.json.Value) -> Title fails { Malformed } {
+    let owner: Option<u64> = match present(v, "owner") { .Some(process) => opt_u64(process, "pid")?, .None => .None }
+    Title { title: need_str(v, "title")?, owner }
+}
+
+/// The program in the foreground of a terminal. What is unknown is empty.
+@derive(Eq, Show)
+pub struct Program {
+    pub name: str = ""
+    pub cwd: str = ""
+    /// The process of the shell that the terminal began with, if it is one.
+    pub shell: Option<u64> = .None
+    pub home: str = ""
+}
+
+pub fn read_program(v: std.json.Value) -> Program fails { Malformed } {
+    if !v.is_object() { fail Malformed { why: "the answer isn't an object" } }
+    let .Some(foreground) = present(v, "foreground") else { return Program {} }
+    Program {
+        name: process_name(foreground)?
+        cwd: opt_str(foreground, "cwd")? ?? ""
+        shell: outermost_shell(v, foreground)?
+        home: opt_str(v, "home")? ?? ""
+    }
+}
+
+pub fn is_first_program(v: std.json.Value) -> bool fails { Malformed } {
+    let .Some(foreground) = present(v, "foreground") else { return false }
+    let .Some(first) = present(v, "child") else { return false }
+    need_u64(foreground, "pid")? == need_u64(first, "pid")?
+}
+
+priv fn process_name(process: std.json.Value) -> str fails { Malformed } {
+    let full = opt_id(process, "script")? ?? opt_id(process, "argv0")? ?? opt_str(process, "name")? ?? ""
+    let base = std.path.file_name_in(.Posix, full) ?? full
+    std.text.strip_prefix(base, "-") ?? base
+}
+
+// A shell that runs inside another one is a program like any other.
+priv fn outermost_shell(v: std.json.Value, foreground: std.json.Value) -> Option<u64> fails { Malformed } {
+    if present(v, "child") is .Some(child) && is_shell(process_name(child)?) { return opt_u64(child, "pid")? }
+    let found: Option<u64> = if is_shell(process_name(foreground)?) { opt_u64(foreground, "pid")? } else { .None }
+    for process in items(v, "ancestors")? {
+        if is_shell(process_name(process)?) { found = opt_u64(process, "pid")? }
+    }
+    found
+}
+
+priv const SHELLS: [str; 14] = [
+    "sh", "bash", "zsh", "fish", "dash", "ash", "ksh", "mksh", "tcsh", "csh", "nu", "elvish", "xonsh", "pwsh"
+]
+
+pub fn is_shell(name: str) -> bool { SHELLS.any({ shell => shell == name }) }
+
+/// Text that was copied. `text` is absent when it was too large to send along; `id` then reads it.
+@derive(Eq, Show)
+pub struct Copied {
+    text: Option<str>
+    id: Option<u64>
+    bytes: u64
+}
+
+priv fn read_copied(p: std.json.Value) -> Copied fails { Malformed } {
+    let text = opt_str(p, "text")?
+    let bytes = opt_u64(p, "bytes")? ?? (match text { .Some(t) => t.len(), .None => 0 })
+    Copied { text, id: blob_id(p)?, bytes }
+}
+
+// Zero asks for whichever result is newest, which may be someone else's.
+priv fn blob_id(p: std.json.Value) -> Option<u64> fails { Malformed } {
+    let id = opt_u64(p, "id")? ?? 0
+    if id == 0 { .None } else { .Some(id) }
+}
+
+/// The answer to `ask.format_vt`. With an `id`, `content` is the first part and `ask.blob_read` reads the rest.
+@derive(Eq, Show)
+pub struct Text {
+    pub content: str
+    pub id: Option<u64>
+}
+
+pub fn read_text(v: std.json.Value) -> Text fails { Malformed } {
+    Text { content: need_str(v, "content")?, id: blob_id(v)? }
+}
+
+/// A part of a long text.
+@derive(Eq, Show)
+pub struct Blob {
+    pub id: u64
+    pub data: str
+    pub eof: bool
+}
+
+pub fn read_blob(v: std.json.Value) -> Blob fails { Malformed } {
+    let .Some(id) = blob_id(v)? else { fail wrong("id") }
+    let blob = Blob { id, data: need_str(v, "data")?, eof: opt_bool(v, "eof")? }
+    // Asking again from the same place would go on for ever.
+    if blob.data.is_empty() && !blob.eof { fail Malformed { why: "a part of a text is empty but isn't the last" } }
+    blob
+}
+
+namespace rex.wire.ask
+
+pub fn program_status(session: str, block: str) -> rex.wire.Request {
+    on_terminal("program_status", session, block) { mut _w => }
+}
+
+pub fn title(session: str, block: str) -> rex.wire.Request { on_terminal("title", session, block) { mut _w => } }
+
+pub fn program(session: str, block: str) -> rex.wire.Request { on_terminal("process", session, block) { mut _w => } }
+
+/// A cell of 0 pixels keeps the size the server has.
+pub fn resize(session: str, block: str, cols: u16, rows: u16, cell_w_px: u16, cell_h_px: u16) -> rex.wire.Request {
+    on_terminal("resize", session, block) { mut w =>
+        w.field("columns", std.num.max(cols, 1))
+        w.field("rows", std.num.max(rows, 1))
+        if cell_w_px > 0 && cell_h_px > 0 {
+            w.field("cell_width_px", cell_w_px)
+            w.field("cell_height_px", cell_h_px)
+        }
+    }
+}
+
+/// Colours are `#RRGGBB`, or empty for the built-in one. A `palette` entry is `index=#RRGGBB`.
+@derive(Eq, Show)
+pub struct Theme {
+    pub foreground: str
+    pub background: str
+    pub cursor: str
+    pub palette: Vec<str>
+    pub dark: bool
+}
+
+pub fn set_theme(session: str, block: str, theme: Theme) -> rex.wire.Request {
+    on_terminal("set_theme", session, block) { mut w =>
+        w.field_str("foreground", theme.foreground)
+        w.field_str("background", theme.background)
+        w.field_str("cursor", theme.cursor)
+        w.field("palette", theme.palette)
+        w.field_str("scheme", if theme.dark { "dark" } else { "light" })
+    }
+}
+
+priv const VT_EXTRAS: [str; 10] = [
+    "charsets", "cursor", "hyperlink", "keyboard", "kitty_keyboard",
+    "modes", "protection", "scrolling_region", "style", "tabstops",
+]
+
+/// The screen and scrollback as escape sequences that draw them again.
+pub fn format_vt(session: str, block: str, max_bytes: u64) -> rex.wire.Request {
+    on_terminal("format", session, block) { mut w =>
+        w.field_str("format", "vt")
+        w.field_bool("trim", true)
+        w.field_u64("max_bytes", max_bytes)
+        for extra in VT_EXTRAS { w.field_bool("extra_$extra", true) }
+    }
+}
+
+pub fn blob_read(session: str, block: str, id: u64, offset: u64, max_bytes: u64) -> rex.wire.Request {
+    read_part("blob_read", session, block, id, offset, max_bytes)
+}
+
+pub fn clipboard_read(session: str, block: str, id: u64, offset: u64, max_bytes: u64) -> rex.wire.Request {
+    read_part("clipboard_read", session, block, id, offset, max_bytes)
+}
+
+priv fn read_part(method: str, session: str, block: str, id: u64, offset: u64, max_bytes: u64) -> rex.wire.Request {
+    on_terminal(method, session, block) { mut w =>
+        w.field_u64("id", id)
+        w.field_u64("offset", offset)
+        w.field_u64("max_bytes", max_bytes)
+    }
+}

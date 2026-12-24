@@ -1,0 +1,84 @@
+namespace rex.wire
+
+test "hello matches the protocol" {
+    let got = std.json.Value.parse(hello("rex-blood", "0.1.0", "desk", .None))?
+    assert got == std.json.Value.parse(r#"{"type":"hello","api_revision":31,"api_min_revision":31,"client":{"kind":"app","platform":"linux","name":"rex-blood","version":"0.1.0","label":"desk"}}"#)?
+    let again = std.json.Value.parse(hello("rex-blood", "0.1.0", "", .Some("token-1")))?
+    assert again == std.json.Value.parse(r#"{"type":"hello","api_revision":31,"api_min_revision":31,"reconnect_token":"token-1","client":{"kind":"app","platform":"linux","name":"rex-blood","version":"0.1.0"}}"#)?
+}
+
+priv fn label_sent(label: str) -> Option<str> fails { std.json.Bad, NotFound } {
+    let client = std.json.Value.parse(hello("rex-blood", "0.1.0", label, .None))?.get("client")?
+    match client.get_view("label") { .Some(sent) => sent.as_str(), .None => .None }
+}
+
+test "a label is cut to 64 bytes between characters and loses its control characters" {
+    assert label_sent("a\u{0}b\n\u{7f}\u{85}c")? == .Some("abc")
+    assert label_sent("\n\t")? == .None
+    assert label_sent("x".repeat(100))? == .Some("x".repeat(64))
+    assert label_sent("é".repeat(40))? == .Some("é".repeat(32))
+    assert label_sent("€".repeat(40))? == .Some("€".repeat(21))
+    assert label_sent("${"\n".repeat(80)}${"€".repeat(40)}")? == .Some("€".repeat(21))
+}
+
+test "hello stays under 512 bytes whatever it is given" {
+    let quotes = "\"".repeat(400)
+    let long = hello(quotes, quotes, quotes, .Some("t".repeat(22)))
+    assert long.len() < 512
+    assert long.contains("tttttttttttttttttttttt")
+    assert hello("rex-blood", "0.1.0", "desk", .Some("t".repeat(5000))).len() < 512
+    assert hello(quotes, quotes, quotes, .Some(quotes.clone())).len() < 512
+}
+
+priv fn broken(text: str) -> str {
+    try { let _ = read_frame(text)?; "" } catch { Malformed { why } => why }
+}
+
+priv const WELCOME: str = r#"{"type":"welcome","protocol":"rex.control.v1","limits":{"max_message_bytes":1048576},"client":{"id":"client:1","reconnect_token":"token-1"},"api_revision":31,"api_server_revision":31}"#
+
+priv fn welcomed(text: str) -> Welcome fails { Malformed } {
+    match move read_frame(text)? {
+        .Welcome(welcome) => welcome,
+        _ => fail Malformed { why: "not a welcome" },
+    }
+}
+
+test "a welcome" {
+    assert welcomed(WELCOME)? == Welcome { reconnect_token: "token-1", max_message_bytes: 1048576 }
+    let resumed = welcomed(r#"{"type":"welcome","protocol":"rex.control.v1","client":{"id":"client:1","reconnect_token":"token-1","resumed":true},"api_server_revision":31,"features":["x"]}"#)?
+    assert resumed.max_message_bytes == 65536
+    assert broken(WELCOME.replace("control.v1", "control.v2")).contains("protocol")
+}
+
+priv fn answered(text: str) -> str {
+    try {
+        match read_frame(text)? {
+            .Answer { id, seq, result } => match result {
+                .Ok(payload) => "$id/$seq ok ${payload.encode()}",
+                .Err(error) => "$id/$seq ${error.code} ${error.status} ${error.message}",
+            },
+            _ => "not an answer",
+        }
+    } catch { Malformed { why } => "malformed: $why" }
+}
+
+test "answers" {
+    assert answered(r#"{"type":"response","id":"1","seq":4,"payload":{"a":[1,2]}}"#) == r#"1/4 ok {"a":[1,2]}"#
+    assert answered(r#"{"type":"response","id":"2","seq":0,"error":{"code":"method_not_found","message":"no handler","status":404}}"#) == "2/0 method_not_found 404 no handler"
+    assert answered(r#"{"type":"response","id":"3"}"#) == "3/0 ok null"
+    assert answered(r#"{"type":"response","id":"4","payload":{},"error":{}}"#) == "4/0 internal 0 "
+    assert answered(r#"{"type":"response","id":"5","error":null,"payload":{}}"#) == "5/0 ok {}"
+}
+
+test "an answer to an id this client never sent is malformed" {
+    for id in [r#""""#, r#""x""#, "7", r#""-1""#, r#""18446744073709551616""#, "null"] {
+        assert answered("{\"type\":\"response\",\"id\":$id,\"payload\":{}}").starts_with("malformed")
+    }
+}
+
+test "what isn't a frame is malformed, and an unknown type is not" {
+    for text in ["", "null", "[]", "1", r#""x""#, "{}", r#"{"type":5}"#, r#"{"type":null}"#, r#"{"type":"event"}"#, r#"{"type":"event","seq":1}"#, r#"{"type":"event","payload":{"type":"bell"}}"#, r#"{"type":"event","seq":-1,"payload":{"type":"x"}}"#, r#"{"type":"welcome"} x"#, r#"{"type":"welcome","protocol":"rex.control.v1"}"#] {
+        assert !broken(text).is_empty()
+    }
+    assert try { read_frame(r#"{"type":"greeting","x":[null]}"#)? is .Unknown } catch { Malformed { .. } => false }
+}

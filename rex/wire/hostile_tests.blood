@@ -1,0 +1,87 @@
+namespace rex.wire
+
+priv fn samples() -> Vec<str> {
+    [
+        WELCOME,
+        "{\"type\":\"response\",\"id\":\"1\",\"seq\":4,\"payload\":{\"view\":${view_text()}}}",
+        r#"{"type":"event","seq":9,"payload":{"type":"client_prompt_requested","payload":{"call_id":"c","prompt":{"kind":"pick","title":"Stage files","placeholder":"Filter","value":"no","confirm":"Stage","multiple":true,"items":[{"id":"README.md","title":"README.md","icon":"document","detail":"??","selected":true},{"id":"docs/notes.md","title":"notes.md","subtitle":"docs"}]}}}}"#,
+        r#"{"type":"event","seq":9,"payload":{"type":"session_event","payload":{"session_id":"s","event":{"type":"block_event","payload":{"block_id":"b","creator_name":"com.superlogical.terminal","name":"title_changed","payload":{"title":"café \"x\""}}}}}}"#
+    ]
+}
+
+test "a message cut short at any byte is malformed" {
+    for text in samples() {
+        assert broken(text) == ""
+        for end in 0..text.len() {
+            if text.is_char_boundary(end) { assert !broken(text[0..end]).is_empty() }
+        }
+    }
+}
+
+priv fn read_everything(v: std.json.Value) {
+    let _ = try read_view(v)
+    let _ = try read_bootstrap(v)
+    let _ = try read_attached(v)
+    let _ = try read_sessions(v)
+    let _ = try read_hosts(v)
+    let _ = try read_created(v)
+    let _ = try read_ticket(v)
+    let _ = try read_status(v)
+    let _ = try read_blob(v)
+    let _ = try read_title(v)
+    let _ = try read_program(v)
+    let _ = try read_text(v)
+    let _ = try read_keymap(v)
+    let _ = try read_client_actions(v)
+}
+
+test "readers never trap on JSON of another shape" {
+    let odd = ["null", "true", "-1", "1e999", "0.5", "18446744073709551616", r#""""#, r#""x""#, "[]", "[null]", "[[],{}]", "{}", r#"{"split":{}}"#]
+    let shapes = [
+        view_text()
+        KEYMAP
+        bootstrap_text()
+        r#"{"records":[{"state":"working","progress":45,"app":"a"}]}"#
+        r#"{"session_id":"s","initial_windows":[{"window_id":"w","block_ids":["b"]}]}"#
+        r#"{"client_actions":[{"action":"a","args":{}}]}"#
+        r#"{"id":7,"data":"a","content":"a","total":1,"eof":true,"ticket":"x","columns":1,"rows":1}"#
+    ]
+    let tried: u64 = 0
+    for shape in shapes {
+        let text = shape.clone()
+        let at: u64 = 0
+        while std.text.find_sub_in(text, at, text.len(), "\":") is .Some(colon) {
+            let start = colon + 2
+            let end = start
+            let cursor = std.json.Cursor.new(text[start..text.len()])
+            try { cursor.skip_value()?; end = start + cursor.offset() } catch {
+                std.json.Bad { .. } => end = std.text.skip_bytes(text, start, { b => b != ',' && b != '}' && b != ']' })
+            }
+            for other in odd {
+                let changed = "${text[0..start]}$other${text[end..text.len()]}"
+                read_everything(value(changed)?)
+                tried += 1
+            }
+            at = start
+        }
+    }
+    assert tried > 1000
+}
+
+test "frames never trap on noise" {
+    let pieces = samples()
+    verify.property(seed: 5, trials: 3000) { mut t =>
+        let text = pieces[t.pick(pieces.len())].clone()
+        for _ in 0..t.pick(4) + 1 {
+            let at = text.floor_char_boundary(t.pick(text.len() + 1))
+            let end = text.floor_char_boundary(std.num.min(at + t.pick(6), text.len()))
+            let noise = ["", "\"", "{", "}", "[", "]", ",", ":", "null", "-", "9", "\\", "\\ud800", "\u{0}", "é"]
+            let piece = noise[t.pick(noise.len())].clone()
+            text = "${text[0..at]}$piece${text[std.num.max(end, at)..text.len()]}"
+        }
+        try {
+            if read_frame(text)? is .Answer { id: _, seq: _, result: .Ok(payload) } { read_everything(payload) }
+            true
+        } catch { Malformed { why } => !why.is_empty() }
+    }
+}

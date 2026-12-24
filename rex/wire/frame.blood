@@ -1,0 +1,118 @@
+namespace rex.wire
+
+pub const CONTROL_PROTOCOL: str = "rex.control.v1"
+pub const API_REVISION: u32 = 31u32
+
+priv const HELLO_LIMIT: u64 = 512
+priv const LEAST_MESSAGE_BYTES: u64 = 65536
+
+// A layout node takes two levels of JSON, so a view at MAX_NESTING goes past std.json.MAX_DEPTH.
+priv const MAX_JSON_DEPTH: u64 = 160
+
+/// A frame from the server that isn't what the protocol says it is.
+@derive(Eq, Show)
+pub struct Malformed { why: str }
+
+@derive(Eq, Show)
+pub struct Welcome {
+    /// Secret. Never log it.
+    reconnect_token: str
+    max_message_bytes: u64
+}
+
+@derive(Eq, Show)
+pub struct ServerError {
+    code: str
+    message: str
+    status: u32
+}
+
+pub enum Frame {
+    Welcome(Welcome),
+    /// `seq` is the last event the server queued before it ran the request.
+    Answer { id: u64, seq: u64, result: Result<std.json.Value, ServerError> },
+    Event { seq: u64, event: Event },
+    Unknown,
+}
+
+// The server refuses a first message that is too long. Without the token the connection starts afresh.
+pub fn hello(name: str, version: str, label: str, reconnect_token: Option<str>) -> str {
+    let full = hello_text(name, version, label, reconnect_token)
+    if full.len() < HELLO_LIMIT { return full }
+    let unlabelled = hello_text(name, version, "", reconnect_token)
+    if unlabelled.len() < HELLO_LIMIT { return unlabelled }
+    hello_text(name, version, "", .None)
+}
+
+priv fn hello_text(name: str, version: str, label: str, reconnect_token: Option<str>) -> str {
+    let w = std.json.Writer.new()
+    w.object() { mut w =>
+        w.field_str("type", "hello")
+        w.field("api_revision", API_REVISION)
+        w.field("api_min_revision", API_REVISION)
+        w.field_opt("reconnect_token", reconnect_token)
+        w.field_object("client") { mut w =>
+            w.field_str("kind", "app")
+            w.field_str("platform", "linux")
+            w.field_str("name", short_name(name))
+            w.field_str("version", short_name(version))
+            let shown = short_name(label)
+            if !shown.is_empty() { w.field_str("label", shown) }
+        }
+    }
+    w.finish()
+}
+
+fn short_name(text: str) -> str {
+    let clean = ""
+    for c in text.chars() {
+        if is_control(c) { continue }
+        let next = std.text.from_scalar(c)
+        if clean.len() + next.len() > 64 { break }
+        clean.push(next)
+    }
+    clean
+}
+
+pub fn read_frame(text: str) -> Frame fails { Malformed } {
+    let frame = std.json.decode_value_bytes(text, MAX_JSON_DEPTH) ?? fail Malformed { why: "the message isn't valid JSON" }
+    match need_str(frame, "type")? {
+        "welcome" => .Welcome(read_welcome(frame)?),
+        "response" => {
+            let id_text = need_str(frame, "id")?
+            let id = std.num.parse_u64(id_text) ?? fail Malformed { why: "the id of a response isn't one of ours" }
+            let seq = opt_u64(frame, "seq")? ?? 0
+            let result: Result<std.json.Value, ServerError> = match present(frame, "error") {
+                .Some(error) => .Err(read_error(error)?),
+                .None => .Ok(take_field(move frame, "payload")),
+            }
+            .Answer { id, seq, result }
+        }
+        "event" => {
+            let event = need(frame, "payload")?
+            .Event { seq: need_u64(frame, "seq")?, event: read_event(need_str(event, "type")?, event) }
+        }
+        _ => .Unknown,
+    }
+}
+
+priv fn read_welcome(frame: std.json.Value) -> Welcome fails { Malformed } {
+    if need_str(frame, "protocol")? != CONTROL_PROTOCOL { fail Malformed { why: "the server speaks another protocol" } }
+    let limit: Option<u64> = match present(frame, "limits") {
+        .Some(limits) => opt_u64(limits, "max_message_bytes")?,
+        .None => .None,
+    }
+    Welcome {
+        reconnect_token: need_str(need(frame, "client")?, "reconnect_token")?
+        max_message_bytes: limit ?? LEAST_MESSAGE_BYTES
+    }
+}
+
+priv fn read_error(error: std.json.Value) -> ServerError fails { Malformed } {
+    if !error.is_object() { fail wrong("error") }
+    ServerError {
+        code: opt_str(error, "code")? ?? "internal"
+        message: opt_str(error, "message")? ?? ""
+        status: opt_u32(error, "status")?
+    }
+}

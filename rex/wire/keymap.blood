@@ -1,15 +1,13 @@
 namespace rex.wire
 
-/// `keys` holds one chord per element; more than one is a sequence.
 @derive(Eq, Show)
 pub struct Binding {
+    /// One chord per element. More than one is a sequence.
     keys: Vec<str>
     action: str
-    /// JSON text of an object.
     args: str = "{}"
-    /// The key mode it belongs to. `.None` is always active.
     mode: Option<str> = .None
-    /// Where it came from: a layer's name or `file:line`.
+    /// A layer's name or `file:line`.
     source: str = ""
 }
 
@@ -20,7 +18,6 @@ pub struct Removal {
     mode: Option<str> = .None
 }
 
-/// Shortcuts from one place, sent to the server to be resolved with the rest.
 @derive(Eq, Show)
 pub struct KeyLayer {
     name: str
@@ -28,15 +25,9 @@ pub struct KeyLayer {
     removals: Vec<Removal>
 }
 
+/// Who runs it: this program, a server's configuration file, or a type of block.
 @derive(Copy, Eq, Show)
-pub enum ActionKind {
-    /// The client performs it.
-    Client,
-    /// Defined with `rex.action` in a server's configuration file.
-    Lua,
-    /// Declared by a block type.
-    Block,
-}
+pub enum ActionKind { Client, Lua, Block }
 
 @derive(Eq, Show)
 pub struct ActionInfo {
@@ -45,13 +36,10 @@ pub struct ActionInfo {
     kind: ActionKind
     category: str = ""
     description: str = ""
-    /// Extra words to find it by, separated by spaces.
     keywords: str = ""
-    /// Holding its key runs it again.
     repeats: bool = false
-    /// JSON Schema of the arguments, or empty when it takes none.
+    /// A JSON Schema, or empty when it takes none.
     args_schema: str = ""
-    /// Whether the schema has a required argument, so it can't run from a bare list.
     needs_args: bool = false
 }
 
@@ -63,11 +51,6 @@ pub struct KeyMode {
     blocked: Vec<Vec<str>>
 }
 
-/// Whether Rex takes it for the name of a mode. It refuses a whole request with another one in it.
-pub fn is_mode_name(text: str) -> bool {
-    !text.is_empty() && std.text.skip_bytes(text, 0, { byte => byte >= 'a' && byte <= 'z' || std.text.is_ascii_digit(byte) || byte == '_' || byte == '-' }) == text.len()
-}
-
 @derive(Copy, Eq, Show)
 pub enum Severity { Warning, Error }
 
@@ -77,13 +60,11 @@ pub struct Diagnostic {
     message: str
     source: str = ""
     key: str = ""
-    /// The action's name as it was written. Empty when the problem isn't about one.
     action: str = ""
-    /// The mode that the key is in.
     mode: Option<str> = .None
 }
 
-/// A resolved keymap. `bindings` are in the order to try them.
+/// `bindings` are in the order to try them.
 @derive(Eq, Show)
 pub struct Keymap {
     bindings: Vec<Binding>
@@ -97,18 +78,182 @@ pub struct Keymap {
     is_cut: bool = false
 }
 
-@derive(Copy, Eq, Show)
-pub enum KeyMotion { Press, Repeat, Release }
+// A person's config has far less than each of these. The time to find out which shortcuts work grows
+// with the square of their number: 500 of them take 5 ms at worst.
+pub const MAX_BINDINGS: u64 = 500
+priv const MAX_SEQUENCE: u64 = 5
+priv const MAX_KEY: u64 = 200
+priv const MAX_MODE_NAME: u64 = 200
+priv const MAX_ACTIONS: u64 = 2000
+priv const MAX_MODES: u64 = 100
+priv const MAX_BLOCKED: u64 = 100
+pub const MAX_DIAGNOSTICS: u64 = 200
 
-/// A key as `client.key` and `block.event` want it.
-@derive(Eq, Show)
-pub struct KeyPress {
-    /// W3C physical key in snake case, such as `key_a` or `arrow_up`.
-    key: str
-    /// Joined with `+` in the order shift, ctrl, alt, super.
-    mods: str = ""
-    consumed_mods: str = ""
-    text: str = ""
-    unshifted_codepoint: u32 = 0u32
-    motion: KeyMotion = .Press
+pub fn read_keymap(v: std.json.Value) -> Keymap fails { Malformed } {
+    let config = need(v, "config")?
+    Keymap {
+        bindings: read_bindings(v)?
+        actions: read_actions(v)?
+        modes: read_modes(v)?
+        diagnostics: [read_diagnostic(item)? for item in items(v, "diagnostics", MAX_DIAGNOSTICS)?]
+        config_path: need_str(config, "path")?
+        config_hash: need_str(config, "hash")?
+        instance_id: need_str(config, "instance_id")?
+        is_cut: items(v, "bindings")?.len() > MAX_BINDINGS
+    }
+}
+
+priv fn read_bindings(v: std.json.Value) -> Vec<Binding> fails { Malformed } {
+    let bindings: Vec<Binding> = []
+    for binding in items(v, "bindings", MAX_BINDINGS)? {
+        let keys = strings(binding, "keys")?
+        let mode = opt_id(binding, "mode")?
+        if !can_be_pressed(keys) || mode is .Some(name) && !can_be_mode(name) { continue }
+        bindings.push(Binding {
+            keys
+            action: need_str(binding, "action")?
+            args: json_or(binding, "args", "{}")
+            mode
+            source: shortened(opt_str(binding, "source")? ?? "", 1000)
+        })
+    }
+    bindings
+}
+
+priv fn can_be_pressed(keys: Vec<str>) -> bool {
+    !keys.is_empty() && keys.len() <= MAX_SEQUENCE && keys.all({ key => key.len() <= MAX_KEY })
+}
+
+priv fn can_be_mode(name: str) -> bool { name.len() <= MAX_MODE_NAME && is_mode_name(name) }
+
+/// Rex refuses a whole request that has another name for a mode in it.
+pub fn is_mode_name(text: str) -> bool {
+    !text.is_empty() && std.bytes.of_str(text).all({ byte =>
+        byte >= 'a' && byte <= 'z' || std.text.is_ascii_digit(byte) || byte == '_' || byte == '-'
+    })
+}
+
+priv fn read_actions(v: std.json.Value) -> Vec<ActionInfo> fails { Malformed } {
+    let actions: Vec<ActionInfo> = []
+    for action in items(v, "actions", MAX_ACTIONS)? {
+        let kind: ActionKind = match opt_str(action, "kind")? ?? "" {
+            "client" => .Client,
+            "lua" => .Lua,
+            "block" => .Block,
+            _ => continue,
+        }
+        actions.push(ActionInfo {
+            name: need_id(action, "name")?
+            title: opt_str(action, "title")? ?? ""
+            kind
+            category: opt_str(action, "category")? ?? ""
+            description: opt_str(action, "description")? ?? ""
+            keywords: opt_str(action, "keywords")? ?? ""
+            repeats: opt_bool(action, "repeats")?
+            args_schema: json_or(action, "args", "")
+            needs_args: match present(action, "args") {
+                .Some(schema) => !strings(schema, "required")?.is_empty(),
+                .None => false,
+            }
+        })
+    }
+    actions
+}
+
+priv fn read_modes(v: std.json.Value) -> Vec<KeyMode> fails { Malformed } {
+    let modes: Vec<KeyMode> = []
+    for mode in items(v, "modes", MAX_MODES)? {
+        let name = need_id(mode, "name")?
+        if !can_be_mode(name) { continue }
+        let blocked = [string_list(keys, "blocked")? for keys in items(mode, "blocked", MAX_BLOCKED)?]
+        blocked.retain { keys => can_be_pressed(keys) }
+        modes.push(KeyMode { name, exclusive: opt_bool(mode, "exclusive")?, blocked })
+    }
+    modes
+}
+
+priv fn read_diagnostic(item: std.json.Value) -> Diagnostic fails { Malformed } {
+    Diagnostic {
+        severity: if (opt_str(item, "severity")? ?? "") == "error" { .Error } else { .Warning }
+        message: shortened(need_str(item, "message")?, 4000)
+        source: shortened(opt_str(item, "source")? ?? "", 1000)
+        key: shortened(opt_str(item, "key")? ?? "", 200)
+        action: shortened(opt_str(item, "action")? ?? "", 1000)
+        mode: opt_id(item, "mode")?.map({ move name => shortened(name, MAX_MODE_NAME) })
+    }
+}
+
+priv fn shortened(text: str, most: u64) -> str {
+    if text.len() <= most { return text.clone() }
+    text[0..std.text.floor_char_boundary(text, most)].clone()
+}
+
+namespace rex.wire.ask
+
+/// `defaults` go below the configuration file and `overrides` above it, lowest first. Fails when an
+/// `args` or `args_schema` isn't JSON.
+pub fn keymap(
+    actions: Vec<rex.wire.ActionInfo>,
+    defaults: Vec<rex.wire.KeyLayer>,
+    overrides: Vec<rex.wire.KeyLayer>,
+) -> rex.wire.Request fails { std.json.Bad } {
+    request("client.keymap") { mut w =>
+        w.key("actions")
+        w.begin_array()
+        for action in actions { put_action(mut w, action)? }
+        w.end_array()
+        w.field_str("server_actions", "all")
+        put_layers(mut w, "defaults", defaults)?
+        put_layers(mut w, "overrides", overrides)?
+    }
+}
+
+priv fn put_action(mut w: std.json.Writer, action: rex.wire.ActionInfo) fails { std.json.Bad } {
+    w.begin_object()
+    w.field_str("name", action.name)
+    w.field_str("kind", match action.kind { .Client => "client", .Lua => "lua", .Block => "block" })
+    put_text(mut w, "title", action.title)
+    put_text(mut w, "category", action.category)
+    put_text(mut w, "description", action.description)
+    put_text(mut w, "keywords", action.keywords)
+    if action.repeats { w.field_bool("repeats", true) }
+    if !action.args_schema.is_empty() { w.field_raw("args", action.args_schema)? }
+    w.end_object()
+}
+
+priv fn put_text(mut w: std.json.Writer, field: str, text: str) {
+    if !text.is_empty() { w.field_str(field, text) }
+}
+
+priv fn put_layers(mut w: std.json.Writer, field: str, layers: Vec<rex.wire.KeyLayer>) fails { std.json.Bad } {
+    w.key(field)
+    w.begin_array()
+    for layer in layers {
+        w.begin_object()
+        w.field_str("name", layer.name)
+        w.key("bindings")
+        w.begin_array()
+        for binding in layer.bindings { put_binding(mut w, binding)? }
+        w.end_array()
+        w.field_array("removals") { mut w =>
+            for removal in layer.removals {
+                w.object() { mut w =>
+                    w.field("keys", removal.keys)
+                    w.field_opt("action", removal.action)
+                    w.field_opt("mode", removal.mode)
+                }
+            }
+        }
+        w.end_object()
+    }
+    w.end_array()
+}
+
+priv fn put_binding(mut w: std.json.Writer, binding: rex.wire.Binding) fails { std.json.Bad } {
+    w.begin_object()
+    w.field("keys", binding.keys)
+    w.field_str("action", binding.action)
+    put_args(mut w, binding.args)?
+    w.field_opt("mode", binding.mode)
+    w.end_object()
 }

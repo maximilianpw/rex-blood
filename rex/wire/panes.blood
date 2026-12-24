@@ -1,0 +1,169 @@
+namespace rex.wire
+
+/// Who owns a block now, in the answer to `own_blocks`.
+@derive(Eq, Show)
+pub struct Owned {
+    pub block_id: str
+    pub owner: Option<str>
+}
+
+pub fn read_owned(v: std.json.Value) -> Vec<Owned> fails { Malformed } {
+    [Owned { block_id: need_id(block, "block_id")?, owner: opt_id(block, "owner")? } for block in items(v, "blocks")?]
+}
+
+namespace rex.wire.ask
+
+/// Without a `command` it runs the shell of the server's user.
+priv fn put_shell(mut w: std.json.Writer, cwd: Option<str>, command: Vec<str>) {
+    w.field_object("layout") { mut w =>
+        w.field_object("block") { mut w =>
+            w.field_str("flavor", "com.superlogical.terminal.shell")
+            w.field_object("options") { mut w =>
+                w.field_opt("cwd", cwd)
+                if !command.is_empty() { w.field("command", command) }
+            }
+        }
+    }
+}
+
+/// `anchor` is the block or split to divide.
+pub fn new_split(
+    session: str,
+    anchor: str,
+    direction: rex.wire.Direction,
+    side: rex.wire.Side,
+    cwd: Option<str>,
+    command: Vec<str> = [],
+) -> rex.wire.Request {
+    in_session("session.new_split", session) { mut w =>
+        w.field_str("anchor_id", anchor)
+        put_place(mut w, direction, side)
+        put_shell(mut w, cwd, command)
+        w.field_bool("focus", true)
+    }
+}
+
+pub fn new_floating(
+    session: str,
+    bounds: rex.wire.Frac,
+    cwd: Option<str>,
+    command: Vec<str> = [],
+) -> rex.wire.Request {
+    in_session("session.new_layer", session) { mut w =>
+        put_bounds(mut w, bounds)
+        put_shell(mut w, cwd, command)
+        w.field_bool("focus", true)
+    }
+}
+
+priv fn put_direction(mut w: std.json.Writer, direction: rex.wire.Direction) {
+    w.field_str("direction", match direction { .Horizontal => "horizontal", .Vertical => "vertical" })
+}
+
+priv fn put_place(mut w: std.json.Writer, direction: rex.wire.Direction, side: rex.wire.Side) {
+    put_direction(mut w, direction)
+    w.field_str("side", match side { .Before => "before", .After => "after" })
+}
+
+priv fn put_bounds(mut w: std.json.Writer, bounds: rex.wire.Frac) {
+    w.field_array("bounds") { mut w => for side in [bounds.x, bounds.y, bounds.w, bounds.h] { w.f64(side) } }
+}
+
+pub fn focus_block(session: str, block: str) -> rex.wire.Request {
+    on_block("session.focus_block", session, block) { mut _w => }
+}
+
+/// An empty `label` brings back the server's own name.
+pub fn rename_block(session: str, block: str, label: str) -> rex.wire.Request {
+    on_block("session.set_block_label", session, block) { mut w => w.field_str("label", label) }
+}
+
+/// Lifts a pane out of the layout into a floating one.
+pub fn float_block(session: str, block: str, bounds: rex.wire.Frac) -> rex.wire.Request {
+    on_block("session.float_block", session, block) { mut w => put_bounds(mut w, bounds) }
+}
+
+/// `anchor` may be in another tab or layer.
+pub fn move_block(
+    session: str,
+    block: str,
+    anchor: str,
+    direction: rex.wire.Direction,
+    side: rex.wire.Side,
+) -> rex.wire.Request {
+    on_block("session.move_block", session, block) { mut w =>
+        w.field_str("anchor_block_id", anchor)
+        put_place(mut w, direction, side)
+    }
+}
+
+pub fn swap_blocks(session: str, block: str, other: str) -> rex.wire.Request {
+    on_block("session.swap_blocks", session, block) { mut w => w.field_str("other_block_id", other) }
+}
+
+/// `.None` switches between zoomed and not.
+pub fn zoom(session: str, block: str, zoom: Option<bool>) -> rex.wire.Request {
+    on_block("session.zoom_block", session, block) { mut w => w.field_opt("zoom", zoom) }
+}
+
+/// Moves the border between two blocks. `ratio` is the share of the side with `before`.
+pub fn resize_pane(
+    session: str,
+    direction: rex.wire.Direction,
+    before: str,
+    after: str,
+    ratio: f64,
+) -> rex.wire.Request {
+    in_session("session.resize_pane", session) { mut w =>
+        put_direction(mut w, direction)
+        w.field_str("before_block_id", before)
+        w.field_str("after_block_id", after)
+        w.field_f64("ratio", ratio)
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum LayerState {
+    Minimized,
+    Shown,
+    /// Also in front of the others.
+    Focused,
+}
+
+pub fn set_layer_state(session: str, layer: str, state: LayerState) -> rex.wire.Request {
+    in_session("session.set_layer_state", session) { mut w =>
+        w.field_str("layer_id", layer)
+        w.field_str("state", match state { .Minimized => "minimized", .Shown | .Focused => "normal" })
+        if state is .Focused { w.field_bool("focus", true) }
+    }
+}
+
+/// The server refuses `bounds` that aren't wholly inside the tab.
+pub fn resize_layer(session: str, layer: str, bounds: rex.wire.Frac) -> rex.wire.Request {
+    in_session("session.resize_layer", session) { mut w =>
+        w.field_str("layer_id", layer)
+        put_bounds(mut w, bounds)
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Claim {
+    Take,
+    /// Own those that nobody does, and wait in line for the rest.
+    Request,
+}
+
+/// `.None` for no blocks, because an empty list claims every block in the session.
+pub fn own_blocks(session: str, blocks: [str], claim: Claim) -> Option<rex.wire.Request> {
+    if blocks.is_empty() { return .None }
+    .Some(in_session("session.own_block", session) { mut w =>
+        put_strings(mut w, "block_ids", blocks)
+        w.field_str("mode", match claim { .Take => "take", .Request => "request" })
+    })
+}
+
+/// `.None` for no blocks, because an empty list gives up every block in the session.
+pub fn disown_blocks(session: str, blocks: [str]) -> Option<rex.wire.Request> {
+    if blocks.is_empty() { return .None }
+    .Some(in_session("session.disown_block", session) { mut w => put_strings(mut w, "block_ids", blocks) })
+}
