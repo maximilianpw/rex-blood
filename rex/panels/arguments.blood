@@ -1,0 +1,190 @@
+namespace rex.panels
+
+@derive(Eq, Show)
+priv enum Accepts {
+    Text
+    Number { whole: bool, least: Option<f64>, most: Option<f64> }
+    /// What it is called, and its JSON.
+    OneOf(Vec<(str, str)>)
+    /// JSON. `text` takes anything else as text.
+    Json { text: bool }
+}
+
+@derive(Eq, Show)
+priv struct Argument { name: str, label: str, help: str, accepts: Accepts }
+
+/// Asks for what an action needs, one argument after another, and runs it.
+struct ArgumentsPanel {
+    action: str
+    title: str
+    arguments: Vec<Argument>
+    /// The JSON of those answered so far. The next one is asked for.
+    given: Vec<str> = []
+    field: rex.chrome.Field
+    /// For an argument that is one of several.
+    picker: Picker
+    /// Someone tried to go on, so what is wrong shows from now on.
+    tried: bool = false
+}
+
+/// `schema` is the JSON Schema of the action's arguments. Those that may be left out aren't asked for.
+fn ArgumentsPanel.new(action: str, title: str, schema: str) -> ArgumentsPanel {
+    ArgumentsPanel {
+        action: action.clone(),
+        title: std.text.strip_suffix(title, "…") ?? title,
+        arguments: needed(schema),
+        field: rex.chrome.Field.empty(),
+        picker: Picker.new(),
+    }
+}
+
+priv fn needed(schema: str) -> Vec<Argument> {
+    let root = std.json.Value.parse(schema) catch { std.json.Bad { .. } => return [] }
+    let .Some(names) = root.get_view("required") else { return [] }
+    let found: Vec<Argument> = []
+    for i in 0..names.len() {
+        let .Some(given) = names.at_view(i) else { continue }
+        let .Some(name) = given.as_str() else { continue }
+        found.push(if root.get_view("properties") is .Some(all) && all.get_view(name) is .Some(rules) {
+            let title = said(rules, "title", 60)
+            Argument { name, label: if title.is_empty() { readable(name) } else { title }, help: said(rules, "description", 160), accepts: accepted(rules) }
+        } else {
+            Argument { name, label: readable(name), help: "", accepts: .Json { text: true } }
+        })
+    }
+    found
+}
+
+priv fn said(rules: std.json.Value, key: str, most: u64) -> str {
+    if rules.get_view(key) is .Some(text) { rex.model.clean_text(text.as_str() ?? "", most) } else { "" }
+}
+
+/// `new_name` is `New name`.
+priv fn readable(name: str) -> str {
+    let clean = rex.model.clean_text(name.replace("_", " "), 60)
+    let first = std.text.floor_char_boundary(clean, std.num.min(clean.len(), 1))
+    "${std.text.upper(clean[..first])}${clean[first..]}"
+}
+
+priv fn accepted(rules: std.json.Value) -> Accepts {
+    if rules.get_view("enum") is .Some(values) && values.len() > 0 {
+        let options: Vec<(str, str)> = []
+        for i in 0..values.len() {
+            if values.at_view(i) is .Some(value) { options.push((rex.model.clean_text(value.as_str() ?? value.encode(), 160), value.encode())) }
+        }
+        return .OneOf(options)
+    }
+    match said(rules, "type", 20) {
+        "string" => .Text,
+        "number" => .Number { whole: false, least: limit(rules, "minimum"), most: limit(rules, "maximum") },
+        "integer" => .Number { whole: true, least: limit(rules, "minimum"), most: limit(rules, "maximum") },
+        "boolean" => .OneOf([("Yes", "true"), ("No", "false")]),
+        "object" | "array" => .Json { text: false },
+        _ => .Json { text: true },
+    }
+}
+
+priv fn limit(rules: std.json.Value, key: str) -> Option<f64> { rules.get_view(key)?.as_f64() }
+
+priv fn in_quotes(text: str) -> str {
+    let w = std.json.Writer.new()
+    w.str(text)
+    w.finish()
+}
+
+/// The JSON of what was typed, or a sentence that says what is wrong with it.
+priv fn Accepts.read(accepts: Accepts, typed: str) -> Result<str, str> {
+    let text = typed.trim()
+    let value = try std.json.Value.parse(text)
+    match accepts {
+        .Text => if typed.is_empty() { .Err("Type something.") } else { .Ok(in_quotes(typed)) },
+        .Number { whole, least, most } => {
+            let wanted = number_wanted(whole, least, most)
+            let .Some(number) = value.ok() else { return .Err(wanted) }
+            let .Some(size) = number.as_f64() else { return .Err(wanted) }
+            let fits = (!whole || std.f64.round(size) == size) && size >= (least ?? size) && size <= (most ?? size)
+            if fits { .Ok(text) } else { .Err(wanted) }
+        },
+        .Json { text: or_text } => if text.is_empty() {
+            .Err("Type something.")
+        } else if value.is_ok() {
+            .Ok(text)
+        } else if or_text {
+            .Ok(in_quotes(typed))
+        } else {
+            .Err("This has to be JSON, such as {\"name\": 1} or [1, 2].")
+        },
+        .OneOf(_) => .Err("Choose one."),
+    }
+}
+
+priv fn number_wanted(whole: bool, least: Option<f64>, most: Option<f64>) -> str {
+    let kind = if whole { "a whole number" } else { "a number" }
+    match (least, most) {
+        (.Some(from), .Some(to)) => "This has to be $kind from ${number(from)} to ${number(to)}.",
+        (.Some(from), .None) => "This has to be $kind that is at least ${number(from)}.",
+        (.None, .Some(to)) => "This has to be $kind that is at most ${number(to)}.",
+        (.None, .None) => "This has to be $kind.",
+    }
+}
+
+priv fn ArgumentsPanel.items(panel: ArgumentsPanel) -> Vec<Item> {
+    let .OneOf(options) = panel.arguments[panel.given.len()].accepts else { return [] }
+    [Item { key: "value:${option.1}", label: option.0.clone(), leads: .Item(option.1.clone()) } for option in options]
+}
+
+fn ArgumentsPanel.overlay(panel: ArgumentsPanel) -> rex.chrome.Overlay {
+    let argument = panel.arguments[panel.given.len()]
+    if argument.accepts is .OneOf(_) {
+        return .List(panel.picker.list(panel.items(), Frame { title: "${panel.title}: ${argument.label}", heading: true, hint: argument.help.clone(), empty: "" }))
+    }
+    .Entry(rex.chrome.Entry {
+        title: panel.title.clone(),
+        label: argument.label.clone(),
+        field: panel.field.clone(),
+        placeholder: argument.help.clone(),
+        accept: if panel.given.len() + 1 == panel.arguments.len() { "Run" } else { "Next" },
+        problem: if panel.tried { argument.accepts.read(panel.field.text).err() ?? "" } else { "" },
+    })
+}
+
+fn ArgumentsPanel.tell(mut panel: ArgumentsPanel, input: Input, mut does: Vec<Does>) -> After {
+    if input is .Stroke(.Tab { back: true }) {
+        if panel.given.try_pop() is .Some(_) { panel.start_over() }
+        return .Stay
+    }
+    let accepts = panel.arguments[panel.given.len()].accepts.clone()
+    if accepts is .OneOf(_) {
+        return match panel.picker.tell(input, panel.items(), mut does) {
+            .Entered(.Some(item)) | .Clicked(item) => if item.leads is .Item(json) { panel.go_on(json, mut does) } else { .Stay },
+            .Entered(.None) | .Tabbed(_) | .Nothing => .Stay,
+        }
+    }
+    match input {
+        .Stroke(.Accept) => {
+            panel.tried = true
+            if accepts.read(panel.field.text) is .Ok(json) { return panel.go_on(json, mut does) }
+        },
+        .Stroke(stroke) => { let _ = edit(mut panel.field, stroke, mut does) },
+        .Paste(text) => insert(mut panel.field, text),
+        .Row { .. } | .Hover { .. } | .Page { .. } | .Change { .. } => {},
+    }
+    .Stay
+}
+
+priv fn ArgumentsPanel.start_over(mut panel: ArgumentsPanel) {
+    panel.field = rex.chrome.Field.empty()
+    panel.picker = Picker.new()
+    panel.tried = false
+}
+
+priv fn ArgumentsPanel.go_on(mut panel: ArgumentsPanel, json: str, mut does: Vec<Does>) -> After {
+    panel.given.push(json.clone())
+    if panel.given.len() < panel.arguments.len() {
+        panel.start_over()
+        return .Stay
+    }
+    let parts = ["${in_quotes(panel.arguments[i].name)}:${panel.given[i]}" for i in 0..panel.given.len()]
+    does.push(.Invoke { action: panel.action.clone(), args: "{${std.text.join(parts, ",")}}" })
+    .Close
+}
