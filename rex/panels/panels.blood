@@ -5,8 +5,8 @@ namespace rex.panels
 pub enum Does {
     /// Not asked about yet, like everything else here but `Confirmed`.
     Run(rex.keys.Command)
-    /// A server's own action. `args` is JSON.
-    Invoke { action: str, args: str }
+    /// A server's own action, of the host that was on show when it was chosen. `args` is JSON.
+    Invoke { host: Option<rex.link.HostId>, action: str, args: str }
     Show { host: rex.link.HostId, session: str, window: Option<str> }
     /// Shows this pane, wherever it is, and gives it the focus.
     GoTo(rex.client.Spot)
@@ -27,7 +27,7 @@ pub enum Does {
     MoveHost { host: rex.link.HostId, before: Option<rex.link.HostId> }
     /// Shows a theme without keeping it, while the chooser is open. `.None` goes back.
     TryTheme(Option<str>)
-    Answer { call_id: str, answer: rex.client.Answer }
+    Answer { host: rex.link.HostId, call_id: str, answer: rex.client.Answer }
     /// The settings that the app keeps are now these.
     Save(rex.config.State)
     Copy(str)
@@ -169,40 +169,22 @@ pub fn Panels.overlay(p: Panels, facts: Facts) -> rex.chrome.Overlay {
     }
 }
 
-/// Opens what a command of the window's own asks for: the palette, the choosers, the settings and the
-/// questions for a name. Asking for what is on top already closes it. False when the command isn't one
-/// of these, or names what it wants, as `ChooseTheme` with a name does.
-pub fn Panels.open(mut p: Panels, command: rex.keys.Command, facts: Facts) -> bool {
-    let .Some(panel) = panel_for(command, facts) else { return false }
-    if command == .EditShortcuts { p.stack.retain { open => !(open is .Settings(settings) && !settings.searches()) } }
-    p.show(move panel)
+/// Opens what a command of the window's own asks for, in place of what else is open: the palette, the choosers, the
+/// settings, the folders and the questions for a name. Asking for what is on top already closes it. False when the
+/// command isn't one of these, has nothing to act on, or names what it wants, as `ChooseTheme` with a name does.
+pub fn Panels.open(mut p: Panels, command: rex.keys.Command, facts: Facts, mut does: Vec<Does>) -> bool {
+    let asks: Vec<Does> = []
+    let .Some(panel) = panel_for(command, facts, mut asks) else { return false }
+    if p.show(move panel, facts, mut does) { does.append_move(asks) }
     true
-}
-
-/// Opens the list of every pane, tab and session, or closes it when it is on top already.
-pub fn Panels.open_go_to(mut p: Panels) { p.show(.List(Listing.new(.Anywhere))) }
-
-/// Opens the settings at the page with every problem, or closes them when that page is on top.
-pub fn Panels.open_diagnostics(mut p: Panels) {
-    p.stack.retain { open => !(open is .Settings(settings) && !settings.shows_diagnostics()) }
-    p.show(.Settings(SettingsPanel.diagnostics()))
 }
 
 /// Opens the theme chooser with `text` in its field, for when it can mean several themes. `meant` has their IDs.
 pub fn Panels.choose_theme(mut p: Panels, text: str, meant: Vec<str>, facts: Facts, mut does: Vec<Does>) {
+    p.make_way(facts, mut does)
     let chooser = ThemeChooser.new(if facts.dark { .Dark } else { .Light }, facts)
-    if p.stack.find_index({ open => open is .Themes(_) }) is .Some(at) && p.stack.try_remove(at) is .Some(.Themes(former)) { chooser.tried = former.tried }
     chooser.search(text, meant, mut does)
-    p.close_menus()
     p.stack.push(.Themes(move chooser))
-}
-
-/// Opens a browser for the folders of the focused pane's computer, or closes the one on top. It chooses a folder for
-/// the shell to change to, or a path to type when `inserts`. False when no pane has the focus.
-pub fn Panels.browse(mut p: Panels, inserts: bool, facts: Facts, mut does: Vec<Does>) -> bool {
-    let .Some(pane) = facts.pane else { return false }
-    p.show(.Folders(FolderPanel.new(pane.0, inserts, facts, mut does)))
-    true
 }
 
 /// The answer to `Does.ReadFolder`. One that nothing waits for any more is dropped.
@@ -213,13 +195,6 @@ pub fn Panels.folder_read(mut p: Panels, ask: rex.client.FolderAsk, result: Resu
         browser.answered(ask, result, mut does)
         p.stack.insert(at, .Folders(move browser)) ?? ()
     }
-}
-
-/// Opens the chooser for a port of the focused pane's host, or closes the one on top. False when no pane has the focus.
-pub fn Panels.choose_port(mut p: Panels, facts: Facts, mut does: Vec<Does>) -> bool {
-    let .Some(pane) = facts.pane else { return false }
-    p.show(.Ports(PortPanel.new(pane.0, facts, mut does)))
-    true
 }
 
 /// What is known by now of the ports that `Does.ReadPorts` asked for. False when nothing shows them any more.
@@ -233,19 +208,40 @@ pub fn Panels.ports_read(mut p: Panels, pane: rex.link.PaneId, result: Result<re
     true
 }
 
-priv fn Panels.show(mut p: Panels, move panel: Panel) {
+/// True when `panel` is open now, and not one like it that was open before.
+priv fn Panels.show(mut p: Panels, move panel: Panel, facts: Facts, mut does: Vec<Does>) -> bool {
     p.close_menus()
-    let .Some(at) = p.stack.find_index({ open => same_panel(open, panel) }) else {
-        p.stack.push(move panel)
-        return
+    let at = p.stack.find_index { open => same_panel(open, panel) }
+    if at is .Some(i) && i + 1 == p.stack.len() {
+        if p.stack.try_pop() is .Some(open) { give_up(open, mut does) }
+        return false
     }
-    // The chooser stays: closing it would have to take back the theme it is trying.
-    let toggles = at + 1 == p.stack.len() && !(panel is .Themes(_))
-    if p.stack.try_remove(at) is .Some(open) && !toggles { p.stack.push(move open) }
+    let before: Option<Panel> = if at is .Some(i) { p.stack.try_remove(i) } else { .None }
+    p.make_way(facts, mut does)
+    let is_new = before is .None
+    p.stack.push(before ?? panel)
+    is_new
 }
 
-priv fn panel_for(command: rex.keys.Command, facts: Facts) -> Option<Panel> {
+/// Gives up everything but the questions of scripts, which wait for their answers.
+pub fn Panels.make_way(mut p: Panels, facts: Facts, mut does: Vec<Does>) {
+    for panel in move std.mem.take(mut p.stack) {
+        if is_of_script(panel, facts) { p.stack.push(move panel) } else { give_up(panel, mut does) }
+    }
+}
+
+priv fn panel_for(command: rex.keys.Command, facts: Facts, mut does: Vec<Does>) -> Option<Panel> {
     match command {
+        .GoToAnything => .Some(.List(Listing.new(.Anywhere))),
+        .GoToDirectory | .InsertPath => match facts.pane {
+            .Some(named) => .Some(.Folders(FolderPanel.new(named.0, command == .InsertPath, facts, mut does))),
+            .None => .None,
+        },
+        .ForwardPort => match facts.pane {
+            .Some(named) => .Some(.Ports(PortPanel.new(named.0, facts, mut does))),
+            .None => .None,
+        },
+        .OpenDiagnostics => .Some(.Settings(SettingsPanel.diagnostics())),
         .TogglePalette => .Some(.List(Listing.new(.Palette))),
         .SwitchSession => .Some(.List(Listing.new(.Sessions))),
         .SwitchHost => .Some(.List(Listing.new(.Hosts))),
@@ -290,8 +286,9 @@ priv fn same_panel(a: Panel, b: Panel) -> bool {
         .List(one) => b is .List(other) && one.kind == other.kind,
         .Folders(one) => b is .Folders(other) && one.pane == other.pane && one.inserts == other.inserts,
         .Ports(one) => b is .Ports(other) && one.pane == other.pane,
-        .Themes(_) => b is .Themes(_),
-        .Settings(_) => b is .Settings(_),
+        .Themes(one) => b is .Themes(other) && one.choosing == other.choosing,
+        // The command for the settings means them at whatever page they are.
+        .Settings(one) => b is .Settings(other) && (other.page == 0 || one.page == other.page),
         .Entry(one) => b is .Entry(other) && one.wanted == other.wanted,
         .Question(_) | .Menu(_) | .Confirm(_) | .Arguments(_) => false,
     }
@@ -317,21 +314,27 @@ pub fn Panels.ask_name(mut p: Panels, what: rex.client.Named, current: str) {
     p.stack.push(move panel)
 }
 
-/// A custom action's question. One that nobody answers is answered with `.Cancelled` when it is
-/// dismissed. It waits under anything that is being typed in or confirmed, so that it never takes keys
-/// meant for something else. One of another computer's says whose it is.
+/// A question of a custom action, or of rex-blood itself when there is no such `host`. One that nobody answers is
+/// answered with `.Cancelled` when it is dismissed. It waits under anything that is being typed in or confirmed, so
+/// that it never takes keys meant for something else. Rex-blood's own lies over those of actions, because it belongs
+/// to what the person did last. One of another computer's says whose it is.
 pub fn Panels.ask(mut p: Panels, host: rex.link.HostId, prompt: rex.wire.Prompt, facts: Facts) {
-    if p.stack.any({ open => call_of(open) == .Some(prompt.call_id.clone()) }) { return }
+    if p.stack.any({ open => call_of(open) == .Some((host, prompt.call_id.clone())) }) { return }
     p.close_menus()
+    let row = host_row(facts, host)
     let at = p.stack.len()
-    while at > 0 && !(p.stack[at - 1] is .Settings(settings) && !settings.listens()) { at -= 1 }
-    let asker = if host_row(facts, host) is .Some(row) && !row.local { row.name.clone() } else { "" }
-    p.stack.insert(at, question_panel(prompt, asker)) ?? ()
+    while at > 0 {
+        let below = p.stack[at - 1]
+        if below is .Settings(settings) && !settings.listens() && !settings.has_search() || row is .None && is_of_script(below, facts) { break }
+        at -= 1
+    }
+    let asker = if row is .Some(asking) && !asking.local { asking.name.clone() } else { "" }
+    p.stack.insert(at, question_panel(host, prompt, asker)) ?? ()
 }
 
 /// The question was answered elsewhere or withdrawn. Its title, when it was still open.
-pub fn Panels.ended(mut p: Panels, call_id: str) -> Option<str> {
-    let at = p.stack.find_index({ open => call_of(open) == .Some(call_id.clone()) })?
+pub fn Panels.ended(mut p: Panels, host: rex.link.HostId, call_id: str) -> Option<str> {
+    let at = p.stack.find_index({ open => call_of(open) == .Some((host, call_id.clone())) })?
     match p.stack.try_remove(at)? {
         .Question(question) => .Some(question.title),
         .Entry(entry) => if entry.wanted is .Answer { title, .. } { .Some(title.clone()) } else { .None },
@@ -339,20 +342,23 @@ pub fn Panels.ended(mut p: Panels, call_id: str) -> Option<str> {
     }
 }
 
-priv fn call_of(panel: Panel) -> Option<str> {
+/// Whose question it is, and its ID there. Servers count for themselves, so two may give the same.
+priv fn call_of(panel: Panel) -> Option<(rex.link.HostId, str)> {
     match panel {
-        .Question(question) => .Some(question.call_id.clone()),
-        .Entry(entry) => if entry.wanted is .Answer { call_id, .. } { .Some(call_id.clone()) } else { .None },
+        .Question(question) => .Some((question.host, question.call_id.clone())),
+        .Entry(entry) => if entry.wanted is .Answer { host, call_id, .. } { .Some((host, call_id.clone())) } else { .None },
         .List(_) | .Folders(_) | .Ports(_) | .Themes(_) | .Menu(_) | .Settings(_) | .Confirm(_) | .Arguments(_) => .None,
     }
 }
+
+priv fn is_of_script(panel: Panel, facts: Facts) -> bool { call_of(panel) is .Some((host, _)) && host_row(facts, host) is .Some(_) }
 
 pub fn Panels.close_all(mut p: Panels, mut does: Vec<Does>) {
     while p.stack.try_pop() is .Some(panel) { give_up(panel, mut does) }
 }
 
 priv fn give_up(panel: Panel, mut does: Vec<Does>) {
-    if call_of(panel) is .Some(call_id) { does.push(.Answer { call_id, answer: .Cancelled }) }
+    if call_of(panel) is .Some((host, call_id)) { does.push(.Answer { host, call_id, answer: .Cancelled }) }
     if panel is .Themes(chooser) && chooser.tried.is_some() { does.push(.TryTheme(.None)) }
 }
 
@@ -365,17 +371,32 @@ pub fn Panels.press(mut p: Panels, press: rex.keys.Press, facts: Facts, mut does
     if p.stack.is_empty() { return false }
     if p.listen(press, facts, mut does) { return true }
     let stroke = read_stroke(press)
+    if stroke == .Dismiss && p.clear_search() { return true }
     if stroke == .Other {
         match bound_command(press, facts) {
             .Some(.Close) => if !press.repeat { stroke = .Dismiss },
             .Some(.Copy) => stroke = .Copy,
             .Some(.Paste) => stroke = .Paste,
             .Some(.SelectAll) => stroke = .Edit { key: .SelectAll, mods: rex.chrome.EditMods {} },
-            .Some(command) => if makes_sense_over(command) { return false },
+            .Some(command) => {
+                let asks = asks_which_host(command, facts)
+                if asks && !press.repeat { p.make_way(facts, mut does) }
+                if asks || makes_sense_over(command, facts) { return false }
+            },
             .None => {},
         }
     }
     p.tell(.Stroke(move stroke), facts, mut does)
+    true
+}
+
+/// Escape clears what the settings look for before it closes them. False when there is nothing to clear.
+priv fn Panels.clear_search(mut p: Panels) -> bool {
+    if !(p.stack[p.stack.len() - 1] is .Settings(open) && open.has_search()) { return false }
+    let .Some(.Settings(it)) = p.stack.try_pop() else { return false }
+    let settings = it
+    settings.clear_search()
+    p.stack.push(.Settings(move settings))
     true
 }
 
@@ -389,8 +410,19 @@ priv fn Panels.listen(mut p: Panels, press: rex.keys.Press, facts: Facts, mut do
     true
 }
 
-priv fn makes_sense_over(command: rex.keys.Command) -> bool {
-    command is .TogglePalette | .SwitchSession | .SwitchHost | .OpenSettings | .ToggleFullscreen
+/// Whatever opens a panel does, since it takes the place of the one that is open. Choosing files does too.
+priv fn makes_sense_over(command: rex.keys.Command, facts: Facts) -> bool {
+    let asks: Vec<Does> = []
+    command is .ToggleFullscreen | .InsertFile || panel_for(command, facts, mut asks) is .Some(_)
+}
+
+/// Whether the client asks for a host before it runs the command. Its question takes the place of what is open.
+priv fn asks_which_host(command: rex.keys.Command, facts: Facts) -> bool {
+    match command {
+        .NewSessionOnHost => [host.host for host in facts.hosts if host.phase is .Online].len() > 1,
+        .DisconnectHost { host: .None } => facts.commands.any { row => row.command == .Some(command.clone()) },
+        _ => false,
+    }
 }
 
 pub fn Panels.paste(mut p: Panels, text: str, facts: Facts, mut does: Vec<Does>) {
@@ -430,7 +462,10 @@ pub fn Panels.pick_text(mut p: Panels, picked: rex.chrome.Picked) {
             .Arguments(move asking)
         }
         .Menu(menu) => .Menu(move menu),
-        .Settings(settings) => .Settings(move settings),
+        .Settings(settings) => {
+            settings.find.select(picked.anchor, picked.caret)
+            .Settings(move settings)
+        }
         .Confirm(asking) => .Confirm(move asking),
     }
     p.stack.push(move panel)
@@ -442,6 +477,7 @@ pub fn Panels.on(mut p: Panels, intent: rex.chrome.Intent, facts: Facts, mut doe
         .Hover { id } => p.tell(.Hover { id }, facts, mut does),
         .Page { index } => p.tell(.Page { index }, facts, mut does),
         .Change { id, to } => p.tell(.Change { id, to }, facts, mut does),
+        .SearchSettings => p.tell(.SearchSettings, facts, mut does),
         .Accept => p.tell(.Stroke(.Accept), facts, mut does),
         .Dismiss => p.tell(.Stroke(.Dismiss), facts, mut does),
         _ => {},

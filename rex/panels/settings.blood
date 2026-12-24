@@ -19,16 +19,18 @@ struct SettingsPanel {
     page: u64 = 0
     /// The row that the keyboard is on, or 0.
     focused: u64 = 0
+    /// What to look for on every page. While there is something, what it finds is on show instead of the page.
+    find: rex.chrome.Field
+    /// Whether a click took the keyboard to `find` on the shortcuts page, which has a search of its own.
+    finding: bool = false
     search: ShortcutSearch
 }
 
-fn SettingsPanel.new() -> SettingsPanel { SettingsPanel { search: ShortcutSearch { text: rex.chrome.Field.empty() } } }
+fn SettingsPanel.new() -> SettingsPanel { SettingsPanel { find: rex.chrome.Field.empty(), search: ShortcutSearch { text: rex.chrome.Field.empty() } } }
 
 fn SettingsPanel.diagnostics() -> SettingsPanel { SettingsPanel { page: PAGES.len() - 2, ..SettingsPanel.new() } }
 
 fn SettingsPanel.shortcuts() -> SettingsPanel { SettingsPanel { page: PAGES.len() - 3, ..SettingsPanel.new() } }
-
-fn SettingsPanel.shows_diagnostics(settings: SettingsPanel) -> bool { PAGES[settings.page].0 == .Diagnostics }
 
 /// Declares the rows of the page, and carries the change into `state`.
 priv fn SettingsPanel.board(settings: SettingsPanel, facts: Facts, change: Option<(u64, rex.chrome.Change)>, mut state: rex.config.State) -> Board {
@@ -48,17 +50,72 @@ priv fn SettingsPanel.board(settings: SettingsPanel, facts: Facts, change: Optio
 }
 
 fn SettingsPanel.overlay(settings: SettingsPanel, facts: Facts) -> rex.chrome.Overlay {
-    let state = facts.state.clone()
-    let board = settings.board(facts, .None, mut state)
     let problems = count_problems(facts)
-    let managed = board.sections.any { section => section.rows.any({ row => row.managed }) }
-    .Settings(rex.chrome.Settings {
-        pages: [if page.0 == .Diagnostics && problems > 0 { "${page.1} ($problems)" } else { page.1.clone() } for page in PAGES],
-        page: settings.page,
-        focused: settings.focused,
-        sections: board.sections,
-        banner: if managed { managed_banner(facts) } else { "" },
-    })
+    let pages = [if page.0 == .Diagnostics && problems > 0 { "${page.1} ($problems)" } else { page.1.clone() } for page in PAGES]
+    let shown = rex.chrome.Settings { pages, page: settings.page, focused: settings.focused, sections: [], banner: "", search: settings.find.clone(), searching: settings.has_keys() }
+    if settings.shows_found() {
+        let found = settings.found(facts)
+        shown.page = PAGES.len()
+        shown.sections = if found.is_empty() {
+            [rex.chrome.Section { title: "", rows: [], note: "No setting matches “${std.text.trim(settings.find.text)}”." }]
+        } else {
+            [section.clone() for (_, section) in found]
+        }
+    } else {
+        let state = facts.state.clone()
+        shown.sections = settings.board(facts, .None, mut state).sections
+        if shown.sections.any({ section => section.rows.any({ row => row.managed }) }) { shown.banner = managed_banner(facts) }
+    }
+    .Settings(shown)
+}
+
+priv const MAX_FOUND: u64 = 60
+
+/// The rows of every page that have all the words in their title, their help or the name of their setting.
+priv fn SettingsPanel.found(settings: SettingsPanel, facts: Facts) -> Vec<(u64, rex.chrome.Section)> {
+    let terms = words(std.text.lower(settings.find.text))
+    let found: Vec<(u64, rex.chrome.Section)> = []
+    let room = MAX_FOUND
+    let more = false
+    for page in 0..PAGES.len() {
+        let state = facts.state.clone()
+        let board = SettingsPanel { page, ..SettingsPanel.new() }.board(facts, .None, mut state)
+        for section in board.sections {
+            let rows: Vec<rex.chrome.Setting> = []
+            for row in section.rows {
+                let path = if board.paths.find_index({ named => named.0 == row.id }) is .Some(at) { board.paths[at].1.clone() } else { "" }
+                let text = std.text.lower("${row.label}\n${row.help}\n$path")
+                if row.id == shortcut_filter_id() || !terms.all({ term => text.contains(term) }) { continue }
+                if room == 0 {
+                    more = true
+                    continue
+                }
+                room -= 1
+                rows.push(rex.chrome.Setting { control: .Found(value_of(row.control)), ..row.clone() })
+            }
+            if rows.is_empty() { continue }
+            let name = PAGES[page].1
+            let title = if section.title.is_empty() || section.title == name { name.clone() } else { "$name · ${section.title}" }
+            found.push((page, rex.chrome.Section { title, rows, note: "" }))
+        }
+    }
+    if more {
+        let last = found.len() - 1
+        found[last].1.note = "Only the first $MAX_FOUND are listed. Type more to find others."
+    }
+    found
+}
+
+/// What a row is set to, in words.
+priv fn value_of(control: rex.chrome.Control) -> str {
+    match control {
+        .Switch(on) => if on { "On" } else { "Off" },
+        .Choice { options, chosen } => options.get_cloned(chosen) ?? "",
+        .Stepper { text, .. } => text.clone(),
+        .Text(text) | .Button(text) | .Found(text) => text.clone(),
+        .Keys(keys) => std.text.join(keys, " then "),
+        .Theme { name, .. } => name.clone(),
+    }
 }
 
 priv fn managed_banner(facts: Facts) -> str {
@@ -70,6 +127,10 @@ priv fn managed_banner(facts: Facts) -> str {
 }
 
 fn SettingsPanel.tell(mut settings: SettingsPanel, input: Input, facts: Facts, mut does: Vec<Does>) -> After {
+    if settings.shows_found() {
+        settings.tell_found(input, facts, mut does)
+        return .Stay
+    }
     match input {
         .Page { index } => settings.go_to(index),
         .Change { id, to } => {
@@ -84,16 +145,74 @@ fn SettingsPanel.tell(mut settings: SettingsPanel, input: Input, facts: Facts, m
         .Stroke(.Edit { key: .Home, .. }) if !settings.searches() => settings.move_focus(.First, facts),
         .Stroke(.Edit { key: .End, .. }) if !settings.searches() => settings.move_focus(.Last, facts),
         .Stroke(.Type(" ")) if !settings.searches() => return settings.press(.None, facts, mut does),
-        .Stroke(stroke) => if settings.searches() { let _ = edit(mut settings.search.text, stroke, mut does) },
-        .Paste(text) => if settings.searches() { insert(mut settings.search.text, text) },
+        .Stroke(stroke) => if settings.has_keys() { settings.edit_find(stroke, facts, mut does) } else { let _ = edit(mut settings.search.text, stroke, mut does) },
+        .Paste(text) => if settings.has_keys() { settings.paste_to_find(text, facts) } else { insert(mut settings.search.text, text) },
+        .SearchSettings => {
+            settings.go_to(settings.page)
+            settings.finding = true
+        },
         .Row { .. } | .Hover { .. } => {},
     }
     .Stay
 }
 
+/// While what was found is on show: the keys go to the text, and to what was found.
+priv fn SettingsPanel.tell_found(mut settings: SettingsPanel, input: Input, facts: Facts, mut does: Vec<Does>) {
+    match input {
+        .Page { index } => settings.go_to(index),
+        .Change { id, .. } => settings.open_found(id, facts),
+        .Stroke(.Accept) => settings.open_found(settings.focused, facts),
+        .Stroke(.Move(motion)) => settings.move_focus(motion, facts),
+        .Stroke(.Tab { back }) => settings.move_focus(if back { .Up } else { .Down }, facts),
+        .Stroke(stroke) => settings.edit_find(stroke, facts, mut does),
+        .Paste(text) => settings.paste_to_find(text, facts),
+        .SearchSettings | .Row { .. } | .Hover { .. } => {},
+    }
+}
+
+priv fn SettingsPanel.edit_find(mut settings: SettingsPanel, stroke: Stroke, facts: Facts, mut does: Vec<Does>) {
+    let before = settings.find.text.clone()
+    let _ = edit(mut settings.find, stroke, mut does)
+    if settings.find.text != before { settings.focus_first(facts) }
+}
+
+priv fn SettingsPanel.paste_to_find(mut settings: SettingsPanel, text: str, facts: Facts) {
+    insert(mut settings.find, text)
+    settings.focus_first(facts)
+}
+
+priv fn SettingsPanel.focus_first(mut settings: SettingsPanel, facts: Facts) {
+    settings.focused = if settings.shows_found() && settings.rows(facts).get_cloned(0) is .Some(row) { row.id } else { 0 }
+}
+
+/// Opens the page of a row that was found, with the keyboard on the row.
+priv fn SettingsPanel.open_found(mut settings: SettingsPanel, id: u64, facts: Facts) {
+    let found = settings.found(facts)
+    let .Some(at) = found.find_index { place => place.1.rows.any({ row => row.id == id }) } else { return }
+    settings.go_to(found[at].0)
+    settings.search.text = rex.chrome.Field.empty()
+    settings.focused = id
+}
+
+/// Whether what was found on every page is on show instead of the page.
+priv fn SettingsPanel.shows_found(settings: SettingsPanel) -> bool { !words(settings.find.text).is_empty() }
+
+/// Whether typing goes to the field above the pages.
+priv fn SettingsPanel.has_keys(settings: SettingsPanel) -> bool { settings.finding || !settings.find.text.is_empty() || !settings.searches() }
+
+/// Whether there is something in the field that typing goes to.
+fn SettingsPanel.has_search(settings: SettingsPanel) -> bool { !(if settings.has_keys() { settings.find } else { settings.search.text }).text.is_empty() }
+
+fn SettingsPanel.clear_search(mut settings: SettingsPanel) {
+    if settings.has_keys() { settings.find = rex.chrome.Field.empty() } else { settings.search.text = rex.chrome.Field.empty() }
+    settings.focused = 0
+}
+
 priv fn SettingsPanel.go_to(mut settings: SettingsPanel, page: u64) {
     settings.page = page % PAGES.len()
     settings.focused = 0
+    settings.find = rex.chrome.Field.empty()
+    settings.finding = false
     settings.search.keys = .None
     settings.search.recording = .None
 }
@@ -104,8 +223,12 @@ fn SettingsPanel.searches(settings: SettingsPanel) -> bool { PAGES[settings.page
 fn SettingsPanel.listens(settings: SettingsPanel) -> bool { settings.search.keys is .Some(_) || settings.search.recording is .Some(_) }
 
 priv fn SettingsPanel.rows(settings: SettingsPanel, facts: Facts) -> Vec<rex.chrome.Setting> {
-    let state = facts.state.clone()
     let rows: Vec<rex.chrome.Setting> = []
+    if settings.shows_found() {
+        for (_, section) in settings.found(facts) { for row in section.rows { rows.push(row.clone()) } }
+        return rows
+    }
+    let state = facts.state.clone()
     for section in settings.board(facts, .None, mut state).sections { for row in section.rows { rows.push(row.clone()) } }
     rows
 }
@@ -126,14 +249,14 @@ priv fn SettingsPanel.move_focus(mut settings: SettingsPanel, motion: Motion, fa
 priv fn SettingsPanel.press(mut settings: SettingsPanel, way: Option<rex.chrome.Change>, facts: Facts, mut does: Vec<Does>) -> After {
     let rows = settings.rows(facts)
     let .Some(at) = rows.find_index { row => row.id == settings.focused } else {
-        if settings.searches() { settings.search.keys = .Some([]) }
+        if settings.searches() && !settings.finding { settings.search.keys = .Some([]) }
         return .Stay
     }
     let to: rex.chrome.Change = match rows[at].control {
         .Switch(on) => if way == .Some(if on { .More } else { .Less }) { return .Stay } else { .Toggle },
         .Choice { .. } => way ?? .More,
         .Stepper { .. } => way ?? return .Stay,
-        .Button(_) | .Theme { .. } | .Keys(_) | .Text(_) => if way is .None { .Press } else { return .Stay },
+        .Button(_) | .Theme { .. } | .Keys(_) | .Text(_) | .Found(_) => if way is .None { .Press } else { return .Stay },
     }
     settings.change(settings.focused, to, facts, mut does)
 }
@@ -146,7 +269,7 @@ priv fn SettingsPanel.change(mut settings: SettingsPanel, id: u64, to: rex.chrom
         .Some(.Text(setting)) => .Open(.Entry(EntryPanel.new(.Setting(setting), setting.text(facts.config)))),
         .Some(.Theme(choosing)) => .Open(.Themes(ThemeChooser.new(choosing, facts))),
         .Some(.List(kind)) => .Open(.List(Listing.new(kind.clone()))),
-        .Some(.AddHost) => .Open(.Entry(EntryPanel.new(.Address, ""))),
+        .Some(.Enter(wanted)) => .Open(.Entry(EntryPanel.new(wanted.clone(), ""))),
         .Some(.Listen(on)) => {
             settings.search.keys = if on { .Some([]) } else { .None }
             .Stay
@@ -223,10 +346,12 @@ priv fn appearance(mut board: Board, facts: Facts, mut state: rex.config.State) 
     let config = facts.config
     board.section("Theme")
     board.choice("appearance.mode", "Light or dark", "Automatic follows the light or dark setting of your desktop.", config.appearance.mode, [(.System, "Automatic"), (.Light, "Light"), (.Dark, "Dark")], mut state.mode)
-    board.opens("appearance.dark_theme", "Dark theme", "", .Button(theme_name(facts, config.appearance.dark_theme)), .Theme(.Dark))
-    board.opens("appearance.light_theme", "Light theme", "", .Button(theme_name(facts, config.appearance.light_theme)), .Theme(.Light))
+    let (dark, no_dark) = theme_used(facts, config.appearance.dark_theme, rex.look.default_theme(true))
+    board.opens("appearance.dark_theme", "Dark theme", no_dark, .Button(dark), .Theme(.Dark))
+    let (light, no_light) = theme_used(facts, config.appearance.light_theme, rex.look.default_theme(false))
+    board.opens("appearance.light_theme", "Light theme", no_light, .Button(light), .Theme(.Light))
     terminal_theme(mut board, facts, mut state.terminal_theme)
-    board.button("import-theme", "Add a theme", "From a Ghostty theme or an iTerm colour file. It is used at once.", .Button("Import…"), .Do(.Run(.ImportTheme { path: .None })))
+    board.button("import-theme", "Add a theme", "From a Ghostty theme or an iTerm colour file. It is used at once.", .Button("Import…"), .Enter(.ThemeFile))
     board.switch("appearance.improve_contrast", "Improve text contrast", "Corrects text that can hardly be read on its background.", config.appearance.improve_contrast, mut state.improve_contrast)
     board.section("Window")
     if board.stepper("appearance.background_opacity", "Opacity", "Less than 100% lets the desktop show through.", config.appearance.background_opacity, Steps { least: 0.0, most: 1.0, by: 0.05 }, percent(config.appearance.background_opacity)) is .Some(to) {
@@ -240,7 +365,10 @@ priv fn appearance(mut board: Board, facts: Facts, mut state: rex.config.State) 
 
 priv fn percent(share: f64) -> str { "${std.f64.round(share * 100.0).to_u64()}%" }
 
-priv fn theme_name(facts: Facts, name: str) -> str { (facts.themes.find(name) ?? rex.look.default_theme(true)).name }
+/// What a setting's theme is called, or the one in its place with a sentence that says why.
+priv fn theme_used(facts: Facts, wanted: str, instead: rex.look.Theme) -> (str, str) {
+    if facts.themes.find(wanted) is .Some(theme) { (theme.name, "") } else { (instead.name.clone(), "There is no theme called $wanted, so this one takes its place.") }
+}
 
 priv fn terminal_theme(mut board: Board, facts: Facts, mut slot: Option<rex.config.TerminalTheme>) {
     let current = facts.config.appearance.terminal_theme
@@ -252,7 +380,8 @@ priv fn terminal_theme(mut board: Board, facts: Facts, mut slot: Option<rex.conf
         slot = .Some(match to ?? 0 { 0 => .FollowWindow, 1 => .FollowServer, _ => .Named(facts.theme.clone()) })
     }
     if current is .Named(name) {
-        board.opens("appearance.terminal_theme.name", "Terminal theme", "", .Button(theme_name(facts, name)), .Theme(.Terminal))
+        let (used, missing) = theme_used(facts, name, facts.themes.find(facts.theme) ?? rex.look.default_theme(facts.dark))
+        board.opens("appearance.terminal_theme.name", "Terminal theme", missing, .Button(used), .Theme(.Terminal))
     }
 }
 
@@ -265,7 +394,7 @@ priv fn terminal(mut board: Board, facts: Facts, mut state: rex.config.State) {
     if board.stepper("font.weight", "Weight", "400 is regular, 500 medium and 700 bold.", font.weight.to_f64(), WEIGHTS, "${font.weight}") is .Some(to) { state.font_weight = .Some(to.to_u32()) }
     let bold = font.bold()
     let automatic = std.num.min(font.weight + 300, 900)
-    if board.stepper("font.bold_weight", "Weight of bold text", "Automatic is 300 more than ordinary text.", bold.to_f64(), WEIGHTS, if bold == automatic { "$bold, automatic" } else { "$bold" }) is .Some(to) {
+    if board.stepper("font.bold_weight", "Weight of bold text", "Automatic is 300 more than ordinary text.", bold.to_f64(), WEIGHTS, if font.bold_weight is .None { "$bold, automatic" } else { "$bold" }) is .Some(to) {
         state.font_bold_weight = if to.to_u32() == automatic { .None } else { .Some(to.to_u32()) }
     }
     if board.stepper("font.line_height", "Line height", "", font.line_height, Steps { least: 0.8, most: 2.0, by: 0.05 }, percent(font.line_height)) is .Some(to) { state.line_height = .Some(to) }
@@ -371,7 +500,7 @@ priv fn hosts(mut board: Board, facts: Facts, mut state: rex.config.State) {
             board.show("host:${row.host.raw}", row.name, help, .Text(phase_text(row.phase)))
         }
     }
-    board.button("add-host", "Add a host", "A Rex server on another computer, by its address.", .Button("Add Host…"), .AddHost)
+    board.button("add-host", "Add a host", "A Rex server on another computer, by its address.", .Button("Add Host…"), .Enter(.Address))
     if facts.hosts.any({ row => added_here(facts, row) }) {
         board.button("remove-host", "Remove a host", "Its sessions keep running.", .Button("Remove Host…"), .List(.RemoveHost))
     }

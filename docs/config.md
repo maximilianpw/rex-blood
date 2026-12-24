@@ -52,6 +52,8 @@ You don't need to touch this file, and rex-blood keeps it safe:
 
 ## Settings
 
+The field above the pages of the Settings finds a setting by its title, its description or its name in this file.
+
 Font sizes are in points, which are 1/72 inch. There are 96 pixels to the inch, so 14.5 points are about 19.3
 pixels. The sizes of the window's own parts are in pixels. Both grow with the scale of your display.
 
@@ -111,7 +113,7 @@ Every setting can be written under its table or in one line: `[font]` and then `
 | `panes.padding_vertical` | none | a number from 0 to 32 | Space above and below, when it differs from `panes.padding`. |
 | `panes.fill_padding` | `true` | true or false | Gives the padding the background that a program gave the cells next to it. |
 | `panes.fade_inactive` | `true` | true or false | Dims the terminals that don't have the keyboard. |
-| `panes.inactive_opacity` | none | a number from 0.2 to 1 | How much of those terminals stays. Left out, it is 0.6 in a dark theme and 0.92 in a light one. |
+| `panes.inactive_opacity` | none | a number from 0.2 to 1 | How much of those terminals stays. Left out, it is 0.6 in the dark and 0.92 in the light. |
 | `panes.fade_inactive_headers` | `true` | true or false | Dims their headers. |
 | `panes.fade_headers_in_inactive_window` | `true` | true or false | Dims every header while another window is in front. |
 | `panes.highlight_active` | `false` | true or false | Outlines the pane that has the keyboard. |
