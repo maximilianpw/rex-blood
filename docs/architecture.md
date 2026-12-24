@@ -54,7 +54,7 @@ It takes care of what no caller should have to know:
 - A request that isn't answered within 60 seconds is `Lost`, except for an action of the server's
   configuration file, which can wait for a person.
 - Answers for an earlier try at a pane or an earlier opening of a host are ignored.
-- A server or a single terminal's socket that goes silent is given up after 40 seconds, unless we have
+- A server or a single terminal's socket that goes silent is given up after 20 seconds, unless we have
   stopped reading it ourselves.
 - An address that doesn't answer makes way for the next one of the same name.
 

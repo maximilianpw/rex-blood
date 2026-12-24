@@ -96,7 +96,7 @@ Every setting can be written under its table or in one line: `[font]` and then `
 
 | Setting | Default | Use | What it does |
 |---|---|---|---|
-| `notifications.show_in_tabs` | `false` | true or false | Shows on each tab what its agents and programs are doing. |
+| `notifications.show_in_tabs` | `true` | true or false | Shows on each tab what its agents and programs are doing. |
 | `notifications.show_working_in_tabs` | `false` | true or false | Also says when one is working. Needs `show_in_tabs`. |
 | `notifications.desktop` | `true` | true or false | Desktop notifications. Off turns off all of those below. |
 | `notifications.blocked` | `true` | true or false | Notifies when an agent needs you. |
