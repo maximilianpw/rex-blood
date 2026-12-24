@@ -3,11 +3,14 @@ namespace rex.app
 /// A batch of files on its way to a pane's host, or one file on its way from there.
 priv struct Transfer {
     id: u64
-    pane: rex.link.PaneId
+    /// The terminal. Its pane can be gone before the last file is.
+    spot: rex.client.Spot
     /// What the pane's host is called in a sentence.
     host: str
     sends: bool
+    /// Without their sizes until they are `opened`.
     files: Vec<rex.transfer.Named>
+    opened: bool = false
     /// Which of the files is on its way.
     at: u64 = 0
     batch: str
@@ -27,8 +30,8 @@ struct Transfers {
     folder: str
     /// The person's own folder, or empty.
     home: str
-    /// The pane that files are being chosen for.
-    choosing: Option<rex.link.PaneId> = .None
+    /// The terminal that files are being chosen for.
+    choosing: Option<rex.client.Spot> = .None
 }
 
 /// A server takes no more for one terminal at once.
@@ -89,31 +92,69 @@ priv fn Transfer.progress(t: Transfer) -> str {
 
 fn App.host_name(a: App, pane: rex.link.PaneId) -> Option<str> {
     let spot = a.client.spot_of(pane)?
-    for row in a.client.hosts() { if row.host == spot.host { return .Some(if row.local { "this computer" } else { row.name.clone() }) } }
+    a.name_of(spot.host)
+}
+
+priv fn App.name_of(a: App, host: rex.link.HostId) -> Option<str> {
+    for row in a.client.hosts() { if row.host == host { return .Some(if row.local { "this computer" } else { row.name.clone() }) } }
     .None
 }
 
 /// Sends files to the pane's host, which types their paths once all of them are there.
 pub fn App.send_files(mut a: App, pane: rex.link.PaneId, move files: Vec<rex.transfer.Source>, now: u64) {
-    let host = a.host_name(pane)
-    if host is .None || files.len() > MOST_FILES {
-        // A pipe is still open.
-        a.errands.push(.Carry(.Open { id: 0, files }))
-        a.errands.push(.Carry(.Cancel { id: 0 }))
-        if host is .Some(_) { a.say("Nothing was sent. $MOST_FILES files can be sent at once, and no more.", .Warning, now) }
+    let spot = a.client.spot_of(pane)
+    a.send_to(spot, move files, now)
+}
+
+priv fn App.send_to(mut a: App, to: Option<rex.client.Spot>, move files: Vec<rex.transfer.Source>, now: u64) {
+    if files.is_empty() { return }
+    let host: Option<str> = match to { .Some(spot) => a.name_of(spot.host), .None => .None }
+    let (.Some(spot), .Some(name)) = (to.clone(), host) else {
+        a.refuse(files, "Nothing was sent, because the terminal is closed.", now)
         return
     }
-    if files.is_empty() { return }
+    if files.len() > MOST_FILES {
+        a.refuse(files, "Nothing was sent. $MOST_FILES files can be sent at once, and no more.", now)
+        return
+    }
+    let named: Vec<rex.transfer.Named> = []
+    for file in files {
+        named.push(rex.transfer.Named { name: match file { .Path(path) => rex.transfer.leaf(path), .Pipe { name, .. } => name.clone() }, size: 0 })
+    }
     let id = a.transfers.next
     a.transfers.next += 1
     let batch = a.transfers.uuid()
-    a.transfers.under_way.push(Transfer { id, pane, host: host ?? "", sends: true, files: [], batch, started_at: now })
+    a.transfers.under_way.push(Transfer { id, spot, host: name, sends: true, files: named, batch, started_at: now })
     a.errands.push(.Carry(.Open { id, files }))
+}
+
+/// The carrier closes pipes. Other files aren't open yet, and there can be thousands.
+priv fn App.refuse(mut a: App, files: Vec<rex.transfer.Source>, why: str, now: u64) {
+    let pipes = files.filter({ file => file is .Pipe { .. } })
+    if !pipes.is_empty() {
+        a.errands.push(.Carry(.Open { id: 0, files: pipes }))
+        a.errands.push(.Carry(.Cancel { id: 0 }))
+    }
+    a.say(why, .Warning, now)
+}
+
+/// Sends the files in a `text/uri-list`, all or none of them. False when there are none in it.
+fn App.send_listed(mut a: App, to: Option<rex.client.Spot>, list: str, now: u64) -> bool {
+    if rex.transfer.unreadable_in(list) is .Some(name) {
+        a.say("Nothing was sent. The name of the file ${rex.model.clean_text(name, 80)} can't be read.", .Warning, now)
+        return true
+    }
+    let paths = rex.transfer.listed_files(list)
+    a.send_to(to, [.Path(path.clone()) for path in paths], now)
+    !paths.is_empty()
 }
 
 /// Gets the file at `path` from the pane's host and opens it.
 fn App.fetch_file(mut a: App, pane: rex.link.PaneId, path: str, now: u64) needs { rex.link.Rex, rex.desktop.Desktop } {
-    let .Some(host) = a.host_name(pane) else { return }
+    let (.Some(spot), .Some(host)) = (a.client.spot_of(pane), a.host_name(pane)) else {
+        a.say("The file wasn't fetched, because the terminal is closed.", .Warning, now)
+        return
+    }
     if a.transfers.folder.is_empty() {
         a.say("There is no folder for downloads, because HOME isn't set.", .Warning, now)
         return
@@ -121,10 +162,10 @@ fn App.fetch_file(mut a: App, pane: rex.link.PaneId, path: str, now: u64) needs 
     let id = a.transfers.next
     a.transfers.next += 1
     let named = rex.transfer.Named { name: rex.transfer.safe_name(path), size: 0 }
-    a.transfers.under_way.push(Transfer { id, pane, host, sends: false, files: [named], batch: "", started_at: now })
+    a.transfers.under_way.push(Transfer { id, spot: spot.clone(), host, sends: false, files: [named], batch: "", started_at: now })
     let effects: Vec<rex.client.Effect> = []
     let file = rex.wire.Download { id: a.transfers.uuid(), path: path.clone() }
-    a.client.fetch_file(id, pane, file, now, mut effects)
+    a.client.fetch_file(id, spot, file, now, mut effects)
     a.carry_out(move effects, now)
 }
 
@@ -134,6 +175,7 @@ pub fn App.on_transfer(mut a: App, move event: rex.transfer.Event, now: u64) nee
     match move event {
         .Ready { id, files } => if a.transfers.at(id) is .Some(i) {
             a.transfers.under_way[i].files = files
+            a.transfers.under_way[i].opened = true
             a.send_next(i, now)
         }
         .Moved { id, bytes } => if a.transfers.at(id) is .Some(i) { a.transfers.under_way[i].moved = bytes }
@@ -142,13 +184,16 @@ pub fn App.on_transfer(mut a: App, move event: rex.transfer.Event, now: u64) nee
             a.transfers.under_way[i].moved = 0
             if at + 1 < a.transfers.under_way[i].files.len() { a.send_next(i, now) } else { let _ = a.end_transfer(id) }
         }
-        .Received { id, path } => if a.end_transfer(id) is .Some(_) {
-            a.say("${rex.model.clean_text(rex.transfer.leaf(path), 80)} is in ${a.transfers.folder} now.", .Success, now)
-            a.errands.push(.Open(rex.transfer.address_of(path)))
+        .Received { id, path } => {
+            let name = rex.model.clean_text(rex.transfer.leaf(path), 80)
+            if a.end_transfer(id) is .Some(_) {
+                a.say("$name is in ${a.transfers.folder} now.", .Success, now)
+                a.errands.push(.Open(rex.transfer.address_of(path)))
+            } else { a.say("$name had arrived before it was cancelled. It is in ${a.transfers.folder}.", .Info, now) }
         }
         .Failed { id, why } => if a.end_transfer(id) is .Some(ended) {
-            // Nothing is known of the files when one of them couldn't be opened.
-            a.say(if ended.files.is_empty() { "Nothing was sent. $why" } else { "${ended.failure()}. $why" }, .Error, now)
+            // The reason names the file that couldn't be opened.
+            a.say(if ended.sends && !ended.opened { "Nothing was sent. $why" } else { "${ended.failure()}. $why" }, .Error, now)
         }
     }
 }
@@ -175,7 +220,7 @@ priv fn App.send_next(mut a: App, i: u64, now: u64) needs { rex.link.Rex, rex.de
         batch: if count > 1 { .Some(rex.wire.Batch { id: one.batch.clone(), count, index: one.at }) } else { .None }
     }
     let effects: Vec<rex.client.Effect> = []
-    a.client.send_file(one.id, one.pane, file, now, mut effects)
+    a.client.send_file(one.id, one.spot, file, now, mut effects)
     a.carry_out(move effects, now)
 }
 
@@ -223,16 +268,17 @@ fn App.is_here(a: App, pane: rex.link.PaneId) -> bool {
 
 /// Lets the person choose files for the focused terminal.
 fn App.choose_files(mut a: App) needs { rex.desktop.Desktop } {
-    a.transfers.choosing = a.client.focused_pane()
+    a.transfers.choosing = match a.client.focused_pane() { .Some(pane) => a.client.spot_of(pane), .None => .None }
     if a.transfers.choosing is .Some(_) { rex.desktop.Desktop.choose_files("Insert files") }
 }
 
 /// `addresses` is what the person chose. Nobody chose any when it is empty.
 fn App.chosen(mut a: App, addresses: Vec<str>, now: u64) {
-    let .Some(pane) = std.mem.take(mut a.transfers.choosing) else { return }
-    let files: Vec<rex.transfer.Source> = []
-    for address in addresses { if rex.transfer.path_of(address) is .Some(path) { files.push(.Path(path)) } }
-    a.send_files(pane, move files, now)
+    let chosen_for = std.mem.take(mut a.transfers.choosing)
+    if chosen_for is .None { return }
+    let list = ""
+    for address in addresses { list.push("$address\n") }
+    let _ = a.send_listed(chosen_for, list, now)
 }
 
 /// No host asks this. It is the window's own question for a path.
@@ -253,13 +299,13 @@ fn App.path_given(mut a: App, answer: rex.client.Answer, now: u64) {
     let given = match answer { .Text(text) => text.trim().clone(), _ => "" }
     if given.starts_with("file:") { given = rex.transfer.path_of(given) ?? "" }
     if given.starts_with("~/") && !a.transfers.home.is_empty() { given = "${a.transfers.home}${given[1..]}" }
-    let pane = std.mem.take(mut a.transfers.choosing)
-    if given.is_empty() || pane is .None { return }
+    let chosen_for = std.mem.take(mut a.transfers.choosing)
+    if given.is_empty() || chosen_for is .None { return }
     if !given.starts_with("/") {
         a.say("Nothing was sent. The path has to begin with / or ~/.", .Warning, now)
         return
     }
-    if pane is .Some(chosen) { a.send_files(chosen, [.Path(given)], now) }
+    a.send_to(chosen_for, [.Path(given)], now)
 }
 
 /// Something from another program is over the window, or has left it.
@@ -283,9 +329,9 @@ pub fn App.dropped(mut a: App, over: Option<rex.link.PaneId>, data: str, files: 
         return
     }
     a.focus(pane, now)
-    let paths: Vec<str> = if files { rex.transfer.listed_files(data) } else { [] }
-    if !paths.is_empty() { a.send_files(pane, [.Path(path.clone()) for path in paths], now) }
-    else if a.client.focused_pane() == .Some(pane) { a.pasted(if files { data.trim().clone() } else { data }, now) }
+    let spot = a.client.spot_of(pane)
+    if files && a.send_listed(spot, data, now) { return }
+    if a.client.focused_pane() == .Some(pane) { a.pasted(if files { data.trim().clone() } else { data }, now) }
 }
 
 /// Where the desktop keeps downloads, or empty when nobody can say.

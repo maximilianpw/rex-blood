@@ -3,7 +3,9 @@ namespace rex.app
 /// Runs any command. One that closes something asks first when the config wants that.
 fn App.command(mut a: App, move command: rex.keys.Command, now: u64) needs { rex.link.Rex, rex.desktop.Desktop } {
     // The servers read theirs again first, then this comes back for the window's own.
-    if command == .ReloadConfig || !a.own_command(command, now) { a.run(move command, now) }
+    if command != .ReloadConfig && a.own_command(command, now) { return }
+    a.close_filter(now)
+    a.run(move command, now)
 }
 
 /// Runs a command about the window itself or the terminal in it. False when it is about something else.
@@ -79,7 +81,9 @@ fn App.own_command(mut a: App, command: rex.keys.Command, now: u64) -> bool need
             a.restage(now)
         }
         .ToggleActivity => {
-            a.activity = !a.activity
+            // The filter lies over it.
+            a.activity = a.filter is .Some(_) || !a.activity
+            a.close_filter(now)
             a.state.activity_only = .Some(a.activity)
             a.errands.push(.SaveState)
             if a.activity && !a.config.sidebar.open { return a.own_command(.ToggleSidebar, now) }
@@ -197,6 +201,7 @@ fn App.perform(mut a: App, move does: Vec<rex.panels.Does>, now: u64) needs { re
     a.stale = true
     let effects: Vec<rex.client.Effect> = []
     for one in move does {
+        if one is .Show { .. } | .GoTo(_) | .NewSession { .. } | .SendTab { .. } | .SendPane { .. } { a.close_filter(now) }
         match move one {
             .Run(command) => a.command(move command, now),
             .Confirmed(then) => a.confirmed(move then, now),
@@ -214,6 +219,7 @@ fn App.perform(mut a: App, move does: Vec<rex.panels.Does>, now: u64) needs { re
             }
             .RemoveHost { host } => a.remove_host(host, now),
             .Reconnect { host } => a.reconnect(host, now),
+            .MoveHost { host, before } => a.move_host(host, before),
             .TryTheme(trial) => {
                 a.trial = trial
                 a.retheme(now)
@@ -248,6 +254,7 @@ priv fn App.confirmed(mut a: App, move then: rex.panels.Does, now: u64) needs { 
     match move then {
         .Close(what) => a.close_now(what, now),
         .OpenUrl(url) => a.errands.push(.Open(url)),
+        .Copy(text) => a.allow_writing(text, now),
         other => a.perform([move other], now),
     }
 }
@@ -295,14 +302,17 @@ pub fn App.on_intents(mut a: App, now: u64) needs { rex.link.Rex, rex.desktop.De
 
 priv fn App.on_intent(mut a: App, intent: rex.chrome.Intent, now: u64) needs { rex.link.Rex, rex.desktop.Desktop } {
     let effects: Vec<rex.client.Effect> = []
-    if intent is .Pick { id } && a.ids.item(id) is .Some(.Session { .. } | .Tab { .. }) { a.close_filter(now) }
+    if intent is .Restore { .. } || intent is .Pick { id } && a.ids.item(id) is .Some(.Session { .. } | .Tab { .. } | .Pane(_) | .Block { .. }) { a.close_filter(now) }
     match intent {
         .Pick { id } => match a.ids.item(id) {
-            .Some(.Host(host)) => a.fold(host),
+            // Under the filter no host is folded.
+            .Some(.Host(host)) => if a.filter is .None { a.fold(host) }
             .Some(.Session { host, session }) => a.client.show(host, session, .None, .None, now, mut effects),
             .Some(.Tab { host, session, window }) => a.client.show(host, session, .Some(window), .None, now, mut effects),
             .Some(.Agent { host, session, window, block }) => a.client.show(host, session, .Some(window), .Some(block), now, mut effects),
-            .Some(.Pane(_) | .Block { .. }) => a.pick_pane(id, now),
+            // Also when it has the focus already, because a click claims the pane.
+            .Some(.Pane(pane)) => a.focus(pane, now),
+            .Some(.Block { .. }) => a.pick_pane(id, now),
             .Some(.Activity) => {
                 let _shown = a.own_command(.ToggleActivity, now)
             }
@@ -431,6 +441,7 @@ priv fn App.go_to_needy(mut a: App, now: u64) needs { rex.link.Rex, rex.desktop.
     let from = match here { .Some(i) => i + 1, .None => 0 }
     let around = [needy[(from + i) % needy.len()].clone() for i in 0..needy.len()]
     let .Some(one) = around.find { one => on_show != .Some((one.spot.host, one.window.clone())) } else { return }
+    a.close_filter(now)
     let effects: Vec<rex.client.Effect> = []
     a.client.show(one.spot.host, one.spot.session, .Some(one.window), .Some(one.spot.block), now, mut effects)
     a.carry_out(move effects, now)

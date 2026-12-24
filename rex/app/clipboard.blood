@@ -11,10 +11,13 @@ struct Reading {
     heard_at: u64
 }
 
+/// A program's wish to put a text on the clipboard, as `Reading`.
+struct Writing { spot: rex.client.Spot, text: str, readable_at: u64, heard_at: u64 }
+
 /// An Enter this soon after the question came up, or after other keys, was typed for something else.
 priv const TOO_SOON: u64 = 600_000_000
 
-/// A program that wasn't allowed to read has to be silent this long before the person is asked again. One that asks
+/// A program that got a no has to be silent this long before the person is asked again. One that asks
 /// without end would otherwise keep every key from its terminal.
 priv const SILENCE: u64 = 2_000_000_000
 
@@ -68,6 +71,50 @@ fn App.allow_reading(mut a: App, pane: rex.link.PaneId, now: u64) {
 /// Something was typed while a panel is open, by a person who may not have seen the question yet.
 fn App.typed_over_question(mut a: App, now: u64) {
     if a.waiting_reader is .Some(reading) { a.waiting_reader = .Some(Reading { readable_at: now, ..reading }) }
+    if a.waiting_writer.take() is .Some(writing) { a.waiting_writer = .Some(Writing { readable_at: now, ..writing }) }
+}
+
+/// A program has a text for the clipboard.
+fn App.clipboard_offered(mut a: App, spot: rex.client.Spot, text: str, now: u64) {
+    match a.config.clipboard.write {
+        .Allow => a.errands.push(.SetClipboard(text.clone())),
+        .Deny => {}
+        .Ask => {
+            let is_repeated = a.waiting_writer is .Some(last) && last.spot == spot && now < last.heard_at + SILENCE
+            if is_repeated {
+                if a.waiting_writer.take() is .Some(last) { a.waiting_writer = .Some(Writing { heard_at: now, ..last }) }
+            } else if !a.panels.is_open() {
+                a.ask_to_write(Writing { spot: spot.clone(), text: text.clone(), readable_at: now, heard_at: now })
+            }
+        }
+    }
+}
+
+priv fn App.ask_to_write(mut a: App, move writing: Writing) {
+    let text = writing.text.clone()
+    a.waiting_writer = .Some(move writing)
+    a.panels.confirm(
+        rex.client.Confirm {
+            title: "Let a program use the clipboard?"
+            body: "A program in a terminal wants to replace what is on the clipboard with: ${preview(text)}"
+            accept: "Allow"
+            destructive: false
+        },
+        .Copy(text),
+    )
+    a.stale = true
+}
+
+/// The person said yes to a text for the clipboard.
+fn App.allow_writing(mut a: App, text: str, now: u64) {
+    let .Some(writing) = a.waiting_writer.take() else { return }
+    if writing.text != text { return }
+    if now < writing.readable_at + TOO_SOON { a.ask_to_write(Writing { readable_at: now, ..writing }) } else { a.errands.push(.SetClipboard(text.clone())) }
+}
+
+priv fn preview(text: str) -> str {
+    let clean = rex.model.clean_text(text, 80)
+    if clean.len() < text.trim().len() { "$clean…" } else { clean }
 }
 
 priv fn App.give_to_program(mut a: App, pane: rex.link.PaneId, question: rex.screen.ClipboardQuestion) {
