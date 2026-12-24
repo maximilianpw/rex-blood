@@ -19,6 +19,8 @@ struct Keys {
     base: Option<rex.wire.Keymap> = .None
     call: Option<u64> = .None
     asked_at: u64 = 0
+    /// This server had two requests at a time, or one with another host's shortcuts.
+    crossed: bool = false
     /// Nobody answered in time, and the person has been told.
     alone: bool = false
 }
@@ -111,6 +113,7 @@ priv fn Client.ask_keymap(
         c.say(.Error, "A shortcut in the config has arguments that can't be read.")
         return
     }
+    c.hosts[server].keys.crossed = c.hosts[server].keys.crossed || step == .Local || c.is_asked_for_keymap(server)
     let call = c.ask(server, .Keymap { for_host: c.hosts[i].id, step }, move request)
     c.hosts[i].keys.call = .Some(call)
     c.hosts[i].keys.asked_at = now
@@ -120,12 +123,18 @@ priv fn Client.keymap_request(c: Client, defaults: Vec<rex.wire.KeyLayer>) -> Op
     try { .Some(rex.wire.ask.keymap(rex.keys.catalogue(), defaults, c.config.shortcuts.layers())?) } catch { std.json.Bad { .. } => .None }
 }
 
-/// A server goes by the last request for a keymap that it has finished, so that of this computer must not be one with
-/// another host's shortcuts. It works on several at once and in any order, so ours follows when all of those are answered.
-priv fn Client.ask_for_own_keymap_last(mut c: Client) needs { rex.link.Rex } {
-    if c.calls.any({ asked => asked.purpose is .Keymap { step: .Local, .. } }) { return }
-    let .Some(local) = c.hosts.find_index({ host => host.local && host.is_online() }) else { return }
-    if c.keymap_request(default_layers(c.config)) is .Some(request) { let _ = c.ask(local, .Nothing, request) }
+priv fn Client.is_asked_for_keymap(c: Client, server: u64) -> bool {
+    let id = c.hosts[server].id
+    c.calls.any { asked => asked.host == id && asked.purpose is .Keymap { .. } }
+}
+
+/// A server goes by the last request for a keymap that it has finished, and it works on several at once and in any order.
+/// So when they crossed, ours goes out once more by itself, when all of those are answered.
+fn Client.ask_for_own_keymap_last(mut c: Client, server: u64) needs { rex.link.Rex } {
+    if !c.hosts[server].keys.crossed || !c.hosts[server].is_online() || c.is_asked_for_keymap(server) { return }
+    c.hosts[server].keys.crossed = false
+    let .Some(request) = c.keymap_request(default_layers(c.config)) else { return }
+    let _ = c.ask(server, .Keymap { for_host: c.hosts[server].id, step: .Host }, request)
 }
 
 /// This computer's server, when its config counts in sessions on the host at `i` too.
@@ -158,7 +167,6 @@ fn Client.on_keymap(
     result: Result<std.json.Value, rex.link.CallError>,
     now: u64,
 ) needs { rex.link.Rex } {
-    if step == .Local { c.ask_for_own_keymap_last() }
     let .Some(i) = c.host_at(host) else { return }
     if c.hosts[i].keys.call != .Some(call) { return }
     c.hosts[i].keys.call = .None

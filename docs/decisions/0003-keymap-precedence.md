@@ -37,6 +37,7 @@ again, by what they say and not by the source that the answer names. What a host
 
 **The last request.** By its documentation a server goes by the last `client.keymap` of a connection when a key reaches a
 block. So this computer's server must not be left with another host's shortcuts. It works on several requests at once:
-in 150 tries of 150, a big request was the one it kept although a small one was sent right behind it (Rex 1.0.1). rex-blood
-therefore sends this computer's own shortcuts again once every request with another host's has been answered. For the time in between, the
+in 150 tries of 150, a big request was the one it kept although a small one was sent right behind it (Rex 1.0.1), and two
+of the same size can cross too (also in 1.1.0-preview.4). So when two requests to a server were under way at a time, or one had
+another host's shortcuts, rex-blood sends its own once more, alone, after all of them are answered. For the time in between, the
 actions of blocks that such a request binds go under names that no server knows, and get their own back in the answer.

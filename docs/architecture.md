@@ -328,8 +328,12 @@ those from `config.toml` are in a layer of their own, `rex.keys.SEARCH_LAYER`.
 
 For a host that isn't trusted (`Host.is_trusted`), `rex.keys.hold_back` first takes out what `Command.reach` says goes
 too far. `rex.keys.put_on_top` puts the person's own layers above whatever a server answered. A request to this
-computer's server for another host (`Step.Local`) carries that host's shortcuts, with the actions of blocks veiled. When
-none of those is open any more, `ask_for_own_keymap_last` leaves the server with this computer's own.
+computer's server for another host (`Step.Local`) carries that host's shortcuts, with the actions of blocks veiled.
+
+A server works on several requests at once and goes by the one it finishes last, which can be any of them. So when two
+requests for a keymap were open at a server at a time, or one carried another host's shortcuts, `ask_for_own_keymap_last`
+sends that server our own once more. It goes out alone, after all of them are answered. One without an answer for 60
+seconds no longer counts. Rex takes a few milliseconds for a keymap, also while a function of `init.lua` keeps it busy.
 
 `Client.bindings` lists the shortcuts that a press can really run where the focus is. It finds out by pressing
 each one's keys, on its own and in the whole keymap, so it can't disagree with the matcher. A shortcut in
