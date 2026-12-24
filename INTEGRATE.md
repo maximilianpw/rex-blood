@@ -74,18 +74,24 @@ While it is on, a frame starts out empty. What isn't painted is a hole, and what
 | `rex/chrome/draw.blood`, the root's `bar.fill` | `scene.opacity`, as it is. The top bar, the dividers' gaps and the empty stage show it. |
 | `rex/chrome/sidebar.blood`, the panel | Take the root away first with `ui.Style { vibrancy: true }`, then `sidebar.fill` with `scene.opacity`. Today it lies on the root and covers more than the rest. |
 | `rex/chrome/panes.blood`, `card` | `vibrancy: true` instead of `bg`, with the same radius. Today it is opaque, so nothing shows through under a terminal. |
-| `rex/chrome/panes.blood`, under the body | A new block with the terminal theme's `bg` and `scene.opacity`. |
-| `ui.terminal`, `PaneState.bg_alpha` | 0.0 while the window is see-through and 1.0 otherwise, set in `Screen.dress`. The block above is the ground. Colours that programs give to cells, the selection, the cursor and pictures stay opaque by themselves. |
+| `rex/screen/view.blood`, `Screen.view` | The terminal's own background colour, which programs can change, with the opacity. It lies under everything else the screen draws. |
+| `ui.terminal`, `PaneState.bg_alpha` | 0.0 while the window is see-through and 1.0 otherwise, set in `Screen.dress`, because the screen has drawn the ground already. Colours that programs give to cells, the selection, the cursor and pictures stay opaque by themselves. |
 | `rex/chrome/panes.blood`, header strip | `scene.opacity` when it is above the body, 1.0 when it lies over the terminal. |
-| `rex/chrome/panes.blood`, `draw_veil` | Not at all while the window is see-through. A veil makes an unfocused terminal less see-through than the focused one. `opacity: 1.0 - pane.fade` on the body fades its text and leaves the ground. |
+| `rex/chrome/panes.blood`, `draw_veil` | Not over a terminal while the window is see-through: a veil makes an unfocused terminal hide more of the desktop than the focused one. `Screen.set_fade` takes the fade instead, and everything but the ground is drawn with `opacity: 1.0 - fade`. |
 | Popups, dialogs, notices, menus, the find bar, notes, focus borders, text, icons | 1.0, as they are. |
 | The dimmed `backdrop` | As it is. It darkens the desktop behind the window along with the window. |
 
 `vibrancy: true` takes away everything under the node, with its rounded corners, and draws nothing itself.
 It must not be used while the window is opaque: it leaves black there.
 
-This diff does all of it, and calls `fallback_fonts` of the next section. It was built and tried in a nested sway at 1.0, 0.8, 0.5
-and 0, with split panes, the settings and the session list. `blood check`, `blood lint rex` and the tests of `rex/app`, `rex/chrome` and `rex/screen` pass with it.
+Seen on the way: `Screen.dress` calls `set_custom_theme` whenever the font, the scale or, with this diff, the
+opacity changes, and that drops the colours a program has set itself (OSC 4, 10 and 11). A window that moves to
+a monitor with another scale loses them today. It should only be called when the theme is another one.
+
+This diff does all of the table, and calls `fallback_fonts` of the next section. It was built and tried in a
+nested sway at 1.0, 0.8, 0.5 and 0, with split panes, a terminal that sets its own background, the settings and
+the session list. `blood check`, `blood lint rex` and the tests of `rex/app`, `rex/chrome` and `rex/screen` pass
+with it.
 
 ```diff
 --- a/rex/app/app.blood
@@ -115,16 +121,39 @@ and 0, with split panes, the settings and the session list. `blood check`, `bloo
      }
 --- a/rex/app/picture.blood
 +++ b/rex/app/picture.blood
-@@ -30,7 +30,8 @@
+@@ -13,6 +13,7 @@
+         sidebar = .Some(rex.chrome.Sidebar { width, hosts: sidebar_hosts(mut a, hosts, now), filter: .None, reveal: current_row(mut a, shown) })
+     }
+     let panes = pane_rows(mut a)
++    fade_terminals(mut a, mut panes)
+     let empty: Option<rex.chrome.Empty> = if panes.is_empty() { .Some(empty_stage(hosts, shown, now)) } else { .None }
+     a.picture = rex.chrome.Scene {
+         width: a.width
+@@ -30,12 +31,23 @@
          overlay: if a.panels.is_open() { a.panels.overlay(a.facts(hosts, shown)) } else { .None }
          notices: a.notices.rows()
          keys: a.key_hints()
 -        opacity: a.config.appearance.background_opacity.to_f32()
 +        opacity: a.look.opacity
-+        ground: a.look.theme.terminal.bg
      }
      a.sync_title(hosts, shown)
      a.stale = false
+ }
+ 
++/// A veil would hide what is behind a see-through window, so its terminals fade by themselves.
++priv fn fade_terminals(mut a: App, mut panes: Vec<rex.chrome.Pane>) {
++    let glass = a.look.opacity < 1.0
++    for i in 0..panes.len() {
++        let id = panes[i].id
++        let .Some(at) = a.terminals.find_index({ t => t.id == id }) else { continue }
++        a.terminals[at].screen.set_fade(if glass { panes[i].fade } else { 0.0 })
++        if glass { panes[i].fade = 0.0 }
++    }
++}
++
+ /// The host and the session on show.
+ priv fn current(hosts: Vec<rex.client.HostRow>, shown: rex.client.Shown) -> (Option<rex.client.HostRow>, Option<rex.client.SessionRow>) {
+     let (host, session): (rex.link.HostId, str) = match shown {
 --- a/rex/app/window.blood
 +++ b/rex/app/window.blood
 @@ -52,6 +52,7 @@
@@ -160,7 +189,7 @@ and 0, with split panes, the settings and the session list. `blood check`, `bloo
  priv fn rect(x: f32, y: f32, w: f32, h: f32) -> ui.Rect { ui.Rect.new(x, y, std.num.max(w, 0.0), std.num.max(h, 0.0)) }
 --- a/rex/chrome/panes.blood
 +++ b/rex/chrome/panes.blood
-@@ -23,20 +23,21 @@
+@@ -23,18 +23,18 @@
      let body = rect(pane.body.x - a.x, pane.body.y - a.y, pane.body.w, pane.body.h)
      let radius = if pane.floating { m.floating_radius } else { m.radius }
      let shadow = glaze(p.shadow, p.bar.fill)
@@ -178,24 +207,11 @@ and 0, with split panes, the settings and the session list. `blood check`, `bloo
 +    }))
      v.stack_at("pane", pane.id, at(a.x, a.y)) { mut v =>
          v.stack("card", fixed(a.w, a.h, card)) { mut v =>
-+            let glass = scene.opacity < 1.0
-+            if glass { block(mut v, body, solid(scene.ground).with_alpha(scene.opacity), 0.0) }
++            if scene.opacity < 1.0 && pane.placeholder is .Some(_) { block(mut v, body, solid(p.bar.fill).with_alpha(scene.opacity), 0.0) }
              v.stack("place", at(body.x, body.y)) { mut v =>
--                let clip = v.style(ui.Style { clip_children: true })
-+                let clip = v.style(ui.Style { clip_children: true, opacity: if glass { 1.0 - pane.fade } else { 1.0 } })
+                 let clip = v.style(ui.Style { clip_children: true })
                  v.stack("body", fixed(body.w, body.h, clip)) { mut v =>
-                     match pane.placeholder {
-                         .Some(text) => v.col("instead", ui.Box { align: .Center, justify: .Center, ..ui.Box.fill() }) { mut v =>
-@@ -46,7 +47,7 @@
-                     }
-                 }
-             }
--            if pane.fade > 0.0 { draw_veil(scene, pane, body, mut v) }
-+            if pane.fade > 0.0 && !glass { draw_veil(scene, pane, body, mut v) }
-             if pane.note is .Some(note) { draw_note(scene, note, body, mut v) }
-             if pane.header is .Some(header) { draw_header(scene, pane, header, mut v) }
-             if outline_of(scene, pane) is .Some(ink) {
-@@ -107,7 +108,7 @@
+@@ -107,7 +107,7 @@
      let fill = if over { p.floating.on(scene.palette.bar.fill) } else if pane.focused { p.fill_focused } else { p.fill }
      let ink = if header.faded { p.muted_faded } else { scene.palette.ink }
      let icon_ink = if header.faded { p.icon_faded } else { p.muted }
@@ -204,17 +220,6 @@ and 0, with split panes, the settings and the session list. `blood check`, `bloo
      v.stack("header", at(0.0, 0.0)) { mut v =>
          v.stack("strip", fixed(w, h, strip)) { mut v =>
              v.on_click(.Pick { id: pane.id })
---- a/rex/chrome/scene.blood
-+++ b/rex/chrome/scene.blood
-@@ -26,6 +26,8 @@
-     pub keys: Option<Keys>
-     /// Of the window's own background. The terminals' backgrounds are the caller's.
-     pub opacity: f32 = 1.0
-+    /// What the terminals are drawn on. It is only read while `opacity` is less than 1.
-+    pub ground: rex.look.Rgb = rex.look.Rgb { r: 0, g: 0, b: 0 }
-     /// The tab being dragged. `settle` keeps it.
-     pub dragged: Option<Dragged> = .None
- }
 --- a/rex/chrome/sidebar.blood
 +++ b/rex/chrome/sidebar.blood
 @@ -5,8 +5,9 @@
@@ -239,14 +244,60 @@ and 0, with split panes, the settings and the session list. `blood check`, `bloo
      /// The face of the find bar's own words.
      pub text_face: u8 = ui.FACE_REGULAR
  }
-@@ -120,6 +122,7 @@
+@@ -120,6 +122,8 @@
      s.pane.bold_italic_face = faces.bold_italic
      s.pane.set_metrics(look.cells, look.font_pixels)
      s.pane.set_custom_theme(terminal_theme(look.theme), theme_kind(look.theme))
++    // `view` draws the ground of a see-through terminal, so that a fade leaves it alone.
 +    s.pane.bg_alpha = if look.opacity < 1.0 { 0.0 } else { 1.0 }
      s.pane.cursor_blink_enabled = false
      keep_images(mut s.pane, look.settings.images)
      s.palette = rex.look.Palette.new(look.theme)
+@@ -252,7 +256,7 @@
+     if s.pane.selection_fg_override is .None {
+         s.pane.selection_fg_override = .Some(srgb(s.look.theme.terminal.selection_fg))
+     }
+-    s.pane.dim_alpha = std.f32.min(s.fade, MAX_DIM)
++    s.pane.dim_alpha = if s.look.opacity < 1.0 { 0.0 } else { std.f32.min(s.fade, MAX_DIM) }
+     s.pane.hover = s.mouse.link.clone()
+ }
+ 
+--- a/rex/screen/view.blood
++++ b/rex/screen/view.blood
+@@ -5,16 +5,27 @@
+ 
+ /// Fills the container that is open. Give each screen its own.
+ pub fn Screen.view<Msg>(s: Screen, mut v: ui.View<Msg>) {
+-    v.stack("screen", ui.Box { style: v.style(ui.Style { clip_children: true }), w: .Fill, h: .Fill }) { mut v =>
+-        ui.terminal.view_pane(s.pane, mut v)
+-        s.draw_matches(mut v)
+-        if s.copying is .Some(_) && s.pane.snap.cursor is .Visible { row, col, .. } { s.draw_copy_cursor(row, col, mut v) }
+-        s.draw_thumb(mut v)
+-        if s.fade > MAX_DIM { s.draw_veil(mut v) }
++    let glass = s.look.opacity < 1.0
++    let ground: Option<ui.Color> = if glass { .Some(s.ground().with_alpha(s.look.opacity)) } else { .None }
++    v.stack("screen", layer().with_style(v.style(ui.Style { clip_children: true, bg: ground }))) { mut v =>
++        let ink = v.style(ui.Style { clip_children: true, opacity: if glass { 1.0 - s.fade } else { 1.0 } })
++        v.stack("ink", layer().with_style(ink)) { mut v =>
++            ui.terminal.view_pane(s.pane, mut v)
++            s.draw_matches(mut v)
++            if s.copying is .Some(_) && s.pane.snap.cursor is .Visible { row, col, .. } { s.draw_copy_cursor(row, col, mut v) }
++            s.draw_thumb(mut v)
++        }
++        if s.fade > MAX_DIM && !glass { s.draw_veil(mut v) }
+         if s.find.open { s.draw_find(mut v) }
+     }
+ }
+ 
++/// The background, which a program can set.
++fn Screen.ground(s: Screen) -> ui.Color {
++    let c = s.pane.snap_palette.get(if s.pane.snap_reverse_video { .Foreground } else { .Background })
++    ui.Color.srgb(c.r, c.g, c.b, 1.0)
++}
++
+ fn solid(c: rex.look.Rgb) -> ui.Color { ui.Color.srgb(c.r, c.g, c.b, 1.0) }
+ 
+ /// A wash is meant for encoded sRGB, but the window blends in linear light, where the same alpha comes
 ```
 
 ## Fallback fonts (15-fallback-fonts.patch)
@@ -255,10 +306,10 @@ and 0, with split panes, the settings and the session list. `blood check`, `bloo
 let unknown: Vec<str> = window.fallback_fonts(font.fallbacks)
 ```
 
-Call it in `bind_fonts` (`rex/app/fonts.blood`), which already runs again when `font` in the config changes. It replaces the
-whole list, so call it with an empty one too. It takes the names that `font_style` takes: families, PostScript
+Call it in `bind_fonts` (`rex/app/fonts.blood`), which already runs again when `font` in the config changes. It
+replaces the whole list, so call it with an empty one too. It takes the names that `font_style` takes: families, PostScript
 names and font files. It answers the ones that aren't installed, for the notice that `Fonts.missing` leads to.
 
-A character that the font lacks comes from the first font of the list that has it, and then from the one that Fontconfig ranks
-best for "monospace". An emoji comes from a colour font first, wherever that is, so that a text font in the
+A character that the font lacks comes from the first font of the list that has it, and then from the one that
+Fontconfig ranks best for "monospace". An emoji comes from a colour font first, wherever that is, so that a text font in the
 list doesn't turn emoji black and white. docs/config.md should say both.
