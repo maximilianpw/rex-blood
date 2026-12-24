@@ -17,10 +17,17 @@ and kept out of Git.
 | `rex.keys` | Chords, commands, the keymap table and its matcher | nothing |
 | `rex.model` | Pane rectangles, focus and divider geometry, agent status roll-up, titles | nothing |
 | `rex.look` | Themes, the palette derived from one, sizes | nothing |
-| `rex.native` | libghostty-vt behind the `Snapshots` service. The only package that calls C | libghostty-vt |
+| `rex.native` | libghostty-vt behind the `Snapshots` service, and the call that wakes a window. The only package that calls C | libghostty-vt |
+| `rex.screen` | One terminal as a person sees it: contents, scrolling, selection, links, Find, copy mode, pictures | nothing |
+| `rex.chrome` | Everything around the terminals: a `Scene` in, a picture and `Intent`s out | nothing |
+| `rex.panels` | Everything that opens over the window: palette, choosers, menus, settings, questions | nothing |
+| `rex.desktop` | Notifications, the colour scheme and opening links behind the `Desktop` service, over D-Bus | the session bus |
 | `rex.link` | Connections to hosts behind the `Rex` service | sockets |
 | `rex.client` | Everything the app knows and decides without a window: hosts, sessions, tabs, what is attached, owned and sized, commands, shortcuts, status, notifications | servers, through `rex.link` only |
-| `rex.app` | `main`, the window, drawing, files, the desktop | window, files, D-Bus |
+| `rex.app` | `main`, the window's loop, files, and what connects all of the above | window, files |
+
+`rex.chrome-demo` draws invented scenes with `rex.chrome` and saves pictures of them. It isn't part of the
+program.
 
 ## Threads
 
@@ -53,11 +60,17 @@ It takes care of what no caller should have to know:
 - A terminal's socket that drops goes on where it stopped (`RESUME` with the exact byte count). When the
   server no longer has the stream, it starts over from a new snapshot.
 - A request that isn't answered within 60 seconds is `Lost`, except for an action of the server's
-  configuration file, which can wait for a person.
+  configuration file, which can wait for a person. A `Lost` request is never sent later: unless a pong shows
+  that the server has read it, its connection is reset, and what the kernel still held is thrown away. A Unix
+  socket has nothing to throw away. What was written is with the server already, which may still read it.
 - Answers for an earlier try at a pane or an earlier opening of a host are ignored.
 - A server or a single terminal's socket that goes silent is given up after 20 seconds, unless we have
-  stopped reading it ourselves.
-- An address that doesn't answer makes way for the next one of the same name.
+  stopped reading it ourselves. A message that began to arrive has to end within 20 seconds too, or 30 for a
+  terminal's first contents. Every 16 KiB that come give it all of that time again.
+- `session.bootstrap` says which run of the server answers. Another one than before ends every stream of that
+  host, and its panes take no input before they are restored from a new snapshot.
+- An address counts as good once a Rex server has said hello there. One that is silent makes way for the next
+  one of the same name. Terminals use the address that the host's control connection is on.
 
 ## A pane, from the server to the screen
 
@@ -156,6 +169,12 @@ all of them have said what they have.
 - A pane notifies only while the person isn't looking at it: at most once in 2 seconds with the newest text,
   and 8 times a minute per host. The rest is summed up in one notification.
 - Only the focused pane of the focused window may set the clipboard.
+
+## The desktop
+
+`rex.desktop.Machine` speaks D-Bus without touching a socket, as `rex.link.Machine` speaks to a server. A
+second worker thread runs it. A call that isn't answered within 5 seconds is given up, and its late answer
+isn't taken for another's. A notification that isn't shown within 10 seconds never is.
 
 ## Config and state
 

@@ -20,8 +20,17 @@ nix run .#vendor          # once, and after Blood's version changes
 nix develop
 ```
 
-`vendor` copies Blood's own packages into `std/` and `pkg/`. Git ignores both. Don't edit them: the next
-`vendor` replaces them, and `nix build` never looks at them.
+`vendor` copies Blood's own packages into `std/` and `pkg/`, with the patches in `patches/` applied. Git ignores
+both. Don't edit them: the next `vendor` replaces them, and `nix build` never looks at them.
+
+## Change Blood's packages
+
+Each file in `patches/` begins with a sentence or two on what it does, and they apply in the order of their
+names. To change one of Blood's files, copy it first, edit the copy in `pkg/`, and put the output of `diff -u` in a
+patch of its own with paths like `a/pkg/ui/window.blood`. Then `git add` the patch and run `vendor` again, which
+fails when a patch no longer applies. [Decision 7](decisions/0007-patched-window-library.md) says why there are any.
+
+## Check your work
 
 In the shell of `nix develop`:
 
