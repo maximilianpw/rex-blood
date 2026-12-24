@@ -3,10 +3,8 @@
   rex-blood,
   home-manager,
   homeModule,
-}:
-let
-  run =
-    name: command:
+}: let
+  run = name: command:
     rex-blood.overrideAttrs {
       name = "rex-blood-${name}";
       buildPhase = command;
@@ -15,8 +13,7 @@ let
       doInstallCheck = false;
     };
 
-  home =
-    options:
+  home = options:
     (home-manager.lib.homeManagerConfiguration {
       inherit pkgs;
       modules = [
@@ -30,7 +27,7 @@ let
           };
           programs.rex-blood.enable = true;
         }
-        { programs.rex-blood = options; }
+        {programs.rex-blood = options;}
       ];
     }).config;
   files = options: (home options).xdg.configFile."rex-blood".source;
@@ -39,20 +36,19 @@ let
     foreground = #d0d8e0
   '';
 
-  refusing =
-    message: options:
+  refusing = message: options:
     pkgs.testers.testBuildFailure' {
       drv = files options;
-      expectedBuilderLogEntries = [ message ];
+      expectedBuilderLogEntries = [message];
     };
 
   # Without Home Manager, which throws when an assertion fails.
   refused = pkgs.lib.evalModules {
-    specialArgs = { inherit pkgs; };
+    specialArgs = {inherit pkgs;};
     modules = [
       homeModule
       {
-        options.assertions = pkgs.lib.mkOption { type = pkgs.lib.types.listOf pkgs.lib.types.raw; };
+        options.assertions = pkgs.lib.mkOption {type = pkgs.lib.types.listOf pkgs.lib.types.raw;};
         config = {
           _module.freeformType = pkgs.lib.types.lazyAttrsOf pkgs.lib.types.raw;
           programs.rex-blood = {
@@ -78,8 +74,7 @@ let
       }
     ];
   };
-in
-{
+in {
   inherit rex-blood;
 
   check = run "check" "blood check rex";
@@ -102,26 +97,25 @@ in
       blood test rex | tee test.log
       grep -q ' picked=[1-9]' test.log
     '').overrideAttrs
-      {
-        # A software GPU draws the windows, which are never shown. Only fontconfig's own rules turn
-        # "monospace" into a font.
-        VK_DRIVER_FILES = "${pkgs.mesa}/share/vulkan/icd.d/lvp_icd.x86_64.json";
-        FONTCONFIG_FILE = pkgs.makeFontsConf {
-          fontDirectories = [ pkgs.dejavu_fonts ];
-          includes = [ "${pkgs.fontconfig.out}/etc/fonts/conf.d" ];
-        };
+    {
+      # A software GPU draws the windows, which are never shown. Only fontconfig's own rules turn
+      # "monospace" into a font.
+      VK_DRIVER_FILES = "${pkgs.mesa}/share/vulkan/icd.d/lvp_icd.x86_64.json";
+      FONTCONFIG_FILE = pkgs.makeFontsConf {
+        fontDirectories = [pkgs.dejavu_fonts];
+        includes = ["${pkgs.fontconfig.out}/etc/fonts/conf.d"];
       };
+    };
 
-  home-module =
-    let
-      someone = home {
-        settings = pkgs.lib.recursiveUpdate (fromTOML (builtins.readFile ../docs/examples/config.toml)) {
-          appearance.dark_theme = "garden";
-        };
-        themes = { inherit garden; };
+  home-module = let
+    someone = home {
+      settings = pkgs.lib.recursiveUpdate (fromTOML (builtins.readFile ../docs/examples/config.toml)) {
+        appearance.dark_theme = "garden";
       };
-    in
-    pkgs.runCommand "rex-blood-home-module" { } ''
+      themes = {inherit garden;};
+    };
+  in
+    pkgs.runCommand "rex-blood-home-module" {} ''
       config=${someone.home-files}/.config
       test -s $config/rex-blood/config.toml
       test -s $config/rex-blood/themes/garden
@@ -129,29 +123,28 @@ in
       touch $out
     '';
 
-  home-module-lua =
-    let
-      someone = home {
-        lua = pkgs.linkFarm "lua-of-someone" {
-          "init.lua" = pkgs.writeText "init.lua" ''
-            require("keys.tabs")
-            rex.set("appearance.dark_theme", "garden")
-            rex.action{ name = "only_a_warning" }
-          '';
-          "keys/tabs.lua" = pkgs.writeText "tabs.lua" ''rex.bind("alt+t", "client.tab.new")'';
-          "themes/own" = pkgs.writeText "own" garden;
-        };
-        themes = { inherit garden; };
+  home-module-lua = let
+    someone = home {
+      lua = pkgs.linkFarm "lua-of-someone" {
+        "init.lua" = pkgs.writeText "init.lua" ''
+          require("keys.tabs")
+          rex.set("appearance.dark_theme", "garden")
+          rex.action{ name = "only_a_warning" }
+        '';
+        "keys/tabs.lua" = pkgs.writeText "tabs.lua" ''rex.bind("alt+t", "client.tab.new")'';
+        "themes/own" = pkgs.writeText "own" garden;
       };
-      merged = files (
-        pkgs.lib.mkMerge [
-          { lua = pkgs.lib.mkAfter "rex.mode(name)"; }
-          { lua = ''local name = "resize"''; }
-          { lua = pkgs.lib.mkIf false "This isn't Lua."; }
-        ]
-      );
-    in
-    pkgs.runCommand "rex-blood-home-module-lua" { } ''
+      themes = {inherit garden;};
+    };
+    merged = files (
+      pkgs.lib.mkMerge [
+        {lua = pkgs.lib.mkAfter "rex.mode(name)";}
+        {lua = ''local name = "resize"'';}
+        {lua = pkgs.lib.mkIf false "This isn't Lua.";}
+      ]
+    );
+  in
+    pkgs.runCommand "rex-blood-home-module-lua" {} ''
       config=${someone.home-files}/.config
       test -s $config/rex-blood/init.lua
       test -s $config/rex-blood/keys/tabs.lua
@@ -159,12 +152,12 @@ in
       test -s $config/rex-blood/themes/garden
       XDG_CONFIG_HOME=$config ${someone.home.path}/bin/rex-blood check-config
       printf 'local name = "resize"\nrex.mode(name)' | cmp - ${merged}/init.lua
-      cmp ${../docs/examples/init.lua} ${files { lua = ../docs/examples/init.lua; }}/init.lua
+      cmp ${../docs/examples/init.lua} ${files {lua = ../docs/examples/init.lua;}}/init.lua
       touch $out
     '';
 
   home-module-refuses-mistakes = pkgs.linkFarm "rex-blood-home-module-refuses-mistakes" {
-    settings = refusing "font.size: Use a number from 8 to 48." { settings.font.size = 99; };
+    settings = refusing "font.size: Use a number from 8 to 48." {settings.font.size = 99;};
     module = refusing "keys.lua:2: font.size: Use a number from 8 to 48." {
       lua = pkgs.linkFarm "lua-with-a-mistake" {
         "init.lua" = pkgs.writeText "init.lua" ''require("keys")'';
@@ -177,7 +170,7 @@ in
     };
     init-lua-folder = refusing "or a directory there with an init.lua in it" {
       package = null;
-      lua = pkgs.linkFarm "lua-in-a-folder" { "init.lua/init.lua" = ../docs/examples/init.lua; };
+      lua = pkgs.linkFarm "lua-in-a-folder" {"init.lua/init.lua" = ../docs/examples/init.lua;};
     };
     # The examples are one config.toml and one init.lua, and only the first would be read.
     both-files = refusing "rex-blood can't use all of programs.rex-blood's config" {
@@ -187,22 +180,22 @@ in
 
   home-module-assertions =
     pkgs.runCommand "rex-blood-home-module-assertions"
-      {
-        expected = ''
-          programs.rex-blood.settings.appearance.dark_theme is a Nix path, so rex-blood would get a copy of it in the Nix store. Write it as a string, in double quotes.
-          programs.rex-blood.settings.hosts[1].address is a Nix path, so rex-blood would get a copy of it in the Nix store. Write it as a string, in double quotes.
-          programs.rex-blood.settings and programs.rex-blood.lua are both set. rex-blood would read the settings and never the Lua, so keep one of them.
-        '';
-        actual = pkgs.lib.concatMapStrings (failed: failed.message + "\n") (
-          pkgs.lib.filter (one: !one.assertion) refused.config.assertions
-        );
-        passAsFile = [
-          "expected"
-          "actual"
-        ];
-      }
-      ''
-        diff -u "$expectedPath" "$actualPath"
-        touch $out
+    {
+      expected = ''
+        programs.rex-blood.settings.appearance.dark_theme is a Nix path, so rex-blood would get a copy of it in the Nix store. Write it as a string, in double quotes.
+        programs.rex-blood.settings.hosts[1].address is a Nix path, so rex-blood would get a copy of it in the Nix store. Write it as a string, in double quotes.
+        programs.rex-blood.settings and programs.rex-blood.lua are both set. rex-blood would read the settings and never the Lua, so keep one of them.
       '';
+      actual = pkgs.lib.concatMapStrings (failed: failed.message + "\n") (
+        pkgs.lib.filter (one: !one.assertion) refused.config.assertions
+      );
+      passAsFile = [
+        "expected"
+        "actual"
+      ];
+    }
+    ''
+      diff -u "$expectedPath" "$actualPath"
+      touch $out
+    '';
 }

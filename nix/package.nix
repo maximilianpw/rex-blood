@@ -87,12 +87,12 @@ stdenv.mkDerivation {
   ];
 
   doInstallCheck = true;
-  nativeInstallCheckInputs = [ versionCheckHook ];
+  nativeInstallCheckInputs = [versionCheckHook];
 
   meta = {
     description = "Unofficial desktop client for the Rex terminal multiplexer";
     license = lib.licenses.mit;
     mainProgram = "rex-blood";
-    platforms = [ "x86_64-linux" ];
+    platforms = ["x86_64-linux"];
   };
 }

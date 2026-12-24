@@ -4,7 +4,7 @@
   wayland-scanner,
   blood,
 }:
-runCommand "blood-packages-${blood.version}" { nativeBuildInputs = [ wayland-scanner ]; } ''
+runCommand "blood-packages-${blood.version}" {nativeBuildInputs = [wayland-scanner];} ''
   mkdir $out
   cp -R --no-preserve=mode ${blood.src}/{std,pkg} $out
   cd $out
