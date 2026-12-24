@@ -141,6 +141,10 @@ change whose result is certain enough to show at once: another tab or focus, zoo
 pane's place, bringing one back. It goes away when the server refuses it, when a view with its revision comes,
 or after 8 seconds. New, closed and moved panes appear when the server has them.
 
+A tiled pane can be carried by its header. `rex/chrome/carry.blood` decides where it lands and draws that,
+`rex/app/carry.blood` holds it while the button is down, and `Client.put_down` asks the server once. The layout
+changes when the server says so.
+
 The order of the sessions is each server's, and a session dragged elsewhere (`Client.move_session`) is such a wish
 too. When moves cross, the client asks for the server's list again, and that one counts. The order of the hosts
 (`Client.order_hosts`) is this app's own.
