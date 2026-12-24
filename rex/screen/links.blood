@@ -22,9 +22,10 @@ pub fn Screen.link_at(mut s: Screen, x: f32, y: f32) -> Option<ui.terminal.LinkT
 }
 
 priv fn Screen.find_link(mut s: Screen, x: f32, y: f32) -> Option<ui.terminal.HoverLink> {
-    if s.find_part_at(x, y) is .Some(_) { return .None }
-    let (col, row) = s.cell_at(x, y)
+    if s.is_under_find(x, y) { return .None }
+    let (seen, row) = s.cell_at(x, y)
     if row >= s.pane.snap.rows.len() { return .None }
+    let col = written_col(seen, s.pane.snap.size.cols, s.pane.snap.rows[row].line_size)
     // A program can name a link by any scheme. The window asks before it opens an unusual one.
     for span in s.pane.snap.rows[row].links {
         if col >= span.start_col && col < span.end_col {
@@ -33,24 +34,93 @@ priv fn Screen.find_link(mut s: Screen, x: f32, y: f32) -> Option<ui.terminal.Ho
     }
     // Shift keeps the terminal from taking this for a move that the program should hear of.
     let actions: Vec<ui.terminal.PaneAction> = []
-    s.pane.handle_input(.PointerMove { col, row, x_pt: x, y_pt: y, mods: vt.KeyMods { shift: true, ..vt.KeyMods.none() } }, 0, mut actions)
+    s.pane.handle_input(.PointerMove { col: seen, row, x_pt: x, y_pt: y, mods: vt.KeyMods { shift: true, ..vt.KeyMods.none() } }, 0, mut actions)
     std.mem.replace(mut s.pane.hover, Option.None)
 }
 
-/// Longer than any line that is wide enough to show it.
-priv const MAX_TARGET: u64 = 4096
-
-/// Where a link leads, for the person to read before they click. A program can put anything in it, so
-/// what is invisible or turns the text around is left out.
-priv fn target_text(target: ui.terminal.LinkTarget) -> str {
+/// Where a link leads, for the person to read before they click.
+priv fn target_text(target: ui.terminal.LinkTarget, cols: u64) -> str {
     match target {
-        .Url(address) => rex.model.clean_text(address, MAX_TARGET),
+        .Url(address) => shown_address(address, cols),
         .File { path, line, col } => {
             let place = if line is .Some(line) { if col is .Some(col) { ":$line:$col" } else { ":$line" } } else { "" }
-            "${rex.model.clean_text(path, MAX_TARGET)}$place"
+            cut_middle("${clean(path)}$place", cols)
         }
     }
 }
+
+/// An address for a person to judge before it is opened, in at most `cols` columns.
+///
+/// A program can put anything in it. The computer that will be asked is always in sight, at least the end of its
+/// name, which says whose it is. What stands before an `@` could pass for it and is left out, unless it is a plain
+/// user name.
+pub fn shown_address(address: str, cols: u64) -> str {
+    let (front, host, rest) = parts_of(address)
+    if host.is_empty() { return cut_middle("$front$rest", cols) }
+    let head = "$front$host"
+    let used = columns_of(head)
+    let least = cut_middle(rest, 2)
+    if used + columns_of(least) <= cols { return "$head${cut_middle(rest, cols - used)}" }
+    "${cut_start(head, cols.saturating_sub(columns_of(least)))}$least"
+}
+
+/// The same in up to `lines` lines of `cols` columns, for a box that cuts off a word that is too long for it.
+pub fn shown_address_in_lines(address: str, cols: u64, lines: u64) -> str {
+    let out = ""
+    let used: u64 = 0
+    for c in shown_address(address, cols * lines).chars() {
+        let width = std.text.char_width(c)
+        if used + width > cols {
+            out.push("\n")
+            used = 0
+        }
+        std.text.push_char(mut out, c)
+        used += width
+    }
+    out
+}
+
+/// What comes before the host, the host with its port, and what comes after it, split as a browser does it.
+priv fn parts_of(address: str) -> (str, str, str) {
+    let whole = ("", "", clean(address))
+    let len = address.len()
+    let colon = address.find(":") catch { NotFound { .. } => return whole }
+    let scheme = clean(address[..colon])
+    let is_web = std.text.ascii_lower_str(scheme) is "http" | "https"
+    let start = colon + 1
+    if is_web {
+        while start < len && (address.byte(start) == '/' || address.byte(start) == '\\') { start += 1 }
+    } else {
+        if !address[start..].starts_with("//") { return whole }
+        start += 2
+    }
+    let end = start
+    while end < len && !(address.byte(end) == '/' || address.byte(end) == '?' || address.byte(end) == '#' || is_web && address.byte(end) == '\\') { end += 1 }
+    let at = end
+    while at > start && address.byte(at - 1) != '@' { at -= 1 }
+    let name = if at == start { "" } else if is_user_name(address[start..at - 1]) { address[start..at].clone() } else { "…@" }
+    let port = at
+    let in_brackets = false
+    while port < end && (in_brackets || address.byte(port) != ':') {
+        if address.byte(port) == '[' { in_brackets = true } else if address.byte(port) == ']' { in_brackets = false }
+        port += 1
+    }
+    // A longer one is no port, or has zeros in front that could push the host out of sight.
+    if end - port <= PORT { port = end }
+    ("$scheme://$name", clean(address[at..port]), clean(address[port..]))
+}
+
+/// The length of `:65535`.
+priv const PORT: u64 = 6
+
+priv fn is_user_name(text: str) -> bool {
+    if text.len() > 32 { return false }
+    for c in text.chars() { if !(c < 128 && std.text.is_ascii_alnum(c.to_u8()) || c == '-' || c == '_') { return false } }
+    true
+}
+
+/// Without what is invisible or turns the text around.
+priv fn clean(text: str) -> str { rex.model.clean_text(text, text.len()) }
 
 fn columns_of(text: str) -> u64 {
     let cols: u64 = 0
@@ -58,8 +128,29 @@ fn columns_of(text: str) -> u64 {
     cols
 }
 
-/// Text in at most `cols` columns. More is kept of its start than of its end, because the start of an
-/// address names the computer.
+/// Text in at most `cols` columns, without its start when it has more.
+fn cut_start(text: str, cols: u64) -> str {
+    if columns_of(text) <= cols { return text.clone() }
+    if cols == 0 { return "" }
+    let chars: Vec<std.text.Char> = [c for c in text.chars()]
+    end_of(chars.view_of(), cols - 1, "…")
+}
+
+/// `start` and as much of the end of a text as fits in `cols` columns.
+priv fn end_of(chars: [std.text.Char], cols: u64, start: str) -> str {
+    let from = chars.len()
+    let used: u64 = 0
+    while from > 0 && used + std.text.char_width(chars[from - 1]) <= cols {
+        from -= 1
+        used += std.text.char_width(chars[from])
+    }
+    while from < chars.len() && std.text.char_width(chars[from]) == 0 { from += 1 }
+    let out = start.clone()
+    for c in chars[from..] { std.text.push_char(mut out, c) }
+    out
+}
+
+/// Text in at most `cols` columns. More is kept of its start than of its end.
 fn cut_middle(text: str, cols: u64) -> str {
     if columns_of(text) <= cols { return text.clone() }
     if cols == 0 { return "" }
@@ -73,14 +164,7 @@ fn cut_middle(text: str, cols: u64) -> str {
         used += width
     }
     out.push("…")
-    let from = chars.len()
-    while from > 0 && used + std.text.char_width(chars[from - 1]) < cols {
-        from -= 1
-        used += std.text.char_width(chars[from])
-    }
-    while from < chars.len() && std.text.char_width(chars[from]) == 0 { from += 1 }
-    for c in chars[from..] { std.text.push_char(mut out, c) }
-    out
+    end_of(chars.view_of(), cols - 1 - used, out)
 }
 
 struct LinkLine { area: rex.model.Area, text: str }
@@ -100,8 +184,21 @@ fn Screen.link_line(s: Screen, letter: f32) -> Option<LinkLine> {
     let (width, height) = s.body_size()
     let room = width - 2.0 * (LINE_MARGIN + LINE_PAD)
     if letter <= 0.0 || room < letter * LINE_LEAST.to_f32() { return .None }
-    let text = cut_middle(target_text(link.target), (room / letter).to_u64())
+    let text = target_text(link.target, (room / letter).to_u64())
     let low = height - LINE_HEIGHT - LINE_MARGIN
     let y = if m.pad_y + (link.row + 1).to_f32() * m.cell_h > low { LINE_MARGIN } else { low }
     .Some(LinkLine { area: rex.model.Area { x: LINE_MARGIN, y, w: columns_of(text).to_f32() * letter + 2.0 * LINE_PAD, h: LINE_HEIGHT }, text })
+}
+
+/// The same with as many letters as `measure` finds room for. Where the terminal's font has no letter or isn't
+/// there, a wider one can stand in, and what is too long is cut off at its end when it is drawn.
+fn Screen.fitted_link_line(s: Screen, measure: |str| -> f32) -> Option<LinkLine> {
+    let letter = measure("0000000000") / 10.0
+    loop {
+        let line = s.link_line(letter)?
+        let room = line.area.w - 2.0 * LINE_PAD
+        let needs_room = measure(line.text)
+        if needs_room <= room * 1.01 { return .Some(line) }
+        letter *= std.f32.max(needs_room / room, 1.05)
+    }
 }

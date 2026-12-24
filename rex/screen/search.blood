@@ -10,7 +10,8 @@ struct Find {
     found: Vec<vt.SearchMatch>
     /// What the terminal had lost from its history when `found` counted its rows.
     lost: u64 = 0
-    full_screen: bool = false
+    /// What `vt.Terminal.renumbered` was then. Since it changed, the numbers mean other rows.
+    renumbered: u64 = 0
     current: Option<u64> = .None
     /// Where a new search starts, as a row that nothing renumbers.
     from: Place = Place { row: 0, col: 0 }
@@ -146,7 +147,13 @@ priv fn Screen.search_anew(mut s: Screen) {
 /// Finds everything again after the terminal changed, staying at the same match.
 fn Screen.search_again(mut s: Screen) {
     let at = s.match_place()
+    let (current, count, renumbered) = (s.find.current, s.find.found.len(), s.find.renumbered)
     s.look_up()
+    // Another width breaks the same text into other rows.
+    if s.find.renumbered != renumbered && s.find.found.len() == count {
+        s.find.current = current
+        return
+    }
     s.find.current = match at {
         .Some(at) => s.next_match(Place { row: at.row, col: at.col + 1 }, false),
         .None => s.next_match(s.find.from, false),
@@ -158,7 +165,7 @@ priv fn Screen.look_up(mut s: Screen) {
     s.find.stale_since = .None
     s.find.due = false
     s.find.lost = s.lost_rows()
-    s.find.full_screen = s.pane.term.is_alt_screen()
+    s.find.renumbered = s.pane.term.renumbered
     s.find.found = if text.is_empty() { Vec.new() }
         else if has_capital(text) { vt.search_find_all(screen_of(s.pane.term), text) }
         else { vt.search_find_all_icase(screen_of(s.pane.term), text) }
@@ -233,65 +240,137 @@ priv fn Screen.show_match(mut s: Screen) {
     let rows = s.pane.term.rows()
     let top = s.top_row()
     if row < top || row >= top + rows { s.show_from(row.saturating_sub(rows / 2)) }
+    // A terminal can be so low that the bar hides the middle of it wherever it is. The oldest lines can only go up.
+    for first in [row.saturating_sub(rows - 1), row] {
+        if s.find.open && s.current_is_under(s.find_ground(false)) && s.current_is_under(s.find_ground(true)) { s.show_from(first) }
+    }
 }
 
 /// Part of a match in one row of the screen.
 @derive(Copy, Eq, Show)
 struct MatchSpan { row: u64, from: u64, to: u64, current: bool }
 
-/// The matches in sight. One that goes on in the next row has a span in each.
+/// The matches in sight. One that goes on in the next row has a span in each. Those that overlap share
+/// theirs, and the current one comes last, to be drawn over them.
 fn Screen.match_spans(s: Screen) -> Vec<MatchSpan> {
     let spans: Vec<MatchSpan> = []
-    let found = s.find.found.view_of()
-    if !(s.find.open || s.find.marked) || s.find.full_screen != s.pane.term.is_alt_screen() || found.is_empty() { return spans }
+    if !s.shows_matches() { return spans }
     let cols = s.pane.term.cols()
-    let gone = s.lost_rows().saturating_sub(s.find.lost)
-    let top = s.top_row() + gone
-    let end = top + s.pane.term.rows()
-    let longest = s.find.field.text.len() * 2 / cols + 1
-    let first = std.slice.partition_point(found) { m => m.abs_row + longest < top }
-    for i in first..found.len() {
-        let m = found[i]
-        if m.abs_row >= end { break }
-        for step in 0..longest + 1 {
-            let row = m.abs_row + step
-            let from = std.num.max(m.start_col, step * cols)
-            let to = std.num.min(m.end_col, (step + 1) * cols)
-            if from >= to { break }
-            if row >= top && row < end { spans.push(MatchSpan { row: row - top, from: from - step * cols, to: to - step * cols, current: s.find.current == .Some(i) }) }
+    let (start, end) = s.cells_in_sight()
+    let found = s.find.found.view_of()
+    let near = std.slice.partition_point(found) { m => m.abs_row * cols + m.end_col <= start }
+    let from: u64 = 0
+    let to: u64 = 0
+    for i in near..found.len() {
+        if s.find.current == .Some(i) { continue }
+        let first = found[i].abs_row * cols + found[i].start_col
+        if first >= end { break }
+        if first >= to {
+            s.add_spans(from, to, false, mut spans)
+            from = first
         }
+        to = found[i].abs_row * cols + found[i].end_col
+        if to >= end { break }
     }
+    s.add_spans(from, to, false, mut spans)
+    spans.append_move(s.current_spans())
     spans
 }
 
-/// Where the parts of the find bar are.
+fn Screen.current_spans(s: Screen) -> Vec<MatchSpan> {
+    let spans: Vec<MatchSpan> = []
+    if !s.shows_matches() { return spans }
+    let .Some(i) = s.find.current else { return spans }
+    let .Some(m) = s.find.found.get_cloned(i) else { return spans }
+    let start = m.abs_row * s.pane.term.cols()
+    s.add_spans(start + m.start_col, start + m.end_col, true, mut spans)
+    spans
+}
+
+priv fn Screen.shows_matches(s: Screen) -> bool {
+    (s.find.open || s.find.marked) && s.find.renumbered == s.pane.term.renumbered
+}
+
+/// The first cell on the screen and the one after the last, counted through all rows as `found` numbers them.
+priv fn Screen.cells_in_sight(s: Screen) -> (u64, u64) {
+    let top = s.top_row() + s.lost_rows().saturating_sub(s.find.lost)
+    (top * s.pane.term.cols(), (top + s.pane.term.rows()) * s.pane.term.cols())
+}
+
+/// The part of `from..to` that is in sight, row by row.
+priv fn Screen.add_spans(s: Screen, from: u64, to: u64, current: bool, mut spans: Vec<MatchSpan>) {
+    let cols = s.pane.term.cols()
+    let (start, end) = s.cells_in_sight()
+    let at = std.num.max(from, start)
+    let stop = std.num.min(to, end)
+    while at < stop {
+        let row = at / cols
+        let next = std.num.min((row + 1) * cols, stop)
+        spans.push(MatchSpan { row: row - start / cols, from: at - row * cols, to: next - row * cols, current })
+        at = next
+    }
+}
+
+/// Where the parts of the find bar are. `ground` hides the text that the bar would cut through.
 @derive(Eq, Show)
-struct FindPlaces { bar: rex.model.Area, field: rex.model.Area, count: rex.model.Area, older: rex.model.Area, newer: rex.model.Area, close: rex.model.Area }
+struct FindPlaces { ground: rex.model.Area, bar: rex.model.Area, field: rex.model.Area, count: rex.model.Area, line: rex.model.Area, older: rex.model.Area, newer: rex.model.Area, close: rex.model.Area }
 
 priv const FIND: rex.look.FindMetrics = rex.look.FindMetrics {}
 priv const FIND_PADDING: f32 = 4.0
 const FIND_BUTTON: f32 = 28.0
 const FIND_ICON: f32 = 14.0
 priv const COUNT_WIDTH: f32 = 76.0
+priv const LINE_HIGH: f32 = 16.0
+/// On both sides of the line before the buttons.
+priv const LINE_GAP: f32 = 6.0
+
+priv fn Screen.find_width(s: Screen) -> f32 { std.f32.max(std.f32.min(FIND.width, s.body_size().0 - 2.0 * FIND.inset), 0.0) }
+
+/// How many rows of this height the bar needs.
+priv fn rows_for_bar(cell_h: f32) -> f32 { std.f32.ceil((FIND.height + 2.0 * FIND.clear) / cell_h) }
+
+/// The whole rows and columns that the bar takes at the top, or at the bottom when it is `low`, to the edges of the pane.
+priv fn Screen.find_ground(s: Screen, low: bool) -> rex.model.Area {
+    let (width, height) = s.body_size()
+    let m = s.pane.metrics
+    let left = std.f32.floor((width - s.find_width() - FIND.inset - FIND.clear - m.pad_x) / m.cell_w)
+    let x = if left < 0.0 { 0.0 } else { m.pad_x + left * m.cell_w }
+    let taken = rows_for_bar(m.cell_h)
+    let y = if low { m.pad_y + std.f32.max(s.whole_rows() - taken, 0.0) * m.cell_h } else { 0.0 }
+    let bottom = if low { height } else { std.f32.min(m.pad_y + taken * m.cell_h, height) }
+    rex.model.Area { x, y, w: width - x, h: std.f32.max(bottom - y, 0.0) }
+}
+
+/// How many rows have room, which are fewer than the terminal has until it hears of a new size.
+priv fn Screen.whole_rows(s: Screen) -> f32 {
+    let m = s.pane.metrics
+    std.f32.min(s.pane.term.rows().to_f32(), std.f32.floor((s.body_size().1 - m.pad_y) / m.cell_h))
+}
 
 /// The bar is in the top right corner, or in the bottom one when it would hide the current match.
 fn Screen.find_places(s: Screen) -> FindPlaces {
     let (width, height) = s.body_size()
-    let w = std.f32.max(std.f32.min(FIND.width, width - 2.0 * FIND.inset), 0.0)
-    let x = std.f32.max(width - w - FIND.inset, 0.0)
-    let above = rex.model.Area { x, y: FIND.inset, w, h: FIND.height }
-    let below = rex.model.Area { y: std.f32.max(height - FIND.height - FIND.inset, 0.0), ..above }
-    let bar = if s.current_is_under(above) && !s.current_is_under(below) { below } else { above }
-    let button = rex.model.Area { x: x + w - FIND_PADDING - FIND_BUTTON, y: bar.y + (FIND.height - FIND_BUTTON) / 2.0, w: FIND_BUTTON, h: FIND_BUTTON }
+    let m = s.pane.metrics
+    let w = s.find_width()
+    let (above, below) = (s.find_ground(false), s.find_ground(true))
+    let low = s.current_is_under(above) && !s.current_is_under(below)
+    let ground = if low { below } else { above }
+    let first_row = if low { below.y } else { m.pad_y }
+    let y = std.f32.max(std.f32.min(first_row + (rows_for_bar(m.cell_h) * m.cell_h - FIND.height) / 2.0, height - FIND.height), 0.0)
+    let bar = rex.model.Area { x: std.f32.max(width - w - FIND.inset, 0.0), y, w, h: FIND.height }
+    let button = rex.model.Area { x: bar.x + w - FIND_PADDING - FIND_BUTTON, y: bar.y + (FIND.height - FIND_BUTTON) / 2.0, w: FIND_BUTTON, h: FIND_BUTTON }
     let newer = rex.model.Area { x: button.x - FIND_BUTTON, ..button }
     let older = rex.model.Area { x: newer.x - FIND_BUTTON, ..button }
-    let field_x = x + FIND_PADDING + 8.0 + FIND_ICON + 8.0
-    let room = std.f32.max(older.x - 6.0 - field_x, 0.0)
+    let line = rex.model.Area { x: older.x - LINE_GAP, y: bar.y + (FIND.height - LINE_HIGH) / 2.0, w: 1.0, h: LINE_HIGH }
+    let field_x = bar.x + FIND_PADDING + 8.0 + FIND_ICON + 8.0
+    let room = std.f32.max(line.x - LINE_GAP - field_x, 0.0)
     let count_w = std.f32.min(COUNT_WIDTH, room / 2.0)
     FindPlaces {
+        ground
         bar
         field: rex.model.Area { x: field_x, y: bar.y, w: std.f32.max(room - count_w - 6.0, 0.0), h: FIND.height }
         count: rex.model.Area { x: field_x + room - count_w, y: bar.y, w: count_w, h: FIND.height }
+        line
         older
         newer
         close: button
@@ -299,11 +378,14 @@ fn Screen.find_places(s: Screen) -> FindPlaces {
 }
 
 priv fn Screen.current_is_under(s: Screen, area: rex.model.Area) -> bool {
-    let m = s.pane.metrics
-    s.match_spans().any { span => span.current
-        && m.pad_x + span.to.to_f32() * m.cell_w > area.x && m.pad_x + span.from.to_f32() * m.cell_w < area.x + area.w
-        && m.pad_y + (span.row + 1).to_f32() * m.cell_h > area.y && m.pad_y + span.row.to_f32() * m.cell_h < area.y + area.h }
+    s.current_spans().any { span =>
+        let at = s.cells_area(span.row, span.from, span.to)
+        at.x + at.w > area.x && at.x < area.x + area.w && at.y + at.h > area.y && at.y < area.y + area.h
+    }
 }
+
+/// Whether the bar hides what the terminal has there.
+fn Screen.is_under_find(s: Screen, x: f32, y: f32) -> bool { s.find.open && s.find_places().ground.holds(x, y) }
 
 fn Screen.find_part_at(s: Screen, x: f32, y: f32) -> Option<FindPart> {
     if !s.find.open { return .None }

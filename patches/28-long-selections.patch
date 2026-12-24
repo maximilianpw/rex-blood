@@ -1,0 +1,71 @@
+Terminal: a frame no longer copies the text of everything that is selected, when that is very many rows. The copy
+was only for a selection that is asked for while output is held back (mode 2026).
+
+diff -ru a/pkg/ui/terminal/session.blood b/pkg/ui/terminal/session.blood
+--- a/pkg/ui/terminal/session.blood
++++ b/pkg/ui/terminal/session.blood
+@@ -674,12 +674,29 @@
+     }
+ }
+ 
++/// A selection of more rows isn't copied ahead for every frame. While output is held back, its text is then what
++/// shows of it.
++priv const se_PUBLISHED_TEXT_MAX_ROWS: u64 = 500u64
++
++priv fn se_is_long_selection(term: vt.Terminal, sel: vt.Selection) -> bool {
++    let (start, end) = sel.ordered()
++    if !(sel.kind is vt.SelectionKind.Line) { return end.abs_row - start.abs_row >= se_PUBLISHED_TEXT_MAX_ROWS }
++    let (first, last) = se_compute_line_range_term(term, sel)
++    last - first >= se_PUBLISHED_TEXT_MAX_ROWS || (first > 0u64 && se_is_cold_row(term, first - 1u64)) || se_is_cold_row(term, last + 1u64)
++}
++
++priv fn se_is_cold_row(term: vt.Terminal, abs_row: u64) -> bool {
++    let pages: view vt.PageList = term.primary.pages
++    if term.is_alt_screen() || pages.cold_count == 0u64 || abs_row >= pages.total_rows { return false }
++    pages.pages[pages.locate(abs_row).page_id.to_u64()].is_cold()
++}
++
+ priv fn se_sync_published_selection_text(mut state: PaneState) {
+     state.published_selection_html = .None
+     state.held_anchor_row_id = .None
+     match state.selection {
+-        .Some(_) => {
+-            state.published_selection_text = .Some(state.term.selected_text())
++        .Some(sel) => {
++            state.published_selection_text = if se_is_long_selection(state.term, sel) { .None } else { .Some(state.term.selected_text()) }
+         }
+         .None => {
+             state.published_selection_text = .None
+@@ -696,6 +713,11 @@
+         return
+     }
+     state.held_anchor_row_id = se_abs_row_id(state.term, sel.anchor.abs_row)
++    if se_is_long_selection(state.term, sel) {
++        state.published_selection_text = .None
++        state.published_selection_html = .None
++        return
++    }
+     let txt_len: u64 = match state.published_selection_text {
+         .Some(txt) => txt.len(),
+         .None => {
+diff -ru a/pkg/ui/terminal/session_tests.blood b/pkg/ui/terminal/session_tests.blood
+--- a/pkg/ui/terminal/session_tests.blood
++++ b/pkg/ui/terminal/session_tests.blood
+@@ -2373,3 +2373,17 @@
+     set_feed_str(mut s, "\x1b[?2026l", 4u64, mut actions)
+     assert s.held_text(word) == .None
+ }
++
++test "A selection of very many rows isn't copied ahead for each frame" {
++    let s: PaneState = PaneState.new(3u64, 10u64, .Dark)
++    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
++    set_feed_str(mut s, "${"row\r\n".repeat(600u64)}end", 1u64, mut actions)
++    for (from, published) in [(500u64, true), (0u64, false)] {
++        s.term.set_selection(vt.Selection { anchor: vt.AbsPoint.new(from, 0u64), focus: vt.AbsPoint.new(600u64, 2u64), kind: .Char })
++        set_feed_str(mut s, "\x1b[3;8Hx", 2u64, mut actions)
++        assert (s.published_selection_text is .Some(_)) == published
++        set_feed_str(mut s, "\x1b[?2026h\x1b[H\x1b[2J", 3u64, mut actions)
++        assert se_current_selected_text(s).ends_with("row\nrow\nend")
++        set_feed_str(mut s, "\x1b[Hrow\r\nrow\r\nend\x1b[?2026l", 4u64, mut actions)
++    }
++}

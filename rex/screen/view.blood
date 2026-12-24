@@ -1,15 +1,21 @@
 namespace rex.screen
 
-/// Fills the container that is open. Give each screen its own.
-pub fn Screen.view<Msg>(s: Screen, mut v: ui.View<Msg>) {
-    v.stack("screen", ui.Box { style: v.style(ui.Style { clip_children: true }), w: .Fill, h: .Fill }) { mut v =>
-        ui.terminal.view_pane(s.pane, mut v)
-        s.draw_padding(mut v)
-        s.draw_matches(mut v)
-        if s.copying is .Some(_) && s.pane.snap.cursor is .Visible { row, col, .. } { s.draw_copy_cursor(row, col, mut v) }
-        s.draw_thumb(mut v)
-        if s.mouse.link is .Some(_) { s.draw_link_line(mut v) }
-        if s.find.open { s.draw_find(mut v) }
+/// Fills the container that is open. Give each screen its own. Below 1, `strength` fades all but the ground.
+pub fn Screen.view<Msg>(s: Screen, strength: f32, mut v: ui.View<Msg>) {
+    v.stack("screen", layer().with_style(v.style(ui.Style { clip_children: true }))) { mut v =>
+        let faded = layer().with_style(v.style(ui.Style { opacity: strength }))
+        v.stack("text", faded) { mut v =>
+            ui.terminal.view_pane(s.pane, mut v)
+            s.draw_padding(mut v)
+            s.draw_matches(mut v)
+            if s.copying is .Some(_) && s.pane.snap.cursor is .Visible { row, col, .. } { s.draw_copy_cursor(row, col, mut v) }
+        }
+        if s.find.open { s.draw_find_ground(mut v) }
+        v.stack("over the text", faded) { mut v =>
+            s.draw_thumb(mut v)
+            if s.mouse.link is .Some(_) { s.draw_link_line(mut v) }
+            if s.find.open { s.draw_find(mut v) }
+        }
     }
 }
 
@@ -45,13 +51,12 @@ priv const MATCH: rex.look.FindMetrics = rex.look.FindMetrics {}
 priv fn Screen.draw_matches<Msg>(s: Screen, mut v: ui.View<Msg>) {
     let spans = s.match_spans()
     if spans.is_empty() { return }
-    let m = s.pane.metrics
     let look = s.palette.search
     let found = glaze(look.found, s.look.theme.terminal.bg)
     v.stack("matches", layer()) { mut v =>
         v.decorative()
         for span in spans {
-            let at = ui.Rect.new(m.pad_x + span.from.to_f32() * m.cell_w, m.pad_y + span.row.to_f32() * m.cell_h, (span.to - span.from).to_f32() * m.cell_w, m.cell_h)
+            let at = s.cells_area(span.row, span.from, span.to)
             if !span.current {
                 let _ = v.paint_rect(ui.PaintRect { at, fill: found, radius: MATCH.match_radius, border_w: MATCH.match_border, border_color: solid(look.found_border) })
                 continue
@@ -60,6 +65,16 @@ priv fn Screen.draw_matches<Msg>(s: Screen, mut v: ui.View<Msg>) {
             s.write_again(span.row, span.from, span.to, look.current_ink, mut v)
         }
     }
+}
+
+/// Where some cells of a row are drawn. On a row of double width each is twice as wide, and there are half as many.
+fn Screen.cells_area(s: Screen, row: u64, from: u64, to: u64) -> ui.Rect {
+    let m = s.pane.metrics
+    let snap = s.pane.snap
+    let size: vt.LineSize = if row < snap.rows.len() { snap.rows[row].line_size } else { .Single }
+    let cell_w = if size == .Single { m.cell_w } else { 2.0 * m.cell_w }
+    let end = std.num.min(to, vt.line_size_effective_cols(snap.size.cols, size))
+    ui.Rect.new(m.pad_x + from.to_f32() * cell_w, m.pad_y + row.to_f32() * m.cell_h, end.saturating_sub(from).to_f32() * cell_w, m.cell_h)
 }
 
 /// The cursor of copy mode is often in a selection or on the current match, and a theme may give one of
@@ -79,13 +94,12 @@ priv const HOLLOW: f32 = 1.5
 
 /// Hollow while the keyboard is somewhere else.
 priv fn Screen.draw_copy_cursor<Msg>(s: Screen, row: u64, col: u64, mut v: ui.View<Msg>) {
-    let m = s.pane.metrics
     let to = if s.pane.term.letter(s.top_row() + row, col + 1) == TAIL { col + 2 } else { col + 1 }
-    let on_match = s.match_spans().any({ span => span.current && span.row == row && span.from <= col && col < span.to })
+    let on_match = s.current_spans().any({ span => span.row == row && span.from <= col && col < span.to })
     let (fill, ink) = s.copy_cursor_colors(on_match)
     v.stack("copy cursor", layer()) { mut v =>
         v.decorative()
-        let at = ui.Rect.new(m.pad_x + col.to_f32() * m.cell_w, m.pad_y + row.to_f32() * m.cell_h, (to - col).to_f32() * m.cell_w, m.cell_h)
+        let at = s.cells_area(row, col, to)
         if !s.has_keyboard() {
             let _ = v.paint_rect(ui.PaintRect { at, fill: ui.Color.clear(), border_w: HOLLOW, border_color: solid(fill) })
             return
@@ -99,13 +113,12 @@ priv fn Screen.draw_copy_cursor<Msg>(s: Screen, row: u64, col: u64, mut v: ui.Vi
 priv fn Screen.write_again<Msg>(s: Screen, row: u64, from: u64, to: u64, ink: rex.look.Rgb, mut v: ui.View<Msg>) {
     let snap = s.pane.snap
     if row >= snap.rows.len() { return }
-    let m = s.pane.metrics
     let line = ""
     let rows: Vec<u64> = []
     let starts: Vec<u64> = []
     let ends: Vec<u64> = []
     ui.terminal.snap_row_text_and_cols(
-        snap.rows[row], row, snap.size.cols, s.pane.snap_width_method, s.pane.snap_unmerged_ri.view_of(), s.pane.snap_wide_pua.view_of()
+        ui.terminal.shown_row(snap.rows[row]), row, snap.size.cols, s.pane.snap_width_method, s.pane.snap_unmerged_ri.view_of(), s.pane.snap_wide_pua.view_of()
         mut line, mut rows, mut starts, mut ends,
     )
     let font = ui.Font { scale: 1.0, face: s.look.faces.regular, size_pt: s.pane.font_size_pt, explicit_face: true }
@@ -116,7 +129,7 @@ priv fn Screen.write_again<Msg>(s: Screen, row: u64, from: u64, to: u64, ink: re
         while next < line.len() && starts[next] == col { next += 1 }
         if col >= from && col < to {
             let _ = v.paint_text(line[at..next], ui.PaintText {
-                at: ui.Rect.new(m.pad_x + col.to_f32() * m.cell_w, m.pad_y + row.to_f32() * m.cell_h, (ends[at] - col).to_f32() * m.cell_w, m.cell_h)
+                at: s.cells_area(row, col, ends[at])
                 color: solid(ink)
                 font
             })
@@ -151,7 +164,7 @@ fn Screen.thumb_fill(s: Screen) -> ui.Color {
 /// In the terminal's own font, whose letters all have one width.
 priv fn Screen.draw_link_line<Msg>(s: Screen, mut v: ui.View<Msg>) {
     let font = ui.Font { scale: 1.0, face: s.look.faces.regular, size_pt: LINE_TEXT, explicit_face: true }
-    let .Some(line) = s.link_line(v.measure_text("0000000000", font) / 10.0) else { return }
+    let .Some(line) = s.fitted_link_line({ text => v.measure_text(text, font) }) else { return }
     let look = s.palette.popover
     let area = line.area
     v.stack("link", layer()) { mut v =>
@@ -174,20 +187,38 @@ priv fn Screen.draw_link_line<Msg>(s: Screen, mut v: ui.View<Msg>) {
 
 priv const POPUP: rex.look.PopupMetrics = rex.look.PopupMetrics {}
 priv const FIND_RADIUS: f32 = 10.0
+/// Around the bar while it has the keyboard.
+priv const FIND_OUTLINE: f32 = 1.5
 priv const FIND_TEXT: f32 = 12.5
 priv const COUNT_TEXT: f32 = 11.0
 priv const CARET_HEIGHT: f32 = 16.0
+
+/// The bar covers parts of characters, and what is left of them would be hard to read.
+priv fn Screen.draw_find_ground<Msg>(s: Screen, mut v: ui.View<Msg>) {
+    let at = s.find_places().ground
+    let clears = s.pane.bg_alpha < 1.0
+    // Where the desktop shows through, a second layer would cover more than the one beside it.
+    let style = v.style(if clears { ui.Style { vibrancy: true } } else { ui.Style { bg: .Some(solid(s.ground())) } })
+    v.stack("find ground", ui.Box { pad: ui.Insets { left: at.x, top: at.y, right: 0.0, bottom: 0.0 }, ..layer() }) { mut v =>
+        v.decorative()
+        v.stack("cover", ui.Box.fixed(at.w, at.h).with_style(style)) { mut v =>
+            if clears { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, at.w, at.h), fill: solid(s.ground()).with_alpha(s.look.opacity) }) }
+        }
+    }
+}
 
 priv fn Screen.draw_find<Msg>(s: Screen, mut v: ui.View<Msg>) {
     let places = s.find_places()
     let look = s.palette.popover
     let under = s.look.theme.terminal.bg
     let shadow = glaze(s.palette.shadow, under)
+    let fails = !s.find.field.text.is_empty() && s.find.found.is_empty()
+    let (border_w, border) = if !s.focused { (POPUP.border, look.border) } else { (FIND_OUTLINE, if fails { look.status.danger } else { s.palette.focus_border }) }
     // The fill lets the terminal through elsewhere. Here words would run into words.
     let style = v.style(ui.Style {
         bg: .Some(solid(look.fill.on(under)))
-        border: .Some(solid(look.border))
-        border_w: POPUP.border
+        border: .Some(solid(border))
+        border_w
         radius: FIND_RADIUS
         shadow_blur: 12.0
         shadow_dy: 3.0
@@ -213,6 +244,7 @@ priv fn Screen.draw_find<Msg>(s: Screen, mut v: ui.View<Msg>) {
                 _ => .None,
             }
             if hovered is .Some(area) { let _ = v.paint_rect(ui.PaintRect { at: inside(area, bar), fill: solid(look.hover), radius: 6.0 }) }
+            let _ = v.paint_rect(ui.PaintRect { at: inside(places.line, bar), fill: solid(look.separator) })
             s.draw_query(inside(places.field, bar), mut v)
             v.canvas_static("signs", ui.Size { w: bar.w, h: bar.h }) { mut c =>
                 let ink = solid(look.muted)

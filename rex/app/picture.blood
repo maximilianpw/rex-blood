@@ -7,11 +7,19 @@ pub fn App.compose(mut a: App, now: u64) {
     let hosts = a.client.hosts()
     let shown = a.client.shown()
     a.ids = Ids.new()
+    a.outdated_at = .None
     for terminal in mut a.terminals { terminal.id = a.ids.number(.Pane(terminal.pane)) }
     let on_top = a.config.tabs.position == .Top
     let sidebar: Option<rex.chrome.Sidebar> = .None
     if a.sidebar_width() is .Some(width) { sidebar = .Some(side_bar(mut a, width, hosts, shown, now)) }
     let panes = pane_rows(mut a)
+    if sidebar is .Some(_) || panes.is_empty() {
+        for host in hosts {
+            if host.phase is .Waiting { retry_at, .. } && retry_at > now {
+                a.outdated_at = earliest(a.outdated_at, .Some(retry_at - (retry_at - now - 1) / SECOND_NS * SECOND_NS))
+            }
+        }
+    }
     let empty: Option<rex.chrome.Empty> = if panes.is_empty() { .Some(empty_stage(hosts, shown, now)) } else { .None }
     a.picture = rex.chrome.Scene {
         width: a.width
@@ -41,11 +49,11 @@ pub fn App.compose(mut a: App, now: u64) {
     }
     a.show_carried()
     a.picture.pointed = a.pane_pointed()
+    if a.divider_pointed() is .Some(index) { a.picture.dividers[index].hot = .Hovered }
     if a.panels.is_about_pane() && a.picture.panes.find({ pane => pane.focused }) is .Some(pane) { a.picture.about = .Some(pane.id) }
     if a.dragged is .Some(pane) { a.picture.about = .Some(a.ids.number(.Pane(pane))) }
     a.picture.notices.append_move(a.transfers.rows())
     a.sync_title(hosts, shown)
-    a.composed_at = now
     a.stale = false
 }
 
@@ -73,11 +81,11 @@ priv fn App.shortcuts(a: App) -> rex.chrome.Shortcuts {
     }
 }
 
-/// The pane under the pointer, which shows its buttons.
+/// The pane under the pointer, which shows its buttons. A drag that began in a terminal stays with it.
 fn App.pane_pointed(a: App) -> Option<u64> {
     let (x, y) = a.pointer?
     if a.over_chrome || a.panels.is_open() { return .None }
-    let pane = a.pane_at(x, y)?
+    let pane = if a.grip is .Terminal(held) { held } else { a.pane_at(x, y)? }
     for shown in a.picture.panes { if a.ids.item(shown.id) == .Some(.Pane(pane)) { return .Some(shown.id) } }
     .None
 }
@@ -104,7 +112,7 @@ priv fn phase_note(phase: rex.client.Phase, now: u64) -> str {
         .Online | .Connecting => "",
         .Unsupported { why } => why.clone(),
         .Parted => "Disconnected",
-        .Waiting { retry_at, .. } => if retry_at <= now { "Trying again" } else { "Trying again in ${(retry_at - now) / 1_000_000_000 + 1} s" },
+        .Waiting { retry_at, .. } => if retry_at <= now { "Trying again" } else { "Trying again in ${(retry_at - now - 1) / SECOND_NS + 1} s" },
     }
 }
 
@@ -301,26 +309,21 @@ priv fn layer_areas(mut a: App) -> Vec<rex.chrome.Layer> {
 }
 
 priv fn dividers(mut a: App) -> Vec<rex.chrome.Divider> {
-    let under = a.divider_under()
     let out: Vec<rex.chrome.Divider> = []
     for divider in a.client.placement().dividers {
-        let hot: rex.chrome.Heat = match a.grip {
-            .Divider(held) => if held.split_id == divider.split_id { .Dragged } else { .Cold },
-            _ => if under == .Some(divider.split_id.clone()) { .Hovered } else { .Cold },
-        }
+        let hot: rex.chrome.Heat = if a.grip is .Divider(held) && held.split_id == divider.split_id { .Dragged } else { .Cold }
         let layer = match divider.place { .Floating { layer_id } => a.ids.number(.Layer(layer_id.clone())), .Tiled => 0 }
         out.push(rex.chrome.Divider { line: divider.line, hot, layer })
     }
     out
 }
 
-/// The border that a press would take hold of.
-fn App.divider_under(a: App) -> Option<str> {
+/// The border that a press would take hold of, as the picture counts them.
+fn App.divider_pointed(a: App) -> Option<u64> {
     let (x, y) = a.pointer?
     if !(a.grip is .None) || a.over_chrome { return .None }
     let .Divider { index } = rex.chrome.spot_at(a.picture, x, y) else { return .None }
-    if a.is_on_thumb(x, y) { return .None }
-    .Some(a.client.placement().dividers.get_cloned(index)?.split_id)
+    if a.is_on_thumb(x, y) { .None } else { .Some(index) }
 }
 
 priv fn minimized_rows(mut a: App) -> Vec<rex.chrome.Minimized> {
@@ -354,7 +357,7 @@ fn empty_stage(hosts: Vec<rex.client.HostRow>, shown: rex.client.Shown, now: u64
     }
 }
 
-priv fn App.key_hints(a: App) -> Option<rex.chrome.Keys> {
+fn App.key_hints(a: App) -> Option<rex.chrome.Keys> {
     if a.client.key_state() is .Some(state) {
         let typed = std.text.join(state.typed, " ")
         let title = match state.mode {

@@ -1,11 +1,11 @@
 namespace rex.chrome
 
 /// Floating panes lie over the others, whatever their place in the scene.
-priv fn draw_panes(scene: Scene, mut v: ui.View<Intent>, terminal: |mut ui.View<Intent>, u64| -> ()) {
+priv fn draw_panes(scene: Scene, mut v: ui.View<Intent>, terminal: |mut ui.View<Intent>, u64, f32| -> ()) {
     for floating in [false, true] {
         for pane in scene.panes {
             if pane.floating != floating { continue }
-            draw_pane(scene, pane, mut v) { mut v, id => terminal(mut v, id) }
+            draw_pane(scene, pane, mut v) { mut v, id, strength => terminal(mut v, id, strength) }
             if floating && scene.about == .Some(pane.id) { draw_about(scene, pane, mut v) }
         }
         if floating { continue }
@@ -19,35 +19,33 @@ priv fn draw_panes(scene: Scene, mut v: ui.View<Intent>, terminal: |mut ui.View<
 /// The widest that text in the middle of a pane or of the stage gets.
 priv const TEXT_WIDTH: f32 = 380.0
 
-priv fn draw_pane(scene: Scene, pane: Pane, mut v: ui.View<Intent>, terminal: |mut ui.View<Intent>, u64| -> ()) {
+priv fn draw_pane(scene: Scene, pane: Pane, mut v: ui.View<Intent>, terminal: |mut ui.View<Intent>, u64, f32| -> ()) {
     let m = scene.metrics.panes
     let p = scene.palette
     let a = pane.area
     let body = rect(pane.body.x - a.x, pane.body.y - a.y, pane.body.w, pane.body.h)
     let radius = if pane.floating { m.floating_radius } else { m.radius }
-    let shadow = glaze(p.shadow, p.bar.fill)
     let card = v.style(ground(scene, p.bar.fill, ui.Style {
         radius
         clip_children: true
         overlay: pane.floating
         blocks_input: false
-        shadow_blur: if pane.floating { scene.metrics.popup.shadow_blur } else { 0.0 }
-        shadow_dy: if pane.floating { scene.metrics.popup.shadow_y } else { 0.0 }
-        shadow_alpha: if pane.floating { shadow.a } else { 0.0 }
     }))
     // A veil would make a terminal without the keyboard less see-through than the others.
     let veiled = scene.opacity >= 1.0
+    let strength = if veiled { 1.0 } else { 1.0 - pane.fade }
     v.stack_at("pane", pane.id, at(a.x, a.y)) { mut v =>
+        if pane.floating { cast_shadow(mut v, scene, a.w, a.h, p.floating_shadow, m.floating_shadow_y, m.floating_shadow_blur) }
         v.stack("card", fixed(a.w, a.h, card)) { mut v =>
             tint(mut v, scene, body, scene.ground)
             v.stack("place", at(body.x, body.y)) { mut v =>
-                let clip = v.style(ui.Style { clip_children: true, opacity: if veiled { 1.0 } else { 1.0 - pane.fade } })
+                let clip = v.style(ui.Style { clip_children: true })
                 v.stack("body", fixed(body.w, body.h, clip)) { mut v =>
                     match pane.placeholder {
-                        .Some(text) => v.col("instead", ui.Box { align: .Center, justify: .Center, ..ui.Box.fill() }) { mut v =>
+                        .Some(text) => v.col("instead", ui.Box { align: .Center, justify: .Center, ..ui.Box.fill() }.with_style(v.style(ui.Style { opacity: strength }))) { mut v =>
                             paragraph(mut v, scene, "text", text, std.num.clamp(body.w - 32.0, 0.0, TEXT_WIDTH), scene.metrics.text.dialog_body, p.bar.muted, .Center)
                         },
-                        .None => if !v.is_probe { terminal(mut v, pane.id) },
+                        .None => if !v.is_probe { terminal(mut v, pane.id, strength) },
                     }
                 }
             }
@@ -121,6 +119,9 @@ priv fn draw_foreign_sign(scene: Scene, pane: Pane, sign: ui.Rect, mut v: ui.Vie
     icon_button(mut v, "foreign", rect(sign.x - pane.area.x, sign.y - pane.area.y, sign.w, sign.h), look, .Person, FOREIGN, .Pick { id: pane.id })
 }
 
+/// What is said over or under a terminal starts where its text does, but never right at the edge.
+priv fn name_indent(scene: Scene) -> f32 { std.num.max(scene.metrics.panes.padding, 8.0) }
+
 priv const NOTE_HEIGHT: f32 = 26.0
 
 priv fn draw_note(scene: Scene, note: str, body: ui.Rect, mut v: ui.View<Intent>) {
@@ -130,8 +131,10 @@ priv fn draw_note(scene: Scene, note: str, body: ui.Rect, mut v: ui.View<Intent>
         v.stack("strip", fixed(body.w, NOTE_HEIGHT, strip)) { mut v =>
             v.describe(0, note)
             block(mut v, rect(0.0, 0.0, body.w, 1.0), solid(p.border), 0.0)
-            block(mut v, rect(12.0, middle(NOTE_HEIGHT, DOT), DOT, DOT), solid(p.status.warning), DOT / 2.0)
-            write(mut v, scene, note, rect(26.0, 0.0, body.w - 38.0, NOTE_HEIGHT), scene.metrics.text.pane_name, scene.palette.ink)
+            let dot_x = name_indent(scene)
+            let text_x = dot_x + DOT + scene.metrics.header.gap
+            block(mut v, rect(dot_x, middle(NOTE_HEIGHT, DOT), DOT, DOT), solid(p.status.warning), DOT / 2.0)
+            write(mut v, scene, note, rect(text_x, 0.0, body.w - text_x - dot_x, NOTE_HEIGHT), scene.metrics.text.pane_name, scene.palette.ink)
         }
     }
 }
@@ -164,10 +167,11 @@ priv fn draw_header(scene: Scene, pane: Pane, header: Header, mut v: ui.View<Int
             let here = v.scope_id()
             let acts = if header.on_hover || pane.focused || scene.pointed == .Some(pane.id) || v.hover_within(here) { header_acts(pane, header, m.buttons(w)) } else { [] }
             let buttons_x = w - m.padding_right - acts.len().to_f32() * m.button
-            let x = m.padding_left
+            let text_x = pane.body.x - pane.area.x + name_indent(scene)
+            let x = text_x
             if header.icon != .None { x += m.icon_slot + m.gap - 1.0 }
             let name_w = width_of(mut v, scene, header.name, scene.metrics.text.pane_name)
-            let right = if acts.is_empty() { w - m.padding_left } else { buttons_x - m.gap }
+            let right = if acts.is_empty() { w - text_x } else { buttons_x - m.gap }
             write(mut v, scene, header.name, rect(x, 0.0, std.num.min(name_w + 1.0, right - x), h), scene.metrics.text.pane_name, ink)
             if pane.word is .Some(word) {
                 let word_ink = word_ink(word, p.status, p.muted)
@@ -180,7 +184,7 @@ priv fn draw_header(scene: Scene, pane: Pane, header: Header, mut v: ui.View<Int
                 }
             }
             let glyph = if header.faded { icon_ink } else { program_ink(scene, header.icon, p.hues, icon_ink) }
-            v.canvas_static(ART, ui.Size { w, h }) { mut c => draw_icon(mut c, header.icon, m.padding_left, middle(h, m.icon), m.icon, glyph) }
+            v.canvas_static(ART, ui.Size { w, h }) { mut c => draw_icon(mut c, header.icon, text_x, middle(h, m.icon), m.icon, glyph) }
             for i in 0..acts.len() {
                 let act = acts[i].0
                 let hover = if act == .Close { p.close_hover } else { p.button_hover }
@@ -199,9 +203,11 @@ priv fn header_acts(pane: Pane, header: Header, fit: u32) -> Vec<(PaneAct, Icon,
     let zoom: (PaneAct, Icon, str) = if header.zoomed { (.Zoom, .Restore, "Leave full size") } else { (.Zoom, .Zoom, "Fill the tab") }
     let acts: Vec<(PaneAct, Icon, str)> = []
     if pane.floating {
-        if fit >= 4 { acts.push((.Minimize, .Minimize, "Minimize")) }
+        if fit >= 4 {
+            acts.push((.Minimize, .Minimize, "Minimize"))
+            acts.push((.Float, .Tiles, "Return to tiles"))
+        }
         acts.push(zoom)
-        if fit >= 4 { acts.push((.Float, .Float, "Put back in the layout")) }
     } else {
         if fit >= 4 {
             acts.push((.SplitRight, .SplitRight, "Split to the right"))

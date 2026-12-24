@@ -45,12 +45,14 @@ You don't need to touch this file, and rex-blood keeps it safe:
   you did in another. When you change the same setting in two windows, the later change is kept. A window that
   is open already doesn't take over changes from another one.
 - `state.toml.lock` beside it is how the windows take turns. It is always empty and does no harm.
-- If the file is damaged, rex-blood uses what it can still read, says so, and keeps the file as it was in
-  `state.toml.broken` before it writes a new one. Only the newest damaged file is kept.
+- If the file is damaged, rex-blood uses what it can still read, says so, and copies the file as it was to
+  `state.toml.broken`. Only the newest damaged file is kept.
 - `version` says which rex-blood can write the file. One from a later rex-blood is read as far as this one
   understands it and never written, so what you change in the app is then lost when the window closes.
 
 ## Settings
+
+The field above the pages of the Settings finds a setting by its title, its description or its name in this file.
 
 Font sizes are in points, which are 1/72 inch. There are 96 pixels to the inch, so 14.5 points are about 19.3
 pixels. The sizes of the window's own parts are in pixels. Both grow with the scale of your display.
@@ -206,7 +208,7 @@ remote_control = true
   in, list its address here with `remote_control = true`.
 - A host that you added in the app isn't in this file. You can give it another name or address and move it up
   and down on the Hosts page of the settings and in the host's own menu. With another address it keeps its name,
-  its place and its recent tabs. rex-blood keeps all of that in `state.toml`. For a host that is listed here,
+  its place and its recent sessions. rex-blood keeps all of that in `state.toml`. For a host that is listed here,
   both places say that it is set in `config.toml`.
 
 ## Themes of your own
@@ -228,9 +230,10 @@ palette = 1=#d06070
 - A theme needs a background and a foreground. What it leaves out is as in Ghostty: its own 16 colours, a
   cursor with the colour of the text, and a selection that swaps the two.
 - The window's own parts get colours made from the terminal's.
-- **Import Theme File…** in the command palette and in the list of themes copies a file to
-  `$XDG_DATA_HOME/rex-blood/themes/` and uses it. A theme in `themes/` beside `config.toml` counts instead of
-  an imported one with its name, and both count instead of one that comes with rex-blood.
+- **Import Theme File…** in the command palette and in the list of themes reads a Ghostty or iTerm2 file, writes
+  its colours as a Ghostty theme to `$XDG_DATA_HOME/rex-blood/themes/` and uses that. A theme in `themes/`
+  beside `config.toml` counts instead of an imported one with its name, and both count instead of one that comes
+  with rex-blood.
 - rex-blood reads a file again when it changes. It reads at most 200 of them, each up to 64 KiB.
 - A line that can't be used is left out, and Diagnostics names it. Settings that aren't about colours are
   ignored, so a whole Ghostty config works, too. So are colours 16 to 255 of its palette.
@@ -332,7 +335,7 @@ args = { increase = 2 }
 | `notifications.activity.tab_activity` | `notifications.show_in_tabs` | true or false |
 | `notifications.activity.idle_in_activity` | `sidebar.idle_in_activity` | true or false |
 | `notifications.activity.system_notifications` | `notifications.desktop` | true or false |
-| `notifications.activity.status_working` | `notifications.working` | `value`, `notifications` or `tabs` |
+| `notifications.activity.status_working` | `notifications.working`, `notifications.show_working_in_tabs` | `value`, `notifications` or `tabs` |
 | `notifications.activity.status_blocked` | `notifications.blocked` | `value`, `notifications` |
 | `notifications.activity.status_error` | `notifications.error` | `value`, `notifications` |
 | `notifications.activity.status_done` | `notifications.done` | `value`, `notifications` |
@@ -370,8 +373,9 @@ args = { increase = 2 }
 
 ### rex-blood's own shortcuts
 
-You can write the keys in `config.toml` as they are here, or in lower case. Only the plus key is different:
-`Alt+Plus` is `alt++`.
+You can write the keys in `config.toml` as they are here, or in lower case, with two exceptions. `Alt+Plus` is
+`alt++`. `Alt+0` to `Alt+9` are bound by their place on the keyboard, so that they work on every layout: to
+remove `Alt+1`, write `alt+[Digit1]`.
 
 | Keys | What it does | Action |
 |---|---|---|
