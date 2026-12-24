@@ -1,0 +1,230 @@
+namespace rex.screen
+
+priv const NONE: rex.keys.Mods = rex.keys.Mods {}
+priv const SHIFT: rex.keys.Mods = rex.keys.Mods { shift: true }
+priv const CTRL: rex.keys.Mods = rex.keys.Mods { ctrl: true }
+
+/// A step with the pointer on the middle of a cell: `d`own, `m`ove or `u`p.
+priv fn point(mut s: Screen, how: str, col: u64, row: u64, mods: rex.keys.Mods, now: u64) -> Vec<Act> {
+    let (x, y) = middle_of(col, row)
+    let acts: Vec<Act> = []
+    let event: Pointer = match how {
+        "d" => .Pressed { button: .Left, x, y },
+        "u" => .Released { button: .Left, x, y },
+        _ => .Moved { x, y },
+    }
+    s.pointer(event, mods, now, mut acts)
+    acts
+}
+
+/// Presses on one cell, moves to another and lets go.
+priv fn drag(mut s: Screen, from: (u64, u64), to: (u64, u64), mods: rex.keys.Mods, now: u64) -> Vec<Act> {
+    let acts = point(mut s, "d", from.0, from.1, mods, now)
+    acts.append_move(point(mut s, "m", to.0, to.1, mods, now))
+    acts.append_move(point(mut s, "u", to.0, to.1, mods, now))
+    acts
+}
+
+priv fn wheel(mut s: Screen, delta_y: f32, steps: bool, mods: rex.keys.Mods) -> Vec<Act> {
+    let (x, y) = middle_of(3, 1)
+    let acts: Vec<Act> = []
+    s.pointer(.Wheel { x, y, delta_x: 0.0, delta_y, steps }, mods, 0, mut acts)
+    acts
+}
+
+test "a drag selects characters, and a click takes the selection away" {
+    let s = screen_with(20, 3, "hello world\r\nnext line")
+    assert drag(mut s, (2, 0), (3, 1), NONE, 0) == [Act.Selected("llo world\nnext")]
+    assert s.has_selection()
+    assert drag(mut s, (5, 0), (5, 0), NONE, SECOND) == []
+    assert !s.has_selection()
+}
+
+test "copy on select fills both clipboards" {
+    let s = screen_with(20, 3, "hello world")
+    s.look.copy_on_select = true
+    assert drag(mut s, (0, 0), (4, 0), NONE, 0) == [Act.Copy("hello"), Act.Selected("hello")]
+}
+
+test "a double click selects a word, a triple click a line, and a fourth starts over" {
+    let s = screen_with(20, 3, "hello world\r\nnext line")
+    assert drag(mut s, (7, 0), (7, 0), NONE, 0) == []
+    assert drag(mut s, (7, 0), (7, 0), NONE, 100_000_000) == [Act.Selected("world")]
+    let line = drag(mut s, (7, 0), (7, 0), NONE, 200_000_000)
+    assert line.len() == 1 && s.pane.term.selected_text().starts_with("hello world")
+    assert drag(mut s, (7, 0), (7, 0), NONE, 300_000_000) == [] && !s.has_selection()
+    assert drag(mut s, (7, 0), (7, 0), NONE, 2 * SECOND) == []
+}
+
+test "dragging after a double click goes on by words" {
+    let s = screen_with(30, 3, "one two three four")
+    let _ = drag(mut s, (5, 0), (5, 0), NONE, 0)
+    assert drag(mut s, (5, 0), (10, 0), NONE, 100_000_000) == [Act.Selected("two three")]
+}
+
+test "Alt selects a block and Shift goes on from the last selection" {
+    let s = screen_with(20, 3, "abcdef\r\nghijkl\r\nmnopqr")
+    assert drag(mut s, (1, 0), (2, 1), rex.keys.Mods { alt: true }, 0) == [Act.Selected("bc\nhi")]
+    let _ = drag(mut s, (1, 0), (2, 0), NONE, SECOND)
+    assert drag(mut s, (4, 0), (4, 0), SHIFT, 2 * SECOND) == [Act.Selected("bcde")]
+}
+
+test "the selection stays on its text while output comes" {
+    let s = screen_with(20, 3, lines_of(5))
+    let _ = point(mut s, "d", 0, 1, NONE, 0)
+    let _ = point(mut s, "m", 5, 1, NONE, 0)
+    s.feed("\r\nmore\r\nand more", 1)
+    s.settle()
+    assert s.pane.term.selected_text() == "line 3"
+}
+
+test "a drag past the edge scrolls, faster further out, and stops at the end" {
+    let s = screen_with(20, 3, lines_of(50))
+    let acts: Vec<Act> = []
+    let _ = point(mut s, "d", 2, 1, NONE, 0)
+    s.pointer(.Moved { x: 40.0, y: -5.0 }, NONE, 0, mut acts)
+    assert s.deadline(0) == .Some(0)
+    s.tick(0, mut acts)
+    assert s.pane.term.viewport_offset() == 1
+    s.tick(10_000_000, mut acts)
+    assert s.pane.term.viewport_offset() == 1
+    s.pointer(.Moved { x: 40.0, y: -90.0 }, NONE, 20_000_000, mut acts)
+    s.tick(60_000_000, mut acts)
+    assert s.pane.term.viewport_offset() == 6
+    for i in 0..60u64 { s.tick(100_000_000 + i * 50_000_000, mut acts) }
+    assert s.top_row() == 0
+    assert s.pane.term.selected_text().starts_with("ne 0") || s.pane.term.selected_text().starts_with("e 0") || s.pane.term.selected_text().starts_with(" 0")
+    s.pointer(.Moved { x: 40.0, y: 30.0 }, NONE, 5 * SECOND, mut acts)
+    let offset = s.pane.term.viewport_offset()
+    s.tick(6 * SECOND, mut acts)
+    assert s.pane.term.viewport_offset() == offset
+}
+
+test "a program that follows the mouse hears what it asked for, once a cell" {
+    let s = screen_with(20, 3, "\u{1b}[?1002h\u{1b}[?1006htext")
+    assert s.wants_mouse(NONE) && !s.wants_mouse(SHIFT)
+    assert point(mut s, "m", 1, 1, NONE, 0) == []
+    assert point(mut s, "d", 2, 1, CTRL, 0) == [Act.Mouse { action: .Press(.Left), col: 2, row: 1, mods: "ctrl" }]
+    assert point(mut s, "m", 2, 1, NONE, 0) == []
+    assert point(mut s, "m", 3, 2, NONE, 0) == [Act.Mouse { action: .Motion(.Some(.Left)), col: 3, row: 2, mods: "" }]
+    // The release is told even when Shift went down on the way.
+    assert point(mut s, "u", 3, 2, SHIFT, 0) == [Act.Mouse { action: .Release(.Left), col: 3, row: 2, mods: "shift" }]
+    assert !s.has_selection()
+    assert drag(mut s, (0, 0), (3, 0), SHIFT, SECOND) == [Act.Selected("text")]
+    s.feed("\u{1b}[?1003h", 0)
+    assert point(mut s, "m", 5, 1, NONE, 0) == [Act.Mouse { action: .Motion(.None), col: 5, row: 1, mods: "" }]
+    s.feed("\u{1b}[?1003l\u{1b}[?1002l\u{1b}[?1000h", 0)
+    assert drag(mut s, (0, 0), (3, 0), NONE, 3 * SECOND).len() == 2
+}
+
+test "the wheel scrolls the history by notches and by points" {
+    let s = screen_with(20, 3, lines_of(50))
+    assert wheel(mut s, -24.0, true, NONE) == []
+    assert s.pane.term.viewport_offset() == 3
+    let _ = wheel(mut s, -15.0, false, NONE)
+    assert s.pane.term.viewport_offset() == 3
+    let _ = wheel(mut s, -15.0, false, NONE)
+    assert s.pane.term.viewport_offset() == 4
+    s.look.settings.scroll_multiplier = 2.0
+    let _ = wheel(mut s, 24.0, true, NONE)
+    assert s.pane.term.viewport_offset() == 0
+}
+
+test "the wheel is the program's when it follows the mouse or fills the screen" {
+    let s = screen_with(20, 3, "\u{1b}[?1049h")
+    assert wheel(mut s, -24.0, true, NONE) == [Act.Wheel { col: 3, row: 1, delta_x: 0, delta_y: -3 }]
+    s.feed("\u{1b}[?1049l", 0)
+    assert wheel(mut s, 24.0, true, NONE) == []
+    s.feed("\u{1b}[?1000h", 0)
+    assert wheel(mut s, 24.0, true, NONE) == [Act.Wheel { col: 3, row: 1, delta_x: 0, delta_y: 3 }]
+    assert wheel(mut s, 24.0, true, SHIFT) == []
+}
+
+test "nonsense from the wheel does nothing" {
+    let s = screen_with(20, 3, lines_of(50))
+    for delta in [0.0f32 / 0.0f32, 1.0f32 / 0.0f32, -1.0f32 / 0.0f32] { let _ = wheel(mut s, delta, false, NONE) }
+    let _ = wheel(mut s, -40.0, false, NONE)
+    assert s.pane.term.viewport_offset() == 2
+}
+
+test "the middle button pastes, unless the program follows the mouse" {
+    let s = screen_with(20, 3, "x")
+    let acts: Vec<Act> = []
+    s.pointer(.Pressed { button: .Middle, x: 20.0, y: 20.0 }, NONE, 0, mut acts)
+    assert acts == [Act.PasteSelected]
+    acts.clear()
+    s.pointer(.Pressed { button: .Right, x: 20.0, y: 20.0 }, NONE, 0, mut acts)
+    assert acts == []
+}
+
+test "Ctrl shows a link and a click opens it" {
+    let s = screen_with(40, 3, "see https://example.com/a now")
+    assert point(mut s, "m", 8, 0, NONE, 0) == [] && s.cursor_shape() == .Text
+    let _ = point(mut s, "m", 8, 0, CTRL, 0)
+    assert s.cursor_shape() == .Pointer && s.is_dirty()
+    s.settle()
+    assert s.pane.hover is .Some(link) && link.start_col == 4 && link.end_col == 25
+    assert point(mut s, "d", 8, 0, CTRL, 0) == [Act.Open(ui.terminal.LinkTarget.Url("https://example.com/a"))]
+    assert point(mut s, "d", 1, 0, CTRL, SECOND) == []
+    let _ = point(mut s, "m", 8, 0, NONE, 0)
+    s.settle()
+    assert s.pane.hover is .None
+}
+
+test "a link the program made can have any scheme, a plain address can't" {
+    let s = screen_with(40, 3, "\u{1b}]8;;ssh://desk.example\u{1b}\\here\u{1b}]8;;\u{1b}\\ javascript:alert(1)")
+    assert point(mut s, "d", 1, 0, CTRL, 0) == [Act.Open(ui.terminal.LinkTarget.Url("ssh://desk.example"))]
+    assert point(mut s, "d", 9, 0, CTRL, SECOND) == []
+}
+
+test "links in a program that follows the mouse need Shift as well" {
+    let s = screen_with(40, 3, "\u{1b}[?1000hsee https://example.com")
+    assert point(mut s, "d", 8, 0, CTRL, 0) == [Act.Mouse { action: .Press(.Left), col: 8, row: 0, mods: "ctrl" }]
+    let _ = point(mut s, "u", 8, 0, CTRL, 0)
+    assert point(mut s, "d", 8, 0, rex.keys.Mods { ctrl: true, shift: true }, 0) == [Act.Open(ui.terminal.LinkTarget.Url("https://example.com"))]
+}
+
+test "in copy mode the pointer moves its cursor and selects with it" {
+    let s = screen_with(20, 3, "hello world")
+    let acts: Vec<Act> = []
+    let _ = s.run(.EnterCopyMode, 0, mut acts)
+    assert drag(mut s, (2, 0), (4, 0), NONE, 0) == [Act.Selected("llo")]
+    assert s.mode_text() == .Some("Copy mode, character selection")
+}
+
+test "no order of pointer events leaves the program with a button down or a selection outside" {
+    verify.property(seed: 9, trials: 200) { mut t =>
+        let s = screen_with(16, 5, lines_of(t.pick(20) + 1))
+        let down = false
+        let sound = true
+        let modes = ["\u{1b}[?1000h", "\u{1b}[?1002h", "\u{1b}[?1003h", "\u{1b}[?1003l", "\u{1b}[?1049h", "\u{1b}[?1049l", "\r\nmore", "\u{1b}[3J"]
+        for i in 0..t.pick(60) {
+            let x = t.pick(260).to_f32() - 40.0
+            let y = t.pick(200).to_f32() - 40.0
+            let mods = rex.keys.Mods { shift: t.pick(3) == 0, ctrl: t.pick(3) == 0, alt: t.pick(4) == 0 }
+            let acts: Vec<Act> = []
+            match t.pick(6) {
+                0 => s.pointer(.Pressed { button: .Left, x, y }, mods, i * 30_000_000, mut acts),
+                1 => s.pointer(.Released { button: .Left, x, y }, mods, i * 30_000_000, mut acts),
+                2 => s.pointer(.Wheel { x, y, delta_x: 0.0, delta_y: x, steps: false }, mods, i * 30_000_000, mut acts),
+                3 => s.feed(modes[t.pick(modes.len())], 0),
+                4 => s.tick(i * 30_000_000, mut acts),
+                _ => s.pointer(.Moved { x, y }, mods, i * 30_000_000, mut acts),
+            }
+            if t.pick(3) == 0 { s.settle() }
+            for act in acts {
+                if act is .Mouse { action, col, row, .. } {
+                    sound = sound && col < 16 && row < 5
+                    if action is .Press(_) { down = true }
+                    if action is .Release(_) {
+                        sound = sound && down
+                        down = false
+                    }
+                }
+            }
+            let rows = s.pane.term.row_count()
+            if s.pane.term.selection() is .Some(sel) { sound = sound && sel.anchor.abs_row < rows && sel.focus.abs_row < rows && sel.focus.col < 16 }
+        }
+        sound
+    }
+}
