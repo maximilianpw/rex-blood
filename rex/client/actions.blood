@@ -48,7 +48,9 @@ fn Client.invoke_here(
     let .Some(i) = c.host_at(id) else { return }
     let session = match c.session_on_show() { .Some((_, j)) => c.hosts[i].sessions[j].id.clone(), .None => "" }
     let block: Option<str> = match c.focus() { .Some(spot) => .Some(spot.block), .None => .None }
-    let at = if kind == .Lua { c.local_with(i, action) ?? i } else { i }
+    // Another computer's config may name an action of this one's, but only a shortcut from here runs it.
+    let is_ours = origin == .Palette || c.hosts[i].is_trusted() || c.is_bound_here(action, args)
+    let at = if kind == .Lua && is_ours { c.local_with(i, action) ?? i } else { i }
     let servers: Vec<rex.wire.ask.OtherServer> = if kind == .Lua && c.hosts[at].local { c.other_servers(i) } else { [] }
     let on: Option<str> = if at == i { .None } else { .Some(c.hosts[i].name.clone()) }
     let request = try { rex.wire.ask.client_action(action, args, origin, session, block, servers, on)? } catch {
@@ -97,6 +99,21 @@ priv fn Client.other_servers(c: Client, first: u64) -> Vec<rex.wire.ask.OtherSer
 
 priv fn Host.as_server(host: Host) -> rex.wire.ask.OtherServer { rex.wire.ask.OtherServer { name: host.name.clone(), id: "${host.id.raw}" } }
 
+/// As many as another computer's action can have done afterwards.
+priv const MOST_FOLLOWING: u64 = 32
+
+/// Whether an action on another computer that isn't trusted may have this done afterwards. It reaches the sessions of its
+/// own host while one of them is on show, and nothing else.
+priv fn Client.may_follow(c: Client, i: u64, command: rex.keys.Command) -> bool {
+    match command {
+        .SelectSession { session_id, .. } => c.session_at(i, session_id) is .Some(_)
+        .NextSession | .PreviousSession => true
+        // It would run an action there again, whose answer could ask for the same.
+        .ClearPane => false
+        _ => command.reach() == .Sessions
+    }
+}
+
 /// An action can ask the client to do things afterwards. "This pane" is the one it was started in: what
 /// closes, closes that one, and the rest is left out once the person or the pane has gone elsewhere.
 fn Client.on_action(
@@ -116,22 +133,51 @@ fn Client.on_action(
         }
     }
     let queued = try { rex.wire.read_client_actions(answer)? } catch { rex.wire.Malformed { .. } => return }
+    let host = c.hosts[i].id
+    let is_trusted = c.hosts[i].is_trusted()
+    let refused: Vec<str> = []
+    if !is_trusted && queued.len() > MOST_FOLLOWING {
+        refused.push("more than $MOST_FOLLOWING things at once")
+        queued.truncate(MOST_FOLLOWING)
+    }
+    let unknown: Vec<str> = []
     let left_out = false
     let moved_itself = false
     for next in queued {
         let .Some(command) = rex.keys.Command.parse(next.action, next.args) else {
-            c.say(.Warning, "${c.action_title(i, action)} asked for ${rex.model.clean_text(next.action, 80)}, which rex-blood can't do.")
+            let name = rex.model.clean_text(next.action, 80)
+            if !unknown.contains(name) { unknown.push(name) }
+            continue
+        }
+        if !is_trusted && !c.may_follow(i, command) {
+            let name = "“${command.title()}”"
+            if !refused.contains(name) { refused.push(name) }
+            continue
+        }
+        if !is_trusted && c.current != .Some(host) && !is_closing(command) {
+            left_out = true
             continue
         }
         let before = c.moves
-        if !is_about_focus(command) { c.perform(command, now) } else if moved_itself {
-            if c.waits(command) { let _ = c.keep_ahead(.Command(command)) } else { c.perform(command, now) }
+        if !is_trusted && command is .NextSession | .PreviousSession { c.step_session(if command is .NextSession { 1 } else { -1 }, .Some(i), now) } else if !is_about_focus(command) {
+            c.perform(command, now)
+        } else if moved_itself && (is_trusted || c.current == .Some(host)) {
+            if c.waits(command) { let _ = c.keep_ahead(if is_trusted { .Command(command) } else { .CommandOn { host, command } }) } else { c.perform(command, now) }
         } else if is_closing(command) {
             if c.closing_from(from, command) is .Some(what) { c.effects.push(.Close(what)) } else { left_out = true }
         } else if c.is_still_at(from, moves) { c.perform(command, now) } else { left_out = true }
         moved_itself = moved_itself || c.moves != before
     }
-    if left_out { c.say(.Info, "${c.action_title(i, action)} left something out, because the pane it was started in isn't on show any more.") }
+    let title = c.action_title(i, action)
+    if !unknown.is_empty() { c.say(.Warning, "$title asked for ${listed(unknown)}, which rex-blood can't do.") }
+    if !refused.is_empty() { c.say(.Warning, "$title asked for ${listed(refused)}, which ${c.hosts[i].name} may not have done in this window, so that was left out.") } else if left_out {
+        c.say(.Info, "$title left something out, because the pane it was started in isn't on show any more.")
+    }
+}
+
+/// The first of them, and how many more there are.
+priv fn listed(names: Vec<str>) -> str {
+    if names.len() < 4 { std.text.join(names, ", ") } else { "${std.text.join(names.slice(0, 3), ", ")} and ${names.len() - 3} more" }
 }
 
 priv fn Client.closing_from(c: Client, from: Option<Here>, command: rex.keys.Command) -> Option<Closing> {
@@ -331,6 +377,7 @@ pub enum Answer {
 
 fn Client.on_prompt(mut c: Client, i: u64, prompt: rex.wire.Prompt) {
     let host = c.hosts[i].id
+    if c.prompts.contains((prompt.call_id.clone(), host)) { return }
     c.prompts.push((prompt.call_id.clone(), host))
     c.effects.push(.Ask { host, prompt: cleaned(prompt) })
 }
@@ -360,25 +407,25 @@ priv fn cleaned(prompt: rex.wire.Prompt) -> rex.wire.Prompt {
     clean
 }
 
-fn Client.on_prompt_ended(mut c: Client, call_id: str) {
-    let .Some(at) = c.prompts.find_index { prompt => prompt.0 == call_id } else { return }
+fn Client.on_prompt_ended(mut c: Client, host: rex.link.HostId, call_id: str) {
+    let .Some(at) = c.prompts.find_index { prompt => prompt.0 == call_id && prompt.1 == host } else { return }
     let _ = c.prompts.try_remove(at)
-    c.effects.push(.AskEnded { call_id: call_id.clone() })
+    c.effects.push(.AskEnded { host, call_id: call_id.clone() })
 }
 
 /// The questions of a connection end with it.
 fn Client.end_prompts(mut c: Client, host: rex.link.HostId) {
     while c.prompts.find_index({ prompt => prompt.1 == host }) is .Some(at) {
         let call_id = c.prompts[at].0.clone()
-        c.on_prompt_ended(call_id)
+        c.on_prompt_ended(host, call_id)
     }
 }
 
-/// Answers the question with this `call_id`. One that has ended since is let go.
-pub fn Client.answer(mut c: Client, call_id: str, answer: Answer, now: u64) needs { rex.link.Rex } {
-    if c.choose_host(call_id, answer, now) { return }
-    let .Some(at) = c.prompts.find_index { prompt => prompt.0 == call_id } else { return }
-    let .Some((_, host)) = c.prompts.try_remove(at) else { return }
+/// Answers the question that `Effect.Ask` had with this host and `call_id`. One that has ended since is let go.
+pub fn Client.answer(mut c: Client, host: rex.link.HostId, call_id: str, answer: Answer, now: u64) needs { rex.link.Rex } {
+    if c.choose_host(host, call_id, answer, now) { return }
+    let .Some(at) = c.prompts.find_index { prompt => prompt.0 == call_id && prompt.1 == host } else { return }
+    let _ = c.prompts.try_remove(at)
     let .Some(i) = c.host_at(host) else { return }
     let reply = match answer {
         .Text(text) => rex.wire.ask.reply_text(call_id, text)
