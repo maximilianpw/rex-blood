@@ -3,8 +3,7 @@ namespace rex.client
 /// The server forgets what was closed after about this long, whatever the config says.
 priv const UNDO_LIMIT: u32 = 60u32
 
-/// Asks for a change that puts another pane in focus. Keys wait for nobody: until the view with the
-/// change is there, they are dropped instead of reaching the pane that had the focus.
+/// Asks for a change that puts another pane in focus.
 fn Client.change(mut c: Client, i: u64, session: str, request: rex.wire.Request, failed: str, now: u64) needs { rex.link.Rex } {
     let call = c.ask(i, .Said { session: session.clone(), failed: failed.clone() }, request.clone(), now)
     c.await_view(call, session, now)
@@ -56,13 +55,21 @@ fn Client.create_session(mut c: Client, host: rex.link.HostId, label: Option<str
 }
 
 fn Client.on_created(mut c: Client, i: u64, call: u64, result: Result<std.json.Value, rex.link.CallError>, now: u64) needs { rex.link.Rex } {
-    c.on_awaited(i, call, .None)
     match result {
         .Ok(answer) => {
-            let made = try { rex.wire.read_created(answer)? } catch { rex.wire.Malformed { .. } => return }
+            let made = try { rex.wire.read_created(answer)? } catch {
+                rex.wire.Malformed { .. } => {
+                    c.give_up_awaited(call)
+                    return
+                }
+            }
+            c.await_session(i, call, made.session_id)
             c.go_when_there(c.hosts[i].id, made.session_id, .None, now)
         }
-        .Err(error) => c.say(.Error, "The session couldn't be made: ${c.reason(i, error)}")
+        .Err(error) => {
+            c.give_up_awaited(call)
+            c.say(.Error, "The session couldn't be made: ${c.reason(i, error)}")
+        }
     }
 }
 
@@ -166,15 +173,18 @@ fn Client.on_moved_out(
     result: Result<std.json.Value, rex.link.CallError>,
     now: u64,
 ) needs { rex.link.Rex } {
-    c.on_awaited(i, call, .None)
     let helper: Option<str> = match result {
         .Ok(answer) => try { rex.wire.read_made(answer)?.block_id } catch { rex.wire.Malformed { .. } => .None }
         .Err(error) => {
+            c.give_up_awaited(call)
             c.say(.Error, "The pane couldn't be moved: ${c.reason(i, error)}")
             return
         }
     }
-    let .Some(shell) = helper else { return }
+    let .Some(shell) = helper else {
+        c.give_up_awaited(call)
+        return
+    }
     c.claim_all = true
     let _ = c.ask(i, .Said { session: session.clone(), failed: "The pane couldn't be moved" }, rex.wire.ask.move_block(session, block, shell, .Horizontal, .After), now)
     let _ = c.ask(i, .Nothing, rex.wire.ask.close_block(session, shell, false), now)

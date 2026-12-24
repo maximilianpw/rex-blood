@@ -1,0 +1,119 @@
+namespace rex.client
+
+/// How long to wait for a pane that was asked for.
+priv const AWAIT_TIMEOUT: u64 = 3_000_000_000
+priv const MAX_AHEAD: u64 = 64
+
+/// A pane that was asked for and will have the focus. What the person types until its terminal is
+/// open is meant for it, not for the pane that still has the focus.
+struct Awaited {
+    call: u64
+    session: str
+    /// The view that has the pane in it. `.None` until the server answered.
+    revision: Option<u64> = .None
+    /// The pane is on show, though its terminal may still be opening.
+    there: bool = false
+    until: u64
+    ahead: Vec<Ahead> = []
+}
+
+/// Something typed ahead.
+@derive(Eq, Show)
+enum Ahead {
+    Key { key: rex.wire.KeyPress, prefix: Vec<str> }
+    Text(str)
+    /// From a shortcut, so it may have to ask first.
+    Shortcut(rex.keys.Command)
+    Command(rex.keys.Command)
+    Invoke { action: str, args: str, kind: rex.wire.ActionKind }
+}
+
+fn Client.await_view(mut c: Client, call: u64, session: str, now: u64) {
+    let ahead: Vec<Ahead> = match std.mem.replace(mut c.awaiting, .None) { .Some(before) => before.ahead, .None => [] }
+    c.awaiting = .Some(Awaited { call, session: session.clone(), until: now + AWAIT_TIMEOUT, ahead: move ahead })
+}
+
+/// The server did it. Without a revision the pane is taken to be there already.
+fn Client.on_awaited(mut c: Client, i: u64, call: u64, revision: Option<u64>) {
+    let .Some(awaited) = std.mem.replace(mut c.awaiting, .None) else { return }
+    if awaited.call == call {
+        awaited.revision = revision
+        awaited.there = match (revision, c.session_at(i, awaited.session)) {
+            (.Some(at), .Some(j)) => c.hosts[i].sessions[j].view is .Some(view) && view.revision >= at
+            (.Some(_), .None) => false
+            (.None, _) => true
+        }
+        c.unsettled = true
+    }
+    c.awaiting = .Some(move awaited)
+}
+
+/// The new pane is in a session that wasn't there before.
+fn Client.await_session(mut c: Client, i: u64, call: u64, session: str) {
+    let .Some(awaited) = std.mem.replace(mut c.awaiting, .None) else { return }
+    if awaited.call == call { awaited.session = session.clone() }
+    c.awaiting = .Some(move awaited)
+    c.on_awaited(i, call, .Some(0))
+}
+
+/// The server won't do it, so what was typed for the new pane is let go.
+fn Client.give_up_awaited(mut c: Client, call: u64) {
+    if c.awaiting is .Some(awaited) && awaited.call == call { c.awaiting = .None }
+}
+
+/// A view has come.
+fn Client.note_awaited(mut c: Client, session: str, revision: u64) {
+    let .Some(awaited) = std.mem.replace(mut c.awaiting, .None) else { return }
+    if awaited.session == session && awaited.revision is .Some(at) && at <= revision { awaited.there = true }
+    c.awaiting = .Some(move awaited)
+}
+
+/// Keeps something for the pane that is on its way. False when there is none to wait for.
+fn Client.keep_ahead(mut c: Client, move typed: Ahead) -> bool {
+    let .Some(awaited) = std.mem.replace(mut c.awaiting, .None) else { return false }
+    if awaited.ahead.len() < MAX_AHEAD { awaited.ahead.push(move typed) }
+    c.awaiting = .Some(move awaited)
+    true
+}
+
+/// Lets what was typed ahead happen once the pane it was meant for can take it. True when anything did.
+fn Client.run_ahead(mut c: Client, now: u64) -> bool needs { rex.link.Rex } {
+    if !(c.awaiting is .Some(awaited) && awaited.there) || c.is_opening() { return false }
+    let ahead: Vec<Ahead> = match std.mem.replace(mut c.awaiting, .None) { .Some(awaited) => awaited.ahead, .None => [] }
+    let any = !ahead.is_empty()
+    for typed in move ahead {
+        // One of them may have asked for yet another pane, which the rest is meant for.
+        if c.awaiting is .Some(_) { let _ = c.keep_ahead(move typed) } else { c.do_ahead(move typed, now) }
+    }
+    any
+}
+
+priv fn Client.is_opening(c: Client) -> bool {
+    let .Some(pane) = c.focused_pane() else { return false }
+    let .Some(p) = c.pane_at(pane) else { return false }
+    c.panes[p].stream is .Opening && c.host_at(c.panes[p].spot.host) is .Some(i) && c.hosts[i].is_online()
+}
+
+priv fn Client.do_ahead(mut c: Client, move typed: Ahead, now: u64) needs { rex.link.Rex } {
+    match move typed {
+        .Key { key, prefix } => {
+            let _ = c.send_key(key, prefix, now)
+        }
+        .Text(text) => if c.focused_pane() is .Some(pane) { let _ = c.write(pane, text, now) }
+        .Shortcut(command) => c.run_shortcut(command, now)
+        .Command(command) => c.perform(command, now)
+        .Invoke { action, args, kind } => c.invoke_here(action, args, kind, .Key, now)
+    }
+}
+
+/// Whether a command is about the pane or the tab in focus, so that it has to wait for the new one.
+fn is_about_focus(command: rex.keys.Command) -> bool {
+    match command {
+        .NewSession | .SwitchSession | .SelectSession { .. } | .NextSession | .PreviousSession | .RefreshSessions | .UndoClose
+            | .GoToNextActivity | .GoBack | .GoForward | .SwitchHost | .AddHost | .RemoveHost | .ReconnectHost { .. }
+            | .ToggleSidebar | .ToggleActivity | .ToggleToolbar | .ToggleTabPlacement | .TogglePaneHeaders | .IncreaseFont
+            | .DecreaseFont | .ResetFont | .ChooseTheme { .. } | .ToggleFullscreen | .TogglePalette | .OpenSettings
+            | .ReloadConfig | .CopyConfigPath | .OpenUrl { .. } | .EnterMode { .. } | .ExitMode | .ExitAllModes => false
+        _ => true
+    }
+}
