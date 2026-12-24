@@ -2,8 +2,6 @@ namespace rex.client
 
 /// How long a server may take over the shortcuts.
 priv const KEYMAP_TIMEOUT: u64 = 8_000_000_000
-/// The layer with the shortcuts of rex-blood's own config. The server names it in problems.
-priv const OWN_LAYER: str = "config.toml"
 
 /// The shortcuts for the sessions of one host. See docs/decisions/0003-keymap-precedence.md.
 struct Keys {
@@ -31,26 +29,7 @@ priv fn default_layers(config: rex.config.Config) -> Vec<rex.wire.KeyLayer> {
     if config.shortcuts.replace_defaults { [] } else { [rex.keys.linux_defaults()] }
 }
 
-priv fn own_layers(config: rex.config.Config) -> Vec<rex.wire.KeyLayer> {
-    if config.shortcuts.bindings.is_empty() && config.shortcuts.removals.is_empty() { return [] }
-    let bindings: Vec<rex.wire.Binding> = []
-    for shortcut in config.shortcuts.bindings {
-        let binding = shortcut.binding.clone()
-        if shortcut.when == .Searching { binding.args = while_searching(binding.args) }
-        bindings.push(move binding)
-    }
-    [rex.wire.KeyLayer { name: OWN_LAYER, bindings, removals: config.shortcuts.removals.clone() }]
-}
-
-/// Adds what `rex.keys` reads as "only while Find is open".
-priv fn while_searching(args: str) -> str {
-    let value = std.json.Value.parse(args) catch { std.json.Bad { .. } => return args.clone() }
-    let inner = value.encode()
-    let more = "\"when\":\"searching\""
-    if value.is_object() && value.len() > 0 { "${inner[0..inner.len() - 1]},$more}" } else { "{$more}" }
-}
-
-fn local_keymap(config: rex.config.Config) -> rex.wire.Keymap { rex.keys.resolve_locally(default_layers(config)[..], own_layers(config)[..]) }
+fn local_keymap(config: rex.config.Config) -> rex.wire.Keymap { rex.keys.resolve_locally(default_layers(config)[..], config.shortcuts.layers()[..]) }
 
 /// The shortcuts that work where the focus is, in the order to try them. One that is off, that another
 /// one takes the keys from or whose action nobody has isn't among them.
@@ -129,7 +108,7 @@ priv fn Client.ask_keymap(
     defaults: Vec<rex.wire.KeyLayer>,
     now: u64,
 ) needs { rex.link.Rex } {
-    let request = try { rex.wire.ask.keymap(rex.keys.catalogue(), defaults, own_layers(c.config))? } catch {
+    let request = try { rex.wire.ask.keymap(rex.keys.catalogue(), defaults, c.config.shortcuts.layers())? } catch {
         std.json.Bad { .. } => {
             c.say(.Error, "A shortcut in the config has arguments that can't be read.")
             return
@@ -250,8 +229,8 @@ fn Client.want_keymaps(mut c: Client, now: u64) needs { rex.link.Rex } {
 pub struct KeyState {
     pub mode: Option<str>
     pub typed: Vec<str>
-    /// What can follow.
-    pub hints: Vec<rex.keys.Hint>
+    /// Each key that can follow, and what it does.
+    pub hints: Vec<(str, str)>
 }
 
 /// `.None` when no mode is active and no sequence has begun.
@@ -259,7 +238,12 @@ pub fn Client.key_state(c: Client) -> Option<KeyState> {
     let mode = c.matcher.active_mode()
     let typed = c.matcher.pending_keys()
     if mode is .None && typed.is_empty() { return .None }
-    .Some(KeyState { mode, typed, hints: c.matcher.hints(c.table()) })
+    let hints = if mode is .Some(name) && typed.is_empty() {
+        [(std.text.join(row.keys, " "), rex.model.clean_text(row.title, 60)) for row in c.table().mode_rows(name)]
+    } else {
+        [(hint.key.clone(), match hint.next { .Continues => "more", .Runs { title, .. } => rex.model.clean_text(title, 60) }) for hint in c.matcher.hints(c.table())]
+    }
+    .Some(KeyState { mode, typed, hints })
 }
 
 /// Problems with shortcuts and with the servers' configs, each with where it comes from.
@@ -285,7 +269,7 @@ pub fn Client.diagnostics(c: Client) -> Vec<rex.wire.Diagnostic> {
 /// A file on another computer is named with that computer, and our own with the line.
 priv fn Client.add_problem(c: Client, mut found: Vec<rex.wire.Diagnostic>, host: Host, problem: rex.wire.Diagnostic, ours: Vec<str>) {
     let source = rex.model.clean_text(problem.source, 200)
-    if source == OWN_LAYER && c.own_binding(problem.key) is .Some(binding) {
+    if (source == rex.keys.OWN_LAYER || source == rex.keys.SEARCH_LAYER) && c.own_binding(problem.key) is .Some(binding) {
         // Each server says so of an action that it doesn't have. Whether anybody has it is told once.
         if !ours.contains(binding.action) && c.whether_had(binding.action).contains(false) { return }
         source = binding.source.clone()
@@ -293,7 +277,7 @@ priv fn Client.add_problem(c: Client, mut found: Vec<rex.wire.Diagnostic>, host:
     let named = rex.wire.Diagnostic {
         severity: problem.severity
         message: rex.model.clean_text(problem.message, 400)
-        source: if source.is_empty() || host.local || source.starts_with(OWN_LAYER) { source } else { "${host.name} $source" }
+        source: if source.is_empty() || host.local || source.starts_with(rex.keys.OWN_LAYER) { source } else { "${host.name} $source" }
         key: rex.model.clean_text(problem.key, 60)
     }
     if !found.contains(named) { found.push(named) }
