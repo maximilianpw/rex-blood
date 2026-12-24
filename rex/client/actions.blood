@@ -153,7 +153,7 @@ priv fn Client.action_title(c: Client, i: u64, action: str) -> str {
 /// Another program asks this window to run one of its actions, as `rex do` does. It hears at once why that
 /// can't be, or else what came of it, once that is known.
 fn Client.on_perform(mut c: Client, i: u64, perform: rex.wire.Perform, now: u64) needs { rex.link.Rex } {
-    if !c.hosts[i].remote_control { c.say_uninvited(i, perform.action, now) }
+    if !c.is_invited(i, perform) { c.say_uninvited(i, perform.action, now) }
     let refused = c.refusal(i, perform)
     if refused is .Some((code, why)) {
         let _ = c.ask(i, .Nothing, rex.wire.ask.reply_error(perform.call_id, code, why))
@@ -175,6 +175,17 @@ fn Client.on_perform(mut c: Client, i: u64, perform: rex.wire.Perform, now: u64)
         (_, .None) => {}
     }
     c.perform_for(i, perform.call_id, move command, now)
+}
+
+/// An action of this computer's can also reach this window through another host. `on_foreign_call` passed
+/// the request on then, so the host only gives back what this window sent.
+priv fn Client.is_invited(c: Client, i: u64, perform: rex.wire.Perform) -> bool {
+    if c.hosts[i].remote_control { return true }
+    c.calls.any { asked =>
+        asked.host == c.hosts[i].id && asked.purpose is .Foreign { runs: .Some(sent), .. } && sent.action == perform.action
+            && sent.session_id == perform.session_id && sent.block_id == perform.block_id
+            && rex.keys.Command.parse(sent.action, sent.args) == rex.keys.Command.parse(perform.action, perform.args)
+    }
 }
 
 /// Tells the person that a program wanted in, and how to let it, or they'd never learn why it doesn't work.
@@ -223,7 +234,7 @@ priv fn Client.target_of(c: Client, i: u64, perform: rex.wire.Perform) -> Result
 
 /// Why an action can't run, as a code of the protocol and a sentence.
 priv fn Client.refusal(c: Client, i: u64, perform: rex.wire.Perform) -> Option<(str, str)> {
-    if !c.hosts[i].remote_control { return .Some(("refused", "This window doesn't let programs on that host run its actions. To allow it, ${c.hosts[i].remedy()}.")) }
+    if !c.is_invited(i, perform) { return .Some(("refused", "This window doesn't let programs on that host run its actions. To allow it, ${c.hosts[i].remedy()}.")) }
     let .Some(command) = rex.keys.Command.parse(perform.action, perform.args) else {
         return .Some(("not_supported", "rex-blood has no action ${perform.action} that takes these arguments."))
     }
@@ -279,7 +290,11 @@ fn Client.on_foreign_call(mut c: Client, i: u64, call: rex.wire.ForeignCall) nee
     let why = if !c.hosts[i].local { "Only this computer's Rex server can call other hosts through rex-blood." } else if to is .Some(at) && c.hosts[at].is_online() { "" } else { "That host isn't connected." }
     if to is .Some(at) && why.is_empty() {
         let request = rex.wire.Request { method: call.method.clone(), payload: call.args.clone() }
-        let _ = c.ask(at, .Foreign { asker: c.hosts[i].id, call_id: call.call_id.clone() }, move request)
+        let runs: Option<rex.wire.Perform> = match rex.wire.read_perform_request(call.args) {
+            .Some((client, wanted)) if c.hosts[i].remote_control && call.method == "client.perform" && client == c.hosts[at].client_id => .Some(wanted)
+            _ => .None
+        }
+        let _ = c.ask(at, .Foreign { asker: c.hosts[i].id, call_id: call.call_id.clone(), runs }, move request)
         return
     }
     let _ = c.ask(i, .Nothing, rex.wire.ask.reply_error(call.call_id, if c.hosts[i].local { "internal" } else { "refused" }, why))

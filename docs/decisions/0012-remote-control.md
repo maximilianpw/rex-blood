@@ -5,6 +5,9 @@ Programs on another host may only when `remote_control = true` stands at that ho
 computer's own server" is the one the window was started with, and only when it is reached over a socket file.
 When a program is refused, the window says so, at most once a minute per host, with what to change.
 
+An action in this computer's config may also call `client.perform` on another host, to show a session there. That
+request passes through this window, which remembers it and lets exactly that action in while the call is open.
+
 **Alternatives.** Off for every host, as Rex Rune does and as we first had it; one setting for all hosts;
 asking each time.
 
