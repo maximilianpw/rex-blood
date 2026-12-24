@@ -142,13 +142,14 @@ pane's place, bringing one back. It goes away when the server refuses it, when a
 or after 8 seconds. New, closed and moved panes appear when the server has them.
 
 The order of the sessions is each server's, and a session dragged elsewhere (`Client.move_session`) is such a wish
-too. The order of the hosts (`Client.order_hosts`) is this app's own.
+too. When moves cross, the client asks for the server's list again, and that one counts. The order of the hosts
+(`Client.order_hosts`) is this app's own.
 
-A host that the person disconnected is `Phase.Parted`: nobody connects it again until they ask for that. Two hosts
-may have one name, so whatever names a host goes by its address. `Client.kept` is what the client wants remembered:
-the disconnected hosts, the muted tabs and the order of the hosts. The app puts it in `state.toml` whenever it
-changes and hands it back with `Setup.kept` at the next start. A muted tab is forgotten once its host is connected
-and no longer has it.
+A host that the person disconnected is `Phase.Parted`: nobody connects it again until they ask for that or add it
+anew. Two hosts may have one name, so whatever names a host goes by its address. `Client.kept` is what the client
+wants remembered: the disconnected hosts, the muted tabs and the order of the hosts. The app puts it in
+`state.toml` whenever it changes and hands it back with `Setup.kept` at the next start. A muted tab is forgotten
+once its host is connected and no longer has it.
 
 After every event `settle` compares what is shown with what was asked for: it attaches to the session, opens
 the terminals of the tab, claims and sizes them, and marks their status as seen. The 24 terminals shown last
