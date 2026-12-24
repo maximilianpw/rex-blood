@@ -2,7 +2,7 @@
 
 What the official Rex client for the Mac does, by its documentation for Rex 1.0.1, and how far rex-blood does it. The last two sections are about features of its own. The README has a [short version](../README.md#compared-with-the-official-client).
 
-Of 379 entries 198 are done, 73 are partial, 86 are missing and 22 have no meaning on Linux or for this client.
+Of 379 entries 209 are done, 67 are partial, 81 are missing and 22 have no meaning on Linux or for this client.
 
 The evidence for an entry is one or more tests that cover it, by their names. Run them with `blood test`, as [development.md](development.md) describes. "Looked at" means that it was tried in the window and has no test of its own.
 
@@ -118,10 +118,10 @@ The evidence for an entry is one or more tests that cover it, by their names. Ru
 
 | Feature | State | Evidence | Remarks |
 |---|---|---|---|
+| Use color for tab icons: tabs.icon_color | done | [icons have a colour everywhere, in the tab on show, only for its focused pane or not at all](../rex/chrome/view_tests.blood) |  |
 | Closing last tab | done | [the last tab and the last pane take their session with them when the config says so](../rex/client/closing_tests.blood) | tabs.closing_last; the session stays by default. |
 | Toolbar layout: tabs.position | partial | [tabs on top do what tabs in the sidebar do](../rex/chrome/view_tests.blood) | tabs.position puts tabs in a sidebar on the left or on top, not below or on the right. |
 | Toolbar behavior | partial | [the bar, the filter and folded hosts are kept for the next start](../rex/app/commands_tests.blood) | A command hides or shows the bar and remembers it; it can't show on hover. |
-| Use color for tab icons: tabs.icon_color | partial | Looked at | tabs.icon_color is always or never; colour for active panes or active tabs only is missing. |
 | Show tab icons: tabs.icon_count | partial | [a tab shows as many of its icons as leave room for its name](../rex/chrome/activity_tests.blood) | tabs.icon_count, up to five on top and three in the sidebar; panes whose programs share an icon show it once, not one each. |
 | Tabs fill available space | partial | [tabs that fill the bar share it from two on, and shrink as before](../rex/chrome/geometry_tests.blood) | tabs.fill_width makes two or more tabs on top share the whole bar; a tab alone keeps its background, which the official client leaves out. |
 | Shell icon theme | missing |  |  |
@@ -186,17 +186,17 @@ The evidence for an entry is one or more tests that cover it, by their names. Ru
 | Time limit: closing.undo | done | [a server that can be told how long keeps what was closed that long, and an old one for a minute](../rex/client/closing_tests.blood) | closing.undo, off or up to ten minutes; Rex servers older than 1.0.2 keep what was closed for a minute at most. |
 | Padding X: panes.padding | done | [the grid leaves room for the padding](../rex/client/panes_tests.blood) | panes.padding, 0 to 32 pixels; the default is 8. |
 | Highlight active pane edges: panes.highlight_active | done | [the focused pane has an outline when the setting says so, whatever the density](../rex/app/panes_tests.blood) | panes.highlight_active, off by default, outlines the focused pane when a tab shows several; a focused floating pane has the outline either way. |
+| Highlight color | done | [the outline has the accent, or the colour of the terminal's theme that the setting names](../rex/app/panes_tests.blood) |  |
+| Content opacity: panes.fade_inactive, panes.fade_inactive_headers | done | [the other panes fade as the theme or the setting says, unless that is turned off](../rex/app/panes_tests.blood) |  |
 | Autobalance splits | done | [a tab stays even when panes come and go, unless a divider was moved](../rex/client/panes_tests.blood) | panes.autobalance, on by default. |
 | Focus follows mouse: panes.focus_follows_mouse | done | [the pointer passing over a pane turns to it but takes it from nobody](../rex/client/input_tests.blood) | panes.focus_follows_mouse. |
 | Preserve width when resizing sidebar | partial | Looked at | The window always keeps its width and the panes resize; the other way can't be chosen. |
 | Padding Y: panes.padding_vertical | partial | [the grid leaves room for the padding](../rex/client/panes_tests.blood) | panes.padding_vertical also applies above the text when the pane has a header. |
 | Fill with program colors | partial | [a full-screen program's colours go on into the padding, each from its nearest cell](../rex/screen/padding_tests.blood) | panes.fill_padding is on, like the Mac's Automatic, or off; there is no Always. |
-| Content opacity: panes.fade_inactive, panes.fade_inactive_headers | partial | Looked at | Two switches dim the other panes and their headers by a fixed amount; the strength can't be set. |
 | Vim motions in list search fields | partial | [keys move through the rows that can be chosen, and around the ends](../rex/panels/palette_tests.blood) | Ctrl+J and Ctrl+K always move the highlight; this can't be turned off. |
 | Sidebar text size | missing |  | The sidebar's text has a fixed size. |
 | Use a gesture to toggle the sidebar | missing |  | Touchpad gestures aren't read. |
 | Include pane header | missing |  | Headers always have the theme's colour. |
-| Highlight color | missing |  | The outline always has the theme's accent colour. |
 | Highlight opacity | missing |  |  |
 | Animate active pane highlight | missing |  | The outline switches at once. |
 | Surface opacity | missing |  |  |
@@ -256,7 +256,9 @@ The evidence for an entry is one or more tests that cover it, by their names. Ru
 | Copy on selection: clipboard.copy_on_select | done | [copy on select fills both clipboards](../rex/screen/pointer_tests.blood) | The setting is `clipboard.copy_on_select`. The middle mouse button pastes selected text, whether it is on or off. |
 | Clipboard read access: clipboard.read | done | [the program that the person works with reads the clipboard when that is allowed](../rex/app/clipboard_tests.blood) | The setting is `clipboard.read`: ask, allow or deny. Only the program in the focused pane can read the clipboard. |
 | Links that open apps: terminal.links_open_apps | done | [web links open at once, other programs are asked about and nonsense isn't opened](../rex/app/app_tests.blood) | The setting is `terminal.links_open_apps`. Mail links open without a question, like web links. |
+| Show recently used paths (Insert Path) | done | [the paths used last on the host come first, until another folder is opened](../rex/panels/folders_tests.blood)<br>[an inserted path is kept with its host, and all are forgotten when the setting goes off](../rex/app/commands_tests.blood) |  |
 | Prefer generated titles | done | [a title that the shell set gives way to the program and its folder, when the config wants that](../rex/client/status_tests.blood) | The setting is `tabs.prefer_generated_titles`. |
+| Startup command | done | [every new terminal on this computer runs the startup command, and none elsewhere or in between](../rex/client/commands_tests.blood) |  |
 | Selection foreground | partial | [every theme survives being written as a Ghostty theme](../rex/look/theme_file_tests.blood) | There is no setting for it, but `selection-foreground` in a theme file of your own sets the colour of selected text. |
 | Selection background | partial | [a Ghostty theme file gives a whole theme](../rex/look/theme_file_tests.blood) | There is no setting for it, but `selection-background` in a theme file of your own sets the fill of a selection. |
 | Default folder: tabs.new_tab_directory | partial | [new terminals start in the folder that the config names](../rex/client/commands_tests.blood) | `tabs.new_tab_directory` takes a folder, for new tabs and panes too. One with `~` is ignored on another host until a terminal there has told where home is. |
@@ -266,8 +268,6 @@ The evidence for an entry is one or more tests that cover it, by their names. Ru
 | Play animation on copy | missing |  | Nothing on the screen confirms a copy. |
 | Rounded corners (selection) | missing |  | Selections always have square corners. |
 | Trusted links | missing |  | The question offers only Open and Cancel, so there is no list of trusted links. |
-| Show recently used paths (Insert Path) | missing |  | Insert Path lists the folder's contents by name and doesn't remember what you chose before. |
-| Startup command | missing |  | New terminals always start the server's own shell. |
 | Option key | not applicable |  | Alt always sends Alt here, and AltGr types the characters of the keyboard layout. |
 
 ## Settings: Terminal colours
@@ -303,12 +303,12 @@ The evidence for an entry is one or more tests that cover it, by their names. Ru
 | Feature | State | Evidence | Remarks |
 |---|---|---|---|
 | Cursor style: terminal.cursor_style | done | [the settings pick the cursor until the program does](../rex/screen/screen_tests.blood) | The setting is `terminal.cursor_style`. |
+| Adjust thickness | done | [the thickness is that of a bar, an underline and the outline of a block without the keyboard](../rex/screen/view_tests.blood) |  |
+| Force style | done | [a shape that is forced stays, and a program still says whether it blinks](../rex/screen/screen_tests.blood) |  |
 | Blink speed: terminal.cursor_blink | partial | [the cursor blinks at the rate of the settings while it has the keyboard](../rex/screen/screen_tests.blood) | `terminal.cursor_blink` has no custom speed and is off by default. Blinking stops a minute after the last key. |
 | Blink interval | missing |  | Only the three fixed speeds can be chosen. |
-| Adjust thickness | missing |  | Bars and underlines are always 2 pixels thick. |
 | Rounded corners | missing |  | The cursor always has square corners. |
 | Smooth movement | missing |  | The cursor always jumps from cell to cell. |
-| Force style | missing |  | A program's choice of cursor always wins. |
 | Cursor shaders | missing |  | There are no cursor shaders. |
 | Cursor shader | missing |  | There are no cursor shaders, so there is no trail to choose. |
 
@@ -497,21 +497,21 @@ The evidence for an entry is one or more tests that cover it, by their names. Ru
 | Group the activity<br>`client.sidebar.activity.by_session`, `client.sidebar.activity.by_priority` | done | [the order of the activity stays for the next start, and choosing one by its command shows the view](../rex/app/activity_tests.blood) | The two actions and the two buttons above the list switch the order, which is remembered. |
 | Focus tab filter<br>`client.sidebar.filter.focus` | done | [the filter has the keyboard, narrows as it is typed into and goes to what is chosen](../rex/app/sidebar_tests.blood) | Alt+Shift+F opens a field that narrows the sidebar to matching hosts, sessions and tabs; Enter goes to the chosen one. |
 | Toggle toolbar layout<br>`client.tab_style.toggle` | done | Looked at | Alt+Shift+S moves the tabs between the sidebar and the top. |
+| Reveal toolbar<br>`client.toolbar.reveal` | done | [a hidden bar is revealed over the panes for a moment, and one on show is hidden](../rex/app/commands_tests.blood) |  |
+| Reveal pane header<br>`client.pane_header.reveal` | done | [the hidden header of the focused pane is revealed for a moment, and headers on show are hidden](../rex/app/commands_tests.blood) |  |
+| Change theme<br>`client.theme.change` | done | [a name that several themes have lists them and tries the first, also over a chooser that is open](../rex/panels/themes_tests.blood)<br>[a part of a theme's name finds the theme it is the start of, or else those that have its words](../rex/look/theme_file_tests.blood) |  |
 | Import theme<br>`client.theme.import` | done | [an imported theme is copied and used for the mode on show](../rex/app/theme_files_tests.blood) | Reads a Ghostty theme or an iTerm2 colour file and uses it at once; without a path it asks for one. |
 | Switch light and dark<br>`client.appearance.switch_mode` | done | [light and dark are switched for good](../rex/app/commands_tests.blood) |  |
 | Copy config file path<br>`client.config.copy_path` | done | Looked at | The path of rex-blood's own config file has an action of its own. |
 | Reload config<br>`client.config.reload` | done | [the config of a server on this computer is read again with ours](../rex/client/commands_tests.blood) | It also reads rex-blood's own config again. |
-| Reveal toolbar<br>`client.toolbar.reveal` | partial | [the bar, the filter and folded hosts are kept for the next start](../rex/app/commands_tests.blood) | Ctrl+Alt+T and the official action hide or show the bar until they run again, instead of showing it for a moment. |
-| Reveal pane header<br>`client.pane_header.reveal` | partial | [the headers of tiles are switched off and on, whatever floats over them](../rex/app/commands_tests.blood) | Ctrl+Alt+Shift+T and the official action show or hide the headers of all panes for good, instead of showing one for a moment. |
-| Change theme<br>`client.theme.change` | partial | [find doesn't mind case, separators, accents or space around](../rex/look/theme_tests.blood) | The chooser is complete, but a theme given as an argument needs its whole name. |
 
 ## Window
 
 | Feature | State | Evidence | Remarks |
 |---|---|---|---|
+| Window title | done | [the window's title names the host as soon as there is more than one](../rex/app/app_tests.blood) |  |
 | Back and forward with the mouse's side buttons | done | [the side buttons of the mouse go back and forward, also where a program follows the mouse](../rex/app/transfers_tests.blood) | They go through the panes you were in, also where a program follows the mouse. |
 | Notices in the window | done | [a message about an error goes by itself, later than another](../rex/app/app_tests.blood) | They go away by themselves, errors after 15 seconds. |
-| Window title | partial | Looked at | Shows the tab and the session but not the host, so windows on two hosts can look the same. |
 | Tooltips | partial | [a tip names the shortcut of its button, and goes when a key is pressed](../rex/chrome/activity_tests.blood) | Icon buttons, statuses, shortcuts and cut-off names are explained, but not the buttons of the find bar or names cut off in pane headers. |
 | Several windows, tearing off a tab, quick terminal | partial | [a new window is another run of this program](../rex/app/commands_tests.blood) | New Window (Alt+Shift+N) opens another, and a compositor can make one a drop-down terminal. A tab can't be torn off into its own window. |
 
@@ -550,7 +550,7 @@ The evidence for an entry is one or more tests that cover it, by their names. Ru
 | Feature | State | Evidence | Remarks |
 |---|---|---|---|
 | Settings panel and config.toml together | done | [a managed setting is marked, explained and left alone](../rex/panels/settings_tests.blood) | A setting in config.toml wins and is marked Managed in Settings. |
-| client.setting.* actions (about 90 of them) | partial | [an action changes a setting for good, unless the config file has it](../rex/app/app_tests.blood) | 38 of the 88 work, from a shortcut, the palette or `rex do`; nearly all the others are for settings that rex-blood doesn't have. |
+| client.setting.* actions (about 90 of them) | partial | [an action changes a setting for good, unless the config file has it](../rex/app/app_tests.blood) | 43 of the 88 work, from a shortcut, the palette or `rex do`; nearly all the others are for settings that rex-blood doesn't have. |
 | Settings from the server's Rex config (init.lua, rex.set) | not applicable |  | The server applies these settings itself, whichever client is connected. |
 
 ## Settings: General
@@ -570,8 +570,8 @@ The evidence for an entry is one or more tests that cover it, by their names. Ru
 
 | Feature | State | Evidence | Remarks |
 |---|---|---|---|
-| Interface settings as actions<br>`client.setting.interface.appearance.scheme`, `.appearance.tint`, `.toolbar.layout`, `.toolbar.auto_hide_toolbar`, … | partial | [an action changes a setting for good, unless the config file has it](../rex/app/app_tests.blood) | 15 of 29 work, numbers not from the palette; toolbar hiding, tint, highlight colour, animation, sidebar text size and more are missing. |
-| Terminal settings as actions<br>`client.setting.terminal.typography.font`, `.typography.size`, `.typography.style`, `.typography.line_height`, … | partial | [every official action for a setting changes one that is here](../rex/config/state_setting_tests.blood) | 13 of 32 work, numbers and text not from the palette; missing are font style, spacing, cursor shaders, selection colours, smooth scrolling and default folder. |
+| Interface settings as actions<br>`client.setting.interface.appearance.scheme`, `.appearance.tint`, `.toolbar.layout`, `.toolbar.auto_hide_toolbar`, … | partial | [an action changes a setting for good, unless the config file has it](../rex/app/app_tests.blood) | 17 of 29 work, numbers not from the palette; toolbar hiding, tint, animation, sidebar text size and more are missing. |
+| Terminal settings as actions<br>`client.setting.terminal.typography.font`, `.typography.size`, `.typography.style`, `.typography.line_height`, … | partial | [every official action for a setting changes one that is here](../rex/config/state_setting_tests.blood) | 16 of 32 work, numbers and text not from the palette; missing are font style, spacing, cursor shaders, selection colours, smooth scrolling and default folder. |
 | Notification settings as actions<br>`client.setting.notifications.overview.position`, `.activity.tab_activity`, `.activity.idle_in_activity`, `.activity.system_notifications`, … | partial | [a status has its notification and, while it works, its word on tabs](../rex/keys/settings_tests.blood) | 8 of 11 work from keys, the palette, rex do and Lua; the position of messages, sounds and their volume are missing. |
 | Theme palettes as actions<br>`client.setting.themes.light.palette`, `client.setting.themes.light.extended_palette`, `client.setting.themes.dark.palette`, `client.setting.themes.dark.extended_palette` | partial | [an action changes a setting for good, unless the config file has it](../rex/app/app_tests.blood) | The light and dark theme can be set by name, though not from the palette; switching a theme's extended palette is missing. |
 | SSH and developer settings as actions<br>`client.setting.remote_hosts.ssh.agent`, `client.setting.remote_hosts.ssh.custom_path`, `client.setting.developer.mode.enabled`, `client.setting.developer.experimental.terminal_anchor`, `client.setting.developer.experimental.new_quick_switcher` | missing |  | rex-blood has no SSH connections, developer mode or experiments of its own. |
