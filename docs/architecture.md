@@ -97,7 +97,8 @@ What we make of it:
 - A forward listens on 127.0.0.1 only. When the port is taken there or on `::1`, where browsers look first, it
   listens on any free one.
 - `Relay` is one connection as a state machine without a socket. It holds at most 256 KiB for either side and
-  what one read brought. A side that has that much waiting isn't read, so a slow reader slows the sender.
+  what one read brought. A side that has that much waiting isn't read, so a slow reader slows the sender. What
+  waits for a program that reads nothing is dropped with its forward, and the program sees a reset.
 - All forwards of all hosts together carry 256 connections. The next ones wait in the listeners' queues.
   After 1 MiB in one turn of the worker, the terminals come first.
 - When the host's connection is lost, the connections are reset. The listener stays, and who connects waits
