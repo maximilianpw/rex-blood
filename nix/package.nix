@@ -21,8 +21,10 @@ stdenv.mkDerivation {
     fileset = lib.fileset.unions [
       ../LICENSE
       ../THIRD-PARTY-NOTICES.md
-      # Tests compare the settings in here with the code.
-      ../docs
+      # Tests compare these with the code.
+      ../docs/config.md
+      ../docs/examples
+      ../docs/shortcuts.md
       ../rex
       ../workspace.blood
     ];
