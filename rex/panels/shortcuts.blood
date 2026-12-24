@@ -37,13 +37,31 @@ struct ShortcutSearch {
     text: rex.chrome.Field
     /// While the page listens for the keys of a shortcut, those pressed so far.
     keys: Option<Vec<rex.keys.Chord>> = .None
+    /// While a shortcut gets new keys. The page shows only that.
+    recording: Option<Recording> = .None
 }
 
 /// A shortcut as the settings show it.
-priv struct ShortcutRow { id: str, title: str, section: str, keys: Vec<str>, place: str, order: u64 }
+priv struct ShortcutRow {
+    id: str
+    title: str
+    section: str
+    keys: Vec<str>
+    place: str
+    order: u64
+    /// It comes from the config, which the app doesn't change.
+    managed: bool = false
+    /// What a change of it goes on from. `.None` when it can't be changed here.
+    change: Option<rex.config.ShortcutChange> = .None
+}
 
 /// Takes a key while the page listens. One that no shortcut goes on with begins another.
-fn ShortcutSearch.press(mut search: ShortcutSearch, chord: rex.keys.Chord, facts: Facts) {
+fn ShortcutSearch.press(mut search: ShortcutSearch, chord: rex.keys.Chord, facts: Facts, mut does: Vec<Does>) {
+    if std.mem.take(mut search.recording) is .Some(it) {
+        let recording = it
+        if !recording.press(chord, facts, mut does) { search.recording = .Some(move recording) }
+        return
+    }
     let .Some(before) = search.keys else { return }
     if chord == (rex.keys.Chord { key: .Escape }) {
         search.keys = .None
@@ -56,6 +74,10 @@ fn ShortcutSearch.press(mut search: ShortcutSearch, chord: rex.keys.Chord, facts
 }
 
 fn shortcuts(mut board: Board, facts: Facts, search: ShortcutSearch) {
+    if search.recording is .Some(recording) {
+        recording.show(mut board, facts)
+        return
+    }
     list_problems(mut board, "Problems", shortcut_problems(facts))
     let rows = shortcut_rows(facts)
     if search.keys is .Some(pressed) {
@@ -65,11 +87,12 @@ fn shortcuts(mut board: Board, facts: Facts, search: ShortcutSearch) {
         rows.retain { row => row.begins_with(pressed) }
         if rows.is_empty() { board.section("", "Nothing uses ${std.text.join([chord.label() for chord in pressed], " then ")}. It goes to the program in the terminal.") }
     } else {
-        board.section("", "Change them in config.toml, or in Rex's own init.lua. Those without a place are rex-blood's own.")
+        board.section("", "Click a shortcut to change it, or select it and press Enter. Those without a place are rex-blood's own.")
         let text = search.text.text
         board.show("filter", "Search", "", .Text(if text.is_empty() { "Type a name or a key" } else { text.clone() }))
         board.button("press-keys", "Search by pressing keys", "", .Button("Press Keys…"), .Listen(true))
         let terms = words(text)
+        if terms.is_empty() { take_back_all(mut board, facts) } else { rows.append_move(rows_without_keys(facts)) }
         rows.retain { row => terms.all({ term => row.matches(term) }) }
         if rows.is_empty() { board.section("", if text.is_empty() { "There are no shortcuts." } else { "No shortcut matches “$text”." }) }
     }
@@ -78,9 +101,23 @@ fn shortcuts(mut board: Board, facts: Facts, search: ShortcutSearch) {
     for section in sections {
         board.section(section)
         for row in rows {
-            if row.section == section { board.show("shortcut:${row.id}", row.title, row.place, .Keys(row.keys.clone())) }
+            if row.section != section { continue }
+            if row.change is .Some(change) {
+                board.button("shortcut:${row.id}", row.title, row.place, .Keys(row.keys.clone()), .Record(Recording { title: row.title.clone(), before: change.clone(), place: row.place.clone() }))
+            } else {
+                board.show("shortcut:${row.id}", row.title, row.place, .Keys(row.keys.clone()), row.managed)
+            }
         }
     }
+    if search.keys is .None && search.text.text.is_empty() { board.section("", "Type a name to find an action without a shortcut and give it one.") }
+}
+
+priv fn take_back_all(mut board: Board, facts: Facts) {
+    let count = facts.state.shortcuts.len()
+    if count == 0 { return }
+    let changed = if count == 1 { "1 shortcut is" } else { "$count shortcuts are" }
+    let confirm = rex.client.Confirm { title: "Take back all changes to shortcuts?", body: "$changed as you changed them here. They become what Rex's config and rex-blood say.", accept: "Take Back", destructive: true }
+    board.button("take-back-all", "Changed here", "$changed different from what Rex's config and rex-blood say.", .Button("Take Back All…"), .Ask { confirm, then: .Save(rex.config.State { shortcuts: [], ..facts.state.clone() }) })
 }
 
 priv fn ShortcutRow.matches(row: ShortcutRow, term: str) -> bool {
@@ -104,6 +141,14 @@ priv fn shortcut_rows(facts: Facts) -> Vec<ShortcutRow> {
     let catalogue = rex.keys.catalogue()
     let own = rex.keys.linux_defaults()
     let rows = [bound_row(binding, facts, catalogue, own) for binding in facts.bindings]
+    for change in facts.state.shortcuts {
+        if facts.bindings.any({ binding => binding.source == rex.config.APP_LAYER && is_made_by(binding, change) }) { continue }
+        let binding = rex.wire.Binding { keys: change.to.clone(), action: change.action.clone(), args: change.args.clone(), mode: change.mode.clone(), source: rex.config.APP_LAYER }
+        rows.push(ShortcutRow {
+            place: if change.to.is_empty() { "Taken away here" } else { "Changed here, but something else has its keys now" },
+            ..bound_row(binding, facts, catalogue, own)
+        })
+    }
     rows.sort_by { a, b => a.order.cmp(b.order) }
     rows
 }
@@ -126,7 +171,51 @@ priv fn bound_row(binding: rex.wire.Binding, facts: Facts, catalogue: Vec<rex.wi
         keys: key_labels(binding.keys),
         place: place_of(binding, facts, own),
         order,
+        managed: is_from_file(binding),
+        change: change_of(binding, facts),
     }
+}
+
+/// The actions that no shortcut runs and that need no arguments.
+priv fn rows_without_keys(facts: Facts) -> Vec<ShortcutRow> {
+    let actions: Vec<(str, str, str)> = [(row.action.clone(), row.args.clone(), row.title.clone()) for row in facts.commands if row.schema.is_empty()]
+    for info in rex.keys.catalogue() {
+        if info.needs_args || rex.keys.is_alias(info.name) || actions.any({ action => action.0 == info.name }) { continue }
+        actions.push((info.name.clone(), "{}", info.title.clone()))
+    }
+    let taken = facts.bindings.clone()
+    for change in facts.state.shortcuts { taken.push(rex.wire.Binding { keys: [], action: change.action.clone(), args: change.args.clone() }) }
+    [
+        ShortcutRow {
+            id: "none:$action:$args",
+            title: title.clone(),
+            section: "Without a Shortcut",
+            keys: [],
+            place: "",
+            order: 0,
+            change: .Some(rex.config.ShortcutChange { action: action.clone(), args: args.clone() }),
+        }
+        for (action, args, title) in actions if rex.config.can_keep_arguments(args) && !taken.any({ binding => does_same(binding, action, args) })
+    ]
+}
+
+priv fn does_same(binding: rex.wire.Binding, action: str, args: str) -> bool {
+    if binding.action == action && rex.config.same_arguments(binding.args, args) { return true }
+    rex.keys.Command.parse(action, args) is .Some(command) && rex.keys.Command.parse(binding.action, binding.args) == .Some(command)
+}
+
+priv fn is_from_file(binding: rex.wire.Binding) -> bool { binding.source.starts_with(rex.keys.OWN_LAYER) }
+
+priv fn is_made_by(binding: rex.wire.Binding, change: rex.config.ShortcutChange) -> bool {
+    binding.action == change.action && binding.mode == change.mode && rex.config.same_chords(binding.keys, change.to) && rex.config.same_arguments(binding.args, change.args)
+}
+
+priv fn change_of(binding: rex.wire.Binding, facts: Facts) -> Option<rex.config.ShortcutChange> {
+    if is_from_file(binding) || !rex.config.can_keep_arguments(binding.args) { return .None }
+    if binding.source == rex.config.APP_LAYER {
+        for change in facts.state.shortcuts { if is_made_by(binding, change) { return .Some(change.clone()) } }
+    }
+    .Some(rex.config.ShortcutChange { action: binding.action.clone(), args: binding.args.clone(), mode: binding.mode.clone(), from: binding.keys.clone(), to: binding.keys.clone() })
 }
 
 priv const AFTER_ALL: u64 = 100_000
@@ -134,6 +223,7 @@ priv const AFTER_ALL: u64 = 100_000
 /// Where a shortcut comes from. Nothing for rex-blood's own.
 priv fn place_of(binding: rex.wire.Binding, facts: Facts, own: rex.wire.KeyLayer) -> str {
     if binding.source == own.name { return "" }
+    if binding.source == rex.config.APP_LAYER { return "Changed here" }
     if binding.source == rex.keys.SEARCH_LAYER { return rex.keys.OWN_LAYER }
     // A host's shortcuts come as one layer, with ours under its own.
     if binding.source != "host" { return short_path(binding.source, "") }

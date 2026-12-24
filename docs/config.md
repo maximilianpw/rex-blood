@@ -5,13 +5,12 @@ rex-blood has two files and two directories of themes.
 | File | Who writes it | What is in it |
 |---|---|---|
 | `$XDG_CONFIG_HOME/rex-blood/config.toml` (usually `~/.config/rex-blood/config.toml`) | You, or Nix | Your settings, hosts and shortcuts. rex-blood only reads it, so it can be read-only. |
-| `$XDG_STATE_HOME/rex-blood/state.toml` (usually `~/.local/state/rex-blood/state.toml`) | rex-blood | The window size, recent sessions, folded hosts, whether the bar and the activity filter are on, hosts you added in the app and settings you changed in the app. |
+| `$XDG_STATE_HOME/rex-blood/state.toml` (usually `~/.local/state/rex-blood/state.toml`) | rex-blood | The window size, recent sessions, folded hosts, whether the bar and the activity filter are on, hosts you added in the app, and settings and shortcuts you changed in the app. |
 | `$XDG_CONFIG_HOME/rex-blood/themes/` | You, or Nix | [Themes of your own](#themes-of-your-own), one in each file. |
 | `$XDG_DATA_HOME/rex-blood/themes/` (usually `~/.local/share/rex-blood/themes/`) | rex-blood | Themes that you imported in the app. |
 
 A setting in `config.toml` always wins, and the app can't change it. So leave out what you want to change
-in the app and have remembered, such as `sidebar.open`. Hosts from both files are listed. Shortcuts are only
-in `config.toml`.
+in the app and have remembered, such as `sidebar.open`. Hosts and shortcuts of both files count.
 
 All of them are optional. [`examples/config.toml`](examples/config.toml) has every setting in it.
 
@@ -263,23 +262,39 @@ action = "session.switch"
   shortcut, remove the keys and bind them again.
 - `replace_defaults = true` starts without any of rex-blood's own shortcuts.
 
+### Changing a shortcut in the app
+
+**Change Shortcut…** in the command palette opens the list of all shortcuts in Settings. Click one, or select it
+with the arrow keys and press Enter, and press the new keys. rex-blood says at once which shortcut has them now.
+Enter saves them and Escape leaves everything as it was. To give a shortcut to an action that has none, type its
+name in the list.
+
+- The first key needs Ctrl or Alt, or it is a function key, or it is held with Shift and types no text. In one of
+  Rex's key modes any key will do. Escape, Enter, Backspace and Delete on their own steer the recording, and the
+  desktop keeps the Super key, so bind those in `config.toml`.
+- With no new key pressed yet, Backspace takes the shortcut away, and Delete takes back what you changed.
+  **Take Back All…** in the list does so for all of them.
+- rex-blood keeps the changes in `state.toml` and never writes `config.toml`. A shortcut from `config.toml` is
+  marked Managed. You can't change it in the app, and its keys can't be given to anything else.
+
 ### Which shortcut wins
 
 When keys are bound in several places, the first of these wins:
 
 | Order | Bound in | For example |
 |---|---|---|
-| 1 | `config.toml` | It binds `alt+t` to `pane.zoom`. `Alt+T` zooms the pane everywhere, whatever the other three say. |
-| 2 | `init.lua` on this computer | It binds `alt+u` to `client.tab.new`, and the host's `init.lua` to `pane.zoom`. `Alt+U` opens a tab. |
-| 3 | `init.lua` on the host that has the session | It binds `alt+d` to `pane.split.down`. In that host's sessions `Alt+D` splits downwards, not to the right as rex-blood has it. |
-| 4 | rex-blood's own shortcuts | Nobody else binds `alt+n`. `Alt+N` makes a session. |
+| 1 | `config.toml` | It binds `alt+t` to `pane.zoom`. `Alt+T` zooms the pane everywhere, whatever the others say. |
+| 2 | The app | In Settings you gave `Alt+Y` to New Tab. It opens a tab, although `init.lua` binds it to `pane.zoom`. |
+| 3 | `init.lua` on this computer | It binds `alt+u` to `client.tab.new`, and the host's `init.lua` to `pane.zoom`. `Alt+U` opens a tab. |
+| 4 | `init.lua` on the host that has the session | It binds `alt+d` to `pane.split.down`. In that host's sessions `Alt+D` splits downwards, not to the right as rex-blood has it. |
+| 5 | rex-blood's own shortcuts | Nobody else binds `alt+n`. `Alt+N` makes a session. |
 
-- For a session on this computer, 2 and 3 are the same file. `client.local_rex_config = false` leaves out 2 for
+- For a session on this computer, 3 and 4 are the same file. `client.local_rex_config = false` leaves out 3 for
   sessions on other hosts, and so does having no Rex server on this computer.
-- Until a server has answered, only 1 and 4 count.
+- Until a server has answered, only 1, 2 and 5 count.
 - Within `config.toml` the later of two bindings with the same keys wins. While Find is open, those with
   `when = "searching"` come before all others.
-- A removal in `config.toml` takes the keys from 2, 3 and 4.
+- A removal in `config.toml` takes the keys from all the others.
 
 ### rex-blood's own shortcuts
 

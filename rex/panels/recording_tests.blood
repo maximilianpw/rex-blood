@@ -1,0 +1,152 @@
+namespace rex.panels
+
+/// The settings at the shortcut called `label`, with its keys about to be recorded.
+priv fn recording(label: str, facts: Facts) -> Panels {
+    let p = opened(.EditShortcuts, facts)
+    let _ = p.told_intent(.Change { id: row_called(p, facts, label).id, to: .Press }, facts)
+    p
+}
+
+priv fn row_called(p: Panels, facts: Facts, label: str) -> rex.chrome.Setting {
+    for row in rows_of(settings_of(p, facts)) { if row.label == label { return row.clone() } }
+    rex.chrome.Setting { id: 0, label: "", help: "", control: .Keys([]), managed: false }
+}
+
+priv fn keys_of(text: str) -> Vec<str> { if text.is_empty() { [] } else { text.split(" ") } }
+
+priv fn changed(action: str, from: str, to: str) -> rex.config.ShortcutChange {
+    rex.config.ShortcutChange { action: action.clone(), from: keys_of(from), to: keys_of(to) }
+}
+
+/// The shortcuts that the panel asks to keep.
+priv fn kept(does: Vec<Does>) -> Option<Vec<rex.config.ShortcutChange>> {
+    if does.len() == 1 && does[0] is .Save(state) { .Some(state.shortcuts.clone()) } else { .None }
+}
+
+test "a shortcut gets the keys that are pressed" {
+    let facts = facts_with_shortcuts()
+    let p = recording("New Tab", facts)
+    assert row_called(p, facts, "Keys now").control == .Keys(["Alt+T"])
+    assert p.tap("ctrl+shift+y", facts)?.is_empty()
+    assert row_called(p, facts, "New keys").control == .Keys(["Ctrl+Shift+Y"])
+    assert row_called(p, facts, "New keys").help.starts_with("No shortcut has Ctrl+Shift+Y now.")
+    assert kept(p.tap("enter", facts)?) == .Some([changed("client.tab.new", "alt+t", "ctrl+shift+y")])
+    assert row_called(p, facts, "Search by pressing keys").id != 0
+}
+
+test "several keys make one shortcut, and Backspace takes back the last" {
+    let facts = facts_with_shortcuts()
+    let p = recording("New Tab", facts)
+    for key in ["f5", "x", "backspace", "d"] { assert p.tap(key, facts)?.is_empty() }
+    assert row_called(p, facts, "New keys").control == .Keys(["F5", "D"])
+    assert kept(p.tap("enter", facts)?) == .Some([changed("client.tab.new", "alt+t", "f5 d")])
+}
+
+test "Escape leaves a shortcut as it is, and Enter without keys does nothing" {
+    let facts = facts_with_shortcuts()
+    let p = recording("New Tab", facts)
+    assert p.tap("enter", facts)?.is_empty()
+    assert row_called(p, facts, "New keys").id != 0
+    let _ = p.tap("ctrl+shift+y", facts)?
+    assert p.tap("escape", facts)?.is_empty()
+    assert p.is_open() && row_called(p, facts, "New keys").id == 0
+}
+
+test "the page says at once which shortcut has the keys now" {
+    let facts = facts_with_shortcuts()
+    let taking = recording("New Tab", facts)
+    let _ = taking.tap("alt+w", facts)?
+    assert row_called(taking, facts, "New keys").help == "“Close” has Alt+W now, and loses it when you save."
+    let same = recording("New Tab", facts)
+    let _ = same.tap("alt+t", facts)?
+    assert row_called(same, facts, "New keys").help == "Alt+T is its shortcut already."
+    let p = recording("Close", facts)
+    for key in ["alt+t", "g"] { let _ = p.tap(key, facts)? }
+    assert row_called(p, facts, "New keys").help == "“New Tab” (Alt+T) won't work any more, because the keys begin the same."
+}
+
+test "Super, a key of the terminal's and Escape in a sequence can't be recorded" {
+    let facts = facts_with_shortcuts()
+    let p = recording("New Tab", facts)
+    for (key, why) in [("cmd+y", "The desktop keeps the Super key"), ("e", "E belongs to the program"), ("shift+e", "Shift+E belongs"), ("left", "Left belongs")] {
+        let _ = p.tap(key, facts)?
+        assert row_called(p, facts, "New keys").help.starts_with(why)
+        assert row_called(p, facts, "New keys").control == .Button("Waiting for Keys…")
+    }
+    for key in ["ctrl+b", "ctrl+escape"] { let _ = p.tap(key, facts)? }
+    assert row_called(p, facts, "New keys").help.starts_with("Escape leaves")
+    assert row_called(p, facts, "New keys").control == .Keys(["Ctrl+B"])
+}
+
+test "a shortcut of a mode can be a letter" {
+    let facts = facts_with_shortcuts()
+    let p = recording("pane.resize.left", facts)
+    let _ = p.tap("a", facts)?
+    let saved = kept(p.tap("enter", facts)?) ?? []
+    assert saved == [rex.config.ShortcutChange { mode: .Some("resize"), ..changed("pane.resize.left", "h", "a") }]
+}
+
+test "what config.toml sets is managed, and its keys stay its own" {
+    let facts = facts_with_shortcuts()
+    let split = rex.wire.Binding { keys: ["ctrl+b", "v"], action: "pane.split.right", args: "{}", source: "config.toml:12" }
+    facts.config.shortcuts.bindings = [rex.config.Shortcut { binding: split, when: .Always, place: .None }]
+    facts.config.shortcuts.removals = [rex.wire.Removal { keys: ["f6"] }]
+    let list = opened(.EditShortcuts, facts)
+    assert row_called(list, facts, "Split Pane Right").managed && !row_called(list, facts, "New Tab").managed
+    let _ = list.told_intent(.Change { id: row_called(list, facts, "Split Pane Right").id, to: .Press }, facts)
+    assert row_called(list, facts, "New keys").id == 0
+    for (key, why) in [("ctrl+b", "config.toml has Ctrl+B then V for “Split Pane Right”"), ("f6", "config.toml keeps F6 free")] {
+        let p = recording("New Tab", facts)
+        let _ = p.tap(key, facts)?
+        assert row_called(p, facts, "New keys").help.starts_with(why)
+        assert p.tap("enter", facts)?.is_empty()
+        assert row_called(p, facts, "New keys").id != 0
+    }
+}
+
+test "a changed shortcut is listed as one, and can be changed again, taken away and taken back" {
+    let facts = facts_with_shortcuts()
+    facts.state.shortcuts = [changed("client.tab.new", "alt+t", "f5")]
+    facts.bindings = [rex.wire.Binding { keys: ["f5"], action: "client.tab.new", args: "{}", source: rex.config.APP_LAYER }]
+    assert row_called(opened(.EditShortcuts, facts), facts, "New Tab").help == "Changed here"
+    let again = recording("New Tab", facts)
+    let _ = again.tap("f6", facts)?
+    assert kept(again.tap("enter", facts)?) == .Some([changed("client.tab.new", "alt+t", "f6")])
+    let gone = recording("New Tab", facts)
+    assert kept(gone.tap("backspace", facts)?) == .Some([changed("client.tab.new", "alt+t", "")])
+    let back = recording("New Tab", facts)
+    assert kept(back.tap("delete", facts)?) == .Some([])
+    let as_it_was = recording("New Tab", facts)
+    let _ = as_it_was.tap("alt+t", facts)?
+    assert kept(as_it_was.tap("enter", facts)?) == .Some([])
+}
+
+test "a shortcut that was taken away stays in the list, and all changes can be taken back" {
+    let facts = facts_with_shortcuts()
+    assert row_called(opened(.EditShortcuts, facts), facts, "Changed here").id == 0
+    facts.state.shortcuts = [changed("client.notices", "f9", ""), changed("client.settings", "", "alt+w")]
+    let p = opened(.EditShortcuts, facts)
+    assert (row_called(p, facts, "Settings…").help, row_called(p, facts, "Settings…").control) == ("Changed here, but something else has its keys now", .Keys(["Alt+W"]))
+    assert p.told_intent(.Change { id: row_called(p, facts, "Changed here").id, to: .Press }, facts).is_empty()
+    let does = p.told_intent(.Accept, facts)
+    assert does.len() == 1 && does[0] is .Confirmed(.Save(state)) && state.shortcuts.is_empty()
+}
+
+test "an action without a shortcut is found by name and gets one" {
+    let facts = facts_with_shortcuts()
+    let p = opened(.EditShortcuts, facts)
+    let _ = p.type_text("rename tab", facts)
+    let row = row_called(p, facts, "Rename Tab")
+    assert row.control == .Keys([])
+    let _ = p.told_intent(.Change { id: row.id, to: .Press }, facts)
+    let _ = p.tap("f2", facts)?
+    assert kept(p.tap("enter", facts)?) == .Some([changed("client.tab.rename", "", "f2")])
+}
+
+test "Enter changes the shortcut that the keyboard is on" {
+    let facts = facts_with_shortcuts()
+    let p = opened(.EditShortcuts, facts)
+    for _ in 0..3 { let _ = p.tap("down", facts)? }
+    let _ = p.tap("enter", facts)?
+    assert row_called(p, facts, "New keys").id != 0
+}

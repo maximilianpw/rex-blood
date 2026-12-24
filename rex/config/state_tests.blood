@@ -8,8 +8,27 @@ priv fn maybe<T>(mut t: std.Tape, draw: (mut std.Tape) -> T from {}) -> Option<T
 
 priv fn number(mut t: std.Tape, least: u64, most: u64) -> f64 { t.uint_span(least * 4, most * 4).to_f64() / 4.0 }
 
+/// As the app makes them: each shortcut once, and no keys twice.
+priv fn any_shortcuts(mut t: std.Tape) -> Vec<ShortcutChange> {
+    let state = State {}
+    let keys: [[str; 2]; 4] = [["ctrl+b", "c"], ["alt+t", "alt+t"], ["f5", "enter"], ["ctrl+shift+>", "%"]]
+    for _ in 0..t.pick(4) {
+        let from = keys[t.pick(4)][0..t.pick(3)]
+        let to = keys[t.pick(4)][0..t.pick(3)]
+        state.change_shortcut(ShortcutChange {
+            action: any_text(mut t),
+            args: if t.bool() { "{}" } else { "{\"index\":${t.pick(9)},\"name\":\"a \\\"b\\\"\",\"on\":[true,1.5]}" },
+            mode: maybe(mut t) { mut t => any_text(mut t) },
+            from: [key.clone() for key in from],
+            to: [key.clone() for key in to],
+        })
+    }
+    state.shortcuts
+}
+
 priv fn any_state(mut t: std.Tape) -> State {
     State {
+        shortcuts: any_shortcuts(mut t),
         window: maybe(mut t) { mut t => WindowSize { width: t.uint_span(1, 65535).to_u32(), height: t.uint_span(1, 65535).to_u32() } },
         hosts: [Host { name: any_text(mut t), address: "http://h$i.example:${t.uint_span(1, 65535)}", remote_control: t.bool() } for i in 0..t.pick(4)],
         recent: t.vec(4) { mut t => Visit { host: "http://h${t.pick(4)}.example:7297", session_id: any_text(mut t) } },
@@ -96,6 +115,7 @@ test "changes made in the app apply unless the file has the setting" (seed: u64)
         let hosts = state.hosts.clone()
         let untouched = apply(Config {}, every, state)
         untouched.hosts = []
+        untouched.shortcuts.changed = []
         let applied = apply(Config {}, [], state)
         untouched == Config {}
             && applied.hosts.len() <= hosts.len()
@@ -115,7 +135,7 @@ test "the app can change every setting but the shortcuts" {
     let known = [setting.path.clone() for setting in settings()]
     assert [path.clone() for path in changeable if !known.contains(path)] == [
         "version", "window", "toolbar", "sidebar.folded", "sidebar.folded_sessions", "sidebar.host_order", "sidebar.parted_hosts", "sidebar.muted_tabs"
-        "sidebar.activity_by_session", "sidebar.activity", "recent"
+        "sidebar.activity_by_session", "sidebar.activity", "shortcuts.changed", "recent"
     ]
     assert [path.clone() for path in known if !changeable.contains(path)] == [
         "shortcuts.replace_defaults", "shortcuts.bindings", "shortcuts.removals",
@@ -240,4 +260,51 @@ test "recent sessions are newest first, once each and at most 64" {
 
     let long = State { recent: [Visit { host: "http://a:1", session_id: "s$i" } for i in 0..70] }
     assert read_state(write_state(long)).state.recent == [Visit { host: "http://a:1", session_id: "s$i" } for i in 0..64]
+}
+
+priv fn chords(text: str) -> Vec<str> { if text.is_empty() { [] } else { text.split(" ") } }
+
+priv fn change(action: str, from: str, to: str) -> ShortcutChange {
+    ShortcutChange { action: action.clone(), from: chords(from), to: chords(to) }
+}
+
+test "a changed shortcut takes its keys from another one, and both can be taken back" {
+    let state = State {}
+    state.change_shortcut(change("client.tab.new", "alt+t", "ctrl+shift+y"))
+    state.change_shortcut(change("client.close", "alt+w", "ctrl+shift+y"))
+    assert state.shortcuts == [change("client.tab.new", "alt+t", ""), change("client.close", "alt+w", "ctrl+shift+y")]
+    state.change_shortcut(change("client.close", "alt+w", "ctrl+b x"))
+    state.restore_shortcut(change("client.tab.new", "Alt+T", ""))
+    assert state.shortcuts == [change("client.close", "alt+w", "ctrl+b x")]
+    state.change_shortcut(change("client.close", "alt+w", "alt+w"))
+    state.change_shortcut(change("client.notices", "", "f6"))
+    state.change_shortcut(change("client.notices", "", ""))
+    assert state.shortcuts.is_empty()
+}
+
+test "shortcuts changed in the app are above Rex's own and below the file's" {
+    let parsed = parse("shortcuts.bindings = [{ keys = \"alt+t\", action = \"pane.zoom\" }]")?
+    let state = State {}
+    state.change_shortcut(change("client.tab.new", "alt+t", "ctrl+b c"))
+    state.change_shortcut(change("client.close", "", "alt+t"))
+    let layers = apply(parsed.config, parsed.set, state).shortcuts.layers()
+    assert [layer.name.clone() for layer in layers] == [APP_LAYER, rex.keys.OWN_LAYER]
+    assert layers[0].removals == [rex.wire.Removal { keys: ["alt+t"], action: .Some("client.tab.new") }]
+    let base = rex.wire.KeyLayer { name: "linux", bindings: [rex.wire.Binding { keys: ["alt+t"], action: "client.tab.new" }], removals: [] }
+    let keymap = rex.keys.resolve_locally([base], layers[..])
+    assert [(binding.action.clone(), std.text.join(binding.keys, " "), binding.source.clone()) for binding in keymap.bindings] == [
+        ("pane.zoom", "alt+t", rex.keys.OWN_LAYER), ("client.close", "alt+t", APP_LAYER), ("client.tab.new", "ctrl+b c", APP_LAYER)
+    ]
+}
+
+test "two windows change different shortcuts, and the later one wins the same" {
+    let before = State { shortcuts: [change("a", "f1", "f2"), change("b", "f3", "f4")] }
+    let theirs = State { shortcuts: [change("b", "f3", "f9"), change("c", "", "f5")] }
+    let after = State { shortcuts: [change("a", "f1", "f5"), change("b", "f3", "f4")] }
+    assert theirs.with_changes(before, after).shortcuts == [change("a", "f1", "f5"), change("b", "f3", "f9")]
+}
+
+test "a changed shortcut with a mistake is left out" {
+    let read = read_state("[[shortcuts.changed]]\naction = \"client.close\"\nto = [\"hyper+x\"]\n[[shortcuts.changed]]\naction = \"client.close\"\nto = [\"f6\"]\n")
+    assert read.state.shortcuts == [change("client.close", "", "f6")] && read.problems.len() == 1
 }
