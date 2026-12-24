@@ -5,7 +5,7 @@ rex-blood has two files and two directories of themes.
 | File | Who writes it | What is in it |
 |---|---|---|
 | `$XDG_CONFIG_HOME/rex-blood/config.toml` (usually `~/.config/rex-blood/config.toml`) | You, or Nix | Your settings, hosts and shortcuts. rex-blood only reads it, so it can be read-only. |
-| `$XDG_STATE_HOME/rex-blood/state.toml` (usually `~/.local/state/rex-blood/state.toml`) | rex-blood | The window size, recent sessions, folded hosts, the order of the hosts, those you disconnected, tabs you muted, whether the bar and the activity filter are on, hosts you added in the app, and settings and shortcuts you changed in the app. |
+| `$XDG_STATE_HOME/rex-blood/state.toml` (usually `~/.local/state/rex-blood/state.toml`) | rex-blood | The window size, recent sessions, folded hosts and sessions, the order of the hosts, those you disconnected, tabs you muted, whether the bar and the activity view are on and how that is sorted, hosts you added in the app, and settings and shortcuts you changed in the app. |
 | `$XDG_CONFIG_HOME/rex-blood/themes/` | You, or Nix | [Themes of your own](#themes-of-your-own), one in each file. |
 | `$XDG_DATA_HOME/rex-blood/themes/` (usually `~/.local/share/rex-blood/themes/`) | rex-blood | Themes that you imported in the app. |
 
