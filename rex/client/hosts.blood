@@ -6,9 +6,8 @@ pub enum Phase {
     Online
     /// `why` is a sentence to show. `retry_at` is on the monotonic clock.
     Waiting { retry_at: u64, why: str }
-    /// It can't be used, and only `run(.ReconnectHost)` tries again.
+    /// Only `run(.ReconnectHost)` tries these two again.
     Unsupported { why: str }
-    /// The person disconnected it, and only `run(.ReconnectHost)` connects it again.
     Parted
 }
 
@@ -19,28 +18,23 @@ struct Host {
     endpoint: Option<rex.wire.Endpoint>
     local: bool
     remote_control: bool
-    /// Tabs that the person doesn't want to hear about, by their windows.
+    /// Window IDs.
     muted: Vec<str> = []
     /// From the config, not from the local server's own list.
     configured: bool
     phase: Phase
-    /// Why the last attempt to connect failed or the connection was lost. Empty once it is online.
     trouble: str = ""
     connection: Connection = Connection {}
     sessions: Vec<Session> = []
-    /// The session on show whenever this host is.
     selected: Option<str> = .None
-    /// The one the server suggested.
     suggested: Option<str> = .None
-    /// The home folder of the terminals there. Empty until one that was read tells.
+    /// Empty until a terminal there tells it.
     home: str = ""
     /// Counts what the server told, so that an answer can be told from newer events.
     clock: u64 = 1
-    /// The sessions that went while a list of them was on its way, with the clock then.
+    /// Those that went while a list of them was on its way, with the clock then.
     gone: Vec<(str, u64)> = []
-    /// The server that was there last. Empty until one says.
     instance: str = ""
-    /// From when on it is said again that a program there was refused.
     next_refusal_at: u64 = 0
     keys: Keys = Keys {}
     /// The host's clock when the server last told of a move.
@@ -48,17 +42,14 @@ struct Host {
     notices: Notices
 }
 
-/// What counts for one connection only. A lost one is kept until the next is there.
+/// A lost one is kept until the next is there.
 struct Connection {
-    /// Who this client is on that server, for telling its own terminals from others'.
+    /// For telling this client's own terminals from others'.
     client_id: str = ""
-    /// When that server began, as `HostRow` has it.
     started_at: str = ""
-    /// The Rex it runs, once it has said.
     version: Option<rex.wire.ServerVersion> = .None
     reads: Reads = Reads {}
     keymap: KeymapCalls = KeymapCalls {}
-    /// Moves of sessions that the server hasn't answered, oldest first.
     session_moves: Vec<SessionMove> = []
     /// The sessions may be on show in another order than the server's.
     order_unsure: bool = false
@@ -79,7 +70,7 @@ fn Host.new(id: rex.link.HostId, name: str, endpoint: Option<rex.wire.Endpoint>)
 
 fn Host.is_online(host: Host) -> bool { host.phase is .Online }
 
-/// Whether its server may do in this window what the person can, as this computer's may.
+/// Such a server may do in this window what the person can.
 fn Host.is_trusted(host: Host) -> bool { host.local || host.remote_control }
 
 fn Host.address(host: Host) -> str {
@@ -98,7 +89,7 @@ fn Client.add_host(mut c: Client, setup: HostSetup, configured: bool) needs { re
     host.remote_control = c.lets_in(setup)
     host.configured = configured
     host.selected = remembered.clone()
-    let is_disconnected = c.disconnected.contains(setup.endpoint.format())
+    let is_disconnected = c.disconnected_addresses.contains(setup.endpoint.format())
     if is_disconnected { host.phase = .Parted }
     c.hosts.push(move host)
     if !is_disconnected { rex.link.Rex.open(id, setup.endpoint, remembered) }
@@ -108,15 +99,12 @@ fn Client.add_host(mut c: Client, setup: HostSetup, configured: bool) needs { re
 /// What isn't a socket file here may be anybody's server.
 priv fn HostSetup.is_here(setup: HostSetup) -> bool { setup.local && setup.endpoint is .Unix { .. } }
 
-/// Whether programs on that host may run actions in this window.
 priv fn Client.lets_in(c: Client, setup: HostSetup) -> bool {
     if setup.is_here() { return setup.remote_control }
     let address = setup.endpoint.format()
     c.config.hosts.any({ listed => listed.remote_control && listed.address == address })
 }
 
-/// Where the window starts: the host shown last, or else the first. One that the person disconnected only when
-/// there is no other.
 fn Client.first_host(c: Client) -> Option<rex.link.HostId> {
     for shown in c.history {
         if c.hosts.find_index({ host => !(host.phase is .Parted) && host.address() == shown.0 }) is .Some(i) { return .Some(c.hosts[i].id) }
@@ -125,7 +113,6 @@ fn Client.first_host(c: Client) -> Option<rex.link.HostId> {
     .Some(c.hosts[c.hosts.find_index({ host => !(host.phase is .Parted) }) ?? 0].id)
 }
 
-/// Makes the configured hosts those of `setup`, in that order. The local server's list stays below.
 fn Client.match_hosts(mut c: Client, setup: Vec<HostSetup>) needs { rex.link.Rex } {
     let addresses = [host.endpoint.format() for host in setup]
     let on_show = c.follow_addresses(setup, addresses)
@@ -157,7 +144,7 @@ fn Client.match_hosts(mut c: Client, setup: Vec<HostSetup>) needs { rex.link.Rex
 }
 
 /// A host of the same name whose old address is gone from `setup` is still that host, so its place and the session
-/// shown last go along to the new one. Gives the new address of the host on show, if that is one.
+/// shown last go along. Gives the new address of the host on show, if it is one.
 priv fn Client.follow_addresses(mut c: Client, setup: Vec<HostSetup>, addresses: Vec<str>) -> Option<str> {
     let on_show: Option<str> = .None
     for i in 0..setup.len() {
@@ -183,7 +170,7 @@ fn Client.remove_host(mut c: Client, i: u64) needs { rex.link.Rex } {
     c.dirty = true
 }
 
-/// Lets go of all that the client holds about a host outside of `Host`, but for the calls that it hasn't answered.
+/// Not the calls that it hasn't answered, for which see `forget_calls`.
 fn Client.forget_host(mut c: Client, i: u64) needs { rex.link.Rex } {
     let id = c.hosts[i].id
     c.withdraw_all(i)
@@ -214,8 +201,7 @@ fn Client.on_host(mut c: Client, id: rex.link.HostId, move state: rex.link.HostS
     c.touch()
 }
 
-/// Everything known before is out of date. What is still right is kept on show until the new views
-/// are there.
+/// What is still right is kept on show until the new views are there.
 priv fn Client.on_online(mut c: Client, i: u64, bootstrap: rex.wire.Bootstrap) needs { rex.link.Rex } {
     c.hosts[i].phase = .Online
     c.hosts[i].trouble = ""
@@ -245,7 +231,6 @@ priv fn Client.on_online(mut c: Client, i: u64, bootstrap: rex.wire.Bootstrap) n
     let _ = c.ask(i, .Version, rex.wire.ask.server_version())
 }
 
-/// Servers that are connected hear the name now, and the others when they are.
 fn Client.rename_client(mut c: Client, label: str) needs { rex.link.Rex } {
     if c.label.now == label { return }
     c.label.now = label.clone()
@@ -316,8 +301,7 @@ fn Client.note_gone(mut c: Client, i: u64, session: str) {
 
 priv fn Client.awaits_list(c: Client, i: u64) -> bool { c.calls.any { asked => asked.host == c.hosts[i].id && asked.purpose is .Sessions } }
 
-/// The answer to `session.list`, for when an event went missing. What was announced since it was asked
-/// for, at `clock`, is newer.
+/// What was announced since it was asked for, at `clock`, is newer.
 fn Client.on_sessions(mut c: Client, i: u64, result: Result<std.json.Value, rex.link.CallError>, clock: u64) needs { rex.link.Rex } {
     let gone = c.hosts[i].gone.clone()
     if !c.awaits_list(i) { c.hosts[i].gone.clear() }
@@ -335,7 +319,6 @@ fn Client.on_sessions(mut c: Client, i: u64, result: Result<std.json.Value, rex.
     c.touch()
 }
 
-/// An event didn't fit into a message, so what it was about is read again.
 priv fn Client.on_dropped(mut c: Client, i: u64, session_id: Option<str>) needs { rex.link.Rex } {
     for j in 0..c.hosts[i].sessions.len() {
         if session_id is .Some(id) && c.hosts[i].sessions[j].id != id { continue }

@@ -3,18 +3,14 @@ namespace rex.client
 /// `rex do` stops waiting after 10 seconds.
 priv const REMOTE_ACTION_TIME: u64 = 9 * SECOND
 
-/// How often a host whose programs aren't let in is mentioned.
 priv const REFUSAL_GAP: u64 = 60 * SECOND
 
-/// An action that another program asked for and that hasn't been answered yet.
 struct RemoteAction {
     host: rex.link.HostId
     call_id: str
     until: u64
     task: RemoteTask
-    /// It still waits for the pane that it is about.
-    ahead: bool = false
-    /// What it asked the servers for.
+    waits_for_pane: bool = false
     calls: Vec<u64> = []
     failed: Option<str> = .None
 }
@@ -22,8 +18,6 @@ struct RemoteAction {
 @derive(Eq, Show)
 priv enum RemoteTask { Close(Closing), Run(rex.keys.Command) }
 
-/// Another program asks this window to run one of its actions, as `rex do` does. It hears at once why that
-/// can't be, or else what came of it, once that is known.
 fn Client.on_perform(mut c: Client, i: u64, perform: rex.wire.Perform) needs { rex.link.Rex } {
     if !c.is_invited(i, perform) { c.say_uninvited(i, perform.action) }
     let (command, target) = match c.accepted(i, perform) {
@@ -49,7 +43,6 @@ fn Client.on_perform(mut c: Client, i: u64, perform: rex.wire.Perform) needs { r
     c.perform_for(i, perform.call_id, move command)
 }
 
-/// The command and the place that it names, or a code of the protocol and a sentence that says why it can't run.
 priv fn Client.accepted(c: Client, i: u64, perform: rex.wire.Perform) -> Result<(rex.keys.Command, Option<UserAt>), (str, str)> {
     if !c.is_invited(i, perform) {
         return .Err(("refused", "This window doesn't let programs on that host run its actions. To allow it, ${c.hosts[i].remedy()}."))
@@ -63,7 +56,7 @@ priv fn Client.accepted(c: Client, i: u64, perform: rex.wire.Perform) -> Result<
     }
     let target: Option<UserAt> = if is_about_window(perform.action) { .None } else { named }
     let place = if target is .None { c.here() } else { target }
-    if !c.able_at(place).allows(command) { return .Err(("refused", "There is nothing for ${perform.action} to act on now.")) }
+    if !c.available_at(place).allows(command) { return .Err(("refused", "There is nothing for ${perform.action} to act on now.")) }
     if c.missing(command) is .Some(why) { return .Err(("refused", why)) }
     if command is .SendKey { .. } | .ClearPane && !c.is_live_at(place) {
         return .Err(("refused", "That terminal isn't open in this window now, so nothing can be sent to it."))
@@ -82,7 +75,7 @@ priv fn Client.is_invited(c: Client, i: u64, perform: rex.wire.Perform) -> bool 
     }
 }
 
-/// Tells the person that a program wanted in, and how to let it, or they'd never learn why it doesn't work.
+/// The person would never learn otherwise why it doesn't work.
 priv fn Client.say_uninvited(mut c: Client, i: u64, action: str) {
     if c.now < c.hosts[i].next_refusal_at { return }
     c.hosts[i].next_refusal_at = c.now + REFUSAL_GAP
@@ -90,12 +83,10 @@ priv fn Client.say_uninvited(mut c: Client, i: u64, action: str) {
     c.say(.Warning, "A program on $where asked this window to run ${rex.model.clean_text(action, 80)}, and wasn't let. To let programs $there do that, ${c.hosts[i].remedy()}.")
 }
 
-/// What to change so that programs on this host can run actions here.
 priv fn Host.remedy(host: Host) -> str {
     if host.local { "set client.remote_control to true in rex-blood's config" } else { "list that host in rex-blood's config with remote_control = true" }
 }
 
-/// Such an action means the same wherever it was asked for.
 priv fn is_about_window(action: str) -> bool {
     for known in rex.keys.catalogue() {
         if known.name == action { return !(known.category == "Pane" || known.category == "Tab" || known.category == "Session") && action != "client.close" }
@@ -103,7 +94,6 @@ priv fn is_about_window(action: str) -> bool {
     true
 }
 
-/// The place that an action names, or `.None` when it names none. Fails with what isn't there.
 priv fn Client.target_of(c: Client, i: u64, perform: rex.wire.Perform) -> Result<Option<UserAt>, str> {
     let named = rex.model.clean_text(perform.session_id ?? "", 100)
     let block = perform.block_id.clone()
@@ -126,7 +116,6 @@ priv fn Client.target_of(c: Client, i: u64, perform: rex.wire.Perform) -> Result
     .Ok(.Some(here))
 }
 
-/// What the arguments of a command name that isn't there.
 priv fn Client.missing(c: Client, command: rex.keys.Command) -> Option<str> {
     match command {
         .SelectSession { session_id, window_id } => {
@@ -158,13 +147,12 @@ priv fn Client.is_live_at(c: Client, place: Option<UserAt>) -> bool {
     c.pane_of(here.host, block) is .Some(p) && c.takes_input(p)
 }
 
-/// Runs an action for a program that hears about it once it is done.
 priv fn Client.perform_for(mut c: Client, i: u64, call_id: str, move command: rex.keys.Command) needs { rex.link.Rex } {
     let first = c.next.call
-    let ahead = c.waits(command)
+    let waits_for_pane = c.waits(command)
     let asked = command.clone()
     c.perform_or_wait(move command)
-    c.remote_actions.push(RemoteAction { host: c.hosts[i].id, call_id: call_id.clone(), until: c.now + REMOTE_ACTION_TIME, ahead, calls: c.user_changes_since(first), task: .Run(move asked) })
+    c.remote_actions.push(RemoteAction { host: c.hosts[i].id, call_id: call_id.clone(), until: c.now + REMOTE_ACTION_TIME, waits_for_pane, calls: c.user_changes_since(first), task: .Run(move asked) })
 }
 
 priv fn Client.close_for(mut c: Client, i: u64, call_id: str, what: Closing) {
@@ -181,18 +169,15 @@ priv fn Purpose.is_user_change(purpose: Purpose) -> bool {
     }
 }
 
-/// What has been asked of the servers since `first`, other than what the client asks for by itself.
 priv fn Client.user_changes_since(c: Client, first: u64) -> Vec<u64> {
     [asked.id for asked in c.calls if asked.id >= first && asked.purpose.is_user_change()]
 }
 
-/// What was kept for a pane on its way has now asked the servers for everything since `first`.
 fn Client.note_typed_ahead_done(mut c: Client, first: u64) {
     let calls = c.user_changes_since(first)
-    for remote in mut c.remote_actions { if remote.ahead { remote.calls.append_move(calls.clone()) } }
+    for remote in mut c.remote_actions { if remote.waits_for_pane { remote.calls.append_move(calls.clone()) } }
 }
 
-/// Before the answer to a call is acted on.
 fn Client.note_remote_outcome(mut c: Client, i: u64, call: u64, result: Result<std.json.Value, rex.link.CallError>) {
     let why: Option<str> = match result { .Ok(_) => .None, .Err(error) => .Some(c.reason(i, error)) }
     let closing: Option<Closing> = match c.closings.under_way.find({ closing => closing.call == .Some(call) }) { .Some(closing) => .Some(closing.what), .None => .None }
@@ -205,8 +190,7 @@ fn Client.note_remote_outcome(mut c: Client, i: u64, call: u64, result: Result<s
     }
 }
 
-/// The window couldn't do a command that came to it as an effect. `why` is a sentence for the program that asked for
-/// it, if one did. Call it before the next `tick`.
+/// Call it before the next `tick`.
 pub fn Client.window_failed(mut c: Client, command: rex.keys.Command, why: str) {
     for remote in mut c.remote_actions { if remote.failed is .None && remote.task == .Run(command.clone()) { remote.failed = .Some(why.clone()) } }
 }
@@ -218,11 +202,10 @@ priv fn Client.outcome(c: Client, remote: RemoteAction) -> Option<Option<(str, s
     if remote.task is .Close(what) && c.place_of(what) is .Some(_) {
         return if late { .Some(.Some(("refused", "It hasn't been closed. The person at that window may have been asked and hasn't agreed."))) } else { .None }
     }
-    if remote.calls.is_empty() && !(remote.ahead && c.awaiting is .Some(_)) { return .Some(.None) }
+    if remote.calls.is_empty() && !(remote.waits_for_pane && c.awaiting is .Some(_)) { return .Some(.None) }
     if late { .Some(.Some(("internal", "The Rex server hasn't answered yet, so nobody knows whether it worked."))) } else { .None }
 }
 
-/// Tells the programs that asked what has become of their actions. The window has done its part by now.
 fn Client.answer_remote_actions(mut c: Client) needs { rex.link.Rex } {
     let at: u64 = 0
     while at < c.remote_actions.len() {
