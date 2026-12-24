@@ -252,8 +252,9 @@ all of them have said what they have.
 - Servers are told the client's name when it connects, and at once when `client.label` changes.
 - Only the focused pane of the focused window may set the clipboard. A question for it (OSC 52 with `?`) comes in the
   bytes of the terminal and no server answers it, so `Screen` hears it and `rex/app/clipboard.blood` answers, for the
-  same pane only. While one question waits for the person, others are dropped. An Enter within 0.6 seconds was typed
-  for something else and doesn't count.
+  same pane only. While one question waits for the person, others are dropped. An Enter within 0.6 seconds of the
+  question or of another key was typed for something else and doesn't count. After a no, the pane has to be silent for
+  2 seconds before the person is asked again, or a program that asks without end would keep every key.
 
 ## Files
 
