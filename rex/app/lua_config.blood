@@ -20,8 +20,21 @@ enum LuaOutcome {
 /// For the config and everything that it loads.
 priv const MOST_CONFIG_FILES: u64 = 200
 
+/// How often to run a config whose files change meanwhile.
+priv const MOST_RUNS: u64 = 3
+
 /// Runs the config at `path`, and again with each file that it asks for. This can take any time.
 fn LuaConfig.read(path: str) -> LuaConfig needs { std.sys.Fs, rex.native.LuaSys } {
+    let config = LuaConfig.read_once(path)
+    for _ in 1..MOST_RUNS {
+        // An old file with a new module can say what neither version means.
+        if config.is_fresh() { break }
+        config = LuaConfig.read_once(path)
+    }
+    config
+}
+
+priv fn LuaConfig.read_once(path: str) -> LuaConfig needs { std.sys.Fs, rex.native.LuaSys } {
     let files: Vec<Seen> = [Seen { path: path.clone(), found: contents(path) }]
     if files[0].found is .Missing { return LuaConfig { files, outcome: .Missing } }
     let outcome: LuaOutcome = try { .Ran(run_with(mut files)?) } catch { CannotRun { why } => .Failed { why } }
@@ -136,10 +149,19 @@ fn run_configs(wanted: std.sync.Channel<str>, done: std.sync.Channel<LuaConfig>,
 @derive(Copy)
 enum LuaThread {
     Idle
-    /// `asked`: the person waits for an answer. `tell_at` is when to say that it takes long, until that was said.
-    Running { asked: bool, tell_at: Option<u64> }
+    /// `tell_at` is when to say that it takes long, until that was said.
+    Running { awaited: Awaited, tell_at: Option<u64> }
     /// It can't be had, and that was said.
     Missing
+}
+
+/// Which run has the answer for a person who asked to have the config read again.
+@derive(Copy, Eq)
+enum Awaited {
+    Nothing
+    ThisRun
+    /// They asked while this one ran, which may have read a file before they changed it.
+    NextRun
 }
 
 /// How long a config may run before the person hears of it.
@@ -148,14 +170,14 @@ priv const LONG_RUN: u64 = 5_000_000_000
 /// Runs the config at `path` again, unless it runs already. `follow_run` takes what comes of it.
 fn Files.start_run(mut f: Files, path: str, mut app: App, asked: bool, now: u64) needs { LuaRunner } {
     let name = rex.config.spoken_file(path)
-    if f.lua_thread is .Running { asked: was_asked, tell_at } {
+    if f.lua_thread is .Running { awaited, tell_at } {
         let is_late = tell_at is .Some(at) && now >= at
         if is_late || asked && tell_at is .None {
             app.say("$name is still running, so nothing new from it is in use. If it never ends, repair it and open a new window.", .Warning, now)
         }
-        f.lua_thread = .Running { asked: asked || was_asked, tell_at: if is_late { .None } else { tell_at } }
+        f.lua_thread = .Running { awaited: if asked { .NextRun } else { awaited }, tell_at: if is_late { .None } else { tell_at } }
     } else if LuaRunner.run(path) {
-        f.lua_thread = .Running { asked, tell_at: .Some(now + LONG_RUN) }
+        f.lua_thread = .Running { awaited: if asked { .ThisRun } else { .Nothing }, tell_at: .Some(now + LONG_RUN) }
     } else {
         if asked || f.lua_thread is .Idle {
             app.say("$name can't be read again, because this computer has no thread left for it. Open a new window to use it.", .Warning, now)
@@ -168,11 +190,12 @@ fn Files.is_running(f: Files) -> bool { f.lua_thread is .Running { .. } }
 
 /// Takes what came of the config that ran beside the window.
 fn Files.follow_run(mut f: Files, mut app: App, now: u64) needs { std.sys.Fs, LuaRunner, rex.link.Rex, rex.desktop.Desktop } {
-    let .Running { asked, .. } = f.lua_thread else { return }
+    let .Running { awaited, .. } = f.lua_thread else { return }
     let .Some(config) = LuaRunner.finished() else { return }
     f.lua_thread = .Idle
     // config.toml may have come meanwhile.
     if !(Current.find(f.paths) is .Lua { .. }) { return }
+    if awaited == .NextRun { return f.start_run(config.path(), mut app, true, now) }
     let is_new = f.use_source(.Lua(config), mut app, now)
-    if asked { f.answer(is_new, mut app, now) }
+    if awaited == .ThisRun { f.answer(is_new, mut app, now) }
 }

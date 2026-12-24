@@ -24,6 +24,8 @@ the hook that stops an endless loop. Lua 5.1 gets no more releases. It is small,
 A thread keeps the window alive as a process would, and the last config stays in force. What it can't do is end a file that
 waits for ever, so that thread is left behind until the window closes. A process would need limits, a way to find its own
 program and one more protocol for a mistake that hardly anybody makes. Rex's server runs its own file inside itself, too.
+Only the run has a thread of its own. The window itself looks every second whether a file has changed, as it does with
+`config.toml`, so a file on a network drive that has stopped answering holds it up.
 
 The window reads the config again by itself. If `init.lua` counted first, the first save of a new one would take away the
 hosts and shortcuts of a `config.toml` that works.

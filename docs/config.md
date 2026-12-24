@@ -32,8 +32,8 @@ config.toml:9:24: shortcuts.bindings[0].args.index: Use a whole number from 1, o
 ```
 
 - A host or a shortcut with a mistake is left out whole. If you made the mistake while rex-blood runs, the
-  hosts or shortcuts from before stay until you fix it, so a typo doesn't take one away. A misspelt name
-  counts too, such as `[[shortcuts.binding]]`.
+  hosts or shortcuts from before stay until you fix it, so a typo doesn't take one away. One that you take away in
+  the same save stays until then too. A misspelt name counts as a mistake, such as `[[shortcuts.binding]]`.
 - `shortcuts.replace_defaults` is ignored while a shortcut has a mistake, so a typo can't leave you without
   keys.
 - If the file isn't valid TOML, nothing in it applies. You get one message with its place, and everything
@@ -158,6 +158,9 @@ files.
 The file runs beside the window, which goes on with the last config until it is done. Something that waits, such as reading a
 named pipe, can't be stopped. Then the last config stays, and rex-blood says so after a few seconds. When rex-blood starts, the
 window opens only after the file has run.
+
+Once a second the window itself looks whether one of these files has changed. If one is on a network drive that has stopped
+answering, the window stands still until the drive answers. So keep what the config loads on this computer.
 
 ### How its Lua differs from Rex's
 
