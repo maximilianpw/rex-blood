@@ -10,8 +10,8 @@ rex-blood is unofficial. Rex belongs to its owners, who have no part in this pro
 - `rex/look`: themes, colours and sizes from Rex Rune (MIT, © 2026 shuv), Blood's bterm (MIT, © 2026
   Anomaly) and Ghostty (MIT, © 2024 Mitchell Hashimoto, Ghostty contributors).
   [rex/look/NOTICE.md](rex/look/NOTICE.md) says what came from where and has the licence text.
-- `rex/keys/fixture_tests.blood`: a keymap that Rex Rune (MIT, © 2026 shuv) recorded from a Rex server. The
-  licence text is the same.
+- [rex/keys/recorded_keymap_tests.blood](rex/keys/recorded_keymap_tests.blood): a keymap that Rex Rune (MIT, © 2026
+  shuv) recorded from a Rex server. The licence text is the same.
 
 ## Compiled into the program
 
