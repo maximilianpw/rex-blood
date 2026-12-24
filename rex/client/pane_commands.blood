@@ -9,7 +9,9 @@ fn Client.pane_command(mut c: Client, command: rex.keys.Command) needs { rex.lin
     let session = c.hosts[i].sessions[j].id.clone()
     match command {
         .SplitPane { to } => c.split(i, j, block, to)
-        .FocusPane { to, wrap } => if beside_pane(c.placement(), block, to, wrap) is .Some(next) { c.focus_block(next, true) }
+        .FocusPane { to, wrap } => if rex.model.pane_to_focus(c.placement(), block, to, wrap) is .Some(next) {
+            c.focus_block(next, true)
+        }
         .FocusNextPane => c.step_pane(tab, block, 1)
         .FocusPreviousPane => c.step_pane(tab, block, -1)
         .MovePane { to } => if rex.model.neighbour(c.placement(), block, to, false) is .Some(other) {
@@ -19,9 +21,9 @@ fn Client.pane_command(mut c: Client, command: rex.keys.Command) needs { rex.lin
             )
         }
         .ResizePane { to, percent } => if rex.model.resize_step(tab, block, to, percent) is .Some(resize) {
-            c.divide(i, j, tab, resize)
+            c.change_at_once(i, j, .Divide(move resize))
         }
-        .BalancePanes => for resize in rex.model.balance(tab) { c.divide(i, j, tab, resize) }
+        .BalancePanes => for resize in move rex.model.balance(tab) { c.change_at_once(i, j, .Divide(move resize)) }
         .ZoomPane => {
             c.claim_all = true
             c.change_at_once(i, j, .Zoom { block: block.clone(), on: tab.zoomed_block_id != .Some(block) })
@@ -77,56 +79,6 @@ priv fn Client.minimize_all(mut c: Client, i: u64, session: str, tab: rex.wire.T
     }
 }
 
-/// A floating pane wholly on that side comes first, because it lies on top. Then the pane beside in
-/// the same layer, and from a floating pane whatever lies that way below it.
-fn beside_pane(placement: rex.model.Placement, block: str, to: rex.wire.Toward, wrap: bool) -> Option<str> {
-    let here = placement.area_of(block)?
-    let above: Option<(f32, u64)> = .None
-    let around: Option<(f32, u64)> = .None
-    for p in 0..placement.panes.len() {
-        let pane = placement.panes[p]
-        if pane.block_id == block { continue }
-        let gap = gap_toward(here, pane.area, to)
-        if pane.place is .Floating { .. } && gap >= -1.0 && shares_edge(here, pane.area, to)
-            && (above is .None || above is .Some((least, _)) && gap < least) {
-            above = .Some((gap, p))
-        }
-        let far = center_toward(here, pane.area, to)
-        if far > 1.0 && (around is .None || around is .Some((least, _)) && far < least) { around = .Some((far, p)) }
-    }
-    if above is .Some((_, p)) { return .Some(placement.panes[p].block_id.clone()) }
-    if rex.model.neighbour(placement, block, to, false) is .Some(next) { return .Some(next) }
-    if is_floating(placement, block) && around is .Some((_, p)) { return .Some(placement.panes[p].block_id.clone()) }
-    if wrap { rex.model.neighbour(placement, block, to, true) } else { .None }
-}
-
-priv fn is_floating(placement: rex.model.Placement, block: str) -> bool {
-    placement.panes.any({ pane => pane.block_id == block && pane.place is .Floating { .. } })
-}
-
-/// Negative when it doesn't lie wholly on that side.
-priv fn gap_toward(here: rex.model.Area, other: rex.model.Area, to: rex.wire.Toward) -> f32 {
-    match to {
-        .Left => here.x - other.right()
-        .Right => other.x - here.right()
-        .Up => here.y - other.bottom()
-        .Down => other.y - here.bottom()
-    }
-}
-
-priv fn center_toward(here: rex.model.Area, other: rex.model.Area, to: rex.wire.Toward) -> f32 {
-    let across = other.x + other.w / 2.0 - here.x - here.w / 2.0
-    let down = other.y + other.h / 2.0 - here.y - here.h / 2.0
-    match to { .Left => -across, .Right => across, .Up => -down, .Down => down }
-}
-
-priv fn shares_edge(here: rex.model.Area, other: rex.model.Area, to: rex.wire.Toward) -> bool {
-    match to {
-        .Left | .Right => other.y < here.bottom() && other.bottom() > here.y
-        .Up | .Down => other.x < here.right() && other.right() > here.x
-    }
-}
-
 priv fn Client.step_pane(mut c: Client, tab: rex.wire.Tab, block: str, by: i64) needs { rex.link.Rex } {
     let blocks: Vec<str> = []
     for layer in tab.layers { if !layer.minimized { for held in layer.blocks { blocks.push(held.block_id.clone()) } } }
@@ -134,49 +86,18 @@ priv fn Client.step_pane(mut c: Client, tab: rex.wire.Tab, block: str, by: i64) 
     if blocks.len() > 1 { c.focus_block(blocks[stepped(at, by, blocks.len())], true) }
 }
 
-fn Client.divide(mut c: Client, i: u64, j: u64, tab: rex.wire.Tab, resize: rex.model.Resize) needs { rex.link.Rex } {
-    for layer in tab.layers {
-        let .Some(node) = layer.layout else { continue }
-        let .Some(split_id) = split_between(node, resize.before_block, resize.after_block) else { continue }
-        c.change_at_once(
-            i, j,
-            .Divide {
-                split_id
-                direction: resize.direction
-                before: resize.before_block.clone()
-                after: resize.after_block.clone()
-                ratio: resize.ratio
-            },
-        )
-        return
-    }
-}
-
-priv fn split_between(node: rex.wire.Node, before: str, after: str) -> Option<str> {
-    let .Split { split_id, before: first, after: second, .. } = node else { return .None }
-    if holds(first.view(), before) && holds(second.view(), after) { return .Some(split_id.clone()) }
-    match split_between(first.view(), before, after) { .Some(id) => .Some(id), .None => split_between(second.view(), before, after) }
-}
-
-priv fn holds(node: rex.wire.Node, block: str) -> bool {
-    match node {
-        .Leaf { block_id } => block_id == block
-        .Split { before, after, .. } => holds(before.view(), block) || holds(after.view(), block)
-    }
-}
-
 pub fn Client.drag_divider(mut c: Client, divider: rex.model.Divider, ratio: f64, now: u64) needs { rex.link.Rex } {
     c.now = now
     if c.session_on_show() is .Some((i, j)) {
         c.change_at_once(
             i, j,
-            .Divide {
+            .Divide(rex.model.Resize {
                 split_id: divider.split_id.clone()
                 direction: divider.direction
-                before: divider.before_block.clone()
-                after: divider.after_block.clone()
+                before_block: divider.before_block.clone()
+                after_block: divider.after_block.clone()
                 ratio: std.num.clamp(ratio, 0.02, 0.98)
-            },
+            }),
         )
     }
     c.settle()
