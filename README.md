@@ -50,12 +50,12 @@ The same repository is on [GitHub](https://github.com/maximilianpw/rex-blood) as
 ```sh
 rex-blood                                 # this computer's Rex server
 rex-blood --server http://desk:7297       # another one
-rex-blood attach                          # one terminal of a session, in the terminal you are in
+rex-blood attach                          # one terminal of a session, in the terminal you are in. Ctrl+] leaves it
 ```
 
 Add more hosts with **Add host** at the bottom of the sidebar, or in the config. A host is the address of a Unix
-socket or of a server that listens on plain HTTP. HTTP is not encrypted, so use it only inside a network that is, such as
-a tailnet. HTTPS and SSH addresses are not supported.
+socket or of a server that listens on plain HTTP. HTTP is not encrypted, so use it only inside a network that is,
+such as a tailnet. HTTPS and SSH addresses are not supported.
 
 Alt takes the place of Cmd in the shortcuts of the official client, and Ctrl+Alt that of Option+Cmd. No shortcut
 uses Super.
@@ -73,8 +73,9 @@ uses Super.
 | `Alt+F`, `Alt+Shift+C` | Find, copy mode |
 | `Alt+,` | Settings, with all shortcuts |
 
-[docs/shortcuts.md](docs/shortcuts.md#rex-bloods-own-shortcuts) has the whole list. Shortcuts, key modes and actions from Rex's `init.lua` work as they do in the official client.
-[Decision 3](docs/decisions/0003-keymap-precedence.md) says which one wins when two have the same keys.
+[docs/shortcuts.md](docs/shortcuts.md#rex-bloods-own-shortcuts) has the whole list. Shortcuts, key modes and actions
+from Rex's `init.lua` work as they do in the official client. When two shortcuts have the same keys,
+[this order](docs/shortcuts.md#which-shortcut-wins) says which one wins.
 
 ## Configure
 
@@ -136,16 +137,24 @@ features one by one, what each of them lacks, and the tests that cover them. Eac
 | Screen readers | [missing](docs/parity.md#windows) | The window library's bridge is switched off |
 | Managing the server: updates, pairing, Tailscale | [missing](docs/parity.md#managing-the-server) | Use the `rex` command |
 
-## On your desktop
+## Documentation
 
-[docs/desktop.md](docs/desktop.md) says how to let a clicked notification bring the window forward, and how to make a
-drop-down terminal in Hyprland and Sway.
+To use it:
 
-## Work on it
+- [Configuration](docs/config.md): the files, all settings, hosts, themes
+- [The config in Lua](docs/config-lua.md)
+- [Shortcuts](docs/shortcuts.md): the whole list, your own, and which one wins
+- [Nix](docs/nix.md): the Home Manager module
+- [On your desktop](docs/desktop.md): notifications that bring the window forward, a drop-down terminal
+- [Comparison](docs/parity.md): each feature of the official client, and how far rex-blood has it
 
-- [docs/development.md](docs/development.md): build, test, change
-- [docs/architecture.md](docs/architecture.md): how it is put together
-- [docs/decisions](docs/decisions): what was decided, and the best argument against it
+To work on it:
+
+- [Reading the code](docs/reading.md): where to start
+- [Architecture](docs/architecture.md): how it is put together
+- [The Rex server](docs/rex-protocol.md): what it does, as tried
+- [Development](docs/development.md): build it, try a change, test it
+- [Decisions](docs/decisions): what was decided, and the best argument against it
 
 ## Licence
 
