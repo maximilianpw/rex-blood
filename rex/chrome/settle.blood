@@ -1,29 +1,50 @@
 namespace rex.chrome
 
-/// What lists have been scrolled to. Keep one for each window.
-@derive(Copy, Eq, Show)
+/// What the pointer and the lists were up to at the last scene. Keep one for each window.
+@derive(Eq, Show)
 pub struct Memory {
     priv revealed: Option<u64> = .None
     priv chosen: Option<Chosen> = .None
     priv page: Option<u64> = .None
+    priv pick: Pick = Pick {}
+    priv hover: Hover = Hover {}
 }
 
 pub fn Memory.new() -> Memory { Memory {} }
+
+/// When `settle` has something to do although nothing happened: the pointer has then rested long
+/// enough on a button for the button to say what it does.
+pub fn Memory.deadline(memory: Memory) -> Option<u64> { hover_deadline(memory.hover) }
+
+/// What the pointer chose in the text being edited since the last call. Ask after every event.
+pub fn Memory.take_picked(mut memory: Memory) -> Option<Picked> { std.mem.replace(mut memory.pick.news, .None) }
 
 /// A row of a list or a menu, and how many rows it was among.
 @derive(Copy, Eq, Show)
 priv struct Chosen { id: u64, rows: u64 }
 
-/// Call this on every new scene, before the window draws it or gets a click for it. It scrolls to a
-/// row that was selected with the keyboard or has to be in sight, and finds where a dragged tab
-/// would land. Without it everything else still works.
-pub fn settle(mut memory: Memory, mut scene: Scene, mut w: ui.Scene<Intent>) {
+/// Call this on every new scene, before the window draws it or gets a click for it, and after every
+/// event that the window got. It scrolls to a row that was selected with the keyboard or has to be in
+/// sight, and fills in the parts of the scene that are its business. Without it everything else still
+/// works. `now` is on the clock of the window's events. Buttons only say what they do when it is given.
+pub fn settle(mut memory: Memory, mut scene: Scene, mut w: ui.Scene<Intent>, now: u64 = 0) {
     let moved = reveal_in_sidebar(mut memory, scene, mut w)
     if reveal_in_popup(mut memory, scene, mut w) { moved = true }
     if first_page(mut memory, scene, mut w) { moved = true }
     let dragged = dragged_tab(scene, w)
     if dragged != scene.dragged {
         scene.dragged = dragged
+        moved = true
+    }
+    follow_pick(mut memory.pick, scene, w)
+    let scrolled = scrolled_now(scene, w)
+    if scrolled != scene.scrolled {
+        scene.scrolled = scrolled
+        moved = true
+    }
+    let tip = follow_hover(mut memory.hover, scene, w, now)
+    if tip != scene.tip {
+        scene.tip = tip
         moved = true
     }
     if moved { w.invalidate() }
@@ -33,30 +54,38 @@ pub fn settle(mut memory: Memory, mut scene: Scene, mut w: ui.Scene<Intent>) {
 pub fn pointer(scene: Scene, w: ui.Scene<Intent>, x: f32, y: f32) -> ui.PointerCursor {
     let handle = root_id().child("edge").child("handle")
     if w.drag_id() == handle { return .ResizeEW }
-    if scene.sidebar is .None || !(scene.overlay is .None) || y < 0.0 { return .Default }
+    if y < 0.0 { return .Default }
+    if edited(scene) is .Some(text) && w.rect_of(text.line) is .Some(area) && (area.contains(x, y) || is_held(text, w)) { return .Text }
+    if scene.sidebar is .None || !(scene.overlay is .None) { return .Default }
     if (x - sidebar_edge(scene)).abs() <= scene.metrics.sidebar.handle / 2.0 { .ResizeEW } else { .Default }
+}
+
+/// Where the caret is in the line of text being edited, as it was last drawn. An input method's
+/// window goes beside it. `.None` while no text is edited.
+pub fn caret(scene: Scene, w: ui.Scene<Intent>) -> Option<rex.model.Area> {
+    let area = w.rect_of(edited(scene)?.line.child("caret").child("bar"))?
+    .Some(rex.model.Area { x: area.x, y: area.y, w: area.w, h: area.h })
 }
 
 priv fn root_id() -> ui.Id { ui.key("chrome") }
 priv fn side_list_id() -> ui.Id { root_id().child("sidebar").child("rows").child("list") }
 priv fn strip_id() -> ui.Id { root_id().child("bar").child("row").child("tabs").child("track") }
 priv fn popup_id() -> ui.Id { root_id().child("overlay").child("popup") }
+priv fn list_rows_id() -> ui.Id { popup_id().child("list").child("place").child("rows") }
+priv fn menu_rows_id() -> ui.Id { popup_id().child("menu").child("rows") }
+priv fn settings_id() -> ui.Id { root_id().child("overlay").child("place").child("settings") }
+priv fn settings_page_id() -> ui.Id { settings_id().child("content").child("page") }
+priv fn settings_pages_id() -> ui.Id { settings_id().child("nav").child("pages") }
 
-/// The part of a list that is in sight, and how long the list is.
-@derive(Copy)
-priv struct Reel { offset: f32, view: f32, length: f32 }
-
-/// Where to scroll to, so that what lies from `top` to `bottom` is in sight with `margin` around it.
-priv fn offset_showing(reel: Reel, top: f32, bottom: f32, margin: f32) -> f32 {
-    let most = std.num.max(reel.length - reel.view, 0.0)
-    let to = if top - margin < reel.offset {
-        top - margin
-    } else if bottom + margin > reel.offset + reel.view {
-        bottom + margin - reel.view
-    } else {
-        reel.offset
+priv fn scrolled_now(scene: Scene, w: ui.Scene<Intent>) -> Scrolled {
+    let settings = scene.overlay is .Settings(_)
+    Scrolled {
+        sidebar: if scene.sidebar is .Some(_) { w.scroll_of(side_list_id()) } else { 0.0 }
+        rows: match scene.overlay { .List(_) => w.scroll_of(list_rows_id()), .Menu(_) => w.scroll_of(menu_rows_id()), _ => 0.0 }
+        pages: if settings { w.scroll_of(settings_pages_id()) } else { 0.0 }
+        page: if settings { w.scroll_of(settings_page_id()) } else { 0.0 }
+        field: match edited(scene) { .Some(text) => shift_of(text, w), .None => 0.0 }
     }
-    std.num.clamp(to, 0.0, most)
 }
 
 priv fn scroll_into_sight(mut w: ui.Scene<Intent>, id: ui.Id, view: f32, length: f32, top: f32, bottom: f32, margin: f32) -> bool {
@@ -82,8 +111,7 @@ priv fn reveal_in_sidebar(mut memory: Memory, scene: Scene, mut w: ui.Scene<Inte
     }
     let Some((top, bottom)) = found else { return false }
     memory.revealed = .Some(id)
-    let length = y - m.row_gap + m.padding_side
-    scroll_into_sight(mut w, side_list_id(), side_list_height(scene, bar), length, top, bottom, m.session_row)
+    scroll_into_sight(mut w, side_list_id(), side_list_height(scene, bar), side_list_length(scene, bar), top, bottom, m.session_row)
 }
 
 priv fn side_row_id(bar: Sidebar, row: SideRow) -> Option<u64> {
@@ -99,12 +127,11 @@ priv fn reveal_in_popup(mut memory: Memory, scene: Scene, mut w: ui.Scene<Intent
     match scene.overlay {
         .List(list) => {
             let selected: Option<u64> = if list.selected < list.rows.len() { .Some(list.selected) } else { .None }
-            let view = rows_height(list, scene.metrics.popup, scene.metrics.palette.visible_rows)
-            reveal_row(mut memory, scene, list.rows, selected, popup_id().child("list").child("place").child("rows"), view, mut w)
+            reveal_row(mut memory, scene, list.rows, selected, list_rows_id(), rows_height(scene, list), mut w)
         }
         .Menu(menu) => {
             let view = menu_area(scene, menu, scene.metrics.popup.menu_min_width).h
-            reveal_row(mut memory, scene, menu.rows, menu.selected, popup_id().child("menu").child("rows"), view, mut w)
+            reveal_row(mut memory, scene, menu.rows, menu.selected, menu_rows_id(), view, mut w)
         }
         _ => {
             memory.chosen = .None
@@ -148,7 +175,7 @@ priv fn first_page(mut memory: Memory, scene: Scene, mut w: ui.Scene<Intent>) ->
     let page: Option<u64> = if scene.overlay is .Settings(settings) { .Some(settings.page) } else { .None }
     if page == memory.page { return false }
     memory.page = page
-    let id = root_id().child("overlay").child("place").child("settings").child("content").child("page")
+    let id = settings_page_id()
     w.eph.scroll_by(id, -w.scroll_of(id), 0.0, w.now_ns)
 }
 
