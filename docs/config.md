@@ -95,7 +95,7 @@ Every setting can be written under its table or in one line: `[font]` and then `
 |---|---|---|---|
 | `tabs.position` | `"sidebar"` | "sidebar" or "top" | Tabs in the sidebar or along the top. |
 | `tabs.icon_count` | `1` | a whole number from 0 to 5 | How many program icons a tab shows. |
-| `tabs.icon_color` | `"never"` | "never" or "always" | `never` keeps the icons in one colour. |
+| `tabs.icon_color` | `"never"` | "never", "active_panes", "active_tabs" or "always" | Which program icons have colours: none, that of the focused pane, those of the tab on show, or all. |
 | `tabs.new_tab_directory` | `"inherit"` | "inherit", "home" or a folder's whole path, such as "~/src" | A new tab or pane starts in the focused pane's directory, in your home directory or in this folder. `~` is your home on the host. Where the folder doesn't exist, it starts at home. |
 | `tabs.prefer_generated_titles` | `true` | true or false | Names a tab after its program and folder instead of the title that the shell set. |
 | `tabs.closing_last` | `"keep_session"` | "keep_session" or "close_session" | What happens to a session when its last tab closes or the last program in it ends. |
@@ -344,7 +344,7 @@ args = { increase = 2 }
 | `interface.tab_behavior.fill` | `tabs.fill_width` | true or false |
 | `interface.tab_closing.last_tab` | `tabs.closing_last` | `close_session`, `keep_session` |
 | `interface.undo_close.confirm` | `closing.confirm` | `never`, `automatic`, `always` |
-| `interface.tabs.color` | `tabs.icon_color` | `always`, `never` |
+| `interface.tabs.color` | `tabs.icon_color` | `always`, `active_panes`, `active_tabs`, `never` |
 | `interface.tabs.count` | `tabs.icon_count` | 0 to 5, in steps of 1 |
 | `interface.panes.density` | `panes.density` | `comfortable`, `compact` |
 | `interface.panes.headers` | `panes.headers` | `always_show`, `on_hover`, `hidden` |
