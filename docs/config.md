@@ -62,7 +62,7 @@ Every setting can be written under its table or in one line: `[font]` and then `
 
 | Setting | Default | Use | What it does |
 |---|---|---|---|
-| `font.family` | `"Maple Mono NF"` | text in quotes that isn't empty | The terminal font. |
+| `font.family` | `"Maple Mono NF"` | text in quotes that isn't empty | The terminal font. The settings page lists the installed ones. |
 | `font.size` | `14.5` | a number from 8 to 48 | In points, which are 1/72 inch. |
 | `font.weight` | `500` | a whole number from 1 to 1000 | 400 is regular, 500 medium, 700 bold. |
 | `font.bold_weight` | none | a whole number from 1 to 1000 | The weight of bold text. Left out, it is 300 more than `font.weight`, up to 900. |
