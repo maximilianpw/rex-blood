@@ -1,0 +1,289 @@
+namespace rex.desktop
+
+/// One value as D-Bus types it.
+@derive(Eq, Show)
+pub enum Value {
+    Byte(u8),
+    Bool(bool),
+    Int16(i16),
+    Uint16(u16),
+    Int32(i32),
+    Uint32(u32),
+    Int64(i64),
+    Uint64(u64),
+    /// The bits of a double, so that two are equal when their bytes are.
+    Double(u64),
+    Text(str),
+    Path(str),
+    Signature(str),
+    /// Which of the file descriptors sent along.
+    Handle(u32),
+    /// `of` is the type of every item, which an empty array has to say too.
+    Array { of: str, items: Vec<Value> },
+    Struct(Vec<Value>),
+    /// A key and its value. Only an array holds these.
+    Entry(Value, Value),
+    Variant(Value),
+}
+
+priv const MAX_DEPTH: u64 = 64
+priv const MAX_TYPE_DEPTH: u64 = 32
+priv const MAX_SIGNATURE: u64 = 255
+priv const MAX_ARRAY: u64 = 67_108_864
+
+pub fn Value.signature(v: Value) -> str {
+    match v {
+        .Byte(_) => "y",
+        .Bool(_) => "b",
+        .Int16(_) => "n",
+        .Uint16(_) => "q",
+        .Int32(_) => "i",
+        .Uint32(_) => "u",
+        .Int64(_) => "x",
+        .Uint64(_) => "t",
+        .Double(_) => "d",
+        .Text(_) => "s",
+        .Path(_) => "o",
+        .Signature(_) => "g",
+        .Handle(_) => "h",
+        .Array { of, .. } => "a$of",
+        .Struct(fields) => "(${signature_of(fields)})",
+        .Entry(key, value) => "{${key.signature()}${value.signature()}}",
+        .Variant(_) => "v",
+    }
+}
+
+pub fn signature_of(values: Vec<Value>) -> str {
+    let all = ""
+    for value in values { all.push(value.signature()) }
+    all
+}
+
+/// Adds `v` in little-endian order. Alignment counts from the start of `out`.
+pub fn Value.put(v: Value, mut out: Vec<u8>) {
+    match v {
+        .Byte(n) => out.push(n),
+        .Bool(b) => put_u32(mut out, if b { 1 } else { 0 }),
+        .Int16(n) => {
+            pad(mut out, 2)
+            out.push_u16_le(n.to_u16())
+        }
+        .Uint16(n) => {
+            pad(mut out, 2)
+            out.push_u16_le(n)
+        }
+        .Int32(n) => put_u32(mut out, n.to_u32()),
+        .Uint32(n) | .Handle(n) => put_u32(mut out, n),
+        .Int64(n) => {
+            pad(mut out, 8)
+            out.push_u64_le(n.to_u64())
+        }
+        .Uint64(n) | .Double(n) => {
+            pad(mut out, 8)
+            out.push_u64_le(n)
+        }
+        .Text(text) | .Path(text) => {
+            put_u32(mut out, text.len().to_u32())
+            out.push_str(text)
+            out.push(0)
+        }
+        .Signature(text) => {
+            out.push(text.len().to_u8())
+            out.push_str(text)
+            out.push(0)
+        }
+        .Array { of, items } => {
+            put_u32(mut out, 0)
+            let length_at = out.len() - 4
+            pad(mut out, alignment(of.byte(0)))
+            let start = out.len()
+            for item in items { item.put(mut out) }
+            let length = out.len() - start
+            out.put_u32_le(length_at, length.to_u32())
+        }
+        .Struct(fields) => {
+            pad(mut out, 8)
+            for field in fields { field.put(mut out) }
+        }
+        .Entry(key, value) => {
+            pad(mut out, 8)
+            key.put(mut out)
+            value.put(mut out)
+        }
+        .Variant(value) => {
+            Value.Signature(value.signature()).put(mut out)
+            value.put(mut out)
+        }
+    }
+}
+
+priv fn put_u32(mut out: Vec<u8>, n: u32) {
+    pad(mut out, 4)
+    out.push_u32_le(n)
+}
+
+fn pad(mut out: Vec<u8>, to: u64) { while out.len() % to != 0 { out.push(0) } }
+
+priv fn alignment(kind: u8) -> u64 {
+    match kind {
+        'n' | 'q' => 2,
+        'b' | 'i' | 'u' | 's' | 'o' | 'h' | 'a' => 4,
+        'x' | 't' | 'd' | '(' | '{' => 8,
+        _ => 1,
+    }
+}
+
+/// Reads one value for each type in `signature`. Alignment counts from the start of what `r` was made of.
+pub fn take_values(mut r: std.bytes.Reader, big: bool, signature: str) -> Vec<Value> fails { std.Malformed } {
+    if signature.len() > MAX_SIGNATURE { fail std.Malformed { at: r.pos() } }
+    let values: Vec<Value> = Vec.new()
+    let at: u64 = 0
+    while at < signature.len() {
+        let end = type_end(signature, at, 0, 0)?
+        values.push(take_value(mut r, big, signature[at..end], 0)?)
+        at = end
+    }
+    values
+}
+
+/// `kind` is one complete type.
+priv fn take_value(mut r: std.bytes.Reader, big: bool, kind: str, depth: u64) -> Value fails { std.Malformed } {
+    if depth > MAX_DEPTH { fail std.Malformed { at: r.pos() } }
+    let first = kind.byte(0)
+    skip_padding(mut r, alignment(first))?
+    match first {
+        'y' => .Byte(present(r.u8(), r)?),
+        'b' => match take_u32(mut r, big)? {
+            0 => .Bool(false),
+            1 => .Bool(true),
+            _ => fail std.Malformed { at: r.pos() },
+        },
+        'n' => .Int16(take_u16(mut r, big)?.to_i16()),
+        'q' => .Uint16(take_u16(mut r, big)?),
+        'i' => .Int32(take_u32(mut r, big)?.to_i32()),
+        'u' => .Uint32(take_u32(mut r, big)?),
+        'h' => .Handle(take_u32(mut r, big)?),
+        'x' => .Int64(take_u64(mut r, big)?.to_i64()),
+        't' => .Uint64(take_u64(mut r, big)?),
+        'd' => .Double(take_u64(mut r, big)?),
+        's' => {
+            let length = take_u32(mut r, big)?.to_u64()
+            .Text(take_text(mut r, length)?)
+        }
+        'o' => {
+            let length = take_u32(mut r, big)?.to_u64()
+            let path = take_text(mut r, length)?
+            if !is_path(path) { fail std.Malformed { at: r.pos() } }
+            .Path(path)
+        }
+        'g' => .Signature(take_signature(mut r)?),
+        'a' => {
+            let length = take_u32(mut r, big)?.to_u64()
+            skip_padding(mut r, alignment(kind.byte(1)))?
+            if length > MAX_ARRAY || length > r.remaining() { fail std.Malformed { at: r.pos() } }
+            let end = r.pos() + length
+            let items: Vec<Value> = Vec.new()
+            while r.pos() < end { items.push(take_value(mut r, big, kind[1..], depth + 1)?) }
+            if r.pos() != end { fail std.Malformed { at: r.pos() } }
+            .Array { of: kind[1..].clone(), items }
+        }
+        '(' => {
+            let fields: Vec<Value> = Vec.new()
+            let at: u64 = 1
+            while at < kind.len() - 1 {
+                let end = type_end(kind, at, 0, 0)?
+                fields.push(take_value(mut r, big, kind[at..end], depth + 1)?)
+                at = end
+            }
+            .Struct(fields)
+        }
+        '{' => {
+            let key = take_value(mut r, big, kind[1..2], depth + 1)?
+            .Entry(key, take_value(mut r, big, kind[2..kind.len() - 1], depth + 1)?)
+        }
+        'v' => {
+            let inner = take_signature(mut r)?
+            if inner.is_empty() || type_end(inner, 0, 0, 0)? != inner.len() { fail std.Malformed { at: r.pos() } }
+            .Variant(take_value(mut r, big, inner, depth + 1)?)
+        }
+        _ => fail std.Malformed { at: r.pos() },
+    }
+}
+
+/// Where the complete type that starts at `at` ends. Fails when there is none.
+priv fn type_end(signature: str, at: u64, arrays: u64, structs: u64) -> u64 fails { std.Malformed } {
+    if at >= signature.len() || arrays > MAX_TYPE_DEPTH || structs > MAX_TYPE_DEPTH { fail std.Malformed { at } }
+    match signature.byte(at) {
+        'v' => at + 1,
+        'a' => {
+            if at + 2 >= signature.len() || signature.byte(at + 1) != '{' { return type_end(signature, at + 1, arrays + 1, structs)? }
+            if !is_basic(signature.byte(at + 2)) { fail std.Malformed { at } }
+            let end = type_end(signature, at + 3, arrays + 1, structs + 1)?
+            if end >= signature.len() || signature.byte(end) != '}' { fail std.Malformed { at } }
+            end + 1
+        }
+        '(' => {
+            let end = type_end(signature, at + 1, arrays, structs + 1)?
+            while end < signature.len() && signature.byte(end) != ')' { end = type_end(signature, end, arrays, structs + 1)? }
+            if end >= signature.len() { fail std.Malformed { at } }
+            end + 1
+        }
+        kind => if is_basic(kind) { at + 1 } else { fail std.Malformed { at } },
+    }
+}
+
+priv fn is_basic(kind: u8) -> bool {
+    match kind {
+        'y' | 'b' | 'n' | 'q' | 'i' | 'u' | 'x' | 't' | 'd' | 's' | 'o' | 'g' | 'h' => true,
+        _ => false,
+    }
+}
+
+priv fn is_path(text: str) -> bool {
+    if text == "/" { return true }
+    if !text.starts_with("/") || text.ends_with("/") || text.contains("//") { return false }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if !(c == '/' || c == '_' || (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) { return false }
+    }
+    true
+}
+
+fn skip_padding(mut r: std.bytes.Reader, to: u64) fails { std.Malformed } {
+    while r.pos() % to != 0 { if r.u8() != .Some(0) { fail std.Malformed { at: r.pos() } } }
+}
+
+priv fn take_signature(mut r: std.bytes.Reader) -> str fails { std.Malformed } {
+    let length = present(r.u8(), r)?.to_u64()
+    let signature = take_text(mut r, length)?
+    let at: u64 = 0
+    while at < signature.len() { at = type_end(signature, at, 0, 0)? }
+    signature
+}
+
+/// `length` bytes and the zero after them.
+priv fn take_text(mut r: std.bytes.Reader, length: u64) -> str fails { std.Malformed } {
+    let at = r.pos()
+    let .Some(bytes) = r.take(length) else { fail std.Malformed { at } }
+    if bytes.find_byte(0, bytes.len(), 0) != bytes.len() { fail std.Malformed { at } }
+    let text = std.text.from_utf8_slice(bytes)?
+    if r.u8() != .Some(0) { fail std.Malformed { at: r.pos() } }
+    text
+}
+
+priv fn take_u16(mut r: std.bytes.Reader, big: bool) -> u16 fails { std.Malformed } {
+    present(if big { r.u16_be() } else { r.u16_le() }, r)?
+}
+
+fn take_u32(mut r: std.bytes.Reader, big: bool) -> u32 fails { std.Malformed } {
+    present(if big { r.u32_be() } else { r.u32_le() }, r)?
+}
+
+priv fn take_u64(mut r: std.bytes.Reader, big: bool) -> u64 fails { std.Malformed } {
+    present(if big { r.u64_be() } else { r.u64_le() }, r)?
+}
+
+priv fn present<T>(move read: Option<T>, r: std.bytes.Reader) -> T fails { std.Malformed } {
+    let .Some(value) = move read else { fail std.Malformed { at: r.pos() } }
+    move value
+}

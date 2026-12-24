@@ -1,0 +1,174 @@
+namespace rex.desktop
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Call, Answer, Error, Signal }
+
+/// One D-Bus message.
+@derive(Eq, Show)
+pub struct Message {
+    kind: Kind
+    /// The sender wants no answer to this call.
+    quiet: bool = false
+    /// Never zero.
+    serial: u32
+    /// The serial of the call that this answers.
+    answers: Option<u32> = .None
+    path: Option<str> = .None
+    interface: Option<str> = .None
+    member: Option<str> = .None
+    error: Option<str> = .None
+    destination: Option<str> = .None
+    /// Filled in by the bus, which makes it trustworthy.
+    sender: Option<str> = .None
+    body: Vec<Value> = Vec.new()
+}
+
+/// Longer messages are left out. The ones rex-blood waits for are far shorter.
+pub const MAX_MESSAGE: u64 = 131_072
+/// The protocol's own limits. Past them the stream can't be a bus.
+priv const MAX_FIELDS: u64 = 67_108_864
+priv const MAX_LENGTH: u64 = 134_217_728
+priv const FIXED: u64 = 16
+priv const FIELDS_AT: u64 = 12
+priv const VERSION: u8 = 1
+priv const NO_ANSWER: u8 = 1
+priv const LITTLE: u8 = 'l'
+priv const BIG: u8 = 'B'
+
+pub fn Message.encode(m: Message) -> Vec<u8> {
+    let kind: u8 = match m.kind { .Call => 1, .Answer => 2, .Error => 3, .Signal => 4 }
+    let body: Vec<u8> = Vec.new()
+    for value in m.body { value.put(mut body) }
+    let fields: Vec<Value> = Vec.new()
+    if m.path is .Some(path) { fields.push(field(1, .Path(path.clone()))) }
+    push_text(mut fields, 2, m.interface)
+    push_text(mut fields, 3, m.member)
+    push_text(mut fields, 4, m.error)
+    if m.answers is .Some(serial) { fields.push(field(5, .Uint32(serial))) }
+    push_text(mut fields, 6, m.destination)
+    push_text(mut fields, 7, m.sender)
+    if !m.body.is_empty() { fields.push(field(8, .Signature(signature_of(m.body)))) }
+
+    let out: Vec<u8> = [LITTLE, kind, if m.quiet { NO_ANSWER } else { 0 }, VERSION]
+    out.push_u32_le(body.len().to_u32())
+    out.push_u32_le(m.serial)
+    Value.Array { of: "(yv)", items: fields }.put(mut out)
+    pad(mut out, 8)
+    out.push_bytes(body)
+    out
+}
+
+priv fn field(code: u8, move value: Value) -> Value { .Struct([.Byte(code), .Variant(move value)]) }
+
+priv fn push_text(mut fields: Vec<Value>, code: u8, text: Option<str>) {
+    if text is .Some(known) { fields.push(field(code, .Text(known.clone()))) }
+}
+
+/// Cuts what a bus sends into messages.
+pub struct Frames {
+    priv bytes: Vec<u8>,
+    /// How much of a message that is too long is still to come.
+    priv skipping: u64,
+}
+
+pub fn Frames.new() -> Frames { Frames { bytes: Vec.new(), skipping: 0 } }
+
+/// Adds every message that `bytes` completes to `messages`. After a failure the stream is of no use.
+pub fn Frames.receive(mut f: Frames, bytes: [u8], mut messages: Vec<Message>) fails { std.Malformed } {
+    f.bytes.push_bytes(bytes)
+    let at: u64 = 0
+    loop {
+        let rest = f.bytes.len() - at
+        let skipped = std.num.min(f.skipping, rest)
+        f.skipping -= skipped
+        at += skipped
+        if rest - skipped < FIXED { break }
+        let length = message_length(f.bytes[at..])?
+        if length > MAX_MESSAGE {
+            f.skipping = length
+        } else if rest < length {
+            break
+        } else {
+            if read_message(f.bytes[at..at + length])? is .Some(message) { messages.push(message) }
+            at += length
+        }
+    }
+    f.bytes.consume(at)
+}
+
+/// `bytes` hold at least the fixed part of a message.
+priv fn message_length(bytes: [u8]) -> u64 fails { std.Malformed } {
+    let big = is_big(bytes)?
+    if bytes[1] == 0 || bytes[3] != VERSION { fail std.Malformed { at: 1 } }
+    let r = std.bytes.Reader.new(bytes[4..FIXED])
+    let body = take_u32(mut r, big)?.to_u64()
+    let serial = take_u32(mut r, big)?
+    let fields = take_u32(mut r, big)?.to_u64()
+    let length = FIXED + (fields + 7) / 8 * 8 + body
+    if serial == 0 || fields > MAX_FIELDS || length > MAX_LENGTH { fail std.Malformed { at: 4 } }
+    length
+}
+
+priv fn is_big(bytes: [u8]) -> bool fails { std.Malformed } {
+    match bytes[0] {
+        LITTLE => false,
+        BIG => true,
+        _ => fail std.Malformed { at: 0 },
+    }
+}
+
+/// `.None` for a kind this version of the protocol doesn't know, which it says to ignore.
+priv fn read_message(bytes: [u8]) -> Option<Message> fails { std.Malformed } {
+    let kind: Kind = match bytes[1] {
+        1 => .Call,
+        2 => .Answer,
+        3 => .Error,
+        4 => .Signal,
+        _ => return .None,
+    }
+    let big = is_big(bytes)?
+    let r = std.bytes.Reader.new(bytes)
+    let _ = r.skip(8)
+    let m = Message { kind, quiet: bytes[2] & NO_ANSWER != 0, serial: take_u32(mut r, big)? }
+    let signature = ""
+    for fields in take_values(mut r, big, "a(yv)")? {
+        let .Array { items, .. } = fields else { continue }
+        for item in items {
+            if item is .Struct(parts) && parts[0] is .Byte(code) && parts[1] is .Variant(value) {
+                m.set_field(mut signature, code, value)?
+            }
+        }
+    }
+    skip_padding(mut r, 8)?
+    let complete = match kind {
+        .Call => m.path is .Some(_) && m.member is .Some(_),
+        .Answer => m.answers is .Some(_),
+        .Error => m.answers is .Some(_) && m.error is .Some(_),
+        .Signal => m.path is .Some(_) && m.interface is .Some(_) && m.member is .Some(_),
+    }
+    if !complete { fail std.Malformed { at: FIXED } }
+    m.body = read_body(bytes[r.pos()..], big, signature)
+    .Some(m)
+}
+
+priv fn Message.set_field(mut m: Message, mut signature: str, code: u8, value: Value) fails { std.Malformed } {
+    match value {
+        .Path(path) if code == 1 => m.path = .Some(path.clone()),
+        .Text(name) if code == 2 => m.interface = .Some(name.clone()),
+        .Text(name) if code == 3 => m.member = .Some(name.clone()),
+        .Text(name) if code == 4 => m.error = .Some(name.clone()),
+        .Uint32(serial) if code == 5 => m.answers = .Some(serial),
+        .Text(name) if code == 6 => m.destination = .Some(name.clone()),
+        .Text(name) if code == 7 => m.sender = .Some(name.clone()),
+        .Signature(types) if code == 8 => signature = types.clone(),
+        _ => if code <= 8 { fail std.Malformed { at: FIXED } },
+    }
+}
+
+/// Empty when it can't be read. The length in the header still says where the next message starts, so
+/// one program's nonsense doesn't cost the connection.
+priv fn read_body(bytes: [u8], big: bool, signature: str) -> Vec<Value> {
+    let r = std.bytes.Reader.new(bytes)
+    let values = take_values(mut r, big, signature) ?? Vec.new()
+    if r.is_empty() { values } else { Vec.new() }
+}

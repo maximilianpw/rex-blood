@@ -1,0 +1,163 @@
+namespace rex.desktop
+
+/// The bytes that jeepney, a client written in Python, makes of the same call.
+priv const NOTIFY: str = "6c01000194000000070000009b00000001016f001e0000002f6f72672f667265656465736b746f702f4e6f74696669636174696f6e730000020173001d0000006f72672e667265656465736b746f702e4e6f74696669636174696f6e7300000003017300060000004e6f746966790000060173001d0000006f72672e667265656465736b746f702e4e6f74696669636174696f6e73000000080167000d73757373736173617b73767d69000000000000090000007265782d626c6f6f64000000040000000000000000000000050000004275696c64000000090000006973203c646f6e653e000000150000000700000064656661756c74000400000053686f77000000003600000007000000757267656e637900017900020d0000006465736b746f702d656e74727900017300000000090000007265782d626c6f6f64000000ffffffff"
+
+/// A signal from a big-endian program, written by jeepney too.
+priv const CHANGED: str = "4204010100000038000000090000008101016f000000001f2f6f72672f667265656465736b746f702f706f7274616c2f6465736b746f7000020173000000001f6f72672e667265656465736b746f702e706f7274616c2e53657474696e677300030173000000000e53657474696e674368616e676564000007017300000000053a312e3233000000080167000373737600000000000000000000001a6f72672e667265656465736b746f702e617070656172616e636500000000000c636f6c6f722d736368656d650001750000000001"
+
+priv fn receive(chunks: [Vec<u8>]) -> Vec<Message> fails { std.Malformed } {
+    let frames = Frames.new()
+    let messages: Vec<Message> = Vec.new()
+    for chunk in chunks { frames.receive(chunk, mut messages)? }
+    messages
+}
+
+priv fn draw_message(mut t: std.Tape) -> Message {
+    let m = Message { kind: .Signal, serial: t.uint_span(1, 0xFFFF_FFFF).to_u32(), quiet: t.draw<bool>() }
+    match t.pick(4) {
+        0 => {}
+        1 => m.kind = .Call,
+        2 => m.kind = .Answer,
+        _ => {
+            m.kind = .Error
+            m.error = .Some("org.example.Error.Wrong")
+        }
+    }
+    if m.kind is .Answer | .Error { m.answers = .Some(t.draw<u32>()) } else {
+        m.path = .Some("/org/example")
+        m.member = .Some("Changed")
+        m.interface = .Some("org.example.Thing")
+    }
+    if t.draw<bool>() { m.sender = .Some(":1.${t.pick(1000)}") }
+    if t.draw<bool>() { m.destination = .Some("org.example.Other") }
+    for _ in 0..t.pick(4) {
+        let kind = draw_type(mut t, 1)
+        m.body.push(draw_value(mut t, kind, 1))
+    }
+    m
+}
+
+test "a stream cut anywhere gives the same messages" {
+    verify.property(seed: 3201, trials: 300) { mut t =>
+        let sent: Vec<Message> = Vec.new()
+        let stream: Vec<u8> = Vec.new()
+        for _ in 0..t.pick(6) {
+            let message = draw_message(mut t)
+            stream.push_bytes(message.encode())
+            sent.push(message)
+        }
+        let chunks: Vec<Vec<u8>> = Vec.new()
+        let from: u64 = 0
+        while from < stream.len() {
+            let to = std.num.min(from + t.uint_span(1, 90), stream.len())
+            chunks.push(stream[from..to].to_vec())
+            from = to
+        }
+        (receive(chunks) ?? Vec.new()) == sent
+    }
+}
+
+test "damaged bytes never stop the program or pile up" {
+    verify.property(seed: 3202, trials: 400) { mut t =>
+        let stream: Vec<u8> = Vec.new()
+        for _ in 0..=t.pick(3) { stream.push_bytes(draw_message(mut t).encode()) }
+        for _ in 0..=t.pick(4) { stream[t.pick(stream.len())] = t.draw<u8>() }
+        let frames = Frames.new()
+        let messages: Vec<Message> = Vec.new()
+        let alive = true
+        for byte in stream {
+            if alive { alive = (try frames.receive([byte], mut messages)).is_ok() }
+        }
+        frames.bytes.len() <= MAX_MESSAGE && messages.len() <= 4
+    }
+}
+
+test "a call to Notify is the bytes another client writes" {
+    let call = Message {
+        kind: .Call
+        serial: 7
+        path: .Some("/org/freedesktop/Notifications")
+        interface: .Some("org.freedesktop.Notifications")
+        member: .Some("Notify")
+        destination: .Some("org.freedesktop.Notifications")
+        body: [
+            .Text("rex-blood"), .Uint32(4), .Text(""), .Text("Build"), .Text("is <done>")
+            .Array { of: "s", items: [.Text("default"), .Text("Show")] }
+            .Array {
+                of: "{sv}"
+                items: [
+                    .Entry(.Text("urgency"), .Variant(.Byte(2)))
+                    .Entry(.Text("desktop-entry"), .Variant(.Text("rex-blood")))
+                ]
+            }
+            .Int32(-1)
+        ]
+    }
+    assert std.enc.hex_str(call.encode()) == NOTIFY
+}
+
+test "a big-endian signal is read" {
+    let messages = receive([std.enc.hex_decode_vec(CHANGED)?])?
+    assert messages == [
+        Message {
+            kind: .Signal
+            quiet: true
+            serial: 9
+            path: .Some("/org/freedesktop/portal/desktop")
+            interface: .Some("org.freedesktop.portal.Settings")
+            member: .Some("SettingChanged")
+            sender: .Some(":1.23")
+            body: [.Text("org.freedesktop.appearance"), .Text("color-scheme"), .Variant(.Uint32(1))]
+        }
+    ]
+}
+
+test "a message that is too long is left out, and the next one is read" {
+    let long = Message { kind: .Answer, serial: 1, answers: .Some(1) }
+    let part: str = ""
+    for _ in 0..1000 { part.push("0123456789") }
+    for _ in 0..14 { long.body.push(.Text(part.clone())) }
+    let next = Message { kind: .Answer, serial: 2, answers: .Some(2) }
+    let stream = long.encode()
+    stream.push_bytes(next.encode())
+    let frames = Frames.new()
+    let messages: Vec<Message> = Vec.new()
+    let most: u64 = 0
+    let from: u64 = 0
+    while from < stream.len() {
+        frames.receive(stream[from..std.num.min(from + 1000, stream.len())], mut messages)?
+        most = std.num.max(most, frames.bytes.len())
+        from += 1000
+    }
+    assert messages == [next]
+    assert most < 1000
+}
+
+test "a body that can't be read counts as empty" {
+    let message = Message { kind: .Answer, serial: 1, answers: .Some(1), body: [.Bool(true)] }
+    let bytes = message.encode()
+    bytes[bytes.len() - 4] = 9
+    assert receive([bytes])? == [Message { kind: .Answer, serial: 1, answers: .Some(1) }]
+}
+
+test "a stream that isn't a bus fails at once" {
+    assert (try receive([std.bytes.of_str("HTTP/1.1 400 Bad Request\r\n")])).is_err()
+    let fine = Message { kind: .Answer, serial: 1, answers: .Some(1) }.encode()
+    for (at, byte) in [(0u64, 0u8), (1, 0), (3, 2), (8, 0), (7, 0xFF), (15, 0xFF)] {
+        let broken = fine.clone()
+        broken[at] = byte
+        assert (try receive([broken])).is_err()
+    }
+}
+
+test "a message has to say what it is about" {
+    for message in [
+        Message { kind: .Signal, serial: 1, path: .Some("/"), member: .Some("Changed") }
+        Message { kind: .Call, serial: 1, path: .Some("/") }
+        Message { kind: .Answer, serial: 1 }
+        Message { kind: .Error, serial: 1, answers: .Some(1) }
+    ] {
+        assert (try receive([message.encode()])).is_err()
+    }
+}
