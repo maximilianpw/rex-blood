@@ -1,0 +1,272 @@
+namespace rex.client
+
+fn World.pane_spot(w: World, block: str) -> Spot { Spot { host: w.servers[0].host, session: "work", block: block.clone() } }
+
+/// The work session's tab or the session itself, on the first host.
+fn World.a_tab_of(w: World, window: str) -> Closing { .Tab { host: w.servers[0].host, session: "work", window: window.clone() } }
+
+fn World.a_whole(w: World, session: str) -> Closing { .Session { host: w.servers[0].host, session: session.clone() } }
+
+/// What the blocks in the session "work" run.
+fn World.programs(mut w: World, programs: [(str, str)]) needs { rex.link.Rex, rex.link.RexControl } {
+    for (block, name) in programs { w.block_event("work", block, .ProgramChanged { name: name.clone() }) }
+}
+
+fn World.settings(mut w: World, confirm: rex.config.ConfirmClose, undo: rex.config.UndoClose) needs { rex.link.Rex, rex.link.RexControl } {
+    let changed = setup([host.name.clone() for host in w.client.hosts()])
+    changed.config.closing.confirm = confirm
+    changed.config.closing.undo = undo
+    w.client.configure(changed, w.now, mut w.effects)
+    w.run()
+}
+
+fn World.body_of(w: World, what: Closing) -> str { match w.client.question(what) { .Some(asked) => asked.body.clone(), .None => "" } }
+
+test "a command to close says what it means and closes nothing by itself" {
+    provide { rex.link.Rex.Memory } {
+        let w = world(three_tabs())
+        w.asks = true
+        w.log = []
+        for command in [rex.keys.Command.ClosePane, .CloseTab, .CloseSession] {
+            w.effects = []
+            w.client.run(command.clone(), w.now, mut w.effects)
+            let .Some(what) = w.client.closing(command) else {
+                assert false
+                return
+            }
+            assert w.to_close() == [what]
+        }
+        assert w.client.closing(.ClosePane) == .Some(.Pane(w.pane_spot("a")))
+        assert w.client.closing(.CloseTab) == .Some(w.a_tab_of("w1"))
+        assert w.client.closing(.CloseSession) == .Some(w.a_whole("work"))
+        assert w.client.closing(.NewTab) == .None
+        w.run()
+        assert w.windows() == "w1 w2 w3" && w.asked("close").is_empty()
+    }
+}
+
+test "a shortcut that closes comes back to the window, which may ask" {
+    provide { rex.link.Rex.Memory } {
+        let w = world(three_tabs())
+        w.asks = true
+        let bound = rex.keys.Table.build(rex.keys.resolve_locally([rex.wire.KeyLayer { name: "t", bindings: [rex.wire.Binding { keys: ["ctrl+q"], action: "pane.close" }], removals: [] }], []))
+        w.client.hosts[0].keys.table = .Some(move bound)
+        w.effects = []
+        assert w.type_key("ctrl+q") == .Taken
+        assert w.to_close() == [.Pane(w.pane_spot("a"))]
+        assert w.windows() == "w1 w2 w3"
+    }
+}
+
+test "what was asked about is closed, wherever the focus is by then" {
+    provide { rex.link.Rex.Memory } {
+        let w = world(three_tabs())
+        let .Some(what) = w.client.closing(.ClosePane) else {
+            assert false
+            return
+        }
+        w.go("work", .Some("w2"))
+        w.log = []
+        w.close(what)
+        assert w.asked("block.close") == ["block.close {\"session_id\":\"work\",\"block_id\":\"a\",\"undoable\":true}"]
+        assert w.windows() == "w2 w3" && w.window() == "w2" && w.focused() == "b"
+        w.close(what)
+        assert w.asked("close").is_empty() && w.said() == ["The pane has closed already."]
+        w.close(w.a_tab_of("w1"))
+        w.close(w.a_whole("attic"))
+        assert w.said() == ["The tab has closed already.", "The session has closed already."]
+        assert w.windows() == "w2 w3"
+    }
+}
+
+test "a tab and a session in the background close without being shown" {
+    provide { rex.link.Rex.Memory } {
+        let w = world(three_tabs())
+        w.log = []
+        w.close(w.a_tab_of("w3"))
+        assert w.windows() == "w1 w2" && w.window() == "w1" && w.focused() == "a"
+        assert w.asked("session.focus").is_empty()
+        w.close(w.a_whole("notes"))
+        // The server keeps nothing for a client that isn't attached.
+        assert w.asked("session.").filter({ line => !line.contains(".view ") }) == [
+            "session.attach {\"session_id\":\"notes\"}"
+            "session.destroy {\"session_id\":\"notes\",\"undoable\":true}"
+        ]
+        assert w.client.shown() == .Session { host: w.servers[0].host, session: "work", window: .Some("w1") }
+        assert w.client.hosts()[0].sessions.len() == 1
+        w.settings(.Never, .Off)
+        w.other(0, rex.wire.ask.create_session(.Some("spare"), .None, "k"))
+        w.log = []
+        w.close(w.a_whole(w.client.hosts()[0].sessions[1].session))
+        assert w.asked("session.attach").is_empty() && w.client.hosts()[0].sessions.len() == 1
+    }
+}
+
+test "a session that can't be attached to isn't closed for good instead" {
+    provide { rex.link.Rex.Memory } {
+        let w = world(three_tabs())
+        w.servers[0].broken = [("session.attach", "too many clients")]
+        w.log = []
+        w.close(w.a_whole("notes"))
+        assert w.asked("session.destroy").is_empty()
+        assert w.said().contains("The session couldn't be closed: too many clients.")
+        w.servers[0].broken = []
+        w.close(w.a_whole("notes"))
+        assert w.asked("session.destroy").len() == 1
+    }
+}
+
+test "asking twice to close the same pane doesn't close the one after it" {
+    provide { rex.link.Rex.Memory } {
+        let w = world(three_panes())
+        w.servers[0].slow = ["block.close", "session.view"]
+        w.log = []
+        w.run_command(.ClosePane)
+        w.run_command(.ClosePane)
+        assert w.asked("block.close").len() == 1
+        assert w.client.question(.Pane(w.pane_spot("a"))) == .None
+        w.release_only(0, "block.close")
+        // It is closed, but its view is still on its way.
+        w.run_command(.ClosePane)
+        assert w.asked("block.close").is_empty()
+        w.release(0)
+        assert w.layout() == "b@0,0 c@0,300" && w.said().is_empty()
+        w.run_command(.ClosePane)
+        assert w.layout() == "c@0,0" || w.layout() == "b@0,0"
+    }
+}
+
+test "a close pressed while a new pane opens is meant for that pane" {
+    provide { rex.link.Rex.Memory } {
+        let w = world(three_tabs())
+        w.servers[0].slow = ["session.new_window"]
+        w.run_command(.NewTab)
+        w.run_command(.CloseTab)
+        w.log = []
+        w.release(0)
+        assert w.windows() == "w1 w2 w3" && w.asked("session.close_window").len() == 1
+    }
+}
+
+test "the question names what closes, what stops and how long it can be brought back" {
+    provide { rex.link.Rex.Memory } {
+        let w = world(three_panes())
+        w.programs([("a", "fish"), ("b", "nvim"), ("c", "make")])
+        assert w.client.question(.Pane(w.pane_spot("b"))) == .Some(Confirm {
+            title: "Close “nvim”?"
+            body: "nvim will be stopped. You can bring it back for 1 minute."
+            accept: "Close Pane"
+            destructive: true
+        })
+        assert w.client.question(w.a_tab_of("w1")) is .Some(tab) && tab.title == "Close the tab “fish”?" && tab.accept == "Close Tab"
+        assert w.body_of(w.a_tab_of("w1")) == "nvim and make will be stopped. You can bring it back for 1 minute."
+        assert w.client.question(w.a_whole("work")) is .Some(session) && session.title == "Close the session “work”?" && session.accept == "Close Session"
+        w.settings(.Always, .Seconds(30u32))
+        assert w.body_of(.Pane(w.pane_spot("a"))) == "Nothing but a shell runs in it. You can bring it back for 30 seconds."
+        // No server keeps it for longer than a minute.
+        w.settings(.Always, .Seconds(300u32))
+        assert w.body_of(.Pane(w.pane_spot("a"))).ends_with("for 1 minute.")
+        w.settings(.Always, .Off)
+        assert w.body_of(.Pane(w.pane_spot("a"))) == "Nothing but a shell runs in it. It can't be brought back."
+        assert w.client.question(.Pane(w.pane_spot("gone"))) == .None
+    }
+}
+
+test "the question lists a few programs and counts the rest" {
+    let four = Running { names: ["a", "b", "c", "d"] }
+    assert four.sentence() == "a, b, c and d will be stopped."
+    assert Running { names: ["a", "b", "c", "d", "e"] }.sentence() == "a, b, c and 2 more programs will be stopped."
+    assert Running { names: ["a"], unknown: true }.sentence() == "a and whatever else runs in it will be stopped."
+    assert Running { names: ["a", "b", "c", "d", "e"], unknown: true }.sentence() == "a, b, c and everything else in it will be stopped."
+    assert Running { unknown: true, shells: true }.sentence() == "Whatever runs in it will be stopped."
+    assert Running {}.sentence() == "Nothing runs in it."
+}
+
+test "a question is asked when the config wants it, and a program that nobody knows counts as running" {
+    provide { rex.link.Rex.Memory } {
+        let w = world(three_panes())
+        w.programs([("a", "fish"), ("b", "vim")])
+        w.settings(.IfProgram, .Seconds(60u32))
+        assert w.client.question(.Pane(w.pane_spot("a"))) == .None
+        assert w.client.question(.Pane(w.pane_spot("b"))) is .Some(_)
+        assert w.body_of(.Pane(w.pane_spot("c"))).starts_with("Whatever runs in it will be stopped.")
+        rex.link.RexControl.happen(.Pane { pane: w.pane("b"), event: .Exited { code: 0 } })
+        w.run()
+        assert w.client.question(.Pane(w.pane_spot("b"))) == .None
+        w.settings(.Never, .Seconds(60u32))
+        assert w.client.question(w.a_tab_of("w1")) == .None && w.client.question(w.a_whole("work")) == .None
+    }
+}
+
+test "only what the server closed can be brought back, and only for as long as it keeps it" {
+    provide { rex.link.Rex.Memory } {
+        let w = world(three_tabs())
+        w.servers[0].broken = [("block.close", "it is busy")]
+        w.run_command(.ClosePane)
+        assert w.said() == ["The pane couldn't be closed: it is busy."] && !w.client.can(.UndoClose)
+        w.servers[0].broken = []
+        w.servers[0].slow = ["session.close_window"]
+        w.run_command(.CloseTab)
+        assert !w.client.can(.UndoClose)
+        w.release(0)
+        assert w.client.can(.UndoClose)
+        w.pass(61 * SECOND_NS)
+        assert !w.client.can(.UndoClose) && w.client.closed.is_empty() && w.client.deadline() == .None
+        w.run_command(.CloseTab)
+        assert w.client.can(.UndoClose)
+        // A server keeps things for one connection.
+        w.servers[0].client = "client:again"
+        w.disconnect(0)
+        w.connect(0)
+        assert !w.client.can(.UndoClose)
+    }
+}
+
+test "what was closed in a session goes for good when someone else closes the session" {
+    provide { rex.link.Rex.Memory } {
+        let w = world(three_tabs())
+        w.run_command(.ClosePane)
+        assert w.client.can(.UndoClose)
+        w.other(0, rex.wire.ask.close_session("work", false))
+        assert !w.client.can(.UndoClose)
+        let again = world(three_tabs())
+        again.run_command(.ClosePane)
+        again.run_command(.CloseSession)
+        again.run_command(.UndoClose)
+        assert again.client.can(.UndoClose)
+    }
+}
+
+test "a connection that is lost before the answer says that it didn't close" {
+    provide { rex.link.Rex.Memory } {
+        let w = world(three_tabs())
+        w.servers[0].slow = ["block.close"]
+        w.run_command(.ClosePane)
+        w.disconnect(0)
+        assert w.said() == ["The pane couldn't be closed: the connection to desk was lost before it answered."]
+        w.run_command(.ClosePane)
+        assert w.said() == ["The pane can't be closed now, because desk isn't connected."]
+        w.connect(0)
+        w.run_command(.ClosePane)
+        w.release(0)
+        assert w.windows() == "w2 w3"
+    }
+}
+
+test "a pane is turned to by name, terminal or not, unless it has gone" {
+    provide { rex.link.Rex.Memory } {
+        let views = three_tabs()
+        views[0].tabs[1].layers[0].blocks[0].creator_name = "org.example.board"
+        let w = world(views)
+        assert w.client.focus_spot(w.pane_spot("b"), w.now, mut w.effects)
+        w.run()
+        assert w.window() == "w2" && w.focused() == "b" && w.client.focused_pane() == .None
+        assert !w.client.focus_spot(w.pane_spot("gone"), w.now, mut w.effects)
+        assert w.window() == "w2"
+        assert w.client.focus_spot(Spot { session: "notes", ..w.pane_spot("d") }, w.now, mut w.effects)
+        assert w.focused() == "d"
+        w.run()
+        w.disconnect(0)
+        assert !w.client.focus_spot(w.pane_spot("a"), w.now, mut w.effects)
+    }
+}

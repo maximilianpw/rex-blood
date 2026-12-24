@@ -1,9 +1,8 @@
 namespace rex.app
 
-/// Runs any command, after asking when the config wants that.
+/// Runs any command. One that closes something asks first when the config wants that.
 fn App.command(mut a: App, move command: rex.keys.Command, now: u64) needs { rex.link.Rex, rex.desktop.Desktop } {
-    if a.own_command(command, now) { return }
-    if !a.asks_first(command) { a.run(move command, now) }
+    if !a.own_command(command, now) { a.run(move command, now) }
 }
 
 /// Runs a command about the window itself or the terminal in it. False when it is about something else.
@@ -60,11 +59,16 @@ fn App.own_command(mut a: App, command: rex.keys.Command, now: u64) -> bool need
     true
 }
 
-/// Opens a question when the config wants one before this command.
-fn App.asks_first(mut a: App, command: rex.keys.Command) -> bool {
-    let .Some(confirm) = a.client.confirm_for(command) else { return false }
-    a.panels.confirm(confirm, .Run(command.clone()))
-    true
+/// Closes something, after asking when the config wants that.
+fn App.close(mut a: App, what: rex.client.Closing, now: u64) needs { rex.link.Rex, rex.desktop.Desktop } {
+    a.stale = true
+    if a.client.question(what) is .Some(confirm) { a.panels.confirm(confirm, .Close(what.clone())) } else { a.close_now(what, now) }
+}
+
+priv fn App.close_now(mut a: App, what: rex.client.Closing, now: u64) needs { rex.link.Rex, rex.desktop.Desktop } {
+    let effects: Vec<rex.client.Effect> = []
+    a.client.close(what, now, mut effects)
+    a.carry_out(move effects, now)
 }
 
 priv fn App.run(mut a: App, move command: rex.keys.Command, now: u64) needs { rex.link.Rex, rex.desktop.Desktop } {
@@ -73,7 +77,7 @@ priv fn App.run(mut a: App, move command: rex.keys.Command, now: u64) needs { re
     a.carry_out(move effects, now)
 }
 
-/// Closes what is open over the window, or else the focused pane.
+/// Closes what is open over the window, or else the focused pane or an empty tab.
 priv fn App.close_something(mut a: App, now: u64) needs { rex.link.Rex, rex.desktop.Desktop } {
     if a.panels.is_open() {
         let does: Vec<rex.panels.Does> = []
@@ -81,7 +85,7 @@ priv fn App.close_something(mut a: App, now: u64) needs { rex.link.Rex, rex.desk
         a.perform(move does, now)
         return
     }
-    a.command(if a.client.can(.ClosePane) { .ClosePane } else { .CloseTab }, now)
+    if a.client.closing(.Close) is .Some(what) { a.close(what, now) }
 }
 
 priv fn App.set_zoom(mut a: App, zoom: f64) {
@@ -132,14 +136,7 @@ fn App.perform(mut a: App, move does: Vec<rex.panels.Does>, now: u64) needs { re
             .Invoke { action, args } => a.client.invoke(action, args, now, mut effects),
             .Show { host, session, window } => a.client.show(host, session, window, .None, now, mut effects),
             .NewSession { host } => a.client.new_session(host, .None, now),
-            .CloseTab { host, session, window } => {
-                a.client.show(host, session, .Some(window.clone()), .None, now, mut effects)
-                a.command(.CloseTab, now)
-            }
-            .CloseSession { host, session } => {
-                a.client.show(host, session, .None, .None, now, mut effects)
-                a.command(.CloseSession, now)
-            }
+            .Close(what) => a.close(what, now),
             .AskName(what) => a.ask_name(what),
             .Rename { what, label } => a.client.rename(what, label, now),
             .AddHost { name, address } => {
@@ -174,7 +171,7 @@ fn App.perform(mut a: App, move does: Vec<rex.panels.Does>, now: u64) needs { re
 /// The person said yes, so nothing is asked again.
 priv fn App.confirmed(mut a: App, move then: rex.panels.Does, now: u64) needs { rex.link.Rex, rex.desktop.Desktop } {
     match move then {
-        .Run(command) => a.run(move command, now),
+        .Close(what) => a.close_now(what, now),
         .OpenUrl(url) => rex.desktop.Desktop.open(url),
         other => a.perform([move other], now),
     }
@@ -231,8 +228,8 @@ priv fn App.on_intent(mut a: App, intent: rex.chrome.Intent, now: u64) needs { r
             .Some(.Pane(_) | .Block { .. } | .Layer(_)) | .None => {}
         }
         .Close { id } => match a.ids.item(id) {
-            .Some(.Tab { host, session, window }) => a.perform([.CloseTab { host, session, window }], now),
-            .Some(.Session { host, session }) => a.perform([.CloseSession { host, session }], now),
+            .Some(.Tab { host, session, window }) => a.close(.Tab { host, session, window }, now),
+            .Some(.Session { host, session }) => a.close(.Session { host, session }, now),
             _ => {}
         }
         .Rename { id } => match a.ids.item(id) {
@@ -291,17 +288,26 @@ priv fn App.on_act(mut a: App, act: rex.chrome.Act, now: u64) needs { rex.link.R
     a.command(move command, now)
 }
 
+/// A button in a pane's header acts on that pane, terminal or not, and on nothing when it has gone.
 priv fn App.on_pane_act(mut a: App, id: u64, act: rex.chrome.PaneAct, now: u64) needs { rex.link.Rex, rex.desktop.Desktop } {
-    if a.ids.item(id) is .Some(.Pane(pane)) && a.client.focused_pane() != .Some(pane) { a.focus(pane, now) }
-    a.command(
-        match act {
-            .SplitRight => .SplitPane { side: .Right }
-            .SplitDown => .SplitPane { side: .Down }
-            .Float => .FloatPane
-            .Zoom => .ZoomPane
-            .Close => .ClosePane
-            .Minimize => .MinimizeFloatingPane
-        },
-        now,
-    )
+    let spot: rex.client.Spot = match a.ids.item(id) {
+        .Some(.Pane(pane)) => a.client.spot_of(pane) ?? return
+        .Some(.Block { host, session, block }) => rex.client.Spot { host, session, block }
+        _ => return
+    }
+    let command: rex.keys.Command = match act {
+        .SplitRight => .SplitPane { side: .Right }
+        .SplitDown => .SplitPane { side: .Down }
+        .Float => .FloatPane
+        .Zoom => .ZoomPane
+        .Minimize => .MinimizeFloatingPane
+        .Close => {
+            a.close(.Pane(move spot), now)
+            return
+        }
+    }
+    let effects: Vec<rex.client.Effect> = []
+    let there = a.client.focus_spot(spot, now, mut effects)
+    a.carry_out(move effects, now)
+    if there { a.command(move command, now) }
 }
