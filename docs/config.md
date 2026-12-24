@@ -83,7 +83,7 @@ Every setting can be written under its table or in one line: `[font]` and then `
 | Setting | Default | Use | What it does |
 |---|---|---|---|
 | `panes.density` | `"compact"` | "compact" or "comfortable" | Panes edge to edge, or with space around them. |
-| `panes.headers` | `"auto"` | "auto", "always" or "hidden" | `auto` shows a header on comfortable panes and none on compact ones. |
+| `panes.headers` | `"auto"` | "auto", "always" or "hidden" | `auto` shows a header on every pane of a split and on floating ones, and none on a pane alone. |
 | `panes.padding` | `8.0` | a number from 0 to 32 | Space around the terminal, in pixels. |
 | `panes.padding_vertical` | none | a number from 0 to 32 | Space above and below, when it differs from `panes.padding`. |
 | `panes.fade_inactive` | `true` | true or false | Dims the terminals that don't have the keyboard. |
