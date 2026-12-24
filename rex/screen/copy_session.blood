@@ -1,0 +1,184 @@
+namespace rex.screen
+
+/// Copy mode on one terminal.
+struct CopySession {
+    mode: CopyMode
+    /// Where the terminal was scrolled to. `.None` follows the output.
+    came_from: Option<Anchor>
+    searches_forward: bool = true
+    before_search: Option<CopyMode> = .None
+    /// The program, while it shows the alternate screen and the primary one stays on show instead.
+    covered: Option<CoveredProgram> = .None
+}
+
+@derive(Copy)
+struct CoveredProgram { in_frame: bool }
+
+pub fn Screen.is_copying(s: Screen) -> bool { s.copying is .Some(_) }
+
+pub fn Screen.mode_text(s: Screen) -> Option<str> {
+    let .Some(session) = s.copying else { return .None }
+    .Some(session.mode.describe(s.pane.term.viewport_offset()))
+}
+
+/// False when copy mode is off or has no use for the key.
+pub fn Screen.copy_key(mut s: Screen, press: rex.keys.Press, now: u64, mut acts: Vec<Act>) -> bool {
+    if press.released { return false }
+    if s.copying is .Some(_) && s.find.is_open() {
+        s.search_key(press, now, mut acts)
+        return true
+    }
+    let .Some(step) = s.change_copy_mode({ mut mode, term => mode.key(press, term) }) else {
+        // Or holding `q` would leave copy mode and then type.
+        if press.repeat && s.ended_by == .Some(press.key) { return true }
+        s.ended_by = .None
+        return false
+    }
+    s.follow_step(step, mut acts)
+    if s.copying is .None { s.ended_by = .Some(press.key) }
+    step != .Unused
+}
+
+priv fn Screen.follow_step(mut s: Screen, step: CopyStep, mut acts: Vec<Act>) {
+    match step {
+        .Moved | .Unused => {}
+        .Leave => s.leave_copy_mode(),
+        .Yank(selection) => {
+            s.pane.term.set_selection(selection)
+            let text = s.selected_text()
+            s.leave_copy_mode()
+            if text.is_empty() { return }
+            acts.push(.Selected(text.clone()))
+            acts.push(.Copy(text))
+        }
+        .Find { forward } => {
+            if s.copying.take() is .Some(session) {
+                let before = session.mode.clone()
+                s.copying = .Some(CopySession { searches_forward: forward, before_search: .Some(before), ..session })
+            }
+            s.open_search("")
+        }
+        .NextMatch { against } => s.step_match(s.searches_forward() != against)
+    }
+}
+
+fn Screen.enter_copy_mode(mut s: Screen) {
+    if s.copying is .Some(_) { return }
+    s.end_stale_frame()
+    s.close_search()
+    s.clear_selection()
+    s.pane.term.decompress_all_scrollback()
+    let top = s.top_row()
+    let cursor = s.pane.term.cursor()
+    let row = std.num.min(cursor.row + s.pane.term.viewport_offset(), s.pane.term.rows() - 1)
+    s.copying = .Some(CopySession {
+        mode: CopyMode.start(Place { row: top + row, col: cursor.col }, top, s.pane.term)
+        came_from: if s.pane.term.viewport_offset() == 0 { .None } else { .Some(s.anchor(Place { row: top, col: 0 })) }
+    })
+    s.mouse.drag = .None
+    s.apply_copy_mode()
+}
+
+fn Screen.leave_copy_mode(mut s: Screen) {
+    let .Some(session) = s.copying.take() else { return }
+    s.close_search()
+    s.clear_selection()
+    s.mouse.drag = .None
+    s.dirty = true
+    match session.came_from {
+        .None => s.scroll_to(.Bottom),
+        .Some(top) => s.show_from(s.place_of(top).row),
+    }
+    if session.covered is .Some(_) { s.show_screen(.Alternate, .None) }
+}
+
+/// `.None` when copy mode is off. The terminal follows what `change` does.
+fn Screen.change_copy_mode<T>(mut s: Screen, change: (mut CopyMode, vt.Terminal) -> T) -> Option<T> {
+    let .Some(session) = s.copying.take() else { return .None }
+    // Reading a compressed page unpacks all of it for each cell.
+    if s.pane.term.primary.pages.cold_count > 0 { s.pane.term.decompress_all_scrollback() }
+    let result = change(mut session.mode, s.pane.term)
+    s.copying = .Some(move session)
+    s.apply_copy_mode()
+    .Some(move result)
+}
+
+priv fn Screen.apply_copy_mode(mut s: Screen) {
+    let .Some(session) = s.copying else { return }
+    let (top, selected) = (session.mode.top, session.mode.selection())
+    s.show_from(top)
+    if selected is .Some(selection) { s.select(selection) } else { s.clear_selection() }
+    s.dirty = true
+}
+
+fn Screen.searches_forward(s: Screen) -> bool { s.copying is .Some(session) && session.searches_forward }
+
+fn Screen.take_search_start(mut s: Screen) -> Option<CopyMode> {
+    let session = s.copying.take()?
+    let start = session.before_search.take()
+    s.copying = .Some(move session)
+    start
+}
+
+fn Screen.show_screen(mut s: Screen, screen: vt.ActiveScreen, held_since: Option<u64>) {
+    s.pane.term.modes.screen = screen
+    s.pane.term.modes.sync_output = held_since is .Some(_)
+    s.pane.sync_hold_since_ns = held_since
+    s.pane.snap_dirty = true
+}
+
+/// Takes in output while copy mode is on the primary screen, which stays on show when the program shows the other one.
+/// False after a reset.
+fn Screen.take_in_under_copy_mode(mut s: Screen, bytes: [u8], now: u64) -> bool {
+    let (renumbered, reflows, held_since) = (s.pane.term.renumbered, s.pane.term.primary.reflow_gen, s.pane.sync_hold_since_ns)
+    let covered: Option<CoveredProgram> = if s.copying is .Some(session) { session.covered } else { .None }
+    if covered is .Some(program) {
+        s.show_screen(.Alternate, if program.in_frame { .Some(now) } else { .None })
+        // Else a frame that begins puts the program's screen on show first.
+        s.pane.snap_dirty = false
+    }
+    s.take_in(bytes, now)
+    if s.pane.term.primary.reflow_gen != reflows { return false }
+    let is_away = s.pane.term.is_alt_screen()
+    if (covered is .None) && !is_away { return true }
+    let frame = s.pane.sync_hold_since_ns
+    let is_untouched = (covered is .Some(_)) && s.pane.term.renumbered == renumbered
+    s.show_screen(.Primary, if is_untouched && (frame is .Some(_)) { held_since } else { frame })
+    // The rest of the frame is for the other screen, so this one is held for a second at most.
+    if is_away { s.pane.term.modes.sync_output = false }
+    if s.copying.take() is .Some(session) {
+        session.covered = if is_away { .Some(CoveredProgram { in_frame: frame is .Some(_) }) } else { .None }
+        s.copying = .Some(move session)
+    }
+    true
+}
+
+/// New output leaves the view and the cursor on their lines.
+fn Screen.keep_copy_mode_on_its_lines(mut s: Screen, lost_before: u64) {
+    let .Some(session) = s.copying.take() else { return }
+    let gone = s.lost_rows().saturating_sub(lost_before)
+    session.mode = session.mode.after_loss(gone, s.pane.term)
+    session.before_search = session.before_search.take().map({ move before => before.after_loss(gone, s.pane.term) })
+    s.copying = .Some(move session)
+    s.end_stale_frame()
+    s.apply_copy_mode()
+}
+
+fn Screen.reflow_copy_mode(mut s: Screen) {
+    let .Some(session) = s.copying.take() else { return }
+    let top = s.top_row()
+    session.mode = session.mode.after_reflow(top, s.pane.term)
+    session.before_search = session.before_search.take().map({ move before => before.after_reflow(top, s.pane.term) })
+    s.copying = .Some(move session)
+    s.apply_copy_mode()
+}
+
+/// After a reset or on another screen the numbers mean other rows, so copy mode and a drag end.
+fn Screen.forget_places(mut s: Screen) {
+    s.mouse.drag = .None
+    if s.copying.take() is .None { return }
+    s.close_search()
+    s.pane.term.primary.selection = .None
+    s.clear_selection()
+    s.scroll_to(.Bottom)
+}

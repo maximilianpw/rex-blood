@@ -63,7 +63,7 @@ pub struct Screen {
     priv thumb: Thumb = Thumb {}
     priv questions: QuestionReader = QuestionReader {}
     priv find: Find
-    priv copying: Option<Copying> = .None
+    priv copying: Option<CopySession> = .None
     /// The key that ended copy mode, while it may still be down.
     priv ended_by: Option<rex.keys.Key> = .None
     /// The images of the terminal before a `restore`. The next frame gives them back.
@@ -164,9 +164,9 @@ pub fn Screen.resize(mut s: Screen, size: rex.wire.GridSize, now: u64) {
     if s.pane.term.size() == before { return }
     // The server's own terminal ends a frame here too.
     s.end_frame()
-    s.mouse.forget_drag()
+    s.mouse.drag = .None
     s.find.due = s.find.open || s.find.marked
-    s.recount_copy_mode()
+    s.reflow_copy_mode()
     s.dirty = true
 }
 
@@ -175,8 +175,7 @@ pub fn Screen.resize(mut s: Screen, size: rex.wire.GridSize, now: u64) {
 /// reports as events.
 pub fn Screen.feed(mut s: Screen, bytes: [u8], now: u64) {
     if bytes.is_empty() { return }
-    let rows = s.pane.term.primary.pages.total_rows
-    let renumbered = s.pane.term.renumbered
+    let (rows, lost, renumbered) = (s.pane.term.primary.pages.total_rows, s.lost_rows(), s.pane.term.renumbered)
     s.questions.watch(bytes)
     let goes_on = if s.copying is .Some(_) && !s.pane.term.is_alt_screen() { s.take_in_under_copy_mode(bytes, now) } else {
         s.take_in(bytes, now)
@@ -184,7 +183,7 @@ pub fn Screen.feed(mut s: Screen, bytes: [u8], now: u64) {
     }
     s.forget_gone_rows(rows)
     s.find.contents_changed(now)
-    if goes_on { s.follow_output() } else { s.forget_places() }
+    if goes_on { s.keep_copy_mode_on_its_lines(lost) } else { s.forget_places() }
 }
 
 /// Clearing the history leaves the terminal's selection on rows that are gone. So does selecting text that a reset
@@ -193,7 +192,7 @@ priv fn Screen.forget_gone_rows(mut s: Screen, rows_before: u64) {
     let rows = s.pane.term.primary.pages.total_rows
     let is_gone = s.pane.term.primary.selection is .Some(selection) && selection.ordered().1.abs_row >= rows
     if rows < rows_before || is_gone { s.pane.term.primary.selection = .None }
-    if s.mouse.drag is .Some(drag) && drag.from.row >= s.lost_rows() + s.pane.term.row_count() { s.mouse.forget_drag() }
+    if s.mouse.drag is .Some(drag) && s.place_of(drag.from).row >= s.pane.term.total_rows() { s.mouse.drag = .None }
 }
 
 fn Screen.take_in(mut s: Screen, bytes: [u8], now: u64) {
@@ -292,12 +291,12 @@ fn Screen.settle(mut s: Screen) {
 /// Shows what a program has held back so far, and the rest of its frame as it comes.
 priv fn Screen.end_frame(mut s: Screen) {
     let screen = s.pane.term.modes.screen
-    s.turn_to(screen, .None)
+    s.show_screen(screen, .None)
 }
 
 /// Before rows are chosen: in the middle of a frame the picture on show can be of the program's other screen, or begin with
 /// rows that are gone. No number leads to the rows of such a picture, so this ends the frame.
-fn Screen.catch_up(mut s: Screen) {
+fn Screen.end_stale_frame(mut s: Screen) {
     let scroll = s.pane.snap.scroll
     let top = s.pane.snap_evicted_rows + scroll.scrollback_len.saturating_sub(scroll.viewport_offset)
     if s.pane.snap.screen != s.pane.term.modes.screen || top < s.lost_rows() { s.end_frame() }

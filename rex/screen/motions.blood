@@ -1,0 +1,123 @@
+namespace rex.screen
+
+@derive(Copy, Eq, Show)
+priv enum LetterKind { Blank, Word, Mark }
+
+/// With `big`, everything between blanks is one word, as for vi's `W`.
+priv fn kind_at(term: vt.Terminal, p: Place, big: bool) -> LetterKind {
+    let letter = letter_at(term, p.row, p.col)
+    if is_blank(letter) { return .Blank }
+    if big || letter == '_' || letter == WIDE_TAIL { return .Word }
+    if letter < 128 { return if std.text.is_ascii_alnum(letter.to_u8()) { .Word } else { .Mark } }
+    let .Some(c) = std.text.Char.check(letter) else { return .Word }
+    if std.text.is_alphanumeric(c) || letter == CLUSTER { .Word } else { .Mark }
+}
+
+priv fn is_other_empty_line(term: vt.Terminal, at: Place, from: Place) -> bool {
+    at.col == 0 && at.row != from.row && is_blank_row(term, at.row)
+}
+
+fn word_forward(term: vt.Terminal, from: Place, big: bool) -> Place {
+    let at = from
+    let kind = kind_at(term, from, big)
+    while kind != .Blank {
+        let .Some((next, ended)) = next_letter(term, at) else { return at }
+        at = next
+        if ended || kind_at(term, at, big) != kind { break }
+    }
+    while kind_at(term, at, big) == .Blank {
+        if is_other_empty_line(term, at, from) { return at }
+        let .Some((next, _)) = next_letter(term, at) else { return Place { row: at.row, col: last_written_col(term, at.row) } }
+        at = next
+    }
+    at
+}
+
+fn word_end(term: vt.Terminal, from: Place, big: bool) -> Place {
+    let .Some((at, _)) = next_letter(term, from) else { return from }
+    while kind_at(term, at, big) == .Blank {
+        let .Some((next, _)) = next_letter(term, at) else { return Place { row: at.row, col: last_written_col(term, at.row) } }
+        at = next
+    }
+    let kind = kind_at(term, at, big)
+    loop {
+        let .Some((next, ended)) = next_letter(term, at) else { return at }
+        if ended || kind_at(term, next, big) != kind { return at }
+        at = next
+    }
+}
+
+fn word_back(term: vt.Terminal, from: Place, big: bool) -> Place {
+    let .Some((at, _)) = previous_letter(term, from) else { return from }
+    while kind_at(term, at, big) == .Blank {
+        if is_other_empty_line(term, at, from) { return at }
+        let .Some((next, _)) = previous_letter(term, at) else { return at }
+        at = next
+    }
+    let kind = kind_at(term, at, big)
+    loop {
+        let .Some((next, ended)) = previous_letter(term, at) else { return at }
+        if ended || kind_at(term, next, big) != kind { return at }
+        at = next
+    }
+}
+
+fn paragraph_forward(term: vt.Terminal, from: Place) -> Place {
+    let last = term.total_rows() - 1
+    let row = from.row
+    while row < last && is_blank_row(term, row) { row += 1 }
+    while row < last && !is_blank_row(term, row) { row += 1 }
+    Place { row, col: if row == last { last_written_col(term, row) } else { 0 } }
+}
+
+fn paragraph_back(term: vt.Terminal, from: Place) -> Place {
+    let row = from.row
+    while row > 0 && is_blank_row(term, row) { row -= 1 }
+    while row > 0 && !is_blank_row(term, row) { row -= 1 }
+    Place { row, col: 0 }
+}
+
+/// Goes by the first bracket at or after `from` in its row.
+fn matching_bracket(term: vt.Terminal, from: Place) -> Option<Place> {
+    for col in from.col..term.cols() {
+        let own = letter_at(term, from.row, col)
+        let (other, opens): (u32, bool) = match own {
+            '(' => (')', true),
+            '[' => (']', true),
+            '{' => ('}', true),
+            ')' => ('(', false),
+            ']' => ('[', false),
+            '}' => ('{', false),
+            _ => continue,
+        }
+        let at = Place { row: from.row, col }
+        let depth: u64 = 1
+        loop {
+            let .Some((next, _)) = (if opens { next_letter(term, at) } else { previous_letter(term, at) }) else { return .None }
+            at = next
+            let letter = letter_at(term, at.row, at.col)
+            if letter == own { depth += 1 }
+            if letter == other { depth -= 1 }
+            if depth == 0 { return .Some(at) }
+        }
+    }
+    .None
+}
+
+/// vi's f and F, or t and T when it stops `beside` the letter.
+@derive(Copy, Eq, Show)
+struct LetterFind { letter: u32, forward: bool, beside: bool }
+
+/// `again` steps over the letter that the cursor already stands beside.
+fn find_letter(term: vt.Terminal, from: Place, find: LetterFind, again: bool) -> Option<Place> {
+    let at = from
+    let skips = find.beside && again
+    loop {
+        let .Some((next, ended)) = (if find.forward { next_letter(term, at) } else { previous_letter(term, at) }) else { return .None }
+        if ended { return .None }
+        if letter_at(term, next.row, next.col) == find.letter && !(skips && at == from) {
+            return .Some(if find.beside { at } else { next })
+        }
+        at = next
+    }
+}

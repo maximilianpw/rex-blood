@@ -1,46 +1,30 @@
 namespace rex.screen
 
-/// Lines of a terminal, written out. A line that ends in `\` goes on in the next row, and `日` takes two
-/// cells.
-priv struct Sheet { cells: Vec<Vec<u32>>, wrapped: Vec<bool>, cols: u64, rows: u64 }
-
-priv fn sheet(rows: u64, lines: [str]) -> Sheet {
+/// As wide as the longest line.
+priv fn terminal_with(rows: u64, lines: [str]) -> vt.Terminal {
     let cols: u64 = 1
-    let cells: Vec<Vec<u32>> = []
-    let wrapped: Vec<bool> = []
-    for line in lines {
-        let goes_on = line.ends_with("\\")
-        let row: Vec<u32> = []
-        for c in line.chars() {
-            if c == '\\' { continue }
-            let letter: u32 = c
-            row.push(letter)
-            if c > 0x2e80 { row.push(TAIL) }
-        }
-        cols = std.num.max(cols, row.len())
-        cells.push(row)
-        wrapped.push(goes_on)
+    for line in lines { cols = std.num.max(cols, columns_of(line)) }
+    written_in(cols, std.num.min(rows, lines.len), lines)
+}
+
+priv fn written_in(cols: u64, rows: u64, lines: [str]) -> vt.Terminal {
+    let term = vt.Terminal.new(rows, cols)
+    for i in 0..lines.len {
+        if i > 0 { term.feed_str("\r\n") }
+        term.feed_str(lines[i])
     }
-    Sheet { cells, wrapped, cols, rows: std.num.min(rows, lines.len) }
+    term
 }
 
-impl Lines for Sheet {
-    fn width(t: Sheet) -> u64 { t.cols }
-    fn height(t: Sheet) -> u64 { t.rows }
-    fn row_count(t: Sheet) -> u64 { t.cells.len() }
-    fn letter(t: Sheet, row: u64, col: u64) -> u32 { if row < t.cells.len() && col < t.cells[row].len() { t.cells[row][col] } else { 0 } }
-    fn continues(t: Sheet, row: u64) -> bool { row < t.wrapped.len() && t.wrapped[row] }
-}
-
-priv fn numbered(count: u64) -> Sheet {
+priv fn numbered(count: u64) -> vt.Terminal {
     let lines: Vec<str> = ["line $i" for i in 0..count]
-    sheet(3, lines.view_of())
+    terminal_with(3, lines.view_of())
 }
 
 priv fn place(row: u64, col: u64) -> Place { Place { row, col } }
 
 /// Presses the keys of `text` one after another. `^x` is Ctrl+X, and `^^` is `^`.
-priv fn press_all(mut m: CopyMode, text: str, lines: Sheet) -> CopyStep {
+priv fn press_all(mut m: CopyMode, text: str, term: vt.Terminal) -> CopyStep {
     let step = CopyStep.Moved
     let ctrl = false
     for c in text.chars() {
@@ -50,20 +34,20 @@ priv fn press_all(mut m: CopyMode, text: str, lines: Sheet) -> CopyStep {
         }
         let press = rex.keys.Press { key: if c == '\u{1b}' { .Escape } else if c == '\n' { .Enter } else if c == ' ' { .Space } else { .Char(c) }, mods: rex.keys.Mods { ctrl: ctrl && c != '^' } }
         ctrl = false
-        step = m.key(press, lines)
+        step = m.key(press, term)
     }
     step
 }
 
 /// Where the cursor is after some keys.
-priv fn after_keys(lines: Sheet, from: Place, text: str) -> Place {
-    let m = CopyMode.start(from, 0, lines)
-    let _ = press_all(mut m, text, lines)
+priv fn after_keys(term: vt.Terminal, from: Place, text: str) -> Place {
+    let m = CopyMode.start(from, 0, term)
+    let _ = press_all(mut m, text, term)
     m.cursor
 }
 
 test "every motion goes where vi's does" {
-    let text = sheet(6, ["fn main(a, b) {", "    let x = foo.bar(1);", "", "  日本 end", "}", "last one"])
+    let text = terminal_with(6, ["fn main(a, b) {", "    let x = foo.bar(1);", "", "  日本 end", "}", "last one"])
     let cases: [(str, Place, Place)] = [
         ("h", place(0, 3), place(0, 2)), ("h", place(1, 0), place(1, 0)), ("3h", place(0, 5), place(0, 2)),
         ("l", place(0, 3), place(0, 4)), ("99l", place(0, 3), place(0, 14)), ("5 ", place(0, 0), place(0, 5)),
@@ -91,7 +75,7 @@ test "every motion goes where vi's does" {
 }
 
 test "a line that goes on in the next row is one line" {
-    let text = sheet(3, ["alpha beta gam\\", "ma delta", "next"])
+    let text = written_in(14, 3, ["alpha beta gamma delta", "next"])
     assert after_keys(text, place(0, 11), "w") == place(1, 3)
     assert after_keys(text, place(0, 11), "e") == place(1, 1)
     assert after_keys(text, place(1, 3), "b") == place(0, 11)
@@ -115,7 +99,7 @@ test "the view follows the cursor and moves by itself" {
 }
 
 test "v, V and Ctrl+V select, and the same key again stops" {
-    let text = sheet(3, ["hello world", "abc", "second line"])
+    let text = terminal_with(3, ["hello world", "abc", "second line"])
     let m = CopyMode.start(place(0, 2), 0, text)
     let _ = press_all(mut m, "v3l", text)
     assert m.selection() == .Some(selection_between(place(0, 2), place(0, 5), .Char))
@@ -131,7 +115,7 @@ test "v, V and Ctrl+V select, and the same key again stops" {
 }
 
 test "copying says what to copy" {
-    let text = sheet(3, ["hello world", "abc", "second line"])
+    let text = terminal_with(3, ["hello world", "abc", "second line"])
     let cases: [(str, CopyStep)] = [
         ("vwy", .Yank(selection_between(place(0, 2), place(0, 6), .Char))),
         ("vw\n", .Yank(selection_between(place(0, 2), place(0, 6), .Char))),
@@ -152,10 +136,10 @@ test "copying says what to copy" {
 }
 
 test "Escape takes back one thing at a time" {
-    let text = sheet(3, ["hello world"])
+    let text = terminal_with(3, ["hello world"])
     let m = CopyMode.start(place(0, 0), 0, text)
     let _ = press_all(mut m, "v3", text)
-    assert press_all(mut m, "\u{1b}", text) == .Moved && m.number == 0 && (m.mark is .Some(_))
+    assert press_all(mut m, "\u{1b}", text) == .Moved && m.count == 0 && (m.mark is .Some(_))
     let _ = press_all(mut m, "f", text)
     assert press_all(mut m, "\u{1b}", text) == .Moved && m.waiting == .Nothing && (m.mark is .Some(_))
     assert press_all(mut m, "\u{1b}", text) == .Moved && (m.mark is .None)
@@ -163,7 +147,7 @@ test "Escape takes back one thing at a time" {
 }
 
 test "Shift with the arrows selects as in a text field" {
-    let text = sheet(3, ["hello world", "abc"])
+    let text = terminal_with(3, ["hello world", "abc"])
     let m = CopyMode.start(place(0, 2), 0, text)
     let shift = rex.keys.Mods { shift: true }
     let _ = m.key(rex.keys.Press { key: .Right, mods: shift }, text)
@@ -181,7 +165,7 @@ priv fn russian(name: str, letter: u32, shift: bool) -> rex.keys.Press {
 }
 
 test "a keyboard in another script has the same commands and finds its own letters" {
-    let text = sheet(3, ["один мост", "abc"])
+    let text = terminal_with(3, ["один мост", "abc"])
     let m = CopyMode.start(place(0, 0), 0, text)
     let _ = m.key(russian("key_f", 0x430, false), text)
     let _ = m.key(russian("key_j", 0x43e, false), text)
@@ -191,7 +175,7 @@ test "a keyboard in another script has the same commands and finds its own lette
 }
 
 test "holding a key down repeats motions and nothing else" {
-    let text = sheet(3, ["hello world", "abc"])
+    let text = terminal_with(3, ["hello world", "abc"])
     let m = CopyMode.start(place(0, 0), 0, text)
     for press in [rex.keys.Press { key: .Char('v') }, rex.keys.Press { key: .Char('l') }, rex.keys.Press { key: .Char('y') }] {
         if press.key != .Char('y') { let _ = m.key(press, text) }
@@ -213,7 +197,7 @@ test "rows that leave the history take the cursor and the mark along" {
 }
 
 test "copy mode says what it is doing" {
-    let text = sheet(3, ["hello"])
+    let text = terminal_with(3, ["hello"])
     let m = CopyMode.start(place(0, 0), 0, text)
     assert m.describe(0) == "Copy mode"
     let _ = press_all(mut m, "V", text)
@@ -229,10 +213,10 @@ test "no keys take copy mode out of the history" {
     }
     let named: [rex.keys.Key] = [.Enter, .Backspace, .Left, .Right, .Up, .Down, .Home, .End, .PageUp, .PageDown, .Tab, .F3]
     verify.property(seed: 77, trials: 400) { mut t =>
-        let written = ["", "   ", "one two", "a.b(c)[d]{e}", "日本 語", "wrapped on\\", "))) (((", "x"]
+        let written = ["", "   ", "one two", "a.b(c)[d]{e}", "日本 語", "goes on in the next row", "))) (((", "x"]
         let lines: Vec<str> = []
         for _ in 0..t.pick(30) + 1 { lines.push(written[t.pick(written.len())].clone()) }
-        let text = sheet(t.pick(8) + 1, lines.view_of())
+        let text = written_in(t.pick(20) + 2, t.pick(8) + 1, lines.view_of())
         let m = CopyMode.start(place(t.pick(40), t.pick(40)), t.pick(40), text)
         let sound = true
         for _ in 0..t.pick(80) {
@@ -240,12 +224,13 @@ test "no keys take copy mode out of the history" {
             let key: rex.keys.Key = if t.pick(4) == 0 { named[t.pick(named.len)] } else { .Char(all[t.pick(all.len())]) }
             let step = m.key(rex.keys.Press { key, mods }, text)
             if t.pick(10) == 0 { m = m.after_loss(t.pick(5), text) }
-            sound = sound && m.cursor.row < text.row_count() && m.cursor.col < text.width() && text.letter(m.cursor.row, m.cursor.col) != TAIL
-                && m.top + text.height() <= text.row_count() && m.cursor.row >= m.top && m.cursor.row < m.top + text.height()
+            sound = sound && m.cursor.row < text.total_rows() && m.cursor.col < text.cols()
+                && letter_at(text, m.cursor.row, m.cursor.col) != WIDE_TAIL
+                && m.top + text.rows() <= text.total_rows() && m.cursor.row >= m.top && m.cursor.row < m.top + text.rows()
             let selected: Option<vt.Selection> = if step is .Yank(selection) { .Some(selection) } else { m.selection() }
             if selected is .Some(selection) {
-                sound = sound && selection.anchor.abs_row < text.row_count() && selection.focus.abs_row < text.row_count()
-                    && selection.anchor.col < text.width() && selection.focus.col < text.width()
+                sound = sound && selection.anchor.abs_row < text.total_rows() && selection.focus.abs_row < text.total_rows()
+                    && selection.anchor.col < text.cols() && selection.focus.col < text.cols()
             }
         }
         sound

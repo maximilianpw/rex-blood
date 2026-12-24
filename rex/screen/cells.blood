@@ -1,0 +1,104 @@
+namespace rex.screen
+
+/// `row` counts from the oldest line that is kept, so it changes when old lines go.
+@derive(Copy, Eq, Show)
+struct Place { row: u64, col: u64 }
+
+/// `row` counts the lines that are gone too, so it stays with its text.
+@derive(Copy, Eq, Show)
+struct Anchor { row: u64, col: u64 }
+
+fn Screen.lost_rows(s: Screen) -> u64 { screen_of(s.pane.term).evicted_rows }
+
+fn Screen.anchor(s: Screen, at: Place) -> Anchor { Anchor { row: at.row + s.lost_rows(), col: at.col } }
+
+fn Screen.place_of(s: Screen, at: Anchor) -> Place { without_rows(Place { row: at.row, col: at.col }, s.lost_rows()) }
+
+fn without_rows(p: Place, rows: u64) -> Place {
+    if p.row >= rows { Place { row: p.row - rows, col: p.col } } else { Place { row: 0, col: 0 } }
+}
+
+fn screen_of(term: vt.Terminal) -> view vt.Screen { if term.is_alt_screen() { term.alt } else { term.primary } }
+
+const WIDE_TAIL: u32 = 0xffff_ffff
+const CLUSTER: u32 = 0xfffd
+
+/// 0 where nothing was written, `WIDE_TAIL` on the second half of a wide letter, `CLUSTER` for one of several characters.
+fn letter_at(term: vt.Terminal, row: u64, col: u64) -> u32 {
+    let pages = screen_of(term).pages
+    if row >= pages.total_rows || col >= term.cols() { return 0 }
+    let at = pages.locate(row)
+    let page = at.page_id.to_u64()
+    // A compressed page has no cells to read.
+    let cell = if pages.pages[page].is_cold() { term.scrollback_cell(row, col) }
+        else { vt.Cell.from_raw(std.buf.get<u64>(pages.pages[page].cells, at.cell_off + col)) }
+    if cell.width_bits() == vt.WIDE_TAIL { return WIDE_TAIL }
+    let tag = cell.tag_bits()
+    if tag == vt.TAG_GRAPHEME { CLUSTER } else if tag == vt.TAG_CODEPOINT { cell.codepoint() } else { 0 }
+}
+
+fn wraps(term: vt.Terminal, row: u64) -> bool { row < term.total_rows() && screen_of(term).row_meta(row).is_wrapped() }
+
+fn line_size_of(term: vt.Terminal, row: u64) -> vt.LineSize {
+    if row < term.total_rows() { screen_of(term).row_meta(row).line_size() } else { .Single }
+}
+
+/// On a row of double width each letter covers two columns of the screen.
+fn written_col(col: u64, cols: u64, size: vt.LineSize) -> u64 {
+    if size == .Single { col } else { std.num.min(col / 2, vt.line_size_effective_cols(cols, size) - 1) }
+}
+
+fn is_blank(letter: u32) -> bool { letter == 0 || letter == ' ' }
+
+fn is_blank_row(term: vt.Terminal, row: u64) -> bool {
+    for col in 0..term.cols() { if !is_blank(letter_at(term, row, col)) { return false } }
+    true
+}
+
+fn first_written_col(term: vt.Terminal, row: u64) -> u64 {
+    for col in 0..term.cols() { if !is_blank(letter_at(term, row, col)) { return col } }
+    0
+}
+
+fn last_written_col(term: vt.Terminal, row: u64) -> u64 {
+    let col = term.cols()
+    while col > 0 {
+        col -= 1
+        if !is_blank(letter_at(term, row, col)) { return letter_start(term, Place { row, col }).col }
+    }
+    0
+}
+
+fn letter_start(term: vt.Terminal, p: Place) -> Place {
+    if p.col > 0 && letter_at(term, p.row, p.col) == WIDE_TAIL { Place { row: p.row, col: p.col - 1 } } else { p }
+}
+
+/// The place of the next letter, and whether a line ended before it.
+fn next_letter(term: vt.Terminal, p: Place) -> Option<(Place, bool)> {
+    let col = p.col + 1
+    if col < term.cols() && letter_at(term, p.row, col) == WIDE_TAIL { col += 1 }
+    if col < term.cols() { return .Some((Place { row: p.row, col }, false)) }
+    if p.row + 1 >= term.total_rows() { return .None }
+    .Some((Place { row: p.row + 1, col: 0 }, !wraps(term, p.row)))
+}
+
+fn previous_letter(term: vt.Terminal, p: Place) -> Option<(Place, bool)> {
+    if p.col > 0 { return .Some((letter_start(term, Place { row: p.row, col: p.col - 1 }), false)) }
+    if p.row == 0 { return .None }
+    .Some((letter_start(term, Place { row: p.row - 1, col: term.cols() - 1 }), !wraps(term, p.row - 1)))
+}
+
+/// Call it before reading a whole line: a compressed page is unpacked again for each cell that is read.
+fn Screen.unpack_line(mut s: Screen, row: u64) {
+    if s.pane.term.is_alt_screen() || s.pane.term.primary.pages.cold_count == 0 { return }
+    let first = row
+    while first > 0 && !is_packed(s.pane.term, first) && wraps(s.pane.term, first - 1) { first -= 1 }
+    let last = row
+    while !is_packed(s.pane.term, last) && wraps(s.pane.term, last) { last += 1 }
+    if is_packed(s.pane.term, first) || is_packed(s.pane.term, last) { s.pane.term.decompress_all_scrollback() }
+}
+
+priv fn is_packed(term: vt.Terminal, row: u64) -> bool {
+    let pages = screen_of(term).pages
+    row < pages.total_rows && pages.pages[pages.locate(row).page_id.to_u64()].is_cold()
+}
