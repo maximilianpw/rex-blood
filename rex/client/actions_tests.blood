@@ -122,12 +122,69 @@ test "another program closes what it names, without the window going there" {
         let w = open_world(three_tabs())
         w.asks = true
         w.effects = []
-        assert w.remote("pane.close", "{}", .Some("work"), .Some("c")).contains("\"result\":null")
-        assert w.remote("client.tab.close", "{}", .None, .Some("b")).contains("\"result\":null")
-        assert w.remote("session.close", "{}", .Some("notes"), .None).contains("\"result\":null")
-        assert w.remote("client.tab.close", "{}", .None, .None).contains("\"result\":null")
+        // It hears nothing while the person is asked.
+        assert w.remote("pane.close", "{}", .Some("work"), .Some("c")) == "0 replies"
+        assert w.remote("client.tab.close", "{}", .None, .Some("b")) == "0 replies"
+        assert w.remote("session.close", "{}", .Some("notes"), .None) == "0 replies"
+        assert w.remote("client.tab.close", "{}", .None, .None) == "0 replies"
         assert w.to_close() == [.Pane(w.pane_spot("c")), w.a_tab_of("w2"), w.a_whole("notes"), w.a_tab_of("w1")]
         assert w.window() == "w1"
+    }
+}
+
+test "another program hears of its action once it is done, or why it failed" {
+    provide { rex.link.Rex.Memory } {
+        let w = open_world(three_tabs())
+        w.servers[0].slow = ["session.new_window", "session.close_window"]
+        assert w.remote("client.tab.new", "{}", .None, .None) == "0 replies"
+        w.log = []
+        w.release(0)
+        assert w.asked("client.reply")[0].contains("\"result\":null")
+        w.servers[0].slow = ["session.close_window"]
+        assert w.remote("client.tab.close", "{}", .None, .Some("b")) == "0 replies"
+        w.log = []
+        w.release(0)
+        assert w.asked("client.reply")[0].contains("\"result\":null") && w.windows() == "w1 w3 window-new-1"
+        w.servers[0].broken = [("session.new_split", "no room"), ("session.close_window", "it is held open")]
+        assert w.remote("pane.split.right", "{}", .None, .None).contains("no room")
+        assert w.remote("client.tab.close", "{}", .None, .Some("c")).contains("it is held open")
+        // What only the window does is done by now.
+        assert w.remote("client.sidebar.toggle", "{}", .None, .None).contains("\"result\":null")
+    }
+}
+
+test "another program hears in time that the person or the server hasn't answered" {
+    provide { rex.link.Rex.Memory } {
+        let w = open_world(three_tabs())
+        w.asks = true
+        assert w.remote("client.tab.close", "{}", .None, .Some("b")) == "0 replies"
+        w.pass(8 * SECOND_NS)
+        assert w.asked("client.reply").is_empty()
+        w.pass(SECOND_NS)
+        let late = w.asked("client.reply")
+        assert late.len() == 1 && late[0].contains("refused") && late[0].contains("It hasn't been closed.")
+        w.servers[0].slow = ["session.new_window"]
+        assert w.remote("client.tab.new", "{}", .None, .None) == "0 replies"
+        w.pass(9 * SECOND_NS)
+        assert w.asked("client.reply")[0].contains("The Rex server hasn't answered yet")
+        // A connection takes its questions with it.
+        assert w.remote("client.tab.close", "{}", .None, .Some("c")) == "0 replies"
+        w.disconnect(0)
+        w.connect(0)
+        w.pass(10 * SECOND_NS)
+        assert w.asked("client.reply").is_empty()
+    }
+}
+
+test "another program marks and mutes the tab it names, without the window going there" {
+    provide { rex.link.Rex.Memory } {
+        let w = open_world(three_tabs())
+        assert w.remote("client.tab.unread", "{}", .None, .Some("b")).contains("\"result\":null")
+        assert w.remote("client.tab.mute", "{\"window_id\":\"w3\"}", .None, .None).contains("\"result\":null")
+        assert w.window() == "w1" && w.client.hosts()[0].sessions[0].tabs[2].muted
+        assert w.remote("client.tab.mute", "{\"window_id\":\"w8\"}", .None, .None).contains("There is no such tab.")
+        w.run_command(.GoToNextActivity)
+        assert w.window() == "w2"
     }
 }
 
@@ -223,5 +280,69 @@ test "arguments that aren't JSON are said to be wrong" {
         w.run()
         assert w.asked("client.action").is_empty()
         assert w.said() == ["The arguments for tidy can't be read."]
+    }
+}
+
+test "an action of this computer's config can reach the other hosts from a session here too" {
+    provide { rex.link.Rex.Memory } {
+        let w = two_configs()
+        w.go("work", .None)
+        w.log = []
+        let _ = w.type_key("f6")
+        let here = w.asked("client.action")
+        assert here.len() == 1 && here[0].contains("\"servers\":[{\"name\":\"forge\",\"id\":\"${w.servers[1].host.raw}\"}]") && !here[0].contains("\"server\":")
+        w.disconnect(1)
+        w.log = []
+        let _ = w.type_key("f6")
+        assert !w.asked("client.action")[0].contains("servers")
+    }
+}
+
+test "of two hosts with one name an action runs on the one on show" {
+    provide { rex.link.Rex.Memory } {
+        let twins = setup(["desk", "forge", "annex"])
+        twins.hosts[2].name = "forge"
+        let w = world_with(twins)
+        w.servers[0].keymap = a_keymap([a_binding("f6", "greet", "{}", .None)])
+        w.servers[0].keymap.actions = [rex.wire.ActionInfo { name: "greet", title: "Greet", kind: .Lua }]
+        w.start(0, two_panes())
+        w.start(1, [a_session("build", [a_tab("w8", leaf("y"))])])
+        w.start(2, [a_session("attic", [a_tab("w9", leaf("z"))])])
+        w.client.show(w.servers[2].host, "attic", .None, .None, w.now, mut w.effects)
+        w.run()
+        w.log = []
+        let _ = w.type_key("f6")
+        let asked = w.asked("client.action")
+        assert asked.len() == 1 && asked[0].contains("\"servers\":[{\"name\":\"forge\",\"id\":\"${w.servers[2].host.raw}\"}],\"server\":\"forge\"")
+    }
+}
+
+test "the config lets another host's programs in, one host at a time" {
+    provide { rex.link.Rex.Memory } {
+        let some = setup(["desk", "forge", "attic"])
+        some.config.hosts = [
+            rex.config.Host { name: "forge", address: endpoint("forge").format(), remote_control: true }
+            rex.config.Host { name: "attic", address: endpoint("attic").format() }
+        ]
+        let w = world_with(some)
+        w.start(0, two_panes())
+        w.start(1, [a_session("build", [a_tab("w8", leaf("y"))])])
+        w.start(2, [a_session("store", [a_tab("w9", leaf("z"))])])
+        w.log = []
+        w.happen(1, perform("client.sidebar.toggle", "{}", .None))
+        assert w.asked("client.reply")[0].contains("\"result\":null")
+        w.effects = []
+        w.happen(2, perform("client.sidebar.toggle", "{}", .None))
+        assert w.asked("client.reply")[0].contains("refused")
+        assert w.said() == ["A program on attic asked this window to run client.sidebar.toggle, and wasn't let. To let programs there do that, list that host in config.toml with remote_control = true."]
+        // It says so once a minute, however often it is asked.
+        w.happen(2, perform("client.sidebar.toggle", "{}", .None))
+        assert w.said().is_empty()
+        w.pass(61 * SECOND_NS)
+        w.effects = []
+        w.happen(2, perform("client.sidebar.toggle", "{}", .None))
+        assert w.said().len() == 1
+        w.happen(0, perform("client.sidebar.toggle", "{}", .None))
+        assert w.said() == ["A program on this computer asked this window to run client.sidebar.toggle, and wasn't let. To let programs here do that, set client.remote_control to true in config.toml."]
     }
 }

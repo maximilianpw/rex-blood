@@ -23,6 +23,7 @@ enum Purpose {
     Keymap { for_host: rex.link.HostId, step: Step }
     Hosts
     Sessions
+    Version
     /// `from` and `moves` say where the person was when they started it.
     Action { action: str, from: Option<Here>, moves: u64 }
     Foreign { asker: rex.link.HostId, call_id: str }
@@ -50,10 +51,11 @@ fn Client.on_answer(mut c: Client, host: rex.link.HostId, id: u64, move result: 
     let .Some(at) = c.calls.find_index { asked => asked.id == id } else { return }
     let .Some(asked) = c.calls.try_remove(at) else { return }
     let .Some(i) = c.host_at(host) else { return }
+    c.note_outcome(i, id, result)
     match asked.purpose {
-        .View { session } => c.on_view_answer(i, session, false, result, asked.clock)
+        .View { session } => c.on_view_answer(i, session, false, result, asked.clock, now)
         .Attach { session } => {
-            c.on_view_answer(i, session, true, result, asked.clock)
+            c.on_view_answer(i, session, true, result, asked.clock, now)
             c.close_attached(i, session, match result { .Ok(_) => .None, .Err(error) => .Some(error) }, now)
         }
         .Wish { session } => c.on_wish(i, session, id, result, now)
@@ -75,6 +77,7 @@ fn Client.on_answer(mut c: Client, host: rex.link.HostId, id: u64, move result: 
         .Keymap { for_host, step } => c.on_keymap(for_host, step, id, result, now)
         .Hosts => c.on_listed(result)
         .Sessions => c.on_sessions(i, result, asked.clock)
+        .Version => c.on_version(i, result)
         .Action { action, from, moves } => c.on_action(i, action, from, moves, result, now)
         .Foreign { asker, call_id } => c.on_foreign_answer(i, asker, call_id, result)
         .CopyPart { spot, id: copy, so_far } => c.on_copy_part(i, spot, copy, so_far, result)
@@ -88,6 +91,7 @@ fn Client.on_view_answer(
     attached: bool,
     result: Result<std.json.Value, rex.link.CallError>,
     clock: u64,
+    now: u64,
 ) needs { rex.link.Rex } {
     let .Some(j) = c.session_at(i, session) else { return }
     if attached { c.hosts[i].sessions[j].attached = .No } else { c.hosts[i].sessions[j].asking = false }
@@ -95,7 +99,8 @@ fn Client.on_view_answer(
         .Ok(value) => {
             let view = try { if attached { rex.wire.read_attached(value)? } else { rex.wire.read_view(value)? } } catch {
                 rex.wire.Malformed { why } => {
-                    c.say(.Error, "The server sent a session that can't be read: $why.")
+                    if c.hosts[i].sessions[j].failed == 0u32 { c.say(.Error, "The server sent a session that can't be read: $why.") }
+                    c.retry_view(i, j, now)
                     return
                 }
             }
@@ -105,8 +110,8 @@ fn Client.on_view_answer(
         .Err(.Refused(error)) => if error.status == 404 { c.on_session_gone(i, session) } else if attached {
             c.hosts[i].sessions[j].attached = .Refused
             c.say(.Error, "The session “${c.hosts[i].sessions[j].name()}” can't be opened: ${c.reason(i, .Refused(error.clone()))}")
-        },
-        .Err(.Lost) | .Err(.NotSent) | .Err(.TooLong) => {}
+        } else { c.retry_view(i, j, now) },
+        .Err(.Lost) | .Err(.NotSent) | .Err(.TooLong) => if !attached { c.retry_view(i, j, now) }
     }
 }
 

@@ -109,17 +109,30 @@ stay attached, so going back to one is instant.
 After a reconnect the old views stay until the new ones are there. Names, folders and programs told before the
 break stay on show too, but what is decided from them counts them as unknown until the server says them again.
 
+When a pane comes or goes in a session that this window is attached to, `rex.model.keep_even` says which splits
+to even out (`panes.autobalance`). A split that wasn't even before was dragged to where it is, and a new one that
+isn't in the middle was asked for like that, so both are left alone.
+
+A tab without a name of its own is called after its focused pane: the title a program set for itself, or else the
+program and its folder. The title counts as the shell's when the process that set it is the shell the terminal
+began with, or when that shell is back at its prompt (`tabs.prefer_generated_titles`).
+
 ## Closing
 
-A pane, a tab and a session all close one way. `Client.closing(command)` says what a command means now, with its
+A pane, a tab, a session and several panes or tabs all close one way. `Client.closing(command)` says what a command means now, with its
 IDs: a `Closing`. `Client.question(what)` says what to ask first, if anything, and `Client.close(what)` closes
 exactly that, wherever the focus is by then. A close that comes from a shortcut, a custom action or another
-program goes back to the window as `Effect.Close(what)`, so nothing gets around the question.
+program goes back to the window as `Effect.Close(what)`, so nothing gets around the question. Another program hears
+that it is done once the server has closed it, and after 9 seconds that nobody has agreed.
 
 The server keeps for undo only what a client closes in a session it is attached to, and only for that
 connection. A tab or a session in the background is therefore attached to first and closed once that is
 answered. When attaching fails it stays open. Undo offers only what this connection closed, and for no longer
-than the server keeps it.
+than the server keeps it. The message that something has closed names the shortcut in force for undo.
+
+With `tabs.closing_last = "close_session"` closing the last tab or its last pane is closing the session, with that
+question and that undo. A session whose programs have all ended by themselves is closed as well. One whose last tab
+moved elsewhere, or was closed by another client, stays.
 
 ## Input
 
@@ -164,15 +177,25 @@ all of them have said what they have.
 ## Actions, status and notifications
 
 - An action of `init.lua` runs on this computer's server when its config has it, wherever the session is, and
-  otherwise on the session's host. Only this computer's server may reach other hosts through the window.
+  otherwise on the session's host. Only this computer's server may reach other hosts through the window, and it
+  may from a session here too. "This computer's server" is one that is reached over a socket file.
 - What an action asks for afterwards happens in the pane it was started in. When that has gone or the person
   has turned elsewhere, it is left out, and a message says so.
-- Other programs may run actions in the window (`rex -C LABEL do ACTION`) only with `client.remote_control`. The
-  answer comes after a check that the pane and the session they name are there and that the action can run.
+- Other programs may run actions in the window (`rex -C LABEL do ACTION`) when they are clients of this
+  computer's own server ([decision 12](decisions/0012-remote-control.md)), and those of another host only with
+  `remote_control` at that host. Being refused shows in the window, once a minute per host. The answer comes after a check that the pane and the session they name are there and that the action can run.
 - The status of a program comes from events. What happened before a connection is read once per terminal, the
-  session on show first, at most 3 reads at a time per host.
+  session on show first, at most 3 reads at a time per host. A read that fails is tried again, later each time,
+  and after an `event_dropped` everything is read again. An answer never undoes an event that came after the
+  question, record by record.
 - A pane notifies only while the person isn't looking at it: at most once in 2 seconds with the newest text,
-  and 8 times a minute per host. The rest is summed up in one notification.
+  and 8 times a minute per host. The rest is summed up in one notification. It is taken back
+  (`Effect.Withdraw`) when the person looks at the pane, the program stops asking or the pane goes.
+- The program in the focused pane is told that it got or lost the focus (`block.event` focus) when the window, the
+  tab or the pane changes. A panel over the window changes nothing.
+- `TabRow`, `PaneRow` and `MinimizedRow` carry what the program says about its state, and the first two also its
+  name and since when. The start is known only for a state that an event told. A `HostRow` sums up its sessions,
+  and keeps why the host was away while it is connecting again.
 - Only the focused pane of the focused window may set the clipboard.
 
 ## The desktop

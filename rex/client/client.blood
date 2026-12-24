@@ -12,8 +12,10 @@ pub struct Spot {
 pub struct HostSetup {
     pub name: str
     pub endpoint: rex.wire.Endpoint
+    /// This computer's own server. It only counts for one that is reached over a socket file.
     pub local: bool
-    /// Lets other clients of that server run actions in this one.
+    /// Lets other programs on this computer run actions here. Whether those on another host may is in
+    /// the config's list of hosts.
     pub remote_control: bool
 }
 
@@ -67,6 +69,8 @@ pub enum Effect {
     Close(Closing)
     /// A desktop notification about a pane.
     Notify { spot: Spot, notice: rex.model.Notice }
+    /// The notification about this pane no longer matters. The pane may be in another session by now.
+    Withdraw { spot: Spot }
     /// Something to tell the person inside the window. A plain sentence.
     Say { text: str, tone: Tone }
     /// Text a program put on the clipboard. The caller applies the clipboard setting.
@@ -89,6 +93,9 @@ pub struct Client {
     priv history: Vec<(str, str)>
     priv stage: Option<Stage> = .None
     priv focused: bool = false
+    /// Something of the window's own has the keyboard, such as the palette.
+    priv covered: bool = false
+    priv focus_told: rex.model.FocusTold
     priv colors: Option<rex.wire.ask.Theme> = .None
     priv panes: Vec<Pane> = []
     priv calls: Vec<Asked> = []
@@ -100,7 +107,12 @@ pub struct Client {
     /// Goes up whenever another tab is on show, to tell which panes were shown last.
     priv turn: u64 = 0
     priv on_show: Option<Tabspot> = .None
+    priv sought: Option<Sought> = .None
     priv visits: Visits = Visits {}
+    /// The tab on show, when the person has marked it as unread.
+    priv left_unread: Option<Tabspot> = .None
+    priv choosing: Option<Choosing> = .None
+    priv performed: Vec<Performed> = []
     /// The shortcuts for a host whose server hasn't said.
     priv local_keys: rex.keys.Table
     priv local_in_force: Vec<rex.wire.Binding>
@@ -111,6 +123,8 @@ pub struct Client {
     /// What was closed and can still be brought back, and since when.
     priv closed: Vec<(Closing, u64)> = []
     priv leaving: Vec<Leaving> = []
+    /// What the server has closed and can bring back, and the person hasn't been told of.
+    priv just_closed: Vec<str> = []
     priv prompts: Vec<(str, rex.link.HostId)> = []
     priv now: u64
     priv next_host: u32 = 1u32
@@ -140,6 +154,7 @@ pub fn Client.new(move setup: Setup, now: u64) -> Client needs { rex.link.Rex } 
         local_in_force: in_force(keymap, local_keys)
         local_keys
         matcher: rex.keys.Matcher.new()
+        focus_told: rex.model.FocusTold.new()
         now
     }
     for host in hosts { c.add_host(host, true) }
@@ -177,6 +192,7 @@ pub fn Client.on_link(mut c: Client, move event: rex.link.Event, now: u64, mut e
 /// Pacing, late answers and everything else that waits. Call it when `deadline` passes, or more often.
 pub fn Client.tick(mut c: Client, now: u64, mut effects: Vec<Effect>) needs { rex.link.Rex } {
     c.expire_awaited(now)
+    c.pace_views(now)
     c.pace_wishes(now)
     c.pace_sizes(now)
     c.notice_slow(now)
@@ -184,6 +200,7 @@ pub fn Client.tick(mut c: Client, now: u64, mut effects: Vec<Effect>) needs { re
     c.forget_closed(now)
     c.pump_reads(now)
     c.pump_notices(now)
+    c.answer_performed(now)
     c.finish(now, mut effects)
 }
 
@@ -191,12 +208,15 @@ pub fn Client.deadline(c: Client) -> Option<u64> {
     if c.dirty || c.unsettled || !c.effects.is_empty() { return .Some(0) }
     let next: Option<u64> = .None
     if c.awaiting is .Some(awaited) { next = sooner(next, awaited.until) }
+    if c.sought is .Some(sought) { next = sooner(next, sought.until) }
+    next = sooner_of(next, c.views_due())
     next = sooner_of(next, c.wishes_due())
     next = sooner_of(next, c.sizes_due())
     next = sooner_of(next, c.opening_due())
     next = sooner_of(next, c.keymaps_due())
     next = sooner_of(next, c.closed_due())
     next = sooner_of(next, c.reads_due())
+    next = sooner_of(next, c.performed_due())
     sooner_of(next, c.notices_due())
 }
 
@@ -208,6 +228,8 @@ fn sooner_of(a: Option<u64>, b: Option<u64>) -> Option<u64> { match b { .Some(at
 
 /// Gives every terminal back, for when the window closes. The programs in them keep running.
 pub fn Client.leave(mut c: Client) needs { rex.link.Rex } {
+    c.focused = false
+    c.tell_focus()
     c.disown_all()
     for host in c.hosts { if host.endpoint is .Some(_) { rex.link.Rex.close(host.id) } }
     c.hosts.clear()
@@ -231,6 +253,14 @@ pub fn Client.set_focused(mut c: Client, focused: bool, now: u64) needs { rex.li
     c.claim_all = focused
     c.touch()
     c.settle(now)
+}
+
+/// Whether something of the window's own has the keyboard, such as the palette. Programs that follow the
+/// focus are told at the next `tick`.
+pub fn Client.set_covered(mut c: Client, covered: bool) {
+    if c.covered == covered { return }
+    c.covered = covered
+    c.unsettled = true
 }
 
 /// The colours of terminals this client owns. `.None` leaves the server's.
@@ -258,6 +288,7 @@ fn Client.finish(mut c: Client, now: u64, mut effects: Vec<Effect>) needs { rex.
 /// Brings what is attached, owned and sized in line with what is on show.
 fn Client.settle(mut c: Client, now: u64) needs { rex.link.Rex } {
     c.now = now
+    c.pursue(now)
     if !c.unsettled { return }
     c.unsettled = false
     c.choose_session()
@@ -265,9 +296,11 @@ fn Client.settle(mut c: Client, now: u64) needs { rex.link.Rex } {
     c.keep_panes(now)
     c.claim_visible()
     c.fit_panes(now)
+    c.tell_focus()
     c.end_holds()
     c.forget_left()
     c.see()
+    c.withdraw_gone()
     c.note_visit()
     c.pump_reads(now)
     if c.run_ahead(now) { c.settle(now) }

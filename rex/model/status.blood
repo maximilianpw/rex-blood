@@ -33,6 +33,9 @@ pub fn Word.urgency(word: Word) -> Urgency {
     }
 }
 
+/// Whether a program waits for the person.
+pub fn Word.asks(word: Word) -> bool { word is .NeedsApproval | .Question | .NeedsSignIn | .NeedsInput }
+
 /// Most pressing first.
 priv fn Word.rank(word: Word) -> u64 {
     match word {
@@ -69,6 +72,8 @@ priv struct Held {
     priv message: str
     /// When the state began, in the pane's `clock`.
     priv since: u64
+    /// The same on the monotonic clock, or 0 when it had begun before anyone here listened.
+    priv began: u64
     priv live: bool
 }
 
@@ -87,9 +92,12 @@ pub struct PaneStatus {
     priv program: str = ""
     priv bell: bool = false
     priv unseen_done: bool = false
+    /// Something happened that is news to the person, whatever has become of it since, or they marked it so.
+    priv unread: bool = false
     /// Whether an event, not a read, last changed the state.
     priv changed_live: bool = false
     priv clock: u64 = 0
+    priv now: u64 = 0
 }
 
 pub fn PaneStatus.new() -> PaneStatus { PaneStatus {} }
@@ -136,11 +144,12 @@ pub fn PaneStatus.apply(mut status: PaneStatus, event: rex.wire.BlockEvent, live
     }
 }
 
-/// Takes in a full read of the terminal's records.
-pub fn PaneStatus.replace(mut status: PaneStatus, records: Vec<rex.wire.StatusRecord>) {
+/// Takes in a full read of the terminal's records. Events have told of those in `newer` since it was
+/// asked for, so they stay as they are.
+pub fn PaneStatus.replace(mut status: PaneStatus, records: Vec<rex.wire.StatusRecord>, newer: Vec<str>) {
     let before = status.state()
-    status.records.retain { held => records.any { record => record.id == held.id } }
-    for record in records { status.hold(record, false) }
+    status.records.retain { held => newer.contains(held.id) || records.any { record => record.id == held.id } }
+    for record in records { if !newer.contains(record.id) { status.hold(record, false) } }
     status.settle(before, false)
 }
 
@@ -148,13 +157,18 @@ pub fn PaneStatus.replace(mut status: PaneStatus, records: Vec<rex.wire.StatusRe
 pub fn PaneStatus.seen(mut status: PaneStatus) {
     status.bell = false
     status.unseen_done = false
+    status.unread = false
 }
 
 priv fn PaneStatus.hold(mut status: PaneStatus, record: rex.wire.StatusRecord, live: bool) {
     let since = status.clock
+    let began = if live { status.now } else { 0 }
     let known = status.records.find_index { held => held.id == record.id }
     if known is .Some(i) {
-        if status.records[i].state == record.state { since = status.records[i].since }
+        if status.records[i].state == record.state {
+            since = status.records[i].since
+            began = status.records[i].began
+        }
         let _ = status.records.try_remove(i)
     } else if status.records.len() >= MAX_RECORDS {
         let _ = status.records.try_remove(0)
@@ -172,6 +186,7 @@ priv fn PaneStatus.hold(mut status: PaneStatus, record: rex.wire.StatusRecord, l
         app: clean_text(record.app, MAX_NAME)
         message: if message.is_empty() { clean_text(record.title, MAX_MESSAGE) } else { message }
         since
+        began
         live
     })
 }
@@ -180,6 +195,7 @@ priv fn PaneStatus.settle(mut status: PaneStatus, before: rex.wire.ProgramState,
     let now = status.state()
     if now == before { return }
     status.changed_live = live
+    if news(before, status) is .Some(.Blocked | .Error | .Done) { status.unread = true }
     if now is .Working | .Blocked {
         status.unseen_done = false
     } else if news(before, status) is .Some(.Done) {
@@ -223,11 +239,15 @@ pub struct Activity {
     pub kind: rex.wire.BlockedKind = .Unstated
     /// What the program that decides the state says about it, or empty.
     pub message: str = ""
+    /// When that state began, on the monotonic clock. 0 when nobody here knows.
+    pub since: u64 = 0
     /// That program's name, or else what the focused pane runs. Empty when unknown.
     pub program: str = ""
     pub progress: Option<Progress> = .None
     pub bell: bool = false
     pub unseen_done: bool = false
+    /// Something happened that the person hasn't looked at, or they marked it so.
+    pub unread: bool = false
     /// The person asked not to hear about this tab.
     pub muted: bool = false
 }
@@ -238,9 +258,13 @@ pub struct StatusBook {
     priv panes: Map<str, PaneStatus>
     /// Runs through all panes, so the newest state of a tab is known.
     priv clock: u64
+    priv now: u64
 }
 
-pub fn StatusBook.new() -> StatusBook { StatusBook { panes: Map.new(), clock: 0 } }
+pub fn StatusBook.new() -> StatusBook { StatusBook { panes: Map.new(), clock: 0, now: 0 } }
+
+/// The time of what is taken in from here on, on the monotonic clock.
+pub fn StatusBook.set_time(mut book: StatusBook, now: u64) { book.now = now }
 
 /// A copy of one pane's status, to compare with `notice` after the next event.
 pub fn StatusBook.pane(book: StatusBook, block_id: str) -> PaneStatus {
@@ -249,21 +273,23 @@ pub fn StatusBook.pane(book: StatusBook, block_id: str) -> PaneStatus {
 
 pub fn StatusBook.apply(mut book: StatusBook, block_id: str, event: rex.wire.BlockEvent, live: bool) {
     let clock = book.clock
+    let now = book.now
     let i = book.panes.ensure_str(block_id, PaneStatus.new())
     book.panes.with_value_mut(i) { mut status =>
         status.clock = clock
+        status.now = now
         status.apply(event, live)
         clock = status.clock
     }
     book.clock = clock
 }
 
-pub fn StatusBook.replace(mut book: StatusBook, block_id: str, records: Vec<rex.wire.StatusRecord>) {
+pub fn StatusBook.replace(mut book: StatusBook, block_id: str, records: Vec<rex.wire.StatusRecord>, newer: Vec<str>) {
     let clock = book.clock
     let i = book.panes.ensure_str(block_id, PaneStatus.new())
     book.panes.with_value_mut(i) { mut status =>
         status.clock = clock
-        status.replace(records)
+        status.replace(records, newer)
         clock = status.clock
     }
     book.clock = clock
@@ -279,16 +305,26 @@ pub fn StatusBook.seen(mut book: StatusBook, tab: rex.wire.Tab) {
     }
 }
 
-pub fn StatusBook.tab(book: StatusBook, tab: rex.wire.Tab, muted: bool) -> Activity {
+/// Marks the tab as one to come back to, on this block of it or else on the focused one.
+pub fn StatusBook.mark_unread(mut book: StatusBook, tab: rex.wire.Tab, block_id: Option<str>) {
+    let i = book.panes.ensure_str(block_id ?? focused_block(tab), PaneStatus.new())
+    book.panes.with_value_mut(i) { mut status => status.unread = true }
+}
+
+priv fn focused_block(tab: rex.wire.Tab) -> str {
     let blocks = blocks_of(tab)
-    let focused = match tab.focused_block_id {
+    match tab.focused_block_id {
         .Some(id) if blocks.contains(id) => id.clone()
         .Some(_) | .None => blocks.get_cloned(0) ?? ""
     }
-    fold(book, blocks, focused, muted)
 }
 
-pub fn StatusBook.block(book: StatusBook, block_id: str) -> Activity { fold(book, [block_id.clone()], block_id, false) }
+pub fn StatusBook.tab(book: StatusBook, tab: rex.wire.Tab, muted: bool) -> Activity {
+    fold(book, blocks_of(tab), focused_block(tab), muted)
+}
+
+/// What these panes amount to together, the first of them as the focused one.
+pub fn StatusBook.blocks(book: StatusBook, block_ids: Vec<str>) -> Activity { fold(book, block_ids, block_ids.get_cloned(0) ?? "", false) }
 
 priv fn fold(book: StatusBook, blocks: Vec<str>, focused: str, muted: bool) -> Activity {
     let out = Activity { muted }
@@ -301,12 +337,14 @@ priv fn fold(book: StatusBook, blocks: Vec<str>, focused: str, muted: bool) -> A
         }
         out.bell = out.bell || status.bell
         out.unseen_done = out.unseen_done || status.unseen_done
+        out.unread = out.unread || status.unread
         if block_id == focused { out.program = status.program.clone() }
     }
     if top is .Some(held) {
         out.state = held.state
         out.kind = held.kind
         out.message = held.message.clone()
+        out.since = held.began
         if !held.app.is_empty() { out.program = held.app.clone() }
         if out.progress is .None && held.state == .Working && held.percent.is_some() {
             out.progress = .Some(Progress { stage: .Running, percent: held.percent })
@@ -364,7 +402,7 @@ priv fn need_of(tab: Activity) -> Option<Need> {
     if tab.muted { return .None }
     if tab.state == .Blocked { return .Some(.Answer) }
     if tab.state == .Error || tab.progress is .Some(progress) && progress.stage == .Failed { return .Some(.Repair) }
-    if tab.unseen_done { .Some(.Look) } else { .None }
+    if tab.unseen_done || tab.unread { .Some(.Look) } else { .None }
 }
 
 /// How many tabs wait for the person.
@@ -374,7 +412,7 @@ pub fn needs_you(tabs: Vec<Activity>) -> u64 { tabs.count { tab => need_of(tab) 
 pub fn errors(tabs: Vec<Activity>) -> u64 { tabs.count { tab => need_of(tab) == .Some(.Repair) } }
 
 /// The tab to go to next, looking onward from `current` and round again: first those that wait for
-/// the person, then failed ones, then finished ones nobody has seen. Never `current` itself.
+/// the person, then failed ones, then unread ones. Never `current` itself.
 pub fn next_needing(tabs: Vec<Activity>, current: Option<u64>) -> Option<u64> {
     let count = tabs.len()
     let start = match current { .Some(i) if i < count => i + 1, .Some(_) | .None => 0 }
@@ -410,7 +448,7 @@ pub enum Audience {
     Muted,
 }
 
-/// Where a notification comes from, in words. `host` is empty on this computer.
+/// Where a notification comes from, in words. `host` is empty when there is only this computer.
 @derive(Eq, Show)
 pub struct Origin {
     pub tab: str
@@ -442,8 +480,9 @@ pub fn notice(before: PaneStatus, after: PaneStatus, origin: Origin, audience: A
     if !wanted { return .None }
     let message = match after.deciding() { .Some(held) => held.message.clone(), .None => "" }
     let who = teller(before, after)
-    let name = if who.is_empty() { clean_text(origin.tab, MAX_TITLE) } else { who }
-    .Some(Notice { word: .Some(word), summary: "${name} · ${word.text()}", body: with_place(message, origin) })
+    let tab = clean_text(origin.tab, MAX_TITLE)
+    let name = if who.is_empty() { tab } else { who }
+    .Some(Notice { word: .Some(word), summary: "${name} · ${word.text()}", body: with_place(message, origin, name) })
 }
 
 /// The program a change is about. One that took its record away is known only from before.
@@ -460,11 +499,14 @@ pub fn message_notice(title: str, body: str, origin: Origin, audience: Audience,
     let text = clean_text(body, MAX_MESSAGE)
     if heading.is_empty() && text.is_empty() { return .None }
     let summary = if heading.is_empty() { clean_text(origin.tab, MAX_TITLE) } else { heading }
-    .Some(Notice { word: .None, summary, body: with_place(text, origin) })
+    .Some(Notice { word: .None, summary, body: with_place(text, origin, summary) })
 }
 
-priv fn with_place(message: str, origin: Origin) -> str {
+/// The tab is left out when `summary` or the session says the same.
+priv fn with_place(message: str, origin: Origin, summary: str) -> str {
+    let tab = clean_text(origin.tab, MAX_TITLE)
     let session = clean_text(origin.session, MAX_TITLE)
     let host = clean_text(origin.host, MAX_TITLE)
-    joined([message.clone(), joined([session, host], " · ")], "\n")
+    let place: Vec<str> = [if tab == session || tab == summary { "" } else { tab }, session, host]
+    joined([message.clone(), joined(place, " · ")], "\n")
 }

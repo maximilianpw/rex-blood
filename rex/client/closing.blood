@@ -6,6 +6,9 @@ pub enum Closing {
     Pane(Spot)
     Tab { host: rex.link.HostId, session: str, window: str }
     Session { host: rex.link.HostId, session: str }
+    /// Several at once, after one question. Each can be brought back by itself.
+    Tabs { host: rex.link.HostId, session: str, windows: Vec<str> }
+    Panes { host: rex.link.HostId, session: str, blocks: Vec<str> }
 }
 
 /// A question to ask before something happens.
@@ -28,6 +31,7 @@ struct Leaving {
     kept_from: Option<u64> = .None
     /// The view that no longer has it. `.None` until the server says.
     revision: Option<u64> = .None
+    name: str
 }
 
 /// The server forgets what was closed after about this long, whatever the config says.
@@ -35,10 +39,10 @@ priv const UNDO_LIMIT: u32 = 60u32
 
 /// The commands that close a pane, a tab or a session. None of them does it by itself: each gives
 /// `Effect.Close`.
-fn is_closing(command: rex.keys.Command) -> bool { command is .ClosePane | .CloseTab | .CloseSession | .Close }
+fn is_closing(command: rex.keys.Command) -> bool { command is .ClosePane | .CloseTab | .CloseSession | .Close | .CloseOtherTabs | .CloseOtherPanes }
 
 /// What a close command would close now. `.None` for other commands or with nothing there.
-pub fn Client.closing(c: Client, command: rex.keys.Command) -> Option<Closing> { c.here()?.closing(command) }
+pub fn Client.closing(c: Client, command: rex.keys.Command) -> Option<Closing> { c.closing_at(c.here()?, command) }
 
 /// Where a person was when they asked for something. It says what "this pane" meant to them.
 @derive(Eq, Show)
@@ -55,7 +59,8 @@ fn Client.here(c: Client) -> Option<Here> {
     .Some(Here { host: c.hosts[i].id, session: c.hosts[i].sessions[j].id.clone(), window: c.window_on_show(), block })
 }
 
-fn Here.closing(here: Here, command: rex.keys.Command) -> Option<Closing> {
+/// What a close command would close for a person at `here`.
+fn Client.closing_at(c: Client, here: Here, command: rex.keys.Command) -> Option<Closing> {
     let host = here.host
     let session = here.session.clone()
     let window = here.window.clone()
@@ -64,20 +69,49 @@ fn Here.closing(here: Here, command: rex.keys.Command) -> Option<Closing> {
         .ClosePane => .Some(.Pane(Spot { host, session, block: block? }))
         .CloseTab => .Some(.Tab { host, session, window: window? })
         .CloseSession => .Some(.Session { host, session })
-        .Close => if block is .Some(_) { here.closing(.ClosePane) } else { here.closing(.CloseTab) }
+        .Close => c.closing_at(here, if block is .Some(_) { .ClosePane } else { .CloseTab })
+        .CloseOtherTabs | .CloseOtherPanes => {
+            let i = c.host_at(host)?
+            let view = c.shown_view(i, c.session_at(i, session)?)?
+            let kept = tab_index(view, window?)?
+            if command is .CloseOtherTabs {
+                let windows = [tab.window_id.clone() for tab in view.tabs if tab.window_id != view.tabs[kept].window_id]
+                return if windows.is_empty() { .None } else { .Some(.Tabs { host, session, windows }) }
+            }
+            let focused = block?
+            let blocks = [other.clone() for other in rex.model.blocks_of(view.tabs[kept]) if other != focused]
+            if blocks.is_empty() { .None } else { .Some(.Panes { host, session, blocks }) }
+        }
         _ => .None
     }
 }
 
+/// The single things that this closes.
+fn Closing.parts(what: Closing) -> Vec<Closing> {
+    match what {
+        .Tabs { host, session, windows } => [.Tab { host, session: session.clone(), window: window.clone() } for window in windows]
+        .Panes { host, session, blocks } => [.Pane(Spot { host, session: session.clone(), block: block.clone() }) for block in blocks]
+        .Pane(_) | .Tab { .. } | .Session { .. } => [what.clone()]
+    }
+}
+
 fn Closing.host(what: Closing) -> rex.link.HostId {
-    match what { .Pane(spot) => spot.host, .Tab { host, .. } => host, .Session { host, .. } => host }
+    match what {
+        .Pane(spot) => spot.host
+        .Tab { host, .. } | .Session { host, .. } | .Tabs { host, .. } | .Panes { host, .. } => host
+    }
 }
 
 fn Closing.session(what: Closing) -> str {
-    match what { .Pane(spot) => spot.session.clone(), .Tab { session, .. } => session.clone(), .Session { session, .. } => session.clone() }
+    match what {
+        .Pane(spot) => spot.session.clone()
+        .Tab { session, .. } | .Session { session, .. } | .Tabs { session, .. } | .Panes { session, .. } => session.clone()
+    }
 }
 
-priv fn Closing.noun(what: Closing) -> str { match what { .Pane(_) => "pane", .Tab { .. } => "tab", .Session { .. } => "session" } }
+priv fn Closing.noun(what: Closing) -> str {
+    match what { .Pane(_) => "pane", .Tab { .. } => "tab", .Session { .. } => "session", .Tabs { .. } => "tabs", .Panes { .. } => "panes" }
+}
 
 /// The host and the session that have it. `.None` when it has gone.
 fn Client.place_of(c: Client, what: Closing) -> Option<(u64, u64)> {
@@ -87,6 +121,7 @@ fn Client.place_of(c: Client, what: Closing) -> Option<(u64, u64)> {
         .Session { .. } => true
         .Pane(spot) => find_block(c.shown_view(i, j)?, spot.block) is .Some(_)
         .Tab { window, .. } => tab_index(c.shown_view(i, j)?, window) is .Some(_)
+        .Tabs { .. } | .Panes { .. } => what.parts().any({ part => c.place_of(part) is .Some(_) })
     }
     if there { .Some((i, j)) } else { .None }
 }
@@ -94,7 +129,8 @@ fn Client.place_of(c: Client, what: Closing) -> Option<(u64, u64)> {
 priv fn Client.is_leaving(c: Client, what: Closing) -> bool { c.leaving.any { leaving => leaving.what == what } }
 
 /// What to ask first, when the config wants that. `.None` also when it has gone or is being closed.
-pub fn Client.question(c: Client, what: Closing) -> Option<Confirm> {
+pub fn Client.question(c: Client, asked: Closing) -> Option<Confirm> {
+    let what = c.with_session(asked)
     let (i, j) = c.place_of(what)?
     if !c.asks(i, j, what) { return .None }
     let running = c.running_in(i, j, what)
@@ -102,8 +138,19 @@ pub fn Client.question(c: Client, what: Closing) -> Option<Confirm> {
         .Pane(spot) => ("Close “${c.name_of(i, j, spot.block)}”?", "Close Pane")
         .Tab { window, .. } => ("Close the tab “${c.name_of_tab(i, j, window)}”?", "Close Tab")
         .Session { .. } => ("Close the session “${c.hosts[i].sessions[j].name()}”?", "Close Session")
+        .Tabs { windows, .. } => if windows.len() == 1 { ("Close the other tab?", "Close Tab") } else { ("Close the ${windows.len()} other tabs?", "Close Tabs") }
+        .Panes { blocks, .. } => if blocks.len() == 1 { ("Close the other pane?", "Close Pane") } else { ("Close the ${blocks.len()} other panes?", "Close Panes") }
     }
-    .Some(Confirm { title, body: "${running.sentence()} ${c.undo_sentence()}", accept, destructive: true })
+    .Some(Confirm { title, body: "${running.sentence()} ${c.undo_sentence(what.parts().len() > 1)}", accept, destructive: true })
+}
+
+/// The session instead of the last tab or the last pane in it, when the config wants it to go too.
+priv fn Client.with_session(c: Client, what: Closing) -> Closing {
+    if c.config.tabs.closing_last != .CloseSession { return what.clone() }
+    let .Some((i, j)) = c.place_of(what) else { return what.clone() }
+    let .Some(view) = c.shown_view(i, j) else { return what.clone() }
+    let is_last = view.tabs.len() == 1 && match what { .Tab { .. } => true, .Pane(_) => rex.model.blocks_of(view.tabs[0]).len() == 1, _ => false }
+    if is_last { .Session { host: what.host(), session: what.session() } } else { what.clone() }
 }
 
 /// Whether the config wants a question before this closes.
@@ -122,22 +169,23 @@ fn Client.asks(c: Client, i: u64, j: u64, what: Closing) -> bool {
 fn Client.name_of(c: Client, i: u64, j: u64, block: str) -> str {
     let .Some(view) = c.shown_view(i, j) else { return "" }
     let .Some((t, l, b)) = find_block(view, block) else { return "" }
-    c.hosts[i].sessions[j].pane_name(view.tabs[t].layers[l].blocks[b])
+    c.hosts[i].sessions[j].pane_name(view.tabs[t].layers[l].blocks[b], c.naming(i))
 }
 
 priv fn Client.name_of_tab(c: Client, i: u64, j: u64, window: str) -> str {
     let .Some(view) = c.shown_view(i, j) else { return "" }
     let .Some(t) = tab_index(view, window) else { return "" }
-    c.hosts[i].sessions[j].tab_name(view.tabs[t])
+    c.hosts[i].sessions[j].tab_name(view.tabs[t], c.naming(i))
 }
 
-priv fn Client.undo_sentence(c: Client) -> str {
-    match c.undo_seconds() {
-        0u32 => "It can't be brought back."
-        1u32 => "You can bring it back for 1 second."
-        60u32 => "You can bring it back for 1 minute."
-        seconds => "You can bring it back for $seconds seconds."
+priv fn Client.undo_sentence(c: Client, several: bool) -> str {
+    let time = match c.undo_seconds() {
+        0u32 => return if several { "They can't be brought back." } else { "It can't be brought back." }
+        1u32 => "1 second"
+        60u32 => "1 minute"
+        seconds => "$seconds seconds"
     }
+    if several { "You can bring them back one by one for $time." } else { "You can bring it back for $time." }
 }
 
 /// What closing something stops.
@@ -165,39 +213,36 @@ fn Running.sentence(running: Running) -> str {
     if parts.is_empty() { "$last will be stopped." } else { "${std.text.join(parts, ", ")} and $last will be stopped." }
 }
 
-priv const SHELLS: [str; 14] = ["sh", "bash", "zsh", "fish", "dash", "ash", "ksh", "mksh", "tcsh", "csh", "nu", "elvish", "xonsh", "pwsh"]
-
 priv fn Client.running_in(c: Client, i: u64, j: u64, what: Closing) -> Running {
     let running = Running {}
     let .Some(view) = c.shown_view(i, j) else { return Running { unknown: true } }
-    let blocks: Vec<str> = match what {
-        .Pane(spot) => [spot.block.clone()]
-        .Tab { window, .. } => match tab_index(view, window) { .Some(t) => rex.model.blocks_of(view.tabs[t]), .None => [] }
-        .Session { .. } => all_blocks(view)
-    }
-    for block in blocks {
+    for block in blocks_in(view, what) {
         if c.pane_of(c.hosts[i].id, block) is .Some(p) && c.panes[p].exited { continue }
         let facts = c.hosts[i].sessions[j].facts.get_view(block)
         let program = if facts is .Some(known) && known.program_at > 0 { rex.model.clean_text(known.program, 40) } else { "" }
-        if program.is_empty() { running.unknown = true } else if SHELLS.any({ shell => shell == program }) { running.shells = true } else if !running.names.contains(program) {
+        if program.is_empty() { running.unknown = true } else if rex.wire.is_shell(program) { running.shells = true } else if !running.names.contains(program) {
             running.names.push(program)
         }
     }
     running
 }
 
-priv fn all_blocks(view: rex.wire.View) -> Vec<str> {
+priv fn blocks_in(view: rex.wire.View, what: Closing) -> Vec<str> {
     let blocks: Vec<str> = []
-    for tab in view.tabs { for block in rex.model.blocks_of(tab) { blocks.push(block.clone()) } }
+    match what {
+        .Pane(spot) => blocks.push(spot.block.clone())
+        .Tab { window, .. } => if tab_index(view, window) is .Some(t) { blocks = rex.model.blocks_of(view.tabs[t]) }
+        .Session { .. } => for tab in view.tabs { blocks.append_move(rex.model.blocks_of(tab)) }
+        .Tabs { .. } | .Panes { .. } => for part in what.parts() { blocks.append_move(blocks_in(view, part)) }
+    }
     blocks
 }
 
 /// Closes exactly that, or says that it has gone. It needn't be on show, and isn't shown first.
 pub fn Client.close(mut c: Client, what: Closing, now: u64, mut effects: Vec<Effect>) needs { rex.link.Rex } {
     c.now = now
-    if c.place_of(what) is .Some((i, j)) { c.start_closing(i, j, what, now) } else {
-        c.say(.Info, "The ${what.noun()} has closed already.")
-    }
+    if c.place_of(what) is .None { c.say(.Info, "The ${what.noun()} ${if what is .Tabs { .. } | .Panes { .. } { "have" } else { "has" }} closed already.") }
+    for part in what.parts() { if c.place_of(part) is .Some((i, j)) { c.start_closing(i, j, c.with_session(part), now) } }
     c.finish(now, mut effects)
 }
 
@@ -207,7 +252,12 @@ priv fn Client.start_closing(mut c: Client, i: u64, j: u64, what: Closing, now: 
         return
     }
     if c.is_leaving(what) { return }
-    c.leaving.push(Leaving { what: what.clone() })
+    let name = match what {
+        .Pane(spot) => c.name_of(i, j, spot.block)
+        .Tab { window, .. } => c.name_of_tab(i, j, window)
+        _ => c.hosts[i].sessions[j].name()
+    }
+    c.leaving.push(Leaving { what: what.clone(), name })
     if c.undo_seconds() == 0u32 || c.hosts[i].sessions[j].attached == .Yes { c.ask_to_close(i, c.leaving.len() - 1, now) } else {
         c.attach(i, j)
     }
@@ -220,13 +270,14 @@ priv fn Client.ask_to_close(mut c: Client, i: u64, at: u64, now: u64) needs { re
         .Pane(spot) => rex.wire.ask.close_block(spot.session, spot.block, keep)
         .Tab { session, window, .. } => rex.wire.ask.close_tab(session, window, keep)
         .Session { session, .. } => rex.wire.ask.close_session(session, keep)
+        .Tabs { .. } | .Panes { .. } => return
     }
     let call = c.ask(i, .Closed(what.clone()), move request)
     c.leaving[at].call = .Some(call)
     if keep { c.leaving[at].kept_from = .Some(now) }
     let has_focus = c.closing(.ClosePane) == .Some(what.clone()) || c.closing(.CloseTab) == .Some(what.clone())
     if has_focus {
-        c.await_view(call, what.session(), now)
+        c.await_view(i, call, what.session(), now)
         c.matcher.cancel_sequence()
     }
 }
@@ -265,7 +316,10 @@ fn Client.on_closed(mut c: Client, i: u64, call: u64, what: Closing, result: Res
             c.on_awaited(i, call, revision, .None)
             if at is .Some(l) {
                 c.leaving[l].revision = revision
-                if c.leaving[l].kept_from is .Some(from) { c.closed.push((what.clone(), from)) }
+                if c.leaving[l].kept_from is .Some(from) {
+                    c.closed.push((what.clone(), from))
+                    c.just_closed.push("${what.noun()} “${c.leaving[l].name}”")
+                }
                 if revision is .None && !(what is .Session { .. }) { let _ = c.leaving.try_remove(l) }
             }
         }
@@ -275,8 +329,20 @@ fn Client.on_closed(mut c: Client, i: u64, call: u64, what: Closing, result: Res
             c.say_not_closed(i, what, error)
         }
     }
+    c.say_closed()
     c.touch()
     c.forget_closed(now)
+}
+
+priv fn Client.is_unanswered(c: Client, leaving: Leaving) -> bool { leaving.call is .Some(call) && c.calls.any({ asked => asked.id == call }) }
+
+/// Says how to get back what has just closed, once for everything that was closed together.
+priv fn Client.say_closed(mut c: Client) {
+    if c.just_closed.is_empty() || c.leaving.any({ leaving => c.is_unanswered(leaving) }) { return }
+    let closed = std.mem.take(mut c.just_closed)
+    let keys = c.table().shortcut_for("session.undo_close", .Some("{}")) ?? ""
+    let way = if keys.is_empty() { "Undo Close" } else { keys }
+    c.say(.Info, if closed.len() == 1 { "Closed the ${closed[0]}. $way brings it back." } else { "Closed ${closed.len()} at once. $way brings them back one by one." })
 }
 
 /// Lets go of what has left the window, and of what the server didn't close after all.
@@ -287,7 +353,7 @@ fn Client.forget_left(mut c: Client) {
 
 priv fn Client.still_leaves(c: Client, at: u64) -> bool {
     let leaving = c.leaving[at]
-    if leaving.call is .Some(call) && c.calls.any({ asked => asked.id == call }) { return true }
+    if c.is_unanswered(leaving) { return true }
     let .Some((i, j)) = c.place_of(leaving.what) else { return false }
     if leaving.call is .None { return c.hosts[i].sessions[j].attached == .Asked }
     let shown = c.hosts[i].sessions[j].view is .Some(view) && leaving.revision is .Some(gone) && view.revision >= gone
@@ -319,7 +385,10 @@ fn Client.closed_due(c: Client) -> Option<u64> {
 }
 
 /// A server keeps what was closed for one connection.
-fn Client.forget_closed_on(mut c: Client, host: rex.link.HostId) { c.closed.retain { closed => closed.0.host() != host } }
+fn Client.forget_closed_on(mut c: Client, host: rex.link.HostId) {
+    c.closed.retain { closed => closed.0.host() != host }
+    c.just_closed.clear()
+}
 
 /// Panes and tabs that this client closed in a session go for good when someone else closes the session.
 fn Client.forget_closed_in(mut c: Client, host: rex.link.HostId, session: str) {

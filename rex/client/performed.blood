@@ -1,0 +1,98 @@
+namespace rex.client
+
+/// `rex do` stops waiting after 10 seconds.
+priv const PERFORM_TIME: u64 = 9_000_000_000
+
+/// An action that another program asked for and that hasn't been answered yet.
+struct Performed {
+    host: rex.link.HostId
+    call_id: str
+    until: u64
+    /// It still waits for the pane that it is about.
+    ahead: bool
+    /// What it asked the servers for.
+    calls: Vec<u64> = []
+    closes: Option<Closing> = .None
+    failed: Option<str> = .None
+}
+
+priv fn Purpose.is_deed(purpose: Purpose) -> bool {
+    match purpose {
+        .Wish { .. } | .Typed { .. } | .Key | .Said { .. } | .CreateSession | .SentTab { .. } | .MovedOut { .. } | .Closed(_)
+            | .Undone | .Action { .. } => true
+        .View { .. } | .Attach { .. } | .Own { .. } | .Resize { .. } | .Nothing | .Read(_) | .Keymap { .. } | .Hosts | .Sessions
+            | .Version | .Foreign { .. } | .CopyPart { .. } => false
+    }
+}
+
+/// What has been asked of the servers since `first`, other than what the client asks for by itself.
+priv fn Client.deeds_since(c: Client, first: u64) -> Vec<u64> {
+    [asked.id for asked in c.calls if asked.id >= first && asked.purpose.is_deed()]
+}
+
+/// Runs an action for a program that hears about it once it is done.
+fn Client.perform_for(mut c: Client, i: u64, call_id: str, move command: rex.keys.Command, now: u64) needs { rex.link.Rex } {
+    let first = c.next_call
+    let ahead = c.waits(command)
+    if ahead { let _ = c.keep_ahead(.Command(move command)) } else { c.perform(move command, now) }
+    c.performed.push(Performed { host: c.hosts[i].id, call_id: call_id.clone(), until: now + PERFORM_TIME, ahead, calls: c.deeds_since(first) })
+}
+
+fn Client.close_for(mut c: Client, i: u64, call_id: str, what: Closing, now: u64) {
+    c.effects.push(.Close(what.clone()))
+    c.performed.push(Performed { host: c.hosts[i].id, call_id: call_id.clone(), until: now + PERFORM_TIME, ahead: false, closes: .Some(what.clone()) })
+}
+
+/// What was kept for a pane on its way has now asked the servers for everything since `first`.
+fn Client.note_ahead_done(mut c: Client, first: u64) {
+    let calls = c.deeds_since(first)
+    for performed in mut c.performed { if performed.ahead { performed.calls.append_move(calls.clone()) } }
+}
+
+priv fn Performed.settle_call(mut performed: Performed, call: u64) { performed.calls.retain { id => id != call } }
+
+/// Before the answer to a call is acted on.
+fn Client.note_outcome(mut c: Client, i: u64, call: u64, result: Result<std.json.Value, rex.link.CallError>) {
+    let why: Option<str> = match result { .Ok(_) => .None, .Err(error) => .Some(c.reason(i, error)) }
+    let closing: Option<Closing> = match c.leaving.find({ leaving => leaving.call == .Some(call) }) { .Some(leaving) => .Some(leaving.what), .None => .None }
+    for performed in mut c.performed {
+        let is_its = performed.calls.contains(call) || performed.closes is .Some(what) && closing is .Some(closed) && (what.parts().contains(closed) || closed == (Closing.Session { host: what.host(), session: what.session() }))
+        performed.settle_call(call)
+        if is_its && why is .Some(_) { performed.failed = why.clone() }
+    }
+}
+
+/// `.None` while it isn't known yet. A failure is a code of the protocol and a sentence.
+priv fn Client.outcome(c: Client, performed: Performed, now: u64) -> Option<Option<(str, str)>> {
+    let late = now >= performed.until
+    if performed.failed is .Some(why) { return .Some(.Some(("internal", "It failed: $why"))) }
+    if performed.closes is .Some(what) && c.place_of(what) is .Some(_) {
+        return if late { .Some(.Some(("refused", "It hasn't been closed. The person at that window may have been asked and hasn't agreed."))) } else { .None }
+    }
+    if performed.calls.is_empty() && !(performed.ahead && c.awaiting is .Some(_)) { return .Some(.None) }
+    if late { .Some(.Some(("internal", "The Rex server hasn't answered yet, so nobody knows whether it worked."))) } else { .None }
+}
+
+/// Tells the programs that asked what has become of their actions. The window has done its part by now.
+fn Client.answer_performed(mut c: Client, now: u64) needs { rex.link.Rex } {
+    let at: u64 = 0
+    while at < c.performed.len() {
+        let .Some(outcome) = c.outcome(c.performed[at], now) else {
+            at += 1
+            continue
+        }
+        let .Some(performed) = c.performed.try_remove(at) else { return }
+        let .Some(i) = c.host_at(performed.host) else { continue }
+        let reply = match outcome {
+            .Some((code, why)) => rex.wire.ask.reply_error(performed.call_id, code, why)
+            .None => try { rex.wire.ask.reply_result(performed.call_id, "null")? } catch { std.json.Bad { .. } => continue }
+        }
+        let _ = c.ask(i, .Nothing, move reply)
+    }
+}
+
+fn Client.performed_due(c: Client) -> Option<u64> {
+    let next: Option<u64> = .None
+    for performed in c.performed { next = sooner(next, if c.outcome(performed, c.now) is .Some(_) { 0 } else { performed.until }) }
+    next
+}

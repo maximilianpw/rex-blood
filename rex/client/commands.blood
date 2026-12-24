@@ -11,17 +11,20 @@ pub fn Client.run(mut c: Client, move command: rex.keys.Command, now: u64, mut e
 fn Client.perform(mut c: Client, move command: rex.keys.Command, now: u64) needs { rex.link.Rex } {
     match command {
         .NewSession | .SelectSession { .. } | .NextSession | .PreviousSession | .RefreshSessions | .UndoClose
-            | .GoBack | .GoForward | .GoToNextActivity | .ReconnectHost { .. } => c.go_command(command, now)
-        .ClosePane | .CloseTab | .CloseSession => if c.closing(command) is .Some(what) { c.effects.push(.Close(what)) }
+            | .GoBack | .GoForward | .GoToNextActivity | .ReconnectHost { .. } | .NewSessionOnHost
+            | .DisconnectHost { .. } => c.go_command(command, now)
+        .ClosePane | .CloseTab | .CloseSession | .CloseOtherTabs | .CloseOtherPanes => if c.closing(command) is .Some(what) { c.effects.push(.Close(what)) }
         .NewTab | .NextTab | .PreviousTab | .GoToTab { .. } | .MoveTab { .. } => c.tab_command(command, now)
         .SplitPane { .. } | .FocusPane { .. } | .FocusNextPane | .FocusPreviousPane | .MovePane { .. } | .ResizePane { .. }
-            | .BalancePanes | .ZoomPane | .FloatPane | .NewFloatingPane | .MinimizeFloatingPane
+            | .BalancePanes | .ZoomPane | .FloatPane | .NewFloatingPane | .MinimizeFloatingPane | .MinimizeAllFloating
             | .MovePaneToNewTab | .SendKey { .. } | .ClearPane => c.pane_command(command, now)
         .MoveTabToSession { to } => match to {
             .Next => c.move_tab_beside(1)
             .Previous => c.move_tab_beside(-1)
             .Choose => c.hand_over(move command)
         }
+        .MarkTabUnread { window_id, block_id, unread } => c.mark_unread(window_id, block_id, unread)
+        .MuteTab { window_id, muted } => c.mute_tab(window_id, muted)
         .EnterMode { name, once } => c.enter_mode(name, once)
         .ExitMode => {
             c.matcher.exit()
@@ -36,13 +39,14 @@ fn Client.perform(mut c: Client, move command: rex.keys.Command, now: u64) needs
             c.hand_over(move command)
         }
         .OpenUrl { url } => c.effects.push(.OpenUrl { url: url.clone(), spot: c.focus() ?? c.nowhere() })
-        .GoToDirectory | .InsertPath | .ForwardKey => {}
+        .GoToDirectory | .InsertPath | .ForwardKey | .ShowKeyHints => {}
         .SwitchSession | .RenameSession | .RenameTab | .RenamePane | .MovePaneToTab | .Copy | .Paste | .SelectAll | .EnterCopyMode
             | .ExitCopyMode | .OpenSearch | .NextMatch | .PreviousMatch | .CloseSearch | .PreviousPrompt | .NextPrompt
             | .ScrollLines { .. } | .ScrollPages { .. } | .ScrollToTop | .ScrollToBottom | .SwitchHost | .AddHost | .RemoveHost
             | .ToggleSidebar | .ToggleActivity | .ToggleToolbar | .ToggleTabPlacement | .TogglePaneHeaders | .IncreaseFont
             | .DecreaseFont | .ResetFont | .ChooseTheme { .. } | .ToggleFullscreen | .TogglePalette | .OpenSettings | .Close
-            | .CopyConfigPath => c.hand_over(move command)
+            | .CopyConfigPath | .CopyAppConfigPath | .CopyPaneId | .CopyVersion | .CopyDebugInfo | .SwitchAppearance { .. }
+            | .DismissNotice | .CloseWindow => c.hand_over(move command)
     }
 }
 
@@ -71,6 +75,7 @@ priv fn Client.reload_servers(mut c: Client) needs { rex.link.Rex } {
 
 priv fn Client.go_command(mut c: Client, command: rex.keys.Command, now: u64) needs { rex.link.Rex } {
     match command {
+        .NewSessionOnHost => c.new_session_on_host(now)
         .NewSession => if c.current is .Some(host) { c.create_session(host, .None, now) }
         .SelectSession { session_id, window_id } => c.select_session(session_id, window_id, now)
         .NextSession => c.step_session(1, now)
@@ -81,6 +86,7 @@ priv fn Client.go_command(mut c: Client, command: rex.keys.Command, now: u64) ne
         .GoForward => c.go(false, now)
         .GoToNextActivity => if c.next_activity() is .Some(spot) { c.go_to(spot.host, spot.session, .Some(spot.window), .None, now) }
         .ReconnectHost { host } => c.reconnect(host)
+        .DisconnectHost { host } => c.disconnect_host(host)
         _ => {}
     }
 }
@@ -129,17 +135,17 @@ priv fn Client.refresh_sessions(mut c: Client) needs { rex.link.Rex } {
     }
 }
 
-/// `.None` tries every host that isn't connected.
+/// `.None` tries every host that isn't connected, but for those that the person disconnected.
 priv fn Client.reconnect(mut c: Client, wanted: Option<str>) needs { rex.link.Rex } {
     let tried: u64 = 0
     for i in 0..c.hosts.len() {
         if c.hosts[i].is_online() || c.hosts[i].endpoint is .None { continue }
-        if wanted is .Some(name) && c.hosts[i].name != name && c.hosts[i].address() != name { continue }
-        rex.link.Rex.send(c.hosts[i].id, .Reconnect)
+        if wanted is .Some(name) && !c.hosts[i].is_called(name) { continue }
+        if !c.hosts[i].parted { rex.link.Rex.send(c.hosts[i].id, .Reconnect) } else if wanted is .Some(_) { c.connect_parted(i) }
         tried += 1
     }
     if tried == 0 && wanted is .Some(name) {
-        let known = c.hosts.any({ host => host.name == name || host.address() == name })
+        let known = c.hosts.any({ host => host.is_called(name) })
         c.say(.Info, if known { "$name is connected already." } else { "There is no host called $name." })
     }
 }
@@ -249,10 +255,26 @@ priv fn Client.pane_command(mut c: Client, command: rex.keys.Command, now: u64) 
         .MinimizeFloatingPane => if c.can(command) {
             c.change(i, session, rex.wire.ask.set_layer_state(session, tab.layers[l].layer_id, .Minimized), "The pane couldn't be minimised", now)
         }
+        .MinimizeAllFloating => c.minimize_all(i, session, tab, now)
         .MovePaneToNewTab => c.move_out(i, j, block, now)
         .SendKey { chord } => c.send_chord(chord, now)
         .ClearPane => c.invoke_here("com.superlogical.terminal.clear", "{}", .Block, .Palette, now)
         _ => {}
+    }
+}
+
+/// Puts every floating pane away, or shows them again when none is on show.
+priv fn Client.minimize_all(mut c: Client, i: u64, session: str, tab: rex.wire.Tab, now: u64) needs { rex.link.Rex } {
+    if !c.can(.MinimizeAllFloating) { return }
+    let hide = tab.layers.any { layer => layer.kind == .Floating && !layer.minimized }
+    let failed = if hide { "The floating panes couldn't be minimised" } else { "The floating panes couldn't be shown" }
+    let changing = [layer.layer_id.clone() for layer in tab.layers if layer.kind == .Floating && layer.minimized != hide]
+    for l in 0..changing.len() {
+        let is_last = l + 1 == changing.len()
+        let request = rex.wire.ask.set_layer_state(session, changing[l], if hide { .Minimized } else if is_last { .Focused } else { .Shown })
+        if is_last { c.change(i, session, request, failed, now) } else {
+            let _ = c.ask(i, .Said { session: session.clone(), failed: failed.clone() }, request)
+        }
     }
 }
 

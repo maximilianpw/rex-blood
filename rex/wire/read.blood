@@ -144,7 +144,10 @@ priv fn known_block_event(name: str, event: std.json.Value) -> BlockEvent fails 
     if name == "bell" { return .Bell }
     let p = body(event)?
     match name {
-        "title_changed" => .TitleChanged { title: need_str(p, "title")? },
+        "title_changed" => {
+            let read = read_title(p)?
+            .TitleChanged { title: read.title, owner: read.owner }
+        }
         "pwd_changed" => .PwdChanged { pwd: need_str(p, "pwd")? },
         "desktop_notification" => .Notification { title: opt_str(p, "title")? ?? "", body: opt_str(p, "body")? ?? "" },
         "program_status_changed" => {
@@ -156,7 +159,7 @@ priv fn known_block_event(name: str, event: std.json.Value) -> BlockEvent fails 
         "progress_report" => .Progress { state: progress_state(need_str(p, "state")?)?, percent: percent(p, "progress")? },
         "process_changed" => {
             let program = read_program(p)?
-            .ProgramChanged { name: program.name, cwd: program.cwd }
+            .ProgramChanged { name: program.name, cwd: program.cwd, shell: program.shell }
         }
         "clipboard_written" => .ClipboardWritten(read_copied(p)?),
         "selection_copied" => .SelectionCopied(read_copied(p)?),
@@ -453,6 +456,23 @@ pub fn read_created(v: std.json.Value) -> Created fails { Malformed } {
     Created { session_id, window_id: .Some(need_id(window, "window_id")?), block_id: blocks.get_cloned(0) }
 }
 
+/// The answer to `server.version`.
+@derive(Eq, Show)
+pub struct ServerVersion {
+    pub version: str
+    /// Such as `linux_amd64`.
+    pub platform: str
+    pub api_revision: u64
+}
+
+pub fn read_version(v: std.json.Value) -> ServerVersion fails { Malformed } {
+    ServerVersion {
+        version: opt_str(v, "rex_version")? ?? ""
+        platform: opt_str(v, "platform")? ?? ""
+        api_revision: opt_u64(v, "api_revision")? ?? 0
+    }
+}
+
 /// A host in a server's own list. `endpoints` are in the order to try them.
 @derive(Eq, Show)
 pub struct ListedHost {
@@ -549,23 +569,56 @@ pub fn read_blob(v: std.json.Value) -> Blob fails { Malformed } {
 }
 
 /// The answer to `com.superlogical.terminal.title`.
-pub fn read_title(v: std.json.Value) -> str fails { Malformed } { need_str(v, "title")? }
+pub fn read_title(v: std.json.Value) -> Title fails { Malformed } {
+    let owner: Option<u64> = match present(v, "owner") { .Some(process) => opt_u64(process, "pid")?, .None => .None }
+    Title { title: need_str(v, "title")?, owner }
+}
+
+@derive(Eq, Show)
+pub struct Title {
+    pub title: str
+    pub owner: Option<u64> = .None
+}
 
 /// The program in the foreground of a terminal. Both are empty when unknown.
 @derive(Eq, Show)
 pub struct Program {
     pub name: str = ""
     pub cwd: str = ""
+    /// The process of the shell that the terminal began with, if it is one.
+    pub shell: Option<u64> = .None
+    /// The home folder there. Empty when unknown.
+    pub home: str = ""
 }
 
 /// The answer to `com.superlogical.terminal.process`.
 pub fn read_program(v: std.json.Value) -> Program fails { Malformed } {
     if !v.is_object() { fail Malformed { why: "the answer isn't an object" } }
     let .Some(foreground) = present(v, "foreground") else { return Program {} }
-    let full = opt_id(foreground, "script")? ?? opt_id(foreground, "argv0")? ?? opt_str(foreground, "name")? ?? ""
-    let base = std.path.file_name_in(.Posix, full) ?? full
-    Program { name: std.text.strip_prefix(base, "-") ?? base, cwd: opt_str(foreground, "cwd")? ?? "" }
+    Program { name: process_name(foreground)?, cwd: opt_str(foreground, "cwd")? ?? "", shell: first_shell(v, foreground)?, home: opt_str(v, "home")? ?? "" }
 }
+
+priv fn process_name(process: std.json.Value) -> str fails { Malformed } {
+    let full = opt_id(process, "script")? ?? opt_id(process, "argv0")? ?? opt_str(process, "name")? ?? ""
+    let base = std.path.file_name_in(.Posix, full) ?? full
+    std.text.strip_prefix(base, "-") ?? base
+}
+
+/// The outermost shell. One that runs inside it is a program like any other.
+priv fn first_shell(v: std.json.Value, foreground: std.json.Value) -> Option<u64> fails { Malformed } {
+    if present(v, "child") is .Some(child) && is_shell(process_name(child)?) { return opt_u64(child, "pid")? }
+    let found: Option<u64> = if is_shell(process_name(foreground)?) { opt_u64(foreground, "pid")? } else { .None }
+    let outer = present(v, "ancestors")
+    for i in 0..count(outer, "ancestors")? {
+        let process = at(outer, i)?
+        if is_shell(process_name(process)?) { found = opt_u64(process, "pid")? }
+    }
+    found
+}
+
+priv const SHELLS: [str; 14] = ["sh", "bash", "zsh", "fish", "dash", "ash", "ksh", "mksh", "tcsh", "csh", "nu", "elvish", "xonsh", "pwsh"]
+
+pub fn is_shell(name: str) -> bool { SHELLS.any({ shell => shell == name }) }
 
 @derive(Copy, Eq, Show)
 pub struct Grid {

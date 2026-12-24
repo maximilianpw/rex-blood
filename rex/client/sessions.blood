@@ -5,6 +5,8 @@ priv const SECOND: u64 = 1_000_000_000
 priv const WISH_TIMEOUT: u64 = 8 * SECOND
 /// How far apart the requests of one drag are.
 priv const DRAG_GAP: u64 = SECOND / 60
+/// The longest between two attempts to read a view.
+priv const LONGEST_WAIT: u64 = 30 * SECOND
 
 struct Session {
     id: str
@@ -21,6 +23,9 @@ struct Session {
     asking: bool = false
     /// The view is from another connection or may be wrong, so its revision says nothing.
     stale: bool = false
+    /// How often in a row the view couldn't be read, and when to ask again.
+    failed: u32 = 0u32
+    again_at: Option<u64> = .None
     /// Whether this client is attached to it, which it has to be before it can own terminals.
     attached: Attachment = .No
     /// Changes of owner by block, with the host's clock. A view asked for earlier doesn't have them.
@@ -38,6 +43,9 @@ enum Attachment { No, Asked, Yes, Refused }
 @derive(Eq, Show)
 struct Facts {
     title: str = ""
+    /// The process that set the title, and the shell that the terminal began with.
+    title_owner: Option<u64> = .None
+    shell: Option<u64> = .None
     program: str = ""
     /// Where the shell says it is.
     pwd: str = ""
@@ -45,7 +53,10 @@ struct Facts {
     cwd: str = ""
     title_at: u64 = 0
     program_at: u64 = 0
-    status_at: u64 = 0
+    /// The records of its status that an event told about, with the host's clock then.
+    told: Vec<(str, u64)> = []
+    /// The program that the terminal began with has ended.
+    ended: bool = false
     /// Whether what happened before this connection has been asked for.
     read: bool = false
 }
@@ -91,15 +102,29 @@ fn Session.new(name: rex.wire.SessionName) -> Session {
 fn Session.forget_connection(mut s: Session) {
     s.announced = 0
     s.asking = false
+    s.failed = 0u32
+    s.again_at = .None
     s.stale = true
     s.attached = .No
     s.wishes.clear()
     s.owners.clear()
     s.facts.for_each_mut { _block, mut facts =>
         let cwd = facts.directory()
-        facts = Facts { title: std.mem.take(mut facts.title), program: std.mem.take(mut facts.program), cwd }
+        facts = Facts {
+            title: std.mem.take(mut facts.title), title_owner: facts.title_owner, shell: facts.shell
+            program: std.mem.take(mut facts.program), cwd
+        }
     }
     s.show()
+}
+
+/// An event about one of its terminals may have been missed, so they are all read again.
+fn Session.doubt(mut s: Session) {
+    s.facts.for_each_mut { _block, mut facts =>
+        facts.title_at = 0
+        facts.program_at = 0
+        facts.read = false
+    }
 }
 
 /// Works out what to show from the server's view and the wishes.
@@ -236,21 +261,50 @@ fn Client.want_view(mut c: Client, i: u64, j: u64) needs { rex.link.Rex } {
     let _ = c.ask(i, .View { session: move id }, move request)
 }
 
+/// Asks again for a view that couldn't be read, later each time.
+fn Client.retry_view(mut c: Client, i: u64, j: u64, now: u64) {
+    let wait = std.num.min(SECOND << c.hosts[i].sessions[j].failed.to_u64(), LONGEST_WAIT)
+    if c.hosts[i].sessions[j].failed < 10u32 { c.hosts[i].sessions[j].failed += 1u32 }
+    c.hosts[i].sessions[j].again_at = .Some(now + wait)
+    c.dirty = true
+}
+
+fn Client.pace_views(mut c: Client, now: u64) needs { rex.link.Rex } {
+    for i in 0..c.hosts.len() {
+        for j in 0..c.hosts[i].sessions.len() {
+            if c.hosts[i].sessions[j].again_at is .Some(at) && now >= at {
+                c.hosts[i].sessions[j].again_at = .None
+                c.want_view(i, j)
+            }
+        }
+    }
+}
+
+fn Client.views_due(c: Client) -> Option<u64> {
+    let next: Option<u64> = .None
+    for host in c.hosts { if host.is_online() { for session in host.sessions { next = sooner_of(next, session.again_at) } } }
+    next
+}
+
 /// The answer to `session.attach`, or a session the server attached this client to by itself.
-fn Client.on_attached(mut c: Client, i: u64, view: rex.wire.View, clock: u64) {
+fn Client.on_attached(mut c: Client, i: u64, view: rex.wire.View, clock: u64) needs { rex.link.Rex } {
     let .Some(j) = c.session_at(i, view.session_id) else { return }
     c.hosts[i].sessions[j].attached = .Yes
     c.take_view(i, j, view, clock)
 }
 
 /// `clock` is the host's when the view was asked for.
-fn Client.take_view(mut c: Client, i: u64, j: u64, view: rex.wire.View, clock: u64) {
+fn Client.take_view(mut c: Client, i: u64, j: u64, view: rex.wire.View, clock: u64) needs { rex.link.Rex } {
     let s = c.hosts[i].sessions[j]
+    let before: Option<rex.wire.View> = if s.stale { .None } else { s.shown.clone() }
+    let ended = before is .Some(held) && s.has_ended(held)
     if !s.stale && s.view is .Some(held) && view.revision < held.revision { return }
     let fresh = view.clone()
     if s.view is .Some(held) { c.forget_blocks(i, j, held.clone(), fresh) }
     c.hosts[i].sessions[j].correct_owners(mut fresh, clock)
     c.hosts[i].sessions[j].stale = false
+    c.hosts[i].sessions[j].failed = 0u32
+    c.hosts[i].sessions[j].again_at = .None
     c.hosts[i].sessions[j].label = fresh.label.clone()
     let revision = fresh.revision
     c.line_up(i, j, fresh)
@@ -260,6 +314,28 @@ fn Client.take_view(mut c: Client, i: u64, j: u64, view: rex.wire.View, clock: u
     c.hosts[i].sessions[j].show()
     c.note_awaited(view.session_id, revision)
     c.touch()
+    if before is .Some(held) { c.keep_even(i, j, held) }
+    if ended && view.tabs.is_empty() && c.config.tabs.closing_last == .CloseSession {
+        let _ = c.ask(i, .Nothing, rex.wire.ask.close_session(view.session_id, false))
+    }
+}
+
+/// Whether every program in it ended by itself, instead of being closed or moved elsewhere.
+priv fn Session.has_ended(s: Session, view: rex.wire.View) -> bool {
+    if view.tabs.is_empty() { return false }
+    for tab in view.tabs { for block in rex.model.blocks_of(tab) { if !(s.facts.get_view(block) is .Some(facts) && facts.ended) { return false } } }
+    true
+}
+
+/// Evens out the panes of the tabs where one came or went. Only in a session that this window has open: each
+/// client sees to its own.
+priv fn Client.keep_even(mut c: Client, i: u64, j: u64, before: rex.wire.View) needs { rex.link.Rex } {
+    if !c.config.panes.autobalance || c.hosts[i].sessions[j].attached != .Yes { return }
+    let .Some(after) = c.hosts[i].sessions[j].shown.clone() else { return }
+    for tab in after.tabs {
+        let .Some(k) = tab_index(before, tab.window_id) else { continue }
+        for resize in rex.model.keep_even(before.tabs[k], tab) { c.divide(i, j, tab, resize, c.now) }
+    }
 }
 
 /// Puts in what changed after `clock`, which the server may not have known yet when it answered.
@@ -297,7 +373,12 @@ fn Client.on_session_event(mut c: Client, i: u64, j: u64, move event: rex.wire.S
         }
         .OwnerChanged { block_id, owner } => c.on_owner(i, j, block_id, owner),
         .Block { block_id, event: happened } => c.on_block(i, j, block_id, happened, now),
-        .BlockClosed { .. } | .Other { .. } => {}
+        .BlockClosed { block_id } => {
+            c.hosts[i].sessions[j].status.forget(block_id)
+            c.withdraw(i, block_id)
+            c.dirty = true
+        }
+        .Other { .. } => {}
     }
 }
 

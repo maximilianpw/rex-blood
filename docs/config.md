@@ -5,7 +5,7 @@ rex-blood has two files.
 | File | Who writes it | What is in it |
 |---|---|---|
 | `$XDG_CONFIG_HOME/rex-blood/config.toml` (usually `~/.config/rex-blood/config.toml`) | You, or Nix | Your settings, hosts and shortcuts. rex-blood only reads it, so it can be read-only. |
-| `$XDG_STATE_HOME/rex-blood/state.toml` (usually `~/.local/state/rex-blood/state.toml`) | rex-blood | The window size, recent sessions, hosts you added in the app and settings you changed in the app. |
+| `$XDG_STATE_HOME/rex-blood/state.toml` (usually `~/.local/state/rex-blood/state.toml`) | rex-blood | The window size, recent sessions, folded hosts, whether the bar and the activity filter are on, hosts you added in the app and settings you changed in the app. |
 
 A setting in `config.toml` always wins, and the app can't change it. So leave out what you want to change
 in the app and have remembered, such as `sidebar.open`. Hosts from both files are listed. Shortcuts are only
@@ -94,6 +94,8 @@ Every setting can be written under its table or in one line: `[font]` and then `
 | `tabs.icon_count` | `1` | a whole number from 0 to 5 | How many program icons a tab shows. |
 | `tabs.icon_color` | `"never"` | "never" or "always" | `never` keeps the icons in one colour. |
 | `tabs.new_tab_directory` | `"inherit"` | "inherit" or "home" | A new tab starts in the focused pane's directory or in your home directory. |
+| `tabs.prefer_generated_titles` | `true` | true or false | Names a tab after its program and folder instead of the title that the shell set. |
+| `tabs.closing_last` | `"keep_session"` | "keep_session" or "close_session" | What happens to a session when its last tab closes or the last program in it ends. |
 
 ### Panes
 
@@ -109,6 +111,7 @@ Every setting can be written under its table or in one line: `[font]` and then `
 | `panes.fade_headers_in_inactive_window` | `true` | true or false | Dims every header while another window is in front. |
 | `panes.highlight_active` | `false` | true or false | Outlines the pane that has the keyboard. |
 | `panes.focus_follows_mouse` | `false` | true or false | Moving the pointer into a pane focuses it. |
+| `panes.autobalance` | `true` | true or false | Evens out a tab's panes when one opens or closes. Dividers that you dragged stay. |
 
 ### Notifications
 
@@ -152,7 +155,7 @@ Every setting can be written under its table or in one line: `[font]` and then `
 | Setting | Default | Use | What it does |
 |---|---|---|---|
 | `client.label` | none | text in quotes that isn't empty | What servers call this client. Left out, it is the computer's name. |
-| `client.remote_control` | `false` | true or false | Lets `rex do` and other clients of this computer's own server run actions in this one. |
+| `client.remote_control` | `true` | true or false | Lets `rex do` and other clients of this computer's own server run actions in this one. |
 | `client.local_rex_config` | `true` | true or false | Uses this computer's Rex config in sessions on other hosts too. |
 
 ### Hosts
@@ -185,9 +188,12 @@ remote_control = true
   and use the forwarded one.
 - Two hosts can't have the same address.
 - `remote_control = true` lets that server and its other clients run actions in this one, such as closing a
-  tab. It is off unless you turn it on, because it trusts everyone who can use that server.
+  tab. It is off unless you turn it on, because it trusts everyone who can use that server. While it is off
+  and a program there tries, a message in the window says so.
 - This computer's own server is always there. You don't list it, and `client.remote_control` is the setting
-  for it.
+  for it. It is on, because whoever can use that server's socket can already run programs as you. A server
+  given with `--server` or `REX_SERVER` that isn't a socket file counts as another host: to let its programs
+  in, list its address here with `remote_control = true`.
 
 ## Shortcuts in detail
 
@@ -248,12 +254,15 @@ You can write the keys in `config.toml` as they are here, or in lower case. Only
 | `Ctrl+Shift+P`, `Alt+Shift+P`, `Alt+P` | Command Palette… | `client.palette.toggle` |
 | `Ctrl+,`, `Alt+,` | Settings… | `client.settings` |
 | `Ctrl+Alt+F` | Toggle Full Screen | `client.window.fullscreen.toggle` |
+| `Alt+Shift+W` | Close Window | `client.window.close` |
+| `Alt+Shift+.` | Dismiss Notice | `client.notice.dismiss` |
 | `Ctrl+Shift+W`, `Alt+W` | Close | `client.close` |
 | `Ctrl+Shift+B`, `Alt+/` | Toggle Sidebar | `client.sidebar.toggle` |
 | `Alt+.` | Toggle Activity | `client.sidebar.activity.toggle` |
 | `Ctrl+Alt+T` | Toggle Toolbar | `client.toolbar.toggle` |
 | `Ctrl+Alt+Shift+T` | Toggle Pane Headers | `client.pane_headers.toggle` |
 | `Ctrl+Shift+N`, `Alt+N` | New Session | `session.new` |
+| `Ctrl+Alt+N` | New Session on Host… | `session.new.on_host` |
 | `Ctrl+Shift+K`, `Alt+K` | Change Session… | `session.switch` |
 | `Alt+R` | Refresh Sessions | `session.refresh` |
 | `Alt+Shift+T` | Undo Close | `session.undo_close` |
@@ -263,6 +272,7 @@ You can write the keys in `config.toml` as they are here, or in lower case. Only
 | `Ctrl+PageUp`, `Alt+Shift+[`, `Ctrl+Shift+Tab` | Previous Tab | `client.tab.previous` |
 | `Ctrl+Shift+Up` | Move Tab Backward | `client.tab.move.backward` |
 | `Ctrl+Shift+Down` | Move Tab Forward | `client.tab.move.forward` |
+| `Ctrl+Alt+U` | Mark Tab as Unread | `client.tab.unread` |
 | `Ctrl+Alt+[` | Go Back | `client.navigate.back` |
 | `Ctrl+Alt+]` | Go Forward | `client.navigate.forward` |
 | `Alt+Shift+Left` | Split Pane Left | `pane.split.left` |
@@ -282,6 +292,7 @@ You can write the keys in `config.toml` as they are here, or in lower case. Only
 | `Ctrl+Alt+Shift+Down` | Move Pane Down | `pane.move.down` |
 | `Ctrl+Alt+Enter` | Float Pane | `pane.float` |
 | `Ctrl+Alt+M` | Minimise Floating Pane | `pane.minimize_floating` |
+| `Ctrl+Alt+Shift+Enter` | Minimise All Floating Panes | `pane.minimize_all_floating` |
 | `Alt+Shift+Enter` | Zoom Pane | `pane.zoom` |
 | `Alt+A` | Select All | `pane.select_all` |
 | `Alt+C`, `Ctrl+Shift+C` | Copy | `pane.copy` |
@@ -418,6 +429,7 @@ programs.rex-blood.settings.shortcuts.bindings = lib.mkAfter [
 | `vertical_tabs = true` | `tabs.position = "sidebar"` |
 | `interface.tab_icon_count`, `interface.tab_icon_color` | `tabs.icon_count`, `tabs.icon_color` |
 | `terminal.new_tab_cwd` | `tabs.new_tab_directory` |
+| `generated_titles` | `tabs.prefer_generated_titles` |
 | `pane_density`, `pane_header`, `pane_padding` | `panes.density`, `panes.headers`, `panes.padding` |
 | `interface.pane_padding_vertical` | `panes.padding_vertical` |
 | `interface.fade_inactive_panes` | `panes.fade_inactive` |

@@ -1,5 +1,8 @@
 namespace rex.client
 
+/// How often a host whose programs aren't let in is mentioned.
+priv const REFUSAL_GAP: u64 = 60_000_000_000
+
 /// Runs a server's own action, such as one from init.lua. `args` is JSON.
 pub fn Client.invoke(mut c: Client, action: str, args: str, now: u64, mut effects: Vec<Effect>) needs { rex.link.Rex } {
     c.now = now
@@ -22,7 +25,8 @@ fn Client.invoke_or_wait(
 }
 
 /// A block's action runs where the block is. One from init.lua runs on this computer when its config
-/// has it, wherever the session is, and else on the session's host.
+/// has it, wherever the session is, and else on the session's host. One that runs on this computer can
+/// reach every other host.
 fn Client.invoke_here(
     mut c: Client,
     action: str,
@@ -35,18 +39,15 @@ fn Client.invoke_here(
     let .Some(i) = c.host_at(id) else { return }
     let session = match c.session_on_show() { .Some((_, j)) => c.hosts[i].sessions[j].id.clone(), .None => "" }
     let block: Option<str> = match c.focus() { .Some(spot) => .Some(spot.block), .None => .None }
-    let local: Option<u64> = if kind == .Lua { c.local_with(i, action) } else { .None }
-    let request = try {
-        if local is .Some(_) {
-            rex.wire.ask.client_action(action, args, origin, session, block, c.other_servers(), .Some(c.hosts[i].name.clone()))?
-        } else { rex.wire.ask.client_action(action, args, origin, session, block, [], .None)? }
-    } catch {
+    let at = if kind == .Lua { c.local_with(i, action) ?? i } else { i }
+    let servers: Vec<rex.wire.ask.OtherServer> = if kind == .Lua && c.hosts[at].local { c.other_servers(i) } else { [] }
+    let on: Option<str> = if at == i { .None } else { .Some(c.hosts[i].name.clone()) }
+    let request = try { rex.wire.ask.client_action(action, args, origin, session, block, servers, on)? } catch {
         std.json.Bad { .. } => {
             c.say(.Error, "The arguments for $action can't be read.")
             return
         }
     }
-    let at = local ?? i
     if !c.hosts[at].is_online() {
         c.say(.Warning, "$action can't run now, because ${c.hosts[at].name} isn't connected.")
         return
@@ -73,15 +74,19 @@ priv fn Client.local_with(c: Client, i: u64, action: str) -> Option<u64> {
     if base.actions.any({ known => known.kind == .Lua && known.name == action }) { .Some(local) } else { .None }
 }
 
-/// The other hosts, by the names that an action on this computer can call them by.
-priv fn Client.other_servers(c: Client) -> Vec<rex.wire.ask.OtherServer> {
+/// The other hosts, by the names that an action on this computer can call them by. A name that several
+/// have means the one at `first`, where the session is.
+priv fn Client.other_servers(c: Client, first: u64) -> Vec<rex.wire.ask.OtherServer> {
     let servers: Vec<rex.wire.ask.OtherServer> = []
+    if !c.hosts[first].local { servers.push(c.hosts[first].as_server()) }
     for host in c.hosts {
         if host.local || !host.is_online() || servers.any({ server => server.name == host.name }) { continue }
-        servers.push(rex.wire.ask.OtherServer { name: host.name.clone(), id: "${host.id.raw}" })
+        servers.push(host.as_server())
     }
     servers
 }
+
+priv fn Host.as_server(host: Host) -> rex.wire.ask.OtherServer { rex.wire.ask.OtherServer { name: host.name.clone(), id: "${host.id.raw}" } }
 
 /// An action can ask the client to do things afterwards. "This pane" is the one it was started in: what
 /// closes, closes that one, and the rest is left out once the person or the pane has gone elsewhere.
@@ -122,7 +127,7 @@ fn Client.on_action(
 
 priv fn Client.closing_from(c: Client, from: Option<Here>, command: rex.keys.Command) -> Option<Closing> {
     let .Some(here) = from else { return .None }
-    let what = here.closing(command)?
+    let what = c.closing_at(here, command)?
     if c.place_of(what) is .Some(_) { .Some(what) } else { .None }
 }
 
@@ -145,25 +150,44 @@ priv fn Client.action_title(c: Client, i: u64, action: str) -> str {
     rex.model.clean_text(action, 80)
 }
 
-/// Another program asks this window to run one of its actions, as `rex do` does. Everything it names is
-/// looked up before it hears that the action ran.
+/// Another program asks this window to run one of its actions, as `rex do` does. It hears at once why that
+/// can't be, or else what came of it, once that is known.
 fn Client.on_perform(mut c: Client, i: u64, perform: rex.wire.Perform, now: u64) needs { rex.link.Rex } {
+    if !c.hosts[i].remote_control { c.say_uninvited(i, perform.action, now) }
     let refused = c.refusal(i, perform)
     if refused is .Some((code, why)) {
         let _ = c.ask(i, .Nothing, rex.wire.ask.reply_error(perform.call_id, code, why))
         return
     }
-    let done = try { rex.wire.ask.reply_result(perform.call_id, "null")? } catch { std.json.Bad { .. } => return }
-    let _ = c.ask(i, .Nothing, move done)
     let .Some(command) = rex.keys.Command.parse(perform.action, perform.args) else { return }
-    if !is_about_window(perform.action) && c.target_of(i, perform) is .Ok(.Some(target)) {
-        if is_closing(command) {
-            if target.closing(command) is .Some(what) { c.effects.push(.Close(what)) }
-            return
-        }
-        c.go_to(target.host, target.session, .None, perform.block_id, now)
+    let target: Option<Here> = if is_about_window(perform.action) { .None } else { match c.target_of(i, perform) { .Ok(found) => found, .Err(_) => .None } }
+    if is_closing(command) && c.closing_at(target ?? c.here() ?? return, command) is .Some(what) {
+        c.close_for(i, perform.call_id, what, now)
+        return
     }
-    if c.waits(command) { let _ = c.keep_ahead(.Command(command)) } else { c.perform(command, now) }
+    match (command, target) {
+        // Nobody has to see the tab for these.
+        (.MarkTabUnread { window_id: .None, block_id: .None, unread }, .Some(there)) => {
+            command = .MarkTabUnread { window_id: there.window.clone(), block_id: perform.block_id.clone(), unread }
+        }
+        (.MuteTab { window_id: .None, muted }, .Some(there)) => command = .MuteTab { window_id: there.window.clone(), muted }
+        (_, .Some(there)) => c.go_to(there.host, there.session, .None, perform.block_id, now)
+        (_, .None) => {}
+    }
+    c.perform_for(i, perform.call_id, move command, now)
+}
+
+/// Tells the person that a program wanted in, and how to let it, or they'd never learn why it doesn't work.
+priv fn Client.say_uninvited(mut c: Client, i: u64, action: str, now: u64) {
+    if now < c.hosts[i].next_refusal_at { return }
+    c.hosts[i].next_refusal_at = now + REFUSAL_GAP
+    let (where, there) = if c.hosts[i].local { ("this computer", "here") } else { (c.hosts[i].name.clone(), "there") }
+    c.say(.Warning, "A program on $where asked this window to run ${rex.model.clean_text(action, 80)}, and wasn't let. To let programs $there do that, ${c.hosts[i].remedy()}.")
+}
+
+/// What to change so that programs on this host can run actions here.
+priv fn Host.remedy(host: Host) -> str {
+    if host.local { "set client.remote_control to true in config.toml" } else { "list that host in config.toml with remote_control = true" }
 }
 
 /// Such an action means the same wherever it was asked for.
@@ -199,7 +223,7 @@ priv fn Client.target_of(c: Client, i: u64, perform: rex.wire.Perform) -> Result
 
 /// Why an action can't run, as a code of the protocol and a sentence.
 priv fn Client.refusal(c: Client, i: u64, perform: rex.wire.Perform) -> Option<(str, str)> {
-    if !c.hosts[i].remote_control { return .Some(("refused", "This window doesn't let other programs run its actions. Its config can allow it with client.remote_control.")) }
+    if !c.hosts[i].remote_control { return .Some(("refused", "This window doesn't let programs on that host run its actions. To allow it, ${c.hosts[i].remedy()}.")) }
     let .Some(command) = rex.keys.Command.parse(perform.action, perform.args) else {
         return .Some(("not_supported", "rex-blood has no action ${perform.action} that takes these arguments."))
     }
@@ -225,9 +249,11 @@ priv fn Client.missing(c: Client, command: rex.keys.Command) -> Option<str> {
             if there { .None } else { .Some("There is no tab with the ID ${rex.model.clean_text(window, 100)} in that session.") }
         }
         .EnterMode { name, .. } => if c.has_mode(name) { .None } else { .Some("There is no key mode called ${rex.model.clean_text(name, 40)}.") }
-        .ReconnectHost { host: .Some(name) } => {
-            if c.hosts.any({ host => host.name == name || host.address() == name }) { .None } else { .Some("There is no host called ${rex.model.clean_text(name, 64)}.") }
+        .ReconnectHost { host: .Some(name) } | .DisconnectHost { host: .Some(name) } => {
+            if c.hosts.any({ host => host.is_called(name) }) { .None } else { .Some("There is no host called ${rex.model.clean_text(name, 64)}.") }
         }
+        .MarkTabUnread { window_id, block_id, .. } => if c.has_tab(window_id, block_id) { .None } else { .Some("There is no such tab.") }
+        .MuteTab { window_id, .. } => if c.has_tab(window_id, .None) { .None } else { .Some("There is no such tab.") }
         _ => .None
     }
 }
@@ -326,6 +352,7 @@ fn Client.end_prompts(mut c: Client, host: rex.link.HostId) {
 
 /// Answers the question with this `call_id`. One that has ended since is let go.
 pub fn Client.answer(mut c: Client, call_id: str, answer: Answer, now: u64) needs { rex.link.Rex } {
+    if c.choose_host(call_id, answer, now) { return }
     let .Some(at) = c.prompts.find_index { prompt => prompt.0 == call_id } else { return }
     let .Some((_, host)) = c.prompts.try_remove(at) else { return }
     let .Some(i) = c.host_at(host) else { return }

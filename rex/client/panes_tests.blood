@@ -316,3 +316,109 @@ test "a size that waited isn't due any more once its pane is out of sight or som
         }
     }
 }
+
+test "a view that couldn't be read is asked for again, and a closed terminal says so meanwhile" {
+    provide { rex.link.Rex.Memory } {
+        let w = world(two_sessions())
+        w.pass(SECOND_NS)
+        w.servers[0].broken = [("session.view", "busy")]
+        w.end_stream(0, "a", "")
+        assert w.client.panes()[0].note == .Some("The terminal has closed.")
+        let _ = w.servers[0].perform(rex.wire.ask.close_block("work", "a", false))
+        w.run()
+        w.servers[0].broken = []
+        w.pass(3 * SECOND_NS)
+        assert [row.spot.block.clone() for row in w.client.panes()] == ["b"]
+        w.log = []
+        w.pass(60 * SECOND_NS)
+        assert w.asked("session.view").is_empty()
+    }
+}
+
+/// Which panes were told that they have the focus or lost it, in order.
+fn World.focus_told(mut w: World) -> str {
+    let found: Vec<str> = []
+    for line in w.log {
+        if !line.starts_with("block.event ") || !line.contains("\"focus\"") { continue }
+        found.push("${if line.contains("\"in\"") { "+" } else { "-" }}${text(parsed(line[12..]), "block_id")}")
+    }
+    w.log = []
+    std.text.join(found, " ")
+}
+
+test "the program in the focused pane is told when it gets the focus and when it loses it" {
+    provide { rex.link.Rex.Memory } {
+        let w = world(two_sessions())
+        assert w.focus_told() == "+a -b"
+        w.run_command(.FocusNextPane)
+        assert w.focus_told() == "-a +b"
+        w.go("work", .Some("w2"))
+        assert w.focus_told() == "-b +c"
+        w.client.set_focused(false, w.now)
+        w.run()
+        assert w.focus_told() == "-c"
+        w.go("notes", .None)
+        assert w.focus_told() == ""
+        w.client.set_focused(true, w.now)
+        w.run()
+        assert w.focus_told() == "+d"
+        w.disconnect(0)
+        w.connect(0)
+        assert w.focus_told() == "+d"
+        let _ = w.servers[0].perform(rex.wire.ask.close_session("notes", false))
+        w.run()
+        assert w.focus_told() == "+c"
+        w.client.leave()
+        w.run()
+        assert w.focus_told() == "-c"
+    }
+}
+
+test "programs hear once when the focus comes and goes, and only from who owns their terminal" {
+    provide { rex.link.Rex.Memory } {
+        let w = world([a_session("work", [a_tab("t1", beside("s", leaf("a"), leaf("b"))), a_tab("t2", leaf("c"))])])
+        w.log = []
+        w.client.focus_block("b", true, w.now)
+        w.run()
+        assert w.focus_told() == "-a +b"
+        w.client.set_covered(true)
+        w.pass(1)
+        assert w.focus_told() == "-b"
+        w.client.set_covered(false)
+        w.client.set_focused(false, w.now)
+        w.run()
+        assert w.focus_told() == ""
+        w.client.set_focused(true, w.now)
+        w.run()
+        assert w.focus_told() == "+b"
+        w.take_from_us(["b"])
+        w.client.set_focused(false, w.now)
+        w.run()
+        assert w.focus_told() == ""
+        w.client.set_focused(true, w.now)
+        w.run()
+        assert w.focus_told() == "+b"
+        let _ = w.type_key("ctrl+pagedown")
+        w.run()
+        assert w.focus_told() == "-b +c"
+        w.client.leave()
+        for asked in rex.link.RexControl.asked() {
+            if asked is .Command { command: .Input { request, .. }, .. } { w.log.push("${request.method} ${request.payload}") }
+        }
+        assert w.focus_told() == "-c"
+    }
+}
+
+test "a tab stays even when panes come and go, unless a divider was moved" {
+    provide { rex.link.Rex.Memory } {
+        let w = world([a_session("work", [a_tab("w1", leaf("a"))])])
+        w.run_command(.SplitPane { side: .Right })
+        w.run_command(.SplitPane { side: .Right })
+        assert w.layout() == "a@0,0 block-new-1@333,0 block-new-2@667,0"
+        w.other(0, rex.wire.ask.close_block("work", "block-new-1", false))
+        assert w.layout() == "a@0,0 block-new-2@500,0"
+        w.other(0, rex.wire.ask.resize_pane("work", .Horizontal, "a", "block-new-2", 0.7))
+        w.run_command(.SplitPane { side: .Right })
+        assert w.layout() == "a@0,0 block-new-2@700,0 block-new-3@850,0"
+    }
+}

@@ -17,7 +17,19 @@ pub fn Client.shown(c: Client) -> Shown {
     .Session { host: id, session: c.hosts[i].sessions[j].id.clone(), window: c.window_on_show() }
 }
 
-/// Goes to a session, and in it to a tab or a pane.
+/// A pane to go to once it is known which session has it now.
+struct Sought {
+    host: rex.link.HostId
+    block: str
+    /// `Client.moves` when it was asked for. The person who goes somewhere else since no longer wants it.
+    moves: u64
+    until: u64
+}
+
+priv const SEEK_TIME: u64 = 10_000_000_000
+
+/// Goes to a session, and in it to a tab or a pane. A pane is found wherever it has been moved to since. One
+/// that has closed changes nothing.
 pub fn Client.show(
     mut c: Client,
     host: rex.link.HostId,
@@ -27,8 +39,30 @@ pub fn Client.show(
     now: u64,
     mut effects: Vec<Effect>,
 ) needs { rex.link.Rex } {
-    c.go_to(host, session, window, block, now)
+    if block is .Some(wanted) {
+        c.sought = .Some(Sought { host, block: wanted.clone(), moves: c.moves, until: now + SEEK_TIME })
+    } else { c.go_to(host, session, window, .None, now) }
     c.finish(now, mut effects)
+}
+
+/// Goes to the pane that is sought when it is known where it is, and gives up when it is nowhere.
+fn Client.pursue(mut c: Client, now: u64) needs { rex.link.Rex } {
+    let .Some(sought) = std.mem.replace(mut c.sought, .None) else { return }
+    if c.moves != sought.moves { return }
+    let .Some(i) = c.host_at(sought.host) else { return }
+    let online = c.hosts[i].is_online()
+    let there = c.hosts[i].sessions.find_index { session =>
+        !(session.stale && online) && session.shown is .Some(view) && find_block(view, sought.block) is .Some(_)
+    }
+    if there is .Some(j) {
+        c.go_to(sought.host, c.hosts[i].sessions[j].id.clone(), .None, .Some(sought.block), now)
+        return
+    }
+    if now < sought.until && (!online || c.hosts[i].sessions.any({ session => session.stale || session.view is .None })) {
+        c.sought = .Some(move sought)
+        return
+    }
+    c.say(.Info, if online { "That pane has closed." } else { "That pane can't be shown, because ${c.hosts[i].name} isn't connected." })
 }
 
 fn Client.go_to(

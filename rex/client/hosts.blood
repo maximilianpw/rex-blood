@@ -17,9 +17,17 @@ struct Host {
     endpoint: Option<rex.wire.Endpoint>
     local: bool
     remote_control: bool
+    /// The person disconnected it.
+    parted: bool = false
+    /// The Rex it runs, once it has said.
+    version: Option<rex.wire.ServerVersion> = .None
+    /// Tabs that the person doesn't want to hear about, by their windows.
+    muted: Vec<str> = []
     /// From the config, not from the local server's own list.
     configured: bool
     phase: Phase
+    /// Why the last attempt to connect failed or the connection was lost. Empty once it is online.
+    trouble: str = ""
     /// Who this client is on that server, for telling its own terminals from others'.
     client_id: str = ""
     sessions: Vec<Session> = []
@@ -27,10 +35,16 @@ struct Host {
     selected: Option<str> = .None
     /// The one the server suggested.
     suggested: Option<str> = .None
+    /// The home folder of the terminals there. Empty until one that was read tells.
+    home: str = ""
     /// Counts what the server told, so that an answer can be told from newer events.
     clock: u64 = 1
     /// The sessions that went while a list of them was on its way, with the clock then.
     gone: Vec<(str, u64)> = []
+    /// The server that was there last. Empty until one says.
+    instance: str = ""
+    /// From when on it is said again that a program there was refused.
+    next_refusal_at: u64 = 0
     keys: Keys = Keys {}
     reads: Reads = Reads {}
     notices: Notices
@@ -62,13 +76,23 @@ fn Client.add_host(mut c: Client, setup: HostSetup, configured: bool) needs { re
     c.next_host += 1u32
     let remembered = c.remembered(setup.endpoint.format())
     let host = Host.new(id, setup.name, .Some(setup.endpoint.clone()))
-    host.local = setup.local
-    host.remote_control = setup.remote_control
+    host.local = setup.is_here()
+    host.remote_control = c.lets_in(setup)
     host.configured = configured
     host.selected = remembered.clone()
     c.hosts.push(move host)
     rex.link.Rex.open(id, setup.endpoint, remembered)
     c.dirty = true
+}
+
+/// What isn't a socket file here may be anybody's server.
+priv fn HostSetup.is_here(setup: HostSetup) -> bool { setup.local && setup.endpoint is .Unix { .. } }
+
+/// Whether programs on that host may run actions in this window.
+priv fn Client.lets_in(c: Client, setup: HostSetup) -> bool {
+    if setup.is_here() { return setup.remote_control }
+    let address = setup.endpoint.format()
+    c.config.hosts.any({ listed => listed.remote_control && listed.address == address })
 }
 
 /// The session shown last at an address.
@@ -99,8 +123,8 @@ fn Client.match_hosts(mut c: Client, setup: Vec<HostSetup>) needs { rex.link.Rex
         let address = wanted.endpoint.format()
         if c.hosts.find_index({ host => host.address() == address }) is .Some(at) {
             c.hosts[at].name = rex.model.clean_text(wanted.name, 64)
-            c.hosts[at].local = wanted.local
-            c.hosts[at].remote_control = wanted.remote_control
+            c.hosts[at].local = wanted.is_here()
+            c.hosts[at].remote_control = c.lets_in(wanted)
             c.hosts[at].configured = true
         } else { c.add_host(wanted, true) }
     }
@@ -119,10 +143,12 @@ fn Client.match_hosts(mut c: Client, setup: Vec<HostSetup>) needs { rex.link.Rex
 
 fn Client.remove_host(mut c: Client, i: u64) needs { rex.link.Rex } {
     let id = c.hosts[i].id
+    c.withdraw_all(i)
     c.drop_panes_of(id)
     if c.hosts[i].endpoint is .Some(_) { rex.link.Rex.close(id) }
     c.end_prompts(id)
     c.forget_closed_on(id)
+    c.performed.retain { performed => performed.host != id }
     let _ = c.hosts.try_remove(i)
     c.calls.retain { asked => asked.host != id }
     c.dirty = true
@@ -130,10 +156,17 @@ fn Client.remove_host(mut c: Client, i: u64) needs { rex.link.Rex } {
 
 fn Client.on_host(mut c: Client, id: rex.link.HostId, move state: rex.link.HostState, now: u64) needs { rex.link.Rex } {
     let .Some(i) = c.host_at(id) else { return }
-    if !(state is .Online(_)) { c.end_prompts(id) }
+    if !(state is .Online(_)) {
+        c.end_prompts(id)
+        c.break_awaited(i)
+        c.performed.retain { performed => performed.host != id }
+    }
     match move state {
         .Connecting => c.hosts[i].phase = .Connecting,
-        .Waiting { retry_at, why } => c.hosts[i].phase = .Waiting { retry_at, why: rex.model.clean_text(why, 300) },
+        .Waiting { retry_at, why } => {
+            c.hosts[i].trouble = rex.model.clean_text(why, 300)
+            c.hosts[i].phase = .Waiting { retry_at, why: c.hosts[i].trouble.clone() }
+        }
         .Unsupported { why } => c.hosts[i].phase = .Unsupported { why: rex.model.clean_text(why, 300) },
         .Online(bootstrap) => c.on_online(i, bootstrap, now),
     }
@@ -144,6 +177,9 @@ fn Client.on_host(mut c: Client, id: rex.link.HostId, move state: rex.link.HostS
 /// are there.
 fn Client.on_online(mut c: Client, i: u64, bootstrap: rex.wire.Bootstrap, now: u64) needs { rex.link.Rex } {
     c.hosts[i].phase = .Online
+    c.hosts[i].trouble = ""
+    if !c.hosts[i].instance.is_empty() && !bootstrap.instance_id.is_empty() && c.hosts[i].instance != bootstrap.instance_id { c.start_over(i) }
+    if !bootstrap.instance_id.is_empty() { c.hosts[i].instance = bootstrap.instance_id.clone() }
     if c.hosts[i].client_id != bootstrap.client_id { c.forget_closed_on(c.hosts[i].id) }
     c.hosts[i].client_id = bootstrap.client_id.clone()
     c.hosts[i].clock += 1
@@ -166,6 +202,26 @@ fn Client.on_online(mut c: Client, i: u64, bootstrap: rex.wire.Bootstrap, now: u
     // This computer's server has a say in the shortcuts of every host.
     if c.hosts[i].local { c.want_keymaps(now) } else { c.want_keymap(i, now) }
     c.want_listed(i)
+    let _ = c.ask(i, .Version, rex.wire.ask.server_version())
+}
+
+fn Client.on_version(mut c: Client, i: u64, result: Result<std.json.Value, rex.link.CallError>) {
+    let .Ok(answer) = result else { return }
+    c.hosts[i].version = try { .Some(rex.wire.read_version(answer)?) } catch { rex.wire.Malformed { .. } => .None }
+}
+
+/// Another server answers there. The same ID means something else on it, so nothing that is known of the
+/// one before says anything about it.
+priv fn Client.start_over(mut c: Client, i: u64) needs { rex.link.Rex } {
+    let id = c.hosts[i].id
+    c.withdraw_all(i)
+    c.drop_panes_of(id)
+    c.forget_closed_on(id)
+    c.leaving.retain { leaving => leaving.what.host() != id }
+    c.hosts[i].sessions.clear()
+    c.hosts[i].muted.clear()
+    if c.expected is .Some(spot) && spot.host == id { c.expected = .None }
+    if c.awaiting is .Some(awaited) && awaited.host == id { c.awaiting = .None }
 }
 
 fn Client.on_server(mut c: Client, id: rex.link.HostId, move event: rex.wire.Event, now: u64) needs { rex.link.Rex } {
@@ -232,6 +288,7 @@ fn Client.on_dropped(mut c: Client, i: u64, session_id: Option<str>) needs { rex
     for j in 0..c.hosts[i].sessions.len() {
         if session_id is .Some(id) && c.hosts[i].sessions[j].id != id { continue }
         c.hosts[i].sessions[j].stale = true
+        c.hosts[i].sessions[j].doubt()
         c.want_view(i, j)
     }
     if session_id is .None { let _ = c.ask(i, .Sessions, rex.wire.ask.list_sessions()) }

@@ -45,6 +45,39 @@ test "a command to close says what it means and closes nothing by itself" {
     }
 }
 
+test "the other tabs and the other panes close after one question, and come back one by one" {
+    provide { rex.link.Rex.Memory } {
+        let w = world(three_tabs())
+        w.settings(.Always, .Seconds(60u32))
+        w.asks = true
+        w.effects = []
+        w.programs([("b", "vim"), ("c", "htop")])
+        w.run_command(.CloseOtherTabs)
+        let wanted = w.to_close()
+        assert wanted.len() == 1
+        let .Some(asked) = w.client.question(wanted[0]) else {
+            assert false
+            return
+        }
+        assert asked.title == "Close the 2 other tabs?" && asked.accept == "Close Tabs"
+        assert asked.body == "vim and htop will be stopped. You can bring them back one by one for 1 minute."
+        w.close(wanted[0])
+        assert w.windows() == "w1" && !w.client.can(.CloseOtherTabs)
+        w.run_command(.UndoClose)
+        w.run_command(.UndoClose)
+        assert w.windows().contains("w2") && w.windows().contains("w3")
+        w.close(wanted[0])
+        w.effects = []
+        w.close(wanted[0])
+        assert w.said() == ["The tabs have closed already."]
+    }
+    provide { rex.link.Rex.Memory } {
+        let w = world(three_panes())
+        w.run_command(.CloseOtherPanes)
+        assert w.layout() == "a@0,0" && !w.client.can(.CloseOtherPanes)
+    }
+}
+
 test "a shortcut that closes comes back to the window, which may ask" {
     provide { rex.link.Rex.Memory } {
         let w = world(three_tabs())
@@ -70,6 +103,7 @@ test "what was asked about is closed, wherever the focus is by then" {
         w.close(what)
         assert w.asked("block.close") == ["block.close {\"session_id\":\"work\",\"block_id\":\"a\",\"undoable\":true}"]
         assert w.windows() == "w2 w3" && w.window() == "w2" && w.focused() == "b"
+        let _ = w.said()
         w.close(what)
         assert w.asked("close").is_empty() && w.said() == ["The pane has closed already."]
         w.close(w.a_tab_of("w1"))
@@ -130,7 +164,7 @@ test "asking twice to close the same pane doesn't close the one after it" {
         w.run_command(.ClosePane)
         assert w.asked("block.close").is_empty()
         w.release(0)
-        assert w.layout() == "b@0,0 c@0,300" && w.said().is_empty()
+        assert w.layout() == "b@0,0 c@0,300" && w.said().len() == 1
         w.run_command(.ClosePane)
         assert w.layout() == "c@0,0" || w.layout() == "b@0,0"
     }
@@ -291,5 +325,59 @@ test "a command that closes says that it asks only when it will" {
         for title in ["Rename Session…", "Rename Tab…", "Rename Pane…", "Switch Host…", "Change Session…"] {
             assert commands.any({ row => row.title == title })
         }
+    }
+}
+
+priv fn sessions_that_end(sessions: Vec<rex.wire.View>) -> World needs { rex.link.Rex, rex.link.RexControl } {
+    let setup = setup(["desk"])
+    setup.config.tabs.closing_last = .CloseSession
+    let w = world_with(move setup)
+    w.start(0, sessions)
+    w
+}
+
+test "the last tab and the last pane take their session with them when the config says so" {
+    provide { rex.link.Rex.Memory } {
+        let w = sessions_that_end(two_sessions())
+        w.close(w.a_tab_of("w1"))
+        assert w.client.hosts()[0].sessions.len() == 2
+        w.go("notes", .None)
+        w.client.config.closing.confirm = .Always
+        assert w.client.question(.Pane(Spot { session: "notes", ..w.pane_spot("d") })) is .Some(asked) && asked.title == "Close the session “notes”?"
+        w.run_command(.ClosePane)
+        assert [row.name.clone() for row in w.client.hosts()[0].sessions] == ["work"]
+        w.run_command(.UndoClose)
+        assert w.client.shown() is .Session { session: "notes", .. }
+        w.client.config.tabs.closing_last = .KeepSession
+        w.run_command(.CloseTab)
+        assert w.client.hosts()[0].sessions.len() == 2 && w.client.hosts()[0].sessions[1].tabs.is_empty()
+    }
+}
+
+test "a session goes with its last program, and not because its last tab moved away" {
+    provide { rex.link.Rex.Memory } {
+        let w = sessions_that_end([a_session("work", [a_tab("w1", leaf("a"))]), a_session("notes", [a_tab("w3", leaf("d"))]), a_session("plans", [a_tab("w4", leaf("e"))])])
+        w.block_event("work", "a", .ChildExited { exit_code: 0 })
+        w.other(0, rex.wire.ask.close_block("work", "a", false))
+        assert [row.name.clone() for row in w.client.hosts()[0].sessions] == ["notes", "plans"]
+        w.other(0, rex.wire.ask.move_tab_to_session("notes", "w3", "plans", false))
+        assert w.client.hosts()[0].sessions.len() == 2
+    }
+}
+
+test "what closed says once how to bring it back" {
+    provide { rex.link.Rex.Memory } {
+        let w = world(three_tabs())
+        w.run_command(.CloseTab)
+        assert w.said() == ["Closed the tab “Terminal”. Alt+Shift+T brings it back."]
+        w.run_command(.SplitPane { side: .Right })
+        w.run_command(.SplitPane { side: .Right })
+        w.run_command(.CloseOtherPanes)
+        assert w.said() == ["Closed 2 at once. Alt+Shift+T brings them back one by one."]
+        w.run_command(.CloseSession)
+        assert w.said() == ["Closed the session “work”. Alt+Shift+T brings it back."]
+        w.settings(.Never, .Off)
+        w.run_command(.CloseTab)
+        assert w.said().is_empty()
     }
 }
