@@ -9,16 +9,7 @@ pub fn App.compose(mut a: App, now: u64) {
     for terminal in mut a.terminals { terminal.id = a.ids.number(.Pane(terminal.pane)) }
     let on_top = a.config.tabs.position == .Top
     let sidebar: Option<rex.chrome.Sidebar> = .None
-    if a.sidebar_width() is .Some(width) {
-        sidebar = .Some(rex.chrome.Sidebar {
-            width
-            hosts: sidebar_hosts(mut a, hosts, now)
-            filter: .None
-            reveal: current_row(mut a, shown)
-            activity_button: a.ids.number(.Activity)
-            activity: if a.activity { .Some(a.activity_rows(hosts, now)) } else { .None }
-        })
-    }
+    if a.sidebar_width() is .Some(width) { sidebar = .Some(side_bar(mut a, width, hosts, shown, now)) }
     let panes = pane_rows(mut a)
     let empty: Option<rex.chrome.Empty> = if panes.is_empty() { .Some(empty_stage(hosts, shown, now)) } else { .None }
     a.picture = rex.chrome.Scene {
@@ -42,7 +33,7 @@ pub fn App.compose(mut a: App, now: u64) {
         ground: a.look.theme.terminal.bg
         tinted: a.config.tabs.icon_color == .Always
         still: a.still
-        composing: if a.panels.is_open() { a.composing.clone() } else { "" }
+        composing: if a.panels.is_open() || a.filter is .Some(_) { a.composing.clone() } else { "" }
     }
     a.picture.pointed = a.pane_pointed()
     if a.panels.is_about_pane() && a.client.focused_pane() is .Some(pane) { a.picture.about = .Some(a.ids.number(.Pane(pane))) }
@@ -102,7 +93,7 @@ priv fn top_bar(mut a: App, hosts: Vec<rex.client.HostRow>, shown: rex.client.Sh
         tabs
         title
         needs_you: a.client.needs_you()
-        sidebar_open: a.config.sidebar.open
+        sidebar_open: a.sidebar_width() is .Some(_)
         needy: needy_names(a.client.needy(), shown)
     }
 }
@@ -121,15 +112,35 @@ priv fn needy_names(needy: Vec<rex.client.Needy>, shown: rex.client.Shown) -> Ve
     names
 }
 
-priv fn sidebar_hosts(mut a: App, hosts: Vec<rex.client.HostRow>, now: u64) -> Vec<rex.chrome.Host> {
+/// The sidebar with its sessions, what the filter leaves of them, or what programs do.
+priv fn side_bar(mut a: App, width: f32, hosts: Vec<rex.client.HostRow>, shown: rex.client.Shown, now: u64) -> rex.chrome.Sidebar {
+    let activity_button = a.ids.number(.Activity)
+    if a.filter.clone() is .Some(filter) {
+        let (left, chosen) = a.filtered(filter, hosts, now)
+        return rex.chrome.Sidebar { width, hosts: left.hosts, filter: .Some(filter.field), reveal: chosen, chosen, nothing: "Nothing matches.", activity_button }
+    }
+    rex.chrome.Sidebar {
+        width
+        hosts: sidebar_hosts(mut a, hosts, now)
+        filter: .None
+        reveal: current_row(mut a, shown)
+        activity_button
+        activity: if a.activity { .Some(a.activity_rows(hosts, now)) } else { .None }
+    }
+}
+
+/// Every host with its sessions and their tabs, but for the tabs that are folded away. The filter looks into those too.
+fn sidebar_hosts(mut a: App, hosts: Vec<rex.client.HostRow>, now: u64) -> Vec<rex.chrome.Host> {
     let out: Vec<rex.chrome.Host> = []
-    let on_top = a.config.tabs.position == .Top
+    let filtering = a.filter is .Some(_)
+    let nests = a.config.tabs.position == .Sidebar || filtering
     let status = a.config.notifications.show_in_tabs
     for i in 0..hosts.len() {
         let host = hosts[i].clone()
         let sessions: Vec<rex.chrome.Session> = []
         for s in host.sessions {
-            let tabs: Vec<rex.chrome.Tab> = if s.current && !on_top { tab_rows(mut a, host.host, s) } else { [] }
+            let folded = !filtering && a.is_folded(s.session)
+            let tabs: Vec<rex.chrome.Tab> = if nests && !folded { tab_rows(mut a, host.host, s) } else { [] }
             let telling = telling_tab(s)
             sessions.push(rex.chrome.Session {
                 id: a.ids.number(.Session { host: host.host, session: s.session.clone() })
@@ -138,6 +149,7 @@ priv fn sidebar_hosts(mut a: App, hosts: Vec<rex.client.HostRow>, now: u64) -> V
                 word: s.word
                 tab_count: s.tabs.len()
                 tabs
+                folded: if nests && !filtering && !s.tabs.is_empty() { .Some(folded) } else { .None }
                 working: status && s.tabs.any({ t => t.doing == .Some(.Working) })
                 message: match telling { .Some(tab) => tab.says, .None => "" }
                 takes_tabs: host.phase is .Online
@@ -148,7 +160,7 @@ priv fn sidebar_hosts(mut a: App, hosts: Vec<rex.client.HostRow>, now: u64) -> V
             name: host.name.clone()
             link: link(host.phase)
             note: if host.phase is .Connecting { host.trouble.clone() } else { phase_note(host.phase, now) }
-            folded: a.folded.contains(host.host)
+            folded: !filtering && a.folded.contains(host.host)
             hue: i % 8
             word: host.word
             working: sessions.any({ s => s.working })
@@ -171,7 +183,7 @@ priv fn tab_rows(mut a: App, host: rex.link.HostId, session: rex.client.SessionR
         out.push(rex.chrome.Tab {
             id: a.ids.number(.Tab { host, session: session.session.clone(), window: tab.window.clone() })
             name: tab.name.clone()
-            current: tab.current
+            current: tab.current && session.current
             word: tab.word
             progress: tab.progress
             icons: icons_of(tab, a.config.tabs.icon_count.to_u64())
@@ -184,9 +196,10 @@ priv fn tab_rows(mut a: App, host: rex.link.HostId, session: rex.client.SessionR
     out
 }
 
-priv fn current_row(mut a: App, shown: rex.client.Shown) -> Option<u64> {
+fn current_row(mut a: App, shown: rex.client.Shown) -> Option<u64> {
     match shown {
-        .Session { host, session, window: .Some(window) } if a.config.tabs.position == .Sidebar => {
+        .Session { host, .. } if a.filter is .None && a.folded.contains(host) => .Some(a.ids.number(.Host(host))),
+        .Session { host, session, window: .Some(window) } if a.config.tabs.position == .Sidebar && (a.filter is .Some(_) || !a.is_folded(session)) => {
             .Some(a.ids.number(.Tab { host, session: session.clone(), window: window.clone() }))
         }
         .Session { host, session, .. } => .Some(a.ids.number(.Session { host, session: session.clone() })),
