@@ -110,9 +110,9 @@ What we make of it:
 - A connection gives its place back without the host's close too: 5 seconds after both directions have ended, or
   120 while the host is still taking what was sent. The client then closes with 1000 itself.
 - A program here that has said all it wanted may still wait for its answer, and to the poller one that has closed
-  altogether looks the same. Only what is sent to it tells: the kernel answers with a reset. So once its direction has
-  ended, TCP keepalive asks every 10 seconds. A program that has closed is noticed after 60 to 80 seconds, since
-  its kernel answers for it for the first 60. One that was reset is noticed at once.
+  altogether looks the same. Only what is sent to it tells: the kernel answers with a reset. So TCP keepalive asks every
+  10 seconds. A program that has closed is noticed after 60 to 80 seconds, since its kernel answers for it for the first
+  60. One that was reset is noticed at once. What it had said before it ended still goes to a host that is slow to take it.
 - When the host's connection is lost, the connections are reset. The listener stays, and who connects waits
   there until the host is back with a new block. A forward that wasn't ready yet is given up, and the window says so.
 - `com.superlogical.terminal.ports` tells of one terminal only. The chooser asks up to 100 terminals of the

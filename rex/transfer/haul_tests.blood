@@ -41,9 +41,11 @@ priv fn Place.accept(mut p: Place) needs { std.os.Libc, std.sys.Net } {
     }
 }
 
-priv fn Place.hear(mut p: Place, i: u64) needs { std.sys.Net } {
+priv fn Place.hear(mut p: Place, i: u64) needs { std.sys.Net } { p.hear_some(i, 65_536) }
+
+priv fn Place.hear_some(mut p: Place, i: u64, most: u64) needs { std.sys.Net } {
     let buffer = std.bytes.Bytes.new()
-    let count = try { std.sys.Net.recv_upto(p.connections[i], mut buffer, 65536)? } catch { std.sys.IoError { .. } => 0 }
+    let count = try { std.sys.Net.recv_upto(p.connections[i], mut buffer, most)? } catch { std.sys.IoError { .. } => 0 }
     if count > 0 { p.depots[i].hear(buffer.view_of()) }
 }
 
@@ -359,6 +361,39 @@ test "what the server hasn't got yet doesn't count as sent" {
         assert place.events.len() == 1 && place.events[0] is .Moved { bytes, .. } && bytes > 0 && bytes <= 65_536
         place.run(mut haul, 2000)
         assert place.said() == [.Sent { id: 1, at: 0 }]
+    }
+}
+
+test "a slow server may take longer than one that has stopped" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.os.Libc, NoAddress } {
+        let folder = std.r#test.TempDir.with_prefix("rex-transfer")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let place = Place.open(folder.path(), [Depot.wants(300_000), Depot.wants(300_000)])?
+        defer place.close()
+        let path = place.write("a", some_bytes(300_000))?
+        let buffer = std.bytes.Bytes.new()
+        for i in 0u64..2 {
+            let haul = Haul.new(1, 1)
+            haul.open([.Path(path.clone())], place.now, mut place.events)
+            haul.send(0, place.endpoint(), TICKET_TEXT, 7, place.now, mut place.events)
+            place.accept()
+            while haul.lines[0].stream.phase() != .Open {
+                place.hear(i)
+                place.depots[i].to_client.consume(place.tell(i))
+                haul.on_ready(CAN_READ, place.now, mut buffer, mut place.events)
+            }
+            place.events.clear()
+            for _ in 0u64..100 {
+                if haul.over || haul.lines.is_empty() || i == 0 && place.depots[0].received.len() == 300_000 { break }
+                place.now += 25 * SECOND
+                // The second one takes nothing after a while.
+                if i == 0 || place.depots[1].received.len() < 100_000 { place.hear_some(i, 20_000) }
+                haul.look_after(place.now, mut place.events)
+            }
+            if i == 0 { place.run(mut haul, 100) }
+            haul.release()
+            assert place.said() == [if i == 0 { .Sent { id: 1, at: 0 } } else { .Failed { id: 1, why: "The host stopped answering." } }]
+        }
     }
 }
 
