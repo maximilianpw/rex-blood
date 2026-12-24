@@ -19,18 +19,14 @@ struct Mouse {
     at: Option<(f32, f32)> = .None
     mods: rex.keys.Mods = rex.keys.Mods {}
     /// The button that the program was told is down. It hears about the release whatever happens.
-    told_down: Option<Button> = .None
+    reported_button: Option<Button> = .None
     /// The last cell that the program was told of.
-    told_at: Option<(u16, u16)> = .None
+    reported_cell: Option<(u16, u16)> = .None
     clicks: ui.terminal.ClickTracker = ui.terminal.ClickTracker.new()
     drag: Option<Drag> = .None
     /// The link that a click with Ctrl would open.
     link: Option<ui.terminal.HoverLink> = .None
 }
-
-/// A selection being made. `scrolls_at` is set while the pointer is past the edge.
-@derive(Copy)
-priv struct Drag { from: Anchor, kind: vt.SelectionKind, moved: bool, to: Option<Anchor> = .None, scrolls_at: Option<u64> = .None }
 
 /// What a wheel or touchpad has turned without making up a line yet.
 @derive(Copy)
@@ -42,11 +38,8 @@ priv const NOTCH_LINES: f32 = 3.0
 priv const MAX_WHEEL_LINES: f32 = 1000.0
 /// How far one event of the wheel scrolls a program, as in Rex Rune.
 priv const MAX_TURNS: u64 = 8
-priv const EDGE_EVERY: u64 = 50_000_000
-/// At the edge of the desktop the pointer can't leave a terminal, so its last points count as outside.
-priv const EDGE: f32 = 2.0
 
-fn Screen.is_tracked(s: Screen) -> bool { s.pane.term.modes().mouse_tracking != .None }
+priv fn Screen.is_tracked(s: Screen) -> bool { s.pane.term.modes().mouse_tracking != .None }
 
 /// Whether a press here goes to the program and not to the window's own menu or selection.
 pub fn Screen.wants_mouse(s: Screen, mods: rex.keys.Mods) -> bool {
@@ -72,9 +65,9 @@ pub fn Screen.pointer(mut s: Screen, event: Pointer, mods: rex.keys.Mods, now: u
         .Left => s.mouse.at = .None,
     }
     match event {
-        .Pressed { button, x, y } => s.press(button, x, y, now, mut acts),
+        .Pressed { button, x, y } => s.press_button(button, x, y, now, mut acts),
         .Moved { x, y } => s.move_to(x, y, now, mut acts),
-        .Released { button, x, y } => s.let_go(button, x, y, mut acts),
+        .Released { button, x, y } => s.release_button(button, x, y, mut acts),
         .Wheel { x, y, delta_x, delta_y, steps } => s.turn_wheel(x, y, delta_x, delta_y, steps, mut acts),
         .Left => {}
     }
@@ -89,13 +82,13 @@ pub fn Screen.is_pointed(s: Screen) -> bool { s.mouse.at is .Some(_) }
 /// Which cell is under a point. Outside the grid it is the nearest one.
 fn Screen.cell_at(s: Screen, x: f32, y: f32) -> (u64, u64) { s.pane.metrics.hit_cell(x, y, s.pane.term.size()) }
 
-priv fn Screen.place_at(s: Screen, x: f32, y: f32) -> Place {
+fn Screen.place_at(s: Screen, x: f32, y: f32) -> Place {
     let (col, line) = s.cell_at(x, y)
     let row = s.top_on_show() + line
     Place { row, col: written_col(col, s.size.cols.to_u64(), line_size_of(s.pane.term, row)) }
 }
 
-priv fn Screen.press(mut s: Screen, button: Button, x: f32, y: f32, now: u64, mut acts: Vec<Act>) {
+priv fn Screen.press_button(mut s: Screen, button: Button, x: f32, y: f32, now: u64, mut acts: Vec<Act>) {
     if s.find_part_at(x, y) is .Some(part) {
         if button == .Left { s.press_find(part) }
         return
@@ -112,8 +105,8 @@ priv fn Screen.press(mut s: Screen, button: Button, x: f32, y: f32, now: u64, mu
         }
     }
     if s.wants_mouse(s.mouse.mods) {
-        s.mouse.told_down = .Some(button)
-        s.tell(.Press(wire_button(button)), x, y, mut acts)
+        s.mouse.reported_button = .Some(button)
+        s.report(.Press(wire_button(button)), x, y, mut acts)
         return
     }
     match button {
@@ -123,46 +116,10 @@ priv fn Screen.press(mut s: Screen, button: Button, x: f32, y: f32, now: u64, mu
     }
 }
 
-priv fn Screen.start_selecting(mut s: Screen, x: f32, y: f32, now: u64) {
-    let mods = s.mouse.mods
-    let clicks = s.mouse.clicks.record(.Left, x, y, now)
-    let at = s.place_at(x, y)
-    let moved = s.change_copy_mode { mut mode, term =>
-        mode.mark = .None
-        mode.go(at, term)
-    }
-    if moved is .Some(_) {
-        s.mouse.drag = .Some(Drag { from: s.anchor(at), kind: if mods.alt { .Block } else { .Char }, moved: false })
-        return
-    }
-    if clicks == .Single && mods.shift && s.pane.term.selection() is .Some(old) {
-        s.mouse.drag = .Some(Drag { from: s.anchor(Place { row: old.anchor.abs_row, col: old.anchor.col }), kind: old.kind, moved: true })
-        s.select(vt.Selection { focus: vt.AbsPoint.new(at.row, at.col), ..old })
-        return
-    }
-    let kind: vt.SelectionKind = match clicks { .Double => .Word, .Triple => .Line, .Single => if mods.alt { .Block } else { .Char } }
-    s.mouse.drag = .Some(Drag { from: s.anchor(at), kind, moved: clicks != .Single })
-    if kind == .Word { s.unpack_line(at.row) }
-    let chosen: Option<vt.Selection> = if clicks == .Single { .None } else { selection_by(kind, at, at, s.pane.term) }
-    if chosen is .Some(selection) { s.select(selection) } else { s.clear_selection() }
-}
-
-/// What a drag from one cell to another selects. There is no word where nothing was written.
-priv fn selection_by(kind: vt.SelectionKind, from: Place, to: Place, term: vt.Terminal) -> Option<vt.Selection> {
-    if kind != .Word { return .Some(selection_between(from, to, kind)) }
-    let first = double_clicked(term, from)
-    if first is .None && from == to { return .None }
-    let last = if from == to { first } else { double_clicked(term, to) }
-    let (from_start, from_end) = first ?? (from, from)
-    let (to_start, to_end) = last ?? (to, to)
-    let backwards = (to.row, to.col) < (from.row, from.col)
-    .Some(if backwards { selection_between(from_end, to_start, .Char) } else { selection_between(from_start, to_end, .Char) })
-}
-
 priv fn Screen.move_to(mut s: Screen, x: f32, y: f32, now: u64, mut acts: Vec<Act>) {
     if s.drag_thumb(y) { return }
-    if s.mouse.told_down is .Some(button) {
-        if s.pane.term.modes().mouse_tracking is .Button | .Any { s.tell_moved(.Some(wire_button(button)), x, y, mut acts) }
+    if s.mouse.reported_button is .Some(button) {
+        if s.pane.term.modes().mouse_tracking is .Button | .Any { s.report_motion(.Some(wire_button(button)), x, y, mut acts) }
         return
     }
     if s.mouse.drag is .Some(_) {
@@ -172,63 +129,13 @@ priv fn Screen.move_to(mut s: Screen, x: f32, y: f32, now: u64, mut acts: Vec<Ac
         }
         return
     }
-    if s.wants_mouse(s.mouse.mods) && s.pane.term.modes().mouse_tracking == .Any { s.tell_moved(.None, x, y, mut acts) }
+    if s.wants_mouse(s.mouse.mods) && s.pane.term.modes().mouse_tracking == .Any { s.report_motion(.None, x, y, mut acts) }
 }
 
-/// The selection goes from where the button went down to `to`.
-priv fn Screen.extend_to(mut s: Screen, to: Place) {
-    let .Some(drag) = s.mouse.drag else { return }
-    let from = s.place_of(drag.from)
-    let there: Option<Anchor> = .Some(s.anchor(to))
-    if (!drag.moved && from == to) || drag.to == there { return }
-    s.mouse.drag = .Some(Drag { moved: true, to: there, ..drag })
-    let moved = s.change_copy_mode { mut mode, term =>
-        mode.mark = .Some(Mark { at: from, shape: if drag.kind == .Block { .Block } else { .Char } })
-        mode.go(to, term)
-    }
-    if moved is .Some(_) { return }
-    if drag.kind == .Word {
-        s.unpack_line(from.row)
-        s.unpack_line(to.row)
-    }
-    if selection_by(drag.kind, from, to, s.pane.term) is .Some(selection) { s.select(selection) }
-}
-
-/// The first and last letter of a word with its dots and slashes, or of a run of dividers.
-priv fn double_clicked(term: vt.Terminal, at: Place) -> Option<(Place, Place)> {
-    let first = letter_start(term, at)
-    let last = first
-    let letter = letter_at(term, first.row, first.col)
-    if letter == 0 { return .None }
-    let divides = is_divider(letter)
-    while previous_letter(term, first) is .Some((next, ended)) {
-        let other = letter_at(term, next.row, next.col)
-        if ended || other == 0 || is_divider(other) != divides { break }
-        first = next
-    }
-    while next_letter(term, last) is .Some((next, ended)) {
-        let other = letter_at(term, next.row, next.col)
-        if ended || other == 0 || is_divider(other) != divides { break }
-        last = next
-    }
-    .Some((first, last))
-}
-
-priv const BOX_LINE: u32 = 0x2502
-
-/// Paths, options and addresses stay whole, as in Ghostty.
-priv fn is_divider(letter: u32) -> bool {
-    match letter {
-        ' ' | '\t' | '\'' | '"' | '`' | '|' | ':' | ';' | ',' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | '$' => true,
-        BOX_LINE => true,
-        _ => false,
-    }
-}
-
-priv fn Screen.let_go(mut s: Screen, button: Button, x: f32, y: f32, mut acts: Vec<Act>) {
-    if s.mouse.told_down == .Some(button) {
-        s.mouse.told_down = .None
-        if s.pane.term.modes().mouse_tracking is .Normal | .Button | .Any { s.tell(.Release(wire_button(button)), x, y, mut acts) }
+priv fn Screen.release_button(mut s: Screen, button: Button, x: f32, y: f32, mut acts: Vec<Act>) {
+    if s.mouse.reported_button == .Some(button) {
+        s.mouse.reported_button = .None
+        if s.pane.term.modes().mouse_tracking is .Normal | .Button | .Any { s.report(.Release(wire_button(button)), x, y, mut acts) }
         return
     }
     if button != .Left { return }
@@ -242,15 +149,15 @@ priv fn wire_button(button: Button) -> rex.wire.ask.MouseButton {
     match button { .Left => .Left, .Middle => .Middle, .Right => .Right }
 }
 
-priv fn Screen.tell_moved(mut s: Screen, held: Option<rex.wire.ask.MouseButton>, x: f32, y: f32, mut acts: Vec<Act>) {
+priv fn Screen.report_motion(mut s: Screen, held: Option<rex.wire.ask.MouseButton>, x: f32, y: f32, mut acts: Vec<Act>) {
     let (col, row) = s.cell_at(x, y)
-    if s.mouse.told_at == .Some((col.to_u16(), row.to_u16())) { return }
-    s.tell(.Motion(held), x, y, mut acts)
+    if s.mouse.reported_cell == .Some((col.to_u16(), row.to_u16())) { return }
+    s.report(.Motion(held), x, y, mut acts)
 }
 
-priv fn Screen.tell(mut s: Screen, action: rex.wire.ask.MouseAction, x: f32, y: f32, mut acts: Vec<Act>) {
+priv fn Screen.report(mut s: Screen, action: rex.wire.ask.MouseAction, x: f32, y: f32, mut acts: Vec<Act>) {
     let (col, row) = s.cell_at(x, y)
-    s.mouse.told_at = .Some((col.to_u16(), row.to_u16()))
+    s.mouse.reported_cell = .Some((col.to_u16(), row.to_u16()))
     acts.push(.Mouse { action, col: col.to_u16(), row: row.to_u16(), mods: mods_text(s.mouse.mods) })
 }
 
@@ -303,31 +210,3 @@ priv fn whole(mut rest: f32, more: f32) -> i64 {
     rest = std.f32.clamp(sum - lines, -1.0, 1.0)
     lines.to_i64()
 }
-
-/// How many lines a drag outside the body scrolls at a time: more the further out it is, and negative
-/// above it.
-priv fn Screen.past_edge(s: Screen) -> i64 {
-    let .Some((_, y)) = s.mouse.at else { return 0 }
-    let (_, height) = s.body_size()
-    let out = if y < EDGE { y - EDGE } else if y > height - EDGE { y - height + EDGE } else { return 0 }
-    let lines = std.f32.clamp(out / s.pane.metrics.cell_h, -10.0, 10.0)
-    lines.to_i64() + (if out < 0.0 { -1 } else { 1 })
-}
-
-fn Screen.drag_past_edge(mut s: Screen, now: u64) {
-    let .Some(due) = s.scrolls_at() else { return }
-    let .Some((x, y)) = s.mouse.at else { return }
-    let lines = s.past_edge()
-    if now < due || lines == 0 { return }
-    s.scroll_lines(lines)
-    s.extend_to(s.place_at(x, y))
-    if s.mouse.drag is .Some(drag) { s.mouse.drag = .Some(Drag { scrolls_at: .Some(now + EDGE_EVERY), ..drag }) }
-}
-
-fn Screen.edge_deadline(s: Screen) -> Option<u64> {
-    let offset = s.pane.term.viewport_offset()
-    let more = if s.past_edge() < 0 { offset < s.pane.term.scrollback_len() } else { offset > 0 }
-    if more { s.scrolls_at() } else { .None }
-}
-
-priv fn Screen.scrolls_at(s: Screen) -> Option<u64> { if s.mouse.drag is .Some(drag) { drag.scrolls_at } else { .None } }

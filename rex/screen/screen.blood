@@ -1,27 +1,5 @@
 namespace rex.screen
 
-/// The font slots that a terminal's text is drawn with.
-@derive(Copy, Eq, Show)
-pub struct Faces { pub regular: u8, pub bold: u8, pub italic: u8, pub bold_italic: u8 }
-
-/// How every terminal of a window looks.
-pub struct Look {
-    pub faces: Faces
-    pub cells: ui.terminal.CellMetrics
-    pub font_pixels: f32
-    pub theme: rex.look.Theme
-    pub settings: rex.config.Terminal
-    pub copy_on_select: bool
-    /// The face of the find bar's own words.
-    pub text_face: u8 = ui.FACE_REGULAR
-    /// Moves text that can hardly be told from its background away from it.
-    pub improve_contrast: bool = true
-    /// Gives the padding the background that a program gave the cells next to it.
-    pub fill_padding: bool = true
-    /// How much the ground covers of what lies behind the window.
-    pub opacity: f32 = 1.0
-}
-
 /// What the window has to do for a terminal.
 @derive(Eq, Show)
 pub enum Act {
@@ -57,7 +35,7 @@ pub struct Screen {
     priv dirty: bool = true
     priv blink: Blink = Blink {}
     /// What the terminal's own snapshot says while `prepare` has put this screen's cursor in it.
-    priv plain: Option<Plain> = .None
+    priv saved_snapshot: Option<SavedSnapshot> = .None
     priv mouse: Mouse = Mouse {}
     priv wheel: WheelRest = WheelRest {}
     priv thumb: Thumb = Thumb {}
@@ -65,17 +43,14 @@ pub struct Screen {
     priv find: Find
     priv copying: Option<CopySession> = .None
     /// The key that ended copy mode, while it may still be down.
-    priv ended_by: Option<rex.keys.Key> = .None
+    priv left_copy_mode_with: Option<rex.keys.Key> = .None
     /// The images of the terminal before a `restore`. The next frame gives them back.
-    priv retired: Vec<ui.terminal.MediaGpuOp>
+    priv images_to_free: Vec<ui.terminal.MediaGpuOp>
 }
 
 /// The parts of a snapshot that a screen draws in its own way.
 @derive(Copy)
-struct Plain { cursor: vt.CursorSnapshot, scroll: vt.ScrollInfo }
-
-/// What Ghostty's guide recommends for text that is hard to read. The official client gives no number.
-priv const READABLE: f32 = 3.0
+struct SavedSnapshot { cursor: vt.CursorSnapshot, scroll: vt.ScrollInfo }
 
 /// Longer than `PaneState` waits before it believes a new size.
 priv const RESIZE_SETTLED: u64 = 100_000_000
@@ -87,7 +62,7 @@ pub fn Screen.new(size: rex.wire.GridSize, look: Look, now: u64) -> Screen {
         palette: rex.look.Palette.new(look.theme)
         look: look.clone()
         find: Find.new()
-        retired: []
+        images_to_free: []
     }
     s.dress(look, now)
     s
@@ -100,15 +75,13 @@ priv fn new_pane(size: rex.wire.GridSize, look: Look) -> ui.terminal.PaneState {
     pane
 }
 
-priv fn theme_kind(theme: rex.look.Theme) -> ui.terminal.ThemeKind { if theme.dark { .Dark } else { .Light } }
-
 /// Starts from nothing with the contents of a snapshot. Fonts, colours and focus stay, and so does the
 /// text in the find bar.
 pub fn Screen.restore(mut s: Screen, size: rex.wire.GridSize, contents: [u8], now: u64) {
     let old = std.mem.replace(mut s.pane, new_pane(size, s.look))
-    s.retired.append_move(retire(move old))
+    s.images_to_free.append_move(images_of(move old))
     s.size = size
-    s.plain = .None
+    s.saved_snapshot = .None
     s.mouse = Mouse {}
     s.wheel = WheelRest {}
     s.thumb = Thumb {}
@@ -126,33 +99,9 @@ pub fn Screen.restore(mut s: Screen, size: rex.wire.GridSize, contents: [u8], no
     s.find.search_next_frame()
 }
 
-/// Applies fonts, colours and settings.
-pub fn Screen.dress(mut s: Screen, look: Look, now: u64) {
-    s.undress()
-    let faces = look.faces
-    s.pane.mono_face = faces.regular
-    s.pane.bold_face = faces.bold
-    s.pane.italic_face = faces.italic
-    s.pane.bold_italic_face = faces.bold_italic
-    s.pane.set_metrics(look.cells, look.font_pixels)
-    // This forgets the colours that programs have set.
-    if look.theme != s.look.theme { s.pane.set_custom_theme(terminal_theme(look.theme), theme_kind(look.theme)) }
-    s.pane.cursor_blink_enabled = false
-    s.pane.min_contrast = if look.improve_contrast { READABLE } else { 1.0 }
-    s.pane.bold_is_bright = look.settings.bold_is_bright
-    s.pane.cursor_thickness = look.settings.cursor_thickness.map({ move pixels => pixels.to_f32() })
-    keep_images(mut s.pane, look.settings.images)
-    s.palette = rex.look.Palette.new(look.theme)
-    s.look = look.clone()
-    // `set_metrics` keeps the points and changes the grid, but the grid is the server's.
-    let size = s.size
-    s.resize(size, now)
-    s.dirty = true
-}
-
 /// The grid is the server's: this is the only thing that changes it.
 pub fn Screen.resize(mut s: Screen, size: rex.wire.GridSize, now: u64) {
-    s.undress()
+    s.undo_snapshot_changes()
     s.size = size
     let before = s.pane.term.size()
     let m = s.pane.metrics
@@ -187,17 +136,8 @@ pub fn Screen.feed(mut s: Screen, bytes: [u8], now: u64) {
     if goes_on { s.keep_copy_mode_on_its_lines(lost) } else { s.forget_places() }
 }
 
-/// Clearing the history leaves the terminal's selection on rows that are gone. So does selecting text that a reset
-/// took away in held output, while it is still on show.
-priv fn Screen.forget_gone_rows(mut s: Screen, rows_before: u64) {
-    let rows = s.pane.term.primary.pages.total_rows
-    let is_gone = s.pane.term.primary.selection is .Some(selection) && selection.ordered().1.abs_row >= rows
-    if rows < rows_before || is_gone { s.pane.term.primary.selection = .None }
-    if s.mouse.drag is .Some(drag) && s.place_of(drag.from).row >= s.pane.term.total_rows() { s.mouse.drag = .None }
-}
-
 fn Screen.take_in(mut s: Screen, bytes: [u8], now: u64) {
-    s.undress()
+    s.undo_snapshot_changes()
     s.output.watch(bytes)
     let actions: Vec<ui.terminal.PaneAction> = []
     s.pane.feed_deferred(bytes, now, mut actions)
@@ -233,7 +173,7 @@ fn Screen.body_size(s: Screen) -> (f32, f32) {
 
 /// Blinking, held output, animations, a drag past the edge.
 pub fn Screen.tick(mut s: Screen, now: u64, mut _acts: Vec<Act>) {
-    s.undress()
+    s.undo_snapshot_changes()
     // `PaneState.tick` builds a snapshot when one is due, which `prepare` does only for a screen that
     // gets drawn.
     let due = s.pane.has_pending_snapshot()
@@ -253,7 +193,7 @@ pub fn Screen.deadline(s: Screen, now: u64) -> Option<u64> {
     earliest(earliest(due, shown), earliest(s.edge_deadline(), s.find.deadline()))
 }
 
-fn earliest(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+priv fn earliest(a: Option<u64>, b: Option<u64>) -> Option<u64> {
     let .Some(x) = a else { return b }
     let .Some(y) = b else { return a }
     .Some(std.num.min(x, y))
@@ -266,20 +206,20 @@ pub fn Screen.is_dirty(s: Screen) -> bool {
 
 /// Once per frame, before `view`.
 pub fn Screen.prepare(mut s: Screen, mut window: ui.Window) needs { ui.WindowHost } {
-    s.settle()
+    s.prepare_snapshot()
     s.send_images(mut window)
 }
 
 /// Everything `prepare` does that needs no window.
-fn Screen.settle(mut s: Screen) {
-    s.undress()
+fn Screen.prepare_snapshot(mut s: Screen) {
+    s.undo_snapshot_changes()
     if s.find.freshness == .SearchDue { s.search_again() }
     if s.pane.has_pending_snapshot() { s.pane.flush_snapshot() }
     s.look_for_link()
     s.pane.focused = s.has_keyboard()
     // The theme's own ground lets through what lies behind the window, and one that a program chose is painted.
     s.pane.bg_alpha = if s.look.opacity < 1.0 && s.ground() == s.look.theme.terminal.bg { 0.0 } else { 1.0 }
-    s.plain = .Some(Plain { cursor: s.pane.snap.cursor, scroll: s.pane.snap.scroll })
+    s.saved_snapshot = .Some(SavedSnapshot { cursor: s.pane.snap.cursor, scroll: s.pane.snap.scroll })
     s.pane.snap.cursor = s.shown_cursor()
     // Without rows there is no scrollbar: this screen draws its own.
     s.pane.snap.scroll.viewport_rows = 0
@@ -310,11 +250,11 @@ fn Screen.ground(s: Screen) -> rex.look.Rgb {
 }
 
 /// Gives the terminal its own snapshot back. It has to happen before anything that could rebuild it.
-fn Screen.undress(mut s: Screen) {
-    let .Some(plain) = s.plain else { return }
+fn Screen.undo_snapshot_changes(mut s: Screen) {
+    let .Some(plain) = s.saved_snapshot else { return }
     s.pane.snap.cursor = plain.cursor
     s.pane.snap.scroll = plain.scroll
-    s.plain = .None
+    s.saved_snapshot = .None
 }
 
 /// After the frame is on the screen.
@@ -325,7 +265,7 @@ pub fn Screen.presented(mut s: Screen) {
 
 /// Before the screen is dropped: gives its images back.
 pub fn Screen.release(mut s: Screen, mut window: ui.Window) needs { ui.WindowHost } {
-    s.drop_retired(mut window)
+    s.free_images(mut window)
     s.pane.release_gpu_media(mut window)
 }
 
@@ -364,7 +304,7 @@ pub fn Screen.caret(s: Screen) -> Option<rex.model.Area> {
 
 priv fn Screen.cursor_area(s: Screen) -> Option<ui.Rect> {
     if s.is_copying() { return .None }
-    let at: vt.CursorSnapshot = match s.plain { .Some(plain) => plain.cursor, .None => s.pane.snap.cursor }
+    let at: vt.CursorSnapshot = match s.saved_snapshot { .Some(plain) => plain.cursor, .None => s.pane.snap.cursor }
     let (row, col) = match at {
         .Visible { row, col, .. } => (row, col),
         .Hidden => {
@@ -376,24 +316,44 @@ priv fn Screen.cursor_area(s: Screen) -> Option<ui.Rect> {
     if row < s.size.rows.to_u64() { .Some(s.cells_area(row, col, col + 1)) } else { .None }
 }
 
-pub fn terminal_theme(theme: rex.look.Theme) -> ui.terminal.Theme {
-    let t = theme.terminal
-    ui.terminal.Theme {
-        fg: srgb(t.fg)
-        bg: srgb(t.bg)
-        cursor: srgb(t.cursor)
-        cursor_text: srgb(t.cursor_text)
-        selection_bg: srgb(t.selection_bg)
-        selection_alpha: 1.0
-        match_bg: srgb(t.selection_bg)
-        active_match_bg: srgb(theme.accent)
-        link_color: srgb(theme.accent)
-        ansi: [
-            srgb(t.ansi[0]), srgb(t.ansi[1]), srgb(t.ansi[2]), srgb(t.ansi[3]), srgb(t.ansi[4]), srgb(t.ansi[5])
-            srgb(t.ansi[6]), srgb(t.ansi[7]), srgb(t.ansi[8]), srgb(t.ansi[9]), srgb(t.ansi[10]), srgb(t.ansi[11])
-            srgb(t.ansi[12]), srgb(t.ansi[13]), srgb(t.ansi[14]), srgb(t.ansi[15])
-        ]
+/// Runs scrolling, prompts (OSC 133), search, selection and copy mode. False for a command that isn't
+/// about a terminal's contents.
+pub fn Screen.run(mut s: Screen, command: rex.keys.Command, now: u64, mut acts: Vec<Act>) -> bool {
+    match command {
+        .Copy => {
+            if !s.has_selection() { return false }
+            let text = s.selected_text()
+            if !text.is_empty() { acts.push(.Copy(text)) }
+        }
+        .SelectAll => s.select_all(mut acts),
+        .EnterCopyMode => s.enter_copy_mode(),
+        .ExitCopyMode => s.leave_copy_mode(),
+        .OpenSearch => s.open_search(s.short_selection()),
+        .NextMatch => s.step_match(false),
+        .PreviousMatch => s.step_match(true),
+        .CloseSearch => s.give_up_search(),
+        .PreviousPrompt => s.jump_to_prompt(true, mut acts),
+        .NextPrompt => s.jump_to_prompt(false, mut acts),
+        .ScrollLines { count } => s.scroll_lines(count),
+        .ScrollPages { count } => s.scroll_pages(count),
+        .ScrollToTop => s.scroll_lines(0 - MANY_LINES),
+        .ScrollToBottom => s.scroll_lines(MANY_LINES),
+        _ => return false,
     }
+    true
 }
 
-fn srgb(c: rex.look.Rgb) -> ui.terminal.Srgb { ui.terminal.Srgb { r: c.r, g: c.g, b: c.b } }
+/// More than any history has.
+priv const MANY_LINES: i64 = 1_000_000_000
+
+/// Whether `run` would do something with it now.
+pub fn Screen.can(s: Screen, command: rex.keys.Command) -> bool {
+    match command {
+        .Copy => s.has_selection(),
+        .ExitCopyMode => s.is_copying(),
+        .CloseSearch => s.find.is_open(),
+        .SelectAll | .EnterCopyMode | .OpenSearch | .NextMatch | .PreviousMatch | .PreviousPrompt | .NextPrompt => true,
+        .ScrollLines { .. } | .ScrollPages { .. } | .ScrollToTop | .ScrollToBottom => !s.pane.term.is_alt_screen() && s.pane.term.scrollback_len() > 0,
+        _ => false,
+    }
+}

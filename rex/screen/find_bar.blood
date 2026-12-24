@@ -1,0 +1,321 @@
+namespace rex.screen
+
+/// `ground` hides the text that the bar would cut through. A part that has no room has no width.
+@derive(Copy)
+struct FindPlaces {
+    ground: ui.Rect
+    bar: ui.Rect
+    glass: ui.Rect
+    field: ui.Rect
+    count: ui.Rect
+    line: ui.Rect
+    older: ui.Rect
+    newer: ui.Rect
+    close: ui.Rect
+}
+
+priv const FIND: rex.look.FindMetrics = rex.look.FindMetrics {}
+priv const FIND_PADDING: f32 = 4.0
+priv const FIND_BUTTON: f32 = 28.0
+priv const FIND_ICON: f32 = 14.0
+priv const FIND_RADIUS: f32 = 10.0
+priv const OUTLINE_WITH_KEYBOARD: f32 = 1.5
+priv const FIND_TEXT: f32 = 12.5
+priv const COUNT_TEXT: f32 = 11.0
+priv const CARET_HEIGHT: f32 = 16.0
+priv const COUNT_WIDTH: f32 = 76.0
+priv const LINE_HEIGHT_IN_BAR: f32 = 16.0
+/// On both sides of the line before the buttons.
+priv const LINE_GAP: f32 = 6.0
+/// Before the first part of the bar, and between the magnifier and the text.
+priv const FIELD_GAP: f32 = 8.0
+priv const COUNT_GAP: f32 = 6.0
+/// Parts of the bar make way for this much of the text, about seven letters.
+const LEAST_FIELD: f32 = 48.0
+/// The space on both sides of the bar makes way for a bar of this width.
+priv const LEAST_BAR: f32 = 36.0
+
+@derive(Copy, Eq, Show)
+enum FindPart { Bar, Field, Older, Newer, Close }
+
+@derive(Copy)
+priv struct FindParts { count: bool, glass: bool, steps: bool, close: bool, gap: bool }
+
+/// What a narrow bar leaves out first says least: the border turns red without a match too, and keys do what the buttons do.
+priv fn find_parts(w: f32) -> FindParts {
+    let parts = FindParts { count: true, glass: true, steps: true, close: true, gap: true }
+    if parts.field_width(w) < LEAST_FIELD { parts.count = false }
+    if parts.field_width(w) < LEAST_FIELD { parts.glass = false }
+    if parts.field_width(w) < LEAST_FIELD { parts.steps = false }
+    if parts.field_width(w) < LEAST_FIELD { parts.close = false }
+    if parts.field_width(w) < LEAST_FIELD { parts.gap = false }
+    parts
+}
+
+priv fn FindParts.field_x(parts: FindParts) -> f32 {
+    FIND_PADDING + (if parts.gap { FIELD_GAP } else { 0.0 }) + if parts.glass { FIND_ICON + FIELD_GAP } else { 0.0 }
+}
+
+/// For the text and the count together.
+priv fn FindParts.room(parts: FindParts, w: f32) -> f32 {
+    let buttons = (if parts.steps { 3.0 } else if parts.close { 1.0 } else { 0.0 }) * FIND_BUTTON
+    let gaps = if parts.close { 2.0 * LINE_GAP } else if parts.gap { FIND_PADDING } else { 0.0 }
+    std.f32.max(w - parts.field_x() - buttons - FIND_PADDING - gaps, 0.0)
+}
+
+priv fn FindParts.count_width(parts: FindParts, w: f32) -> f32 {
+    if parts.count { std.f32.min(COUNT_WIDTH, parts.room(w) / 2.0) } else { 0.0 }
+}
+
+priv fn FindParts.field_width(parts: FindParts, w: f32) -> f32 {
+    std.f32.max(parts.room(w) - if parts.count { parts.count_width(w) + COUNT_GAP } else { 0.0 }, 0.0)
+}
+
+priv fn Screen.find_inset(s: Screen) -> f32 { std.f32.clamp((s.body_size().0 - LEAST_BAR) / 2.0, 0.0, FIND.inset) }
+
+priv fn Screen.find_width(s: Screen) -> f32 {
+    std.f32.max(std.f32.min(FIND.width, s.body_size().0 - 2.0 * s.find_inset()), 0.0)
+}
+
+priv fn rows_for_bar(cell_h: f32) -> f32 { std.f32.ceil((FIND.height + 2.0 * FIND.clear) / cell_h) }
+
+/// The whole rows and columns that the bar takes at the top, or at the bottom when it is `low`, to the edges of the pane.
+fn Screen.find_ground(s: Screen, low: bool) -> ui.Rect {
+    let (width, height) = s.body_size()
+    let m = s.pane.metrics
+    let left = std.f32.floor((width - s.find_width() - s.find_inset() - FIND.clear - m.pad_x) / m.cell_w)
+    let x = if left < 0.0 { 0.0 } else { m.pad_x + left * m.cell_w }
+    let taken = rows_for_bar(m.cell_h)
+    let y = if low { m.pad_y + std.f32.max(s.whole_rows() - taken, 0.0) * m.cell_h } else { 0.0 }
+    let bottom = if low { height } else { std.f32.min(m.pad_y + taken * m.cell_h, height) }
+    ui.Rect { x, y, w: width - x, h: std.f32.max(bottom - y, 0.0) }
+}
+
+/// Fewer than the terminal has until it hears of a new size.
+priv fn Screen.whole_rows(s: Screen) -> f32 {
+    let m = s.pane.metrics
+    std.f32.min(s.pane.term.rows().to_f32(), std.f32.floor((s.body_size().1 - m.pad_y) / m.cell_h))
+}
+
+/// The bar is in the top right corner, or in the bottom one when it would hide the current match.
+fn Screen.find_places(s: Screen) -> FindPlaces {
+    let (width, height) = s.body_size()
+    let m = s.pane.metrics
+    let w = s.find_width()
+    let (above, below) = (s.find_ground(false), s.find_ground(true))
+    let low = s.current_is_under(above) && !s.current_is_under(below)
+    let ground = if low { below } else { above }
+    let first_row = if low { below.y } else { m.pad_y }
+    let y = std.f32.max(std.f32.min(first_row + (rows_for_bar(m.cell_h) * m.cell_h - FIND.height) / 2.0, height - FIND.height), 0.0)
+    let bar = ui.Rect { x: std.f32.max(width - w - s.find_inset(), 0.0), y, w, h: FIND.height }
+    let parts = find_parts(w)
+    let nothing = ui.Rect { x: bar.x, y: bar.y, w: 0.0, h: 0.0 }
+    let close = in_the_middle(bar, bar.x + w - FIND_PADDING - FIND_BUTTON, FIND_BUTTON, FIND_BUTTON)
+    let newer = close.offset(-FIND_BUTTON, 0.0)
+    let older = newer.offset(-FIND_BUTTON, 0.0)
+    let line_x = (if parts.steps { older } else { close }).x - LINE_GAP
+    let field_x = bar.x + parts.field_x()
+    let count_w = parts.count_width(w)
+    FindPlaces {
+        ground
+        bar
+        glass: if parts.glass { in_the_middle(bar, bar.x + FIND_PADDING + FIELD_GAP, FIND_ICON, FIND_ICON) } else { nothing }
+        field: ui.Rect { x: field_x, y: bar.y, w: parts.field_width(w), h: FIND.height }
+        count: ui.Rect { x: field_x + parts.room(w) - count_w, y: bar.y, w: count_w, h: FIND.height }
+        line: if parts.close { in_the_middle(bar, line_x, 1.0, LINE_HEIGHT_IN_BAR) } else { nothing }
+        older: if parts.steps { older } else { nothing }
+        newer: if parts.steps { newer } else { nothing }
+        close: if parts.close { close } else { nothing }
+    }
+}
+
+priv fn in_the_middle(bar: ui.Rect, x: f32, w: f32, h: f32) -> ui.Rect { ui.Rect.new(x, bar.y + (bar.h - h) / 2.0, w, h) }
+
+fn Screen.current_is_under(s: Screen, area: ui.Rect) -> bool {
+    s.current_spans().any { span =>
+        let at = s.cells_area(span.row, span.from, span.to)
+        at.right() > area.x && at.x < area.right() && at.bottom() > area.y && at.y < area.bottom()
+    }
+}
+
+fn Screen.is_under_find(s: Screen, x: f32, y: f32) -> bool { s.find.is_open() && s.find_places().ground.contains(x, y) }
+
+fn Screen.find_part_at(s: Screen, x: f32, y: f32) -> Option<FindPart> {
+    if !s.find.is_open() { return .None }
+    let places = s.find_places()
+    if !places.bar.contains(x, y) { return .None }
+    for (area, part) in [(places.older, FindPart.Older), (places.newer, .Newer), (places.close, .Close), (places.field, .Field)] {
+        if area.contains(x, y) { return .Some(part) }
+    }
+    .Some(.Bar)
+}
+
+fn Screen.point_at_find(mut s: Screen) {
+    let next: Option<FindPart> = if s.mouse.at is .Some((x, y)) { s.find_part_at(x, y) } else { .None }
+    if s.find.under_pointer == next { return }
+    s.find.under_pointer = next
+    s.dirty = true
+}
+
+fn Screen.press_find(mut s: Screen, part: FindPart) {
+    match part {
+        .Older => s.step_match(false),
+        .Newer => s.step_match(true),
+        .Close => s.give_up_search(),
+        .Field | .Bar => {}
+    }
+}
+
+/// Close enough for the window of an input method: the letters are only measured when they are drawn.
+fn Screen.find_caret(s: Screen) -> ui.Rect {
+    let field = s.find_places().field
+    let typed = std.text.str_width(s.find.field.head()).to_f32() * FIND_LETTER
+    ui.Rect { x: field.x + std.f32.min(typed, field.w), y: field.y, w: 1.0, h: field.h }
+}
+
+priv const FIND_LETTER: f32 = 6.5
+
+/// The bar covers parts of characters, and what is left of them would be hard to read.
+fn Screen.draw_find_ground<Msg>(s: Screen, mut v: ui.View<Msg>) {
+    let at = s.find_places().ground
+    let clears = s.pane.bg_alpha < 1.0
+    // Where the desktop shows through, a second layer would cover more than the one beside it.
+    let style = v.style(if clears { ui.Style { vibrancy: true } } else { ui.Style { bg: .Some(solid(s.ground())) } })
+    v.stack("find ground", inset_by(at.x, at.y)) { mut v =>
+        v.decorative()
+        v.stack("cover", ui.Box.fixed(at.w, at.h).with_style(style)) { mut v =>
+            if clears {
+                let fill = solid(s.ground()).with_alpha(s.look.opacity)
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, at.w, at.h), fill })
+            }
+        }
+    }
+}
+
+fn Screen.draw_find<Msg>(s: Screen, mut v: ui.View<Msg>) {
+    let places = s.find_places()
+    let bar = places.bar
+    let look = s.palette.popover
+    let style = v.style(s.find_bar_style())
+    v.stack("find place", inset_by(bar.x, bar.y)) { mut v =>
+        v.stack("find", ui.Box.fixed(bar.w, bar.h).with_style(style)) { mut v =>
+            v.describe(0, "Find: ${s.find.field.text}. ${s.find.count_text()}")
+            if places.count.w > 0.0 {
+                let _ = v.paint_text(s.find.count_text(), ui.PaintText {
+                    at: inside(places.count, bar)
+                    color: solid(if s.find.found.is_empty() { look.status.danger } else { look.muted })
+                    font: ui.Font.aligned(COUNT_TEXT, s.look.text_face, .Right)
+                    trim_cap: true
+                })
+            }
+            s.draw_query(inside(places.field, bar), mut v)
+            s.draw_find_buttons(places, mut v)
+        }
+    }
+}
+
+priv fn Screen.find_bar_style(s: Screen) -> ui.Style {
+    let look = s.palette.popover
+    let under = s.look.theme.terminal.bg
+    let fails = !s.find.field.text.is_empty() && s.find.found.is_empty()
+    let (border_w, border) = if !s.focused { (POPUP.border, look.border) }
+        else { (OUTLINE_WITH_KEYBOARD, if fails { look.status.danger } else { s.palette.focus_border }) }
+    ui.Style {
+        // The fill lets the terminal through elsewhere. Here words would run into words.
+        bg: .Some(solid(look.fill.on(under)))
+        border: .Some(solid(border))
+        border_w
+        radius: FIND_RADIUS
+        shadow_blur: 12.0
+        shadow_dy: 3.0
+        shadow_alpha: linear_wash(s.palette.shadow, under).a
+        overlay: true
+        blocks_input: false
+        clip_children: true
+    }
+}
+
+priv fn Screen.draw_find_buttons<Msg>(s: Screen, places: FindPlaces, mut v: ui.View<Msg>) {
+    let bar = places.bar
+    let look = s.palette.popover
+    let hovered: Option<ui.Rect> = match s.find.under_pointer {
+        .Some(.Older) => .Some(places.older),
+        .Some(.Newer) => .Some(places.newer),
+        .Some(.Close) => .Some(places.close),
+        _ => .None,
+    }
+    if hovered is .Some(area) { let _ = v.paint_rect(ui.PaintRect { at: inside(area, bar), fill: solid(look.hover), radius: 6.0 }) }
+    let _ = v.paint_rect(ui.PaintRect { at: inside(places.line, bar), fill: solid(look.separator) })
+    v.canvas_static("signs", ui.Size { w: bar.w, h: bar.h }) { mut c =>
+        let ink = solid(look.muted)
+        if places.glass.w > 0.0 {
+            let glass = Sign.centred(inside(places.glass, bar), ink)
+            glass.circle(mut c, 6.0, 6.0, 4.2)
+            glass.line(mut c, 9.2, 9.2, 12.4, 12.4)
+        }
+        if places.older.w > 0.0 {
+            let older = Sign.centred(inside(places.older, bar), ink)
+            older.line(mut c, 3.5, 8.75, 7.0, 5.25)
+            older.line(mut c, 7.0, 5.25, 10.5, 8.75)
+            let newer = Sign.centred(inside(places.newer, bar), ink)
+            newer.line(mut c, 3.5, 5.25, 7.0, 8.75)
+            newer.line(mut c, 7.0, 8.75, 10.5, 5.25)
+        }
+        if places.close.w > 0.0 {
+            let close = Sign.centred(inside(places.close, bar), ink)
+            close.line(mut c, 4.0, 4.0, 10.0, 10.0)
+            close.line(mut c, 10.0, 4.0, 4.0, 10.0)
+        }
+    }
+}
+
+priv fn inside(a: ui.Rect, bar: ui.Rect) -> ui.Rect { a.offset(-bar.x, -bar.y) }
+
+priv fn Screen.draw_query<Msg>(s: Screen, area: ui.Rect, mut v: ui.View<Msg>) {
+    let field = s.find.field
+    let font = ui.Font.aligned(FIND_TEXT, s.look.text_face, .Left)
+    let clip = v.style(ui.Style { clip_children: true })
+    v.stack("query place", inset_by(area.x, area.y)) { mut v =>
+        v.stack("query clip", ui.Box.fixed(area.w, area.h).with_style(clip)) { mut v =>
+            let caret = v.measure_text("${field.head()}${field.composing[0..field.composing_at]}", font)
+            let shift = std.f32.max(caret + 2.0 - area.w, 0.0)
+            let top = (area.h - CARET_HEIGHT) / 2.0
+            let accent = solid(s.palette.accent)
+            v.stack("query", layer()) { mut v =>
+                let text = "${field.head()}${field.composing}${field.tail()}"
+                if field.all_selected && !text.is_empty() {
+                    let at = ui.Rect.new(-shift, top - 1.0, v.measure_text(text, font), CARET_HEIGHT + 2.0)
+                    let fill = linear_wash(s.palette.search.found, s.palette.popover.fill.color)
+                    let _ = v.paint_rect(ui.PaintRect { at, fill, radius: 3.0 })
+                }
+                if !field.composing.is_empty() {
+                    let from = v.measure_text(field.head(), font)
+                    let at = ui.Rect.new(from - shift, top + CARET_HEIGHT, v.measure_text(field.composing, font), 1.0)
+                    let _ = v.paint_rect(ui.PaintRect { at, fill: accent })
+                }
+                let (shown, color) = if text.is_empty() { ("Find", s.palette.popover.muted) } else { (text, s.palette.ink) }
+                let line = ui.Rect.new(-shift, 0.0, 4096.0, area.h)
+                let _ = v.paint_text(shown, ui.PaintText { at: line, color: solid(color), font, trim_cap: true })
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(caret - shift, top, 1.0, CARET_HEIGHT), fill: accent })
+            }
+        }
+    }
+}
+
+/// Drawn on a square of `FIND_ICON` points.
+@derive(Copy)
+priv struct Sign { x: f32, y: f32, ink: ui.Color }
+
+priv fn Sign.centred(at: ui.Rect, ink: ui.Color) -> Sign {
+    Sign { x: at.x + (at.w - FIND_ICON) / 2.0, y: at.y + (at.h - FIND_ICON) / 2.0, ink }
+}
+
+priv fn Sign.stroke(sign: Sign) -> ui.canvas.StrokeStyle { ui.canvas.StrokeStyle { width: 1.3, ink: sign.ink, caps: ui.CAP_ROUND } }
+
+priv fn Sign.line(sign: Sign, mut c: ui.canvas.Ctx, x0: f32, y0: f32, x1: f32, y1: f32) {
+    c.line(ui.canvas.Pt.new(sign.x + x0, sign.y + y0), ui.canvas.Pt.new(sign.x + x1, sign.y + y1), sign.stroke())
+}
+
+priv fn Sign.circle(sign: Sign, mut c: ui.canvas.Ctx, x: f32, y: f32, radius: f32) {
+    c.arc(ui.canvas.Pt.new(sign.x + x, sign.y + y), radius, 0.0, 6.2831853, sign.stroke())
+}
