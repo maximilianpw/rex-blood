@@ -32,8 +32,6 @@ priv struct Forward {
     watched: u8,
     /// The server's end. Without one, connections wait in the listener's queue.
     block: Option<str>,
-    /// Makes asking for the block twice as good as once.
-    key: str,
     is_announced: bool,
     /// When to ask for the block again.
     retry_at: Option<u64>,
@@ -68,6 +66,8 @@ priv enum TunnelCall {
     Attach { forward: ForwardId },
     Make { forward: ForwardId, session: str },
     Ticket { link: u64 },
+    /// What a rex-blood left there that was killed, or whose host was away when it stopped.
+    FindLost { session: str },
     CloseBlock,
 }
 
@@ -111,7 +111,6 @@ priv fn Link.release(move l: Link) needs { std.sys.Net } {
     if move host is .Some(fd) { std.sys.Net.close_quiet(move fd) }
 }
 
-/// How many connections it carries.
 fn Tunnels.count(t: Tunnels) -> u64 { t.links.len() }
 
 fn Tunnels.start(mut t: Tunnels, id: ForwardId, session: str, port: u16) needs { std.sys.Net } {
@@ -123,7 +122,7 @@ fn Tunnels.start(mut t: Tunnels, id: ForwardId, session: str, port: u16) needs {
     let listens_at = try { std.sys.Net.local_port(listener)? } catch { std.sys.IoError { .. } => port }
     t.forwards.push(Forward {
         id, session: session.clone(), port, number: t.new_number(), listener: move listener, listens_at, watched: 0, block: .None
-        key: t.new_key(), is_announced: false, retry_at: .None, rests_until: 0, is_over: false
+        is_announced: false, retry_at: .None, rests_until: 0, is_over: false
     })
     if t.is_online { t.make_block(t.forwards.len() - 1) }
 }
@@ -158,8 +157,6 @@ priv fn Tunnels.new_number(mut t: Tunnels) -> u64 {
     t.next = (number + 1) & 0x1FFF_FFFF
     number
 }
-
-priv fn Tunnels.new_key(mut t: Tunnels) -> str { "rex-blood-${t.rng.next()}" }
 
 fn Tunnels.stop(mut t: Tunnels, id: ForwardId) {
     let .Some(i) = t.forward(id) else { return }
@@ -229,7 +226,7 @@ fn Tunnels.on_answer(mut t: Tunnels, id: u64, result: Result<std.json.Value, Cal
         .Attach { forward } => {
             let .Some(i) = t.forward(forward) else { return }
             if !t.was_done(i, result, now) { return }
-            let request = rex.wire.ask.new_tunnel(t.forwards[i].session, t.forwards[i].port, "127.0.0.1:${t.forwards[i].listens_at}", t.forwards[i].key)
+            let request = rex.wire.ask.new_tunnel(t.forwards[i].session, t.forwards[i].port, "127.0.0.1:${t.forwards[i].listens_at}")
             t.ask(.Make { forward, session: t.forwards[i].session.clone() }, move request)
         }
         .Make { forward, session } => {
@@ -244,9 +241,13 @@ fn Tunnels.on_answer(mut t: Tunnels, id: u64, result: Result<std.json.Value, Cal
                 return
             }
             t.forwards[i].block = .Some(block)
-            t.forwards[i].key = t.new_key()
             if !t.forwards[i].is_announced { t.events.push((forward, .Ready { port: t.forwards[i].listens_at })) }
             t.forwards[i].is_announced = true
+            t.ask(.FindLost { session: session.clone() }, rex.wire.ask.list_blocks(session))
+        }
+        .FindLost { session } => if result is .Ok(value) {
+            let lost = try { rex.wire.read_lost_tunnels(value)? } catch { rex.wire.Malformed { .. } => Vec.new() }
+            for block in lost { t.ask(.CloseBlock, rex.wire.ask.close_block(session, block, false)) }
         }
         .Ticket { link } => if t.links.find_index({ l => l.number == link }) is .Some(i) { t.on_ticket(i, result, now) }
         .CloseBlock => {}
@@ -311,7 +312,7 @@ fn Tunnels.turn(mut t: Tunnels, mut poller: std.sys.Poller, opening: u64, endpoi
 {
     for i in 0u64..t.links.len() {
         let id = t.links[i].forward
-        if t.forward(id) is .None { t.links[i].relay.leave(mut t.rng) }
+        if t.forward(id) is .None { t.links[i].relay.cut(mut t.rng) }
         if t.links[i].dial_at is .Some(at) && now >= at { t.dial(i, endpoint, address, now) }
         t.pump(i)
     }
@@ -402,7 +403,6 @@ priv fn Link.give_host(mut l: Link, move fd: std.os.Fd, is_connected: bool) need
     l.is_connected = is_connected
 }
 
-/// Writes what there is for either side, as far as they take it.
 priv fn Tunnels.pump(mut t: Tunnels, i: u64) needs { std.sys.Net } {
     while t.links[i].is_connected && !t.links[i].is_host_deaf && t.links[i].relay.for_host().len() > 0 {
         match t.links[i].tell_host() {
@@ -426,7 +426,7 @@ priv fn Tunnels.pump(mut t: Tunnels, i: u64) needs { std.sys.Net } {
 
 priv fn Tunnels.lose_program(mut t: Tunnels, i: u64) {
     t.links[i].is_program_gone = true
-    t.links[i].relay.on_program_gone(mut t.rng)
+    t.links[i].relay.cut(mut t.rng)
 }
 
 priv fn Link.tell_host(l: Link) -> Passed needs { std.sys.Net } {

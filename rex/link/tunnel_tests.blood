@@ -39,6 +39,17 @@ priv fn FarEnd.hear(mut f: FarEnd, bytes: [u8]) -> Option<u8> {
     ticket
 }
 
+/// Carries what both say until `relay` is let in.
+priv fn FarEnd.let_in(mut f: FarEnd, mut relay: Relay, mut rng: std.rand.Rng) {
+    for _ in 0u64..2 {
+        let _ = f.hear(relay.for_host().to_vec())
+        relay.host_took(relay.for_host().len())
+        relay.on_host(f.to, mut rng)
+        f.to.clear()
+    }
+    assert f.is_welcome && relay.phase is .Live
+}
+
 priv fn some_bytes(count: u64, mut rng: std.rand.Rng) -> Vec<u8> { [(rng.next() & 0xFF).to_u8() for _ in 0u64..count] }
 
 priv fn a_ticket() -> rex.wire.Ticket fails { rex.wire.Malformed } { rex.wire.Ticket.parse(std.enc.base64_str([9u8; 16], .UrlNoPad))? }
@@ -101,7 +112,7 @@ test "whatever a host sends, a connection ends and nothing traps" {
         let relay = Relay.new()
         relay.open("localhost", a_ticket()?, mut rng)
         let far = FarEnd.new()
-        let _ = far.hear(relay.for_host().to_vec())
+        if seed % 2 == 0 { far.let_in(mut relay, mut rng) } else { let _ = far.hear(relay.for_host().to_vec()) }
         for _ in 0u64..20 {
             match below(mut rng, 6) {
                 0 => far.to.push_bytes(some_bytes(below(mut rng, 40), mut rng))
@@ -121,6 +132,40 @@ test "whatever a host sends, a connection ends and nothing traps" {
     }
 }
 
+test "a host that wants more replies than it takes has to wait" {
+    let rng = std.rand.seeded(1)
+    let relay = Relay.new()
+    relay.open("localhost", a_ticket()?, mut rng)
+    let far = FarEnd.new()
+    far.let_in(mut relay, mut rng)
+    let pings = 0u64
+    while relay.hears_host() && pings < 100_000 {
+        far.say(9, [7u8; 100])
+        relay.on_host(far.to, mut rng)
+        far.to.clear()
+        pings += 1
+    }
+    assert pings < 100_000
+    relay.host_took(relay.for_host().len())
+    assert relay.hears_host()
+}
+
+test "a program that takes its time gets all there is, but isn't told so when the rest is dropped" {
+    let rng = std.rand.seeded(1)
+    let relay = Relay.new()
+    relay.open("localhost", a_ticket()?, mut rng)
+    let far = FarEnd.new()
+    far.let_in(mut relay, mut rng)
+    far.say(2, b"the whole answer")
+    far.say(2, [])
+    far.close(1000)
+    relay.on_host(far.to, mut rng)
+    relay.leave(mut rng)
+    assert relay.is_clean() && relay.for_program() == b"the whole answer" && !relay.told_all()
+    relay.cut(mut rng)
+    assert !relay.is_clean() && relay.for_program().is_empty() && !relay.told_all()
+}
+
 /// A Rex server whose tunnels lead to programs that depend on the port: 1 repeats what it hears, 2 never answers, 3 says how much
 /// it heard once it has heard all, 4 says something and breaks off, 5 never stops talking.
 priv struct FarHost {
@@ -128,7 +173,12 @@ priv struct FarHost {
     port: u16,
     lines: Vec<FarLine>,
     blocks: Vec<str>,
+    /// Those of `blocks` that nobody owns.
+    lost: Vec<str>,
+    keys: Vec<(str, str)>,
     made: u64,
+    /// `session.new_block` makes the block, but the answer doesn't get through.
+    loses_answers: bool,
     /// `data.connect` isn't answered.
     gives_no_tickets: bool,
     was_said_goodbye: bool,
@@ -141,7 +191,7 @@ priv fn FarHost.open() -> FarHost needs { std.sys.Net } fails { std.sys.IoError 
     let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
     let _ = (try std.sys.Net.set_nonblocking(listener, true)).is_ok()
     let port = try { std.sys.Net.local_port(listener)? } catch { std.sys.IoError { .. } => 0 }
-    FarHost { listener: move listener, port, lines: Vec.new(), blocks: Vec.new(), made: 0, gives_no_tickets: false, was_said_goodbye: false }
+    FarHost { listener: move listener, port, lines: Vec.new(), blocks: Vec.new(), lost: Vec.new(), keys: Vec.new(), made: 0, loses_answers: false, gives_no_tickets: false, was_said_goodbye: false }
 }
 
 priv fn FarHost.release(move h: FarHost) needs { std.sys.Net } {
@@ -207,9 +257,20 @@ priv fn FarHost.on_text(mut h: FarHost, i: u64, text: str) {
             let .Some(options) = payload.get_view("options") else { assert false; return }
             assert text_at(options, "host") == "localhost"
             let to = match options.get_view("port") { .Some(port) => port.as_u64() ?? 0, .None => 0 }
-            h.made += 1
-            h.blocks.push("$to/${h.made}")
-            "\"payload\":{\"block_id\":\"$to/${h.made}\",\"revision\":1}"
+            let key = text_at(payload, "idempotency_key")
+            // For a key it knows, Rex answers with the block it made before and doesn't change its owner.
+            let made = match h.keys.find({ known => known.0 == key }) { .Some(known) => known.1.clone(), .None => "$to/${h.made + 1}" }
+            if !h.blocks.contains(made) {
+                h.made += 1
+                h.blocks.push(made.clone())
+                if !key.is_empty() { h.keys.push((key, made.clone())) }
+            }
+            if h.loses_answers { return }
+            "\"payload\":{\"block_id\":\"$made\",\"revision\":1}"
+        }
+        "session.list_blocks" => {
+            let list = ["{\"block_id\":\"$block\",\"label\":\"rex-blood 127.0.0.1:1\",\"flavor\":\"com.superlogical.tunnel.dial\"${if h.lost.contains(block) { "" } else { ",\"owner\":\"client:1\"" }}}" for block in h.blocks]
+            "\"payload\":{\"blocks\":[${std.text.join(list, ",")}]}"
         }
         "block.close" => {
             h.blocks.retain { open => open != block }
@@ -475,6 +536,52 @@ test "a program that reads slowly slows the host down, and only a little waits h
     }
 }
 
+test "a program that takes nothing holds up neither the end of its forward nor the goodbye to the host" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.os.Libc } {
+        let b = Bench.open()?
+        defer b.release()
+        let stuck = call_port(b.forward(1, 5), b"", false)?
+        defer stuck.release()
+        b.run(1000)
+        assert !b.worker.hosts[0].tunnels.links[0].relay.for_program().is_empty()
+        b.worker.take_order(.Command { host: FIRST, command: .StopForwarding { forward: ForwardId { raw: 1 } } }, b.now)
+        b.run(10)
+        assert b.worker.hosts[0].tunnels.count() == 0
+        let stuck_too = call_port(b.forward(2, 5), b"", false)?
+        defer stuck_too.release()
+        b.run(1000)
+        assert b.worker.hosts[0].tunnels.count() == 1
+        b.worker.take_order(.Close { host: FIRST }, b.now)
+        b.run(10)
+        assert b.worker.hosts.is_empty()
+    }
+}
+
+test "however fast a host sends, the terminals get their turn" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.os.Libc } {
+        let b = Bench.open()?
+        defer b.release()
+        let caller = call_port(b.forward(1, 5), b"", false)?
+        defer caller.release()
+        let buffer = std.bytes.Bytes.new()
+        for _ in 0u64..100 {
+            b.step()
+            caller.step(mut buffer)
+        }
+        let before = caller.heard.len()
+        assert before > 0
+        // The worker reads what is ready, over and over, but never gets to its next turn.
+        for _ in 0u64..400 {
+            b.far.step(mut b.buffer)
+            let _ = std.sys.Poll.wait(mut b.poller, mut b.ready, .Some(SECOND / 2000))?
+            for event in b.ready { b.worker.on_ready(event, mut b.buffer, b.now) }
+            caller.step(mut buffer)
+        }
+        assert b.worker.hosts[0].tunnels.budget == 0
+        assert caller.heard.len() - before <= TUNNEL_TURN + 2 * MAX_HELD
+    }
+}
+
 test "no more than 256 connections are carried, and the next waits until one ends" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.os.Libc } {
         let b = Bench.open()?
@@ -490,6 +597,29 @@ test "no more than 256 connections are carried, and the next waits until one end
         b.worker.hosts[0].tunnels.links[7].relay.on_host_gone()
         b.run(5)
         assert b.worker.hosts[0].tunnels.count() == MAX_LINKS && b.worker.hosts[0].tunnels.next > before
+    }
+}
+
+test "the forwards of two hosts share the 256 connections" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.os.Libc } {
+        let b = Bench.open()?
+        defer b.release()
+        b.far.gives_no_tickets = true
+        let second = HostId { raw: FIRST.raw + 1 }
+        b.worker.take_order(.Open { host: second, endpoint: .Tcp { host: "127.0.0.1", port: b.far.port }, preferred: .None }, b.now)
+        let one = b.forward(1, 1)
+        b.worker.take_order(.Command { host: second, command: .Forward { forward: ForwardId { raw: 2 }, session: "session:one", port: 1 } }, b.now)
+        b.run(200)
+        assert b.heard.len() == 2
+        let two: u16 = if b.heard[1] is .Ready { port } { port } else { 0 }
+        let callers: Vec<Caller> = Vec.new()
+        defer { for caller in move callers { caller.release() } }
+        for _ in 0u64..200 {
+            callers.push(call_port(one, b"", false)?)
+            callers.push(call_port(two, b"", false)?)
+        }
+        b.run(20)
+        assert b.worker.hosts[0].tunnels.count() + b.worker.hosts[1].tunnels.count() == MAX_LINKS
     }
 }
 
@@ -522,6 +652,25 @@ test "a forward comes back with its host on the same port, and what it carried e
         assert patient.heard == b"two".to_vec() && patient.end == .Some("done")
         assert b.far.blocks == ["1/2"]
         assert b.heard.len() == 1
+    }
+}
+
+test "a tunnel whose making was cut off is replaced, and the forward stays" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.os.Libc } {
+        let b = Bench.open()?
+        defer b.release()
+        b.far.loses_answers = true
+        b.worker.take_order(.Command { host: FIRST, command: .Forward { forward: ForwardId { raw: 1 }, session: "session:one", port: 1 } }, b.now)
+        b.run(200)
+        assert b.far.blocks == ["1/1"]
+        b.far.lost.push("1/1")
+        b.far.loses_answers = false
+        std.sys.Net.shutdown_write(b.far.lines[0].fd)?
+        b.far.lines[0].is_dead = true
+        b.run(5)
+        b.now += SECOND
+        b.run(200)
+        assert b.far.blocks == ["1/2"] && b.heard.len() == 1 && b.heard[0] is .Ready { .. }
     }
 }
 
@@ -570,5 +719,17 @@ test "a forward ends with its session, and when someone closes it on the host" {
         b.far.lines[0].end.say(1, b"{\"type\":\"event\",\"seq\":2,\"payload\":{\"type\":\"session_destroyed\",\"payload\":{\"session_id\":\"session:one\"}}}")
         b.run(5)
         assert b.heard.len() == 2 && b.worker.hosts[0].tunnels.forwards.is_empty()
+    }
+}
+
+test "what a killed rex-blood left on the host is closed" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.os.Libc } {
+        let b = Bench.open()?
+        defer b.release()
+        b.far.blocks.push("1/lost")
+        b.far.lost.push("1/lost")
+        let _ = b.forward(1, 1)
+        b.run(20)
+        assert b.far.blocks == ["1/1"]
     }
 }

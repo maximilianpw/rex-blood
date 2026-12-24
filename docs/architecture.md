@@ -90,8 +90,10 @@ What Rex does, as tried with 1.0.1:
   terminal's. Then every binary message is bytes of the connection.
 - An empty message ends its direction, as a FIN does. When both have ended, the server closes with 1000.
   Anything else is a reset: 1001 when the host's program refused or broke off, 4000 when the block was closed.
-- The server gives a block up when its owner is gone for good, but a `block.close` that is followed at once by
-  the end of the connection isn't carried out. So the goodbye waits for the answer, for a second at most.
+- A block outlasts its owner, as one that nobody can use. It has to be closed, and a `block.close` that is
+  followed at once by the end of the connection isn't carried out. So the goodbye waits for the answer, for a
+  second at most. What a killed rex-blood left is closed with the next forward in that session. That may be
+  the block of one that is only away, but it makes a new one anyway.
 
 What we make of it:
 
