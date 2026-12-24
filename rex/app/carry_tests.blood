@@ -1,0 +1,224 @@
+namespace rex.app
+
+priv fn Desk.area(d: Desk, block: str) -> rex.model.Area {
+    for pane in d.app.picture.panes {
+        if d.app.ids.item(pane.id) is .Some(.Pane(id)) && d.app.client.spot_of(id) is .Some(spot) && spot.block == block { return pane.area }
+    }
+    rex.model.Area {}
+}
+
+/// Takes a pane by its header and carries it to a point of the window.
+priv fn Desk.carry(mut d: Desk, block: str, x: f32, y: f32) needs { rex.link.Rex, rex.link.RexControl, rex.desktop.Desktop } {
+    let area = d.area(block)
+    let _ = d.hear(at(ui.engine.EV_MOVE, area.x + 60.0, area.y + 13.0))
+    let _ = d.hear(at(ui.engine.EV_DOWN, area.x + 60.0, area.y + 13.0))
+    let _ = d.asked("")
+    let _ = d.hear(at(ui.engine.EV_MOVE, x, y))
+}
+
+priv fn Desk.let_go(mut d: Desk, x: f32, y: f32) -> Vec<str> needs { rex.link.Rex, rex.link.RexControl, rex.desktop.Desktop } {
+    let _ = d.hear(at(ui.engine.EV_UP, x, y))
+    [line.clone() for line in d.asked("session.") if line.contains("move") || line.contains("swap")]
+}
+
+priv fn Desk.lands(d: Desk) -> Option<rex.chrome.Landing> { d.app.picture.carried?.onto }
+
+priv fn Desk.is_carrying(d: Desk) -> bool { d.app.picture.carried is .Some(_) }
+
+/// A tab as the server tells of it, with its blocks side by side.
+priv fn told_tab(id: str, blocks: [str], zoomed: str = "") -> str {
+    let leaves = ["{\"block_id\":\"$block\"}" for block in blocks]
+    let layout = if blocks.len() == 1 { leaves[0].clone() } else {
+        "{\"split\":{\"split_id\":\"split\",\"direction\":\"horizontal\",\"ratio\":0.5,\"before\":${leaves[0]},\"after\":${leaves[1]}}}"
+    }
+    let terminals = ["{\"block_id\":\"$block\",\"label\":\"shell\",\"creator_name\":\"${rex.wire.TERMINAL_CREATOR}\"}" for block in blocks]
+    let layer = "{\"layer_id\":\"$id-tiled\",\"kind\":\"tiled\",\"bounds\":[0,0,1,1],\"layout\":$layout,\"blocks\":[${std.text.join(terminals, ",")}]}"
+    let zoom = if zoomed.is_empty() { "" } else { ",\"zoomed_block_id\":\"$zoomed\"" }
+    "{\"window_id\":\"$id\",\"label\":\"$id\",\"focused_block_id\":\"${blocks[0]}\"$zoom,\"layers\":[$layer]}"
+}
+
+/// The session looks like this by now. The app has heard it once the desk runs.
+priv fn Desk.changes_to(mut d: Desk, tabs: Vec<str>, active: str) needs { rex.link.Rex, rex.link.RexControl, rex.desktop.Desktop } {
+    let view = "{\"revision\":2,\"session_id\":\"s1\",\"label\":\"one\",\"active_window_id\":\"$active\",\"windows\":[${std.text.join(tabs, ",")}]}"
+    d.waiting = []
+    rex.link.RexControl.happen(.Server { host: d.host, event: .Session { session_id: "s1", event: .ViewChanged { revision: 2 } } })
+    d.run()
+    for id in std.mem.take(mut d.waiting) {
+        rex.link.RexControl.happen(.Answered { host: d.host, id, result: .Ok(std.json.Value.parse(view) catch { std.json.Bad { .. } => .Null }) })
+    }
+}
+
+/// Where the second tab is in the sidebar.
+priv fn Desk.second_tab(d: Desk) -> (f32, f32) {
+    let x = 100.0
+    for i in 0..d.app.height.to_u64() / 4 {
+        let y = i.to_f32() * 4.0
+        if rex.chrome.landing_at(d.app.picture, 0, x, y) is .Some(.Tab { .. }) { return (x, y + 4.0) }
+    }
+    (x, -1.0)
+}
+
+test "a pane dropped at the edge of another asks once for a split there, and the layout waits for the server" {
+    provide { rex.link.Rex.Memory(), rex.desktop.Desktop.Memory() } {
+        let d = desk("")
+        let was = d.app.picture.panes.clone()
+        let to = d.area("b2")
+        let (x, y) = (to.x + to.w / 2.0, to.bottom() - 20.0)
+        d.carry("b1", x, y)
+        assert d.lands() == .Some(.Beside { pane: was[1].id, side: .Down }) && d.app.cursor() == .Some(.Pointer)
+        assert d.app.picture.panes[0].fade > was[0].fade
+        let asked = d.let_go(x, y)
+        assert asked.len() == 1 && asked[0].starts_with("session.move_block ")
+        assert asked[0].contains("\"block_id\":\"b1\"") && asked[0].contains("\"anchor_block_id\":\"b2\"")
+        assert asked[0].contains("\"direction\":\"vertical\"") && asked[0].contains("\"side\":\"after\"")
+        assert d.app.picture.panes == was && !d.is_carrying() && d.app.cursor() != .Some(.Pointer)
+    }
+}
+
+test "a pane dropped in the middle of another changes places with it" {
+    provide { rex.link.Rex.Memory(), rex.desktop.Desktop.Memory() } {
+        let d = desk("")
+        let (x, y) = middle_of(d.area("b1"))
+        d.carry("b2", x, y)
+        assert d.lands() == .Some(.Swap { pane: d.app.picture.panes[0].id })
+        let asked = d.let_go(x, y)
+        assert asked.len() == 1 && asked[0].starts_with("session.swap_blocks ")
+        assert asked[0].contains("\"block_id\":\"b2\"") && asked[0].contains("\"other_block_id\":\"b1\"")
+    }
+}
+
+test "a pane dropped on a tab in the sidebar moves there" {
+    provide { rex.link.Rex.Memory(), rex.desktop.Desktop.Memory() } {
+        let d = desk("")
+        let (x, y) = d.second_tab()
+        d.carry("b1", x, y)
+        assert d.lands() is .Some(.Tab { tab }) && d.app.ids.item(tab) is .Some(.Tab { window, .. }) && window == "w2"
+        let asked = d.let_go(x, y)
+        assert asked.len() == 1 && asked[0].contains("\"block_id\":\"b1\"") && asked[0].contains("\"anchor_block_id\":\"b3\"")
+    }
+}
+
+test "a pane stays where it is when it is let go over itself, over nothing or outside the window" {
+    provide { rex.link.Rex.Memory(), rex.desktop.Desktop.Memory() } {
+        let d = desk("")
+        let own = middle_of(d.area("b1"))
+        for (x, y) in [own, (700.0, 20.0), (100.0, 620.0), (-40.0, 300.0), (2000.0, 300.0)] {
+            d.carry("b1", x, y)
+            assert d.is_carrying() && d.lands() is .None
+            assert d.let_go(x, y).is_empty() && !d.is_carrying()
+        }
+    }
+}
+
+test "Escape, another button and a window without the keyboard end the carrying, and the terminal hears of none" {
+    provide { rex.link.Rex.Memory(), rex.desktop.Desktop.Memory() } {
+        let d = desk("")
+        let (x, y) = middle_of(d.area("b2"))
+        d.carry("b1", x, y)
+        d.tap(named(ui.engine.HOST_KEY_ESCAPE, 1, 0u32))
+        assert !d.is_carrying() && d.asked("client.key").is_empty()
+        let _ = d.hear(at(ui.engine.EV_MOVE, x + 30.0, y))
+        assert !d.is_carrying() && d.let_go(x, y).is_empty()
+        d.tap(named(ui.engine.HOST_KEY_ESCAPE, 1, 0u32))
+        assert !d.asked("client.key").is_empty()
+
+        d.carry("b1", x, y)
+        let _ = d.hear(at(ui.engine.EV_DOWN, x, y, 1))
+        assert !d.is_carrying() && !d.app.panels.is_open()
+        let _ = d.hear(at(ui.engine.EV_UP, x, y, 1))
+        assert d.let_go(x, y).is_empty() && d.app.grip is .None
+
+        d.carry("b1", x, y)
+        let _ = d.hear(ui.engine.HostEvent { kind: ui.engine.EV_BLUR, ..committed() })
+        assert !d.is_carrying() && d.let_go(x, y).is_empty()
+    }
+}
+
+test "the carrying ends when the pane, the target or the tab goes, or something is zoomed" {
+    provide { rex.link.Rex.Memory(), rex.desktop.Desktop.Memory() } {
+        for case in 0u64..4 {
+            let d = desk("")
+            let (x, y) = middle_of(d.area("b2"))
+            d.carry("b1", x, y)
+            let first = match case { 0 => told_tab("w1", ["b1"]), 1 => told_tab("w1", ["b2"]), 2 => told_tab("w1", ["b1", "b2"], "b2"), _ => told_tab("w1", ["b1", "b2"]) }
+            d.changes_to([first, told_tab("w2", ["b3"])], if case == 3 { "w2" } else { "w1" })
+            d.run()
+            assert !d.is_carrying() && d.let_go(x, y).is_empty()
+        }
+    }
+}
+
+test "a target that closes in the moment of letting go is asked nothing" {
+    provide { rex.link.Rex.Memory(), rex.desktop.Desktop.Memory() } {
+        let d = desk("")
+        let (x, y) = middle_of(d.area("b2"))
+        d.carry("b1", x, y)
+        d.changes_to([told_tab("w1", ["b1"]), told_tab("w2", ["b3"])], "w1")
+        let events: Vec<rex.link.Event> = []
+        rex.link.Rex.drain(mut events)
+        for event in move events { d.app.on_link(move event, d.now) }
+        assert d.app.picture.panes.len() == 2
+        assert d.let_go(x, y).is_empty()
+    }
+}
+
+test "a pane goes on being carried while others come and go" {
+    provide { rex.link.Rex.Memory(), rex.desktop.Desktop.Memory() } {
+        let d = desk("")
+        let (x, y) = middle_of(d.area("b2"))
+        d.carry("b1", x, y)
+        d.changes_to([told_tab("w1", ["b1", "b2"])], "w1")
+        d.run()
+        assert d.app.client.hosts()[0].sessions[0].tabs.len() == 1
+        assert d.is_carrying() && d.let_go(x, y).len() == 1
+    }
+}
+
+test "nothing is picked up while the host is away, and what is carried then stays" {
+    provide { rex.link.Rex.Memory(), rex.desktop.Desktop.Memory() } {
+        let d = desk("")
+        let (x, y) = middle_of(d.area("b2"))
+        d.carry("b1", x, y)
+        rex.link.RexControl.happen(.Host { host: d.host, state: .Waiting { retry_at: d.now + SECOND, why: "The connection was lost." } })
+        d.run()
+        assert !d.is_carrying() && d.let_go(x, y).is_empty()
+        d.carry("b1", x, y)
+        assert !d.is_carrying() && d.let_go(x, y).is_empty()
+    }
+}
+
+test "a press on a header that hardly moves is still a click, and so is a double click with a shaky hand" {
+    provide { rex.link.Rex.Memory(), rex.desktop.Desktop.Memory() } {
+        let d = desk("")
+        let area = d.area("b2")
+        let (x, y) = (area.x + 60.0, area.y + 13.0)
+        assert d.hear(at(ui.engine.EV_DOWN, x, y)) == .Chrome
+        assert d.hear(at(ui.engine.EV_MOVE, x + 2.0, y + 1.0)) == .Chrome && !d.is_carrying()
+        assert d.hear(at(ui.engine.EV_UP, x + 2.0, y + 1.0)) == .Chrome && d.asked("focus_block").len() == 1
+
+        assert d.hear(at(ui.engine.EV_DOWN, x, y)) == .Chrome
+        d.app.intents.push(.Rename { id: d.app.picture.panes[1].id })
+        d.app.on_intents(d.now)
+        assert d.hear(at(ui.engine.EV_MOVE, x - 300.0, y + 200.0)) == .Chrome && !d.is_carrying()
+        assert d.app.panels.is_open() && d.let_go(x - 300.0, y + 200.0).is_empty()
+    }
+}
+
+test "a new picture takes nothing else out of the hand" {
+    provide { rex.link.Rex.Memory(), rex.desktop.Desktop.Memory() } {
+        let d = desk("")
+        let (left, right) = (d.area("b1"), d.area("b2"))
+        let _ = d.hear(at(ui.engine.EV_MOVE, (left.right() + right.x) / 2.0, left.y + 200.0))
+        let _ = d.hear(at(ui.engine.EV_DOWN, (left.right() + right.x) / 2.0, left.y + 200.0))
+        d.app.compose(d.now)
+        assert d.app.grip is .Divider(_)
+        let _ = d.hear(at(ui.engine.EV_UP, (left.right() + right.x) / 2.0, left.y + 200.0))
+        let _ = d.hear(at(ui.engine.EV_DOWN, left.x + 60.0, left.y + 200.0))
+        d.app.compose(d.now)
+        assert d.app.grip is .Terminal(_)
+        let _ = d.hear(at(ui.engine.EV_UP, left.x + 60.0, left.y + 200.0))
+        let _ = d.hear(at(ui.engine.EV_DOWN, left.x + 60.0, left.y + 13.0))
+        d.app.compose(d.now)
+        assert d.app.grip is .Pane(lifted) && !lifted.carried
+    }
+}

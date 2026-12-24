@@ -1,0 +1,106 @@
+namespace rex.app
+
+/// A tiled pane that is held by its header. It is carried as soon as the pointer has left the spot where the button
+/// went down.
+struct Lifted {
+    /// The number of the pane in the picture.
+    id: u64
+    spot: rex.client.Spot
+    x: f32
+    y: f32
+    carried: bool = false
+    onto: Option<rex.chrome.Landing> = .None
+}
+
+/// What a press with the left button on the header of a pane that doesn't float takes hold of.
+fn App.lift(a: App, id: u64, x: f32, y: f32) -> Grip {
+    let found: Option<rex.client.Spot> = match a.ids.item(id) {
+        .Some(.Pane(pane)) => a.client.spot_of(pane),
+        .Some(.Block { host, session, block }) => .Some(rex.client.Spot { host, session, block }),
+        _ => .None,
+    }
+    if found is .Some(spot) && a.client.can_carry(spot) { .Pane(Lifted { id, spot, x, y }) } else { .Chrome }
+}
+
+/// The pointer moved, or another button went down, while a pane is held. The chrome hears about it until the pane is
+/// carried.
+fn App.carry_to(mut a: App, kind: u32, x: f32, y: f32) -> Heard {
+    let .Pane(lifted) = std.mem.replace(mut a.grip, .None) else { return .Done }
+    if kind == ui.engine.EV_DOWN && lifted.carried {
+        a.grip = .Chrome
+        a.stale = true
+        return .Done
+    }
+    let has_left = std.f32.max(std.f32.abs(x - lifted.x), std.f32.abs(y - lifted.y)) >= a.metrics.tabs.drag_slop
+    if !lifted.carried && (kind == ui.engine.EV_DOWN || !has_left || a.panels.is_open() || !a.client.can_carry(lifted.spot)) {
+        a.grip = .Pane(move lifted)
+        return .Chrome
+    }
+    let onto = rex.chrome.landing_at(a.picture, lifted.id, x, y)
+    if !lifted.carried || onto != lifted.onto { a.stale = true }
+    lifted.carried = true
+    lifted.onto = onto
+    a.grip = .Pane(move lifted)
+    .Done
+}
+
+/// Leaves a pane that is held where it is, although the button is still down. False when none was carried.
+fn App.stop_carrying(mut a: App) -> bool {
+    let .Pane(lifted) = a.grip else { return false }
+    let carried = lifted.carried
+    a.grip = .Chrome
+    if carried { a.stale = true }
+    carried
+}
+
+/// Puts what is carried into a new picture. The carrying ends when the pane, its tab or the place where it would land
+/// has gone, or something has opened over the window.
+fn App.show_carried(mut a: App) {
+    if !(a.grip is .Pane(held) && held.carried) { return }
+    let .Pane(lifted) = std.mem.replace(mut a.grip, .None) else { return }
+    let lost = match lifted.onto { .Some(landing) => !a.is_shown(landing), .None => false }
+    if lost || a.panels.is_open() || !a.is_visible(lifted.id) || !a.client.can_carry(lifted.spot) {
+        a.grip = .Chrome
+        return
+    }
+    let (x, y) = a.pointer ?? (lifted.x, lifted.y)
+    lifted.onto = rex.chrome.landing_at(a.picture, lifted.id, x, y)
+    a.picture.carry(lifted.id, lifted.onto)
+    a.grip = .Pane(move lifted)
+}
+
+priv fn App.is_shown(a: App, landing: rex.chrome.Landing) -> bool {
+    match landing {
+        .Beside { pane, .. } | .Swap { pane } => a.is_visible(pane),
+        .Tab { tab } => a.ids.item(tab) is .Some(_),
+    }
+}
+
+/// The button is up, so a pane that was carried goes where the picture says.
+fn App.put_down(mut a: App, lifted: Lifted, x: f32, y: f32, now: u64) needs { rex.link.Rex, rex.desktop.Desktop } {
+    if !lifted.carried { return }
+    a.stale = true
+    if a.panels.is_open() { return }
+    let .Some(landing) = rex.chrome.landing_at(a.picture, lifted.id, x, y) else { return }
+    let .Some(onto) = a.landing_there(landing) else { return }
+    let effects: Vec<rex.client.Effect> = []
+    a.client.put_down(lifted.spot, onto, now, mut effects)
+    a.carry_out(move effects, now)
+}
+
+/// The same place as the client knows it.
+priv fn App.landing_there(a: App, landing: rex.chrome.Landing) -> Option<rex.client.Landing> {
+    match landing {
+        .Beside { pane, side } => .Some(.Beside { block: a.block_of(pane)?, side }),
+        .Swap { pane } => .Some(.Swap { block: a.block_of(pane)? }),
+        .Tab { tab } => if a.ids.item(tab) is .Some(.Tab { window, .. }) { .Some(.Tab { window }) } else { .None }
+    }
+}
+
+priv fn App.block_of(a: App, id: u64) -> Option<str> {
+    match a.ids.item(id)? {
+        .Pane(pane) => .Some(a.client.spot_of(pane)?.block),
+        .Block { block, .. } => .Some(block),
+        _ => .None,
+    }
+}
