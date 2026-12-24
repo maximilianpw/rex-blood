@@ -15,7 +15,7 @@ It is young, and so is the language it is written in. Expect rough edges, and se
 ## Install
 
 You need x86-64 Linux with Wayland or X11, a Vulkan driver, a CPU with AVX2, and a server of Rex 1.0.1 or
-later. The package brings the fonts it uses by default.
+later. It was mostly tried in Hyprland and Sway, and only briefly on X11. The package brings the fonts it uses by default.
 
 Try it with Nix:
 
