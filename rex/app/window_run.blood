@@ -1,0 +1,114 @@
+namespace rex.app
+
+/// Both ring by ending a window's wait.
+layer LinkBell(host: u64): rex.link.Doorbell needs { rex.native.WindowWakeSys } { fn ring() { rex.native.wake_window(host) } }
+layer DeskBell(host: u64): rex.desktop.Bell needs { rex.native.WindowWakeSys } { fn ring() { rex.native.wake_window(host) } }
+
+/// How often to look whether the config file changed.
+priv const FILE_CHECK: u64 = 1_000_000_000
+
+/// Shows the window until it closes. Every session on every server keeps running.
+pub fn run_window(server: Option<rex.wire.Endpoint>, paths: Paths) -> u8
+    needs {
+        rex.native.Snapshots, rex.native.WindowWakeSys, ui.WindowHost, ui.LinuxHost, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Poll, std.sys.Net
+        std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Process, std.os.Libc, std.tasks.Tasks
+    }
+    fails { std.sys.IoError }
+{
+    let files = Files.open(paths)
+    let size = files.state.window ?? rex.config.WindowSize { width: 1280, height: 800 }
+    let .Some(window) = Window.open(size.width.to_f32(), size.height.to_f32(), true) else {
+        std.sys.Stdio.eprintln("rex-blood can't open a window here. It needs Wayland or X11, and Vulkan or OpenGL.")
+        return 1
+    }
+    defer window.close()
+    let links = rex.link.Bridge.open()?
+    defer links.release()
+    let desk = rex.desktop.Bridge.open()?
+    defer desk.release()
+    let caller = std.perf.thread_id()
+    let identity = rex.link.Identity { name: "rex-blood", version: VERSION, label: files.label() }
+    provide { LinkBell(window.host.host_handle()), DeskBell(window.host.host_handle()) } {
+        scope {
+            let worker = fork { rex.link.work(links.share(), identity, caller) }
+            let first = fork { rex.link.help(links.share(), caller) }
+            let second = fork { rex.link.help(links.share(), caller) }
+            let third = fork { rex.link.help(links.share(), caller) }
+            let desktop = fork { rex.desktop.work(desk.share(), caller) }
+            provide { rex.link.Rex.Live(links), rex.desktop.Desktop.Live(desk) } { live(mut window, mut files, server) }
+            links.close()
+            desk.close()
+            let _ = worker.join()
+            let _ = desktop.join()
+            // Nothing can interrupt a look-up, so waiting for one could take minutes.
+            if links.is_busy() { std.os.exit(0) }
+            first.join()
+            second.join()
+            third.join()
+        }
+    }
+    0
+}
+
+priv fn live(mut window: Window, mut files: Files, server: Option<rex.wire.Endpoint>)
+    needs { ui.WindowHost, ui.LinuxHost, rex.link.Rex, rex.desktop.Desktop, std.sys.Clock, std.sys.Fs }
+{
+    let dark = rex.desktop.Desktop.scheme() != .Some(.Light)
+    let config = rex.config.apply(files.parsed.config, files.parsed.set, files.state)
+    let (look, missing) = window.look(config.font, config, theme_for(config, dark, .None))
+    let now = std.sys.Clock.now()
+    let app = App.new(Start { config_file: files.parsed.clone(), state: files.state.clone(), dark, width: window.width, height: window.height, server: server.clone(), info: files.info() }, look, now)
+    app.faces = window.faces
+    if missing is .Some(why) { app.say(why, .Warning, now) }
+    if files.state_problem is .Some(why) { app.say(why, .Warning, now) }
+    let next_check = now + FILE_CHECK
+    let from_links: Vec<rex.link.Event> = []
+    let from_desktop: Vec<rex.desktop.Event> = []
+    while app.open {
+        let until = earliest(.Some(next_check), earliest(window.next_frame(app), app.deadline(std.sys.Clock.now()))) ?? next_check
+        window.listen(mut app, mut files, until)
+        let now = std.sys.Clock.now()
+        rex.link.Rex.drain(mut from_links)
+        for event in move std.mem.replace(mut from_links, Vec.new()) { app.on_link(move event, now) }
+        rex.desktop.Desktop.drain(mut from_desktop)
+        for event in move std.mem.replace(mut from_desktop, Vec.new()) { app.on_desktop(move event, now) }
+        app.tick(now)
+        if now >= next_check {
+            next_check = now + FILE_CHECK
+            files.check(mut app, false, now)
+        }
+        window.run_errands(mut app, mut files, now)
+        window.present(mut app, now)
+    }
+    app.leave()
+    for terminal in mut app.terminals { terminal.screen.release(mut window.host) }
+    files.keep(app)
+}
+
+/// Does what only the window can do, in order.
+fn Window.run_errands(mut w: Window, mut app: App, mut files: Files, now: u64)
+    needs { ui.WindowHost, ui.LinuxHost, rex.link.Rex, rex.desktop.Desktop, std.sys.Fs }
+{
+    while !app.errands.is_empty() {
+        let errands = std.mem.replace(mut app.errands, Vec.new())
+        for errand in move errands {
+            match move errand {
+                .SetClipboard(text) => { let _ = w.host.clipboard_write(text) }
+                .SetSelected(text) => { let _ = w.host.primary_write(text) }
+                .ReadClipboard => app.pasted(w.host.clipboard_read() ?? "", now),
+                .ReadSelected => app.pasted(w.host.primary_read() ?? "", now),
+                .Refont => {
+                    let theme = terminal_theme_for(app.config, app.theme)
+                    let (look, missing) = w.look(app.font(), app.config, theme)
+                    app.dress(look, now)
+                    if missing is .Some(why) { app.say(why, .Warning, now) }
+                }
+                .Retitle(title) => { let _ = w.host.set_title(title) }
+                .ToggleFullscreen => w.host.set_fullscreen(!w.host.is_fullscreen()),
+                .Release(screen) => screen.release(mut w.host),
+                .SaveState => if files.save(app.state) is .Some(why) { app.say(why, .Warning, now) }
+                .ReadConfig => files.check(mut app, true, now),
+            }
+        }
+    }
+}

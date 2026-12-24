@@ -1,0 +1,203 @@
+namespace rex.chrome
+
+priv fn compact() -> rex.look.Metrics { rex.look.Metrics.new(.Compact) }
+priv fn comfortable() -> rex.look.Metrics { rex.look.Metrics.new(.Comfortable) }
+
+priv fn area(x: f32, y: f32, w: f32, h: f32) -> rex.model.Area { rex.model.Area { x, y, w, h } }
+
+test "compact panes reach the window's edges" {
+    assert stage(1280.0, 800.0, true, .Some(236.0), compact()) == area(236.0, 40.0, 1044.0, 760.0)
+    assert stage(1280.0, 800.0, false, .None, compact()) == area(0.0, 0.0, 1280.0, 800.0)
+}
+
+test "comfortable panes keep their distance, but not from the bar" {
+    assert stage(1280.0, 800.0, true, .None, comfortable()) == area(6.0, 40.0, 1268.0, 754.0)
+    assert stage(1280.0, 800.0, false, .Some(236.0), comfortable()) == area(242.0, 6.0, 1032.0, 788.0)
+}
+
+test "the sidebar never leaves the panes with too little" {
+    assert stage(1280.0, 800.0, true, .Some(900.0), compact()).x == 360.0
+    assert stage(1280.0, 800.0, true, .Some(50.0), compact()).x == 200.0
+    assert stage(640.0, 480.0, true, .Some(236.0), compact()) == area(200.0, 40.0, 440.0, 440.0)
+    assert stage(1280.0, 800.0, true, .Some(236.4), compact()).x == 236.0
+}
+
+test "a window smaller than its chrome has an empty stage" {
+    let tiny = stage(100.0, 20.0, true, .Some(236.0), comfortable())
+    assert tiny.w == 0.0 && tiny.h == 0.0
+}
+
+test "the bar, the sidebar and pane headers are chrome, and terminals aren't" {
+    let scene = full_scene()
+    assert covers(scene, 700.0, 10.0) && covers(scene, 20.0, 600.0)
+    assert covers(scene, 239.0, 600.0) && !covers(scene, 248.0, 600.0)
+    let tiled = scene.panes[0]
+    assert covers(scene, tiled.body.x + 30.0, tiled.body.y - 1.0)
+    assert !covers(scene, tiled.body.x + 30.0, tiled.body.y + 1.0)
+}
+
+test "a floating pane's header is over the terminal below it, and its terminal over a header" {
+    let scene = full_scene()
+    let floating = scene.panes[2]
+    assert covers(scene, floating.area.x + 10.0, floating.area.y + 5.0)
+    assert !covers(scene, floating.body.x + 10.0, floating.body.y + 5.0)
+    scene.panes[2].body = rex.model.Area { y: scene.panes[1].area.y, h: 300.0, ..floating.body }
+    scene.panes[2].area = scene.panes[2].body
+    scene.panes[2].header = .None
+    assert !covers(scene, scene.panes[1].area.x + 60.0, scene.panes[1].area.y + 5.0)
+}
+
+test "the place of a floating pane in the scene doesn't matter" {
+    let scene = full_scene()
+    let floating = scene.panes[2].area
+    let before = pane_at(scene, floating.x + 5.0, floating.y + 5.0)
+    assert before is .Some(i) && scene.panes[i].floating
+    scene.panes.reverse()
+    let after = pane_at(scene, floating.x + 5.0, floating.y + 5.0)
+    assert after is .Some(j) && scene.panes[j].floating
+}
+
+test "notices, keys and minimized panes are chrome where they are drawn" {
+    let scene = full_scene()
+    for i in 0..notices_shown(scene) {
+        let place = notice_area(scene, i)
+        assert covers(scene, place.x + 1.0, place.bottom() - 1.0)
+        assert i == 0 || place.y >= notice_area(scene, i - 1).bottom()
+    }
+    let last = notice_area(scene, notices_shown(scene) - 1)
+    assert !covers(scene, last.x + 1.0, last.bottom() + 1.0)
+    let capsule = capsule_area(scene, 1)
+    assert covers(scene, capsule.x + 1.0, capsule.y + 1.0)
+    let Some(keys) = scene.keys else { assert false; return }
+    let panel = keys_area(scene, keys)
+    assert covers(scene, panel.x + 1.0, panel.y + 1.0) && !covers(scene, panel.x + 1.0, panel.y - 2.0)
+}
+
+test "a dialog takes the whole window, and so does an empty stage" {
+    let scene = full_scene()
+    scene.overlay = .Confirm(Confirm { title: "Close it?", body: "", accept: "Close", destructive: true })
+    assert covers(scene, 700.0, 500.0)
+    let empty = full_scene()
+    empty.panes = []
+    assert covers(empty, 700.0, 500.0)
+}
+
+test "only the newest notices are shown" {
+    let scene = full_scene()
+    let count = scene.notices.len()
+    assert count > scene.metrics.notice.max_shown.to_u64()
+    assert notices_shown(scene) == scene.metrics.notice.max_shown.to_u64()
+}
+
+test "longer notices are never lower" {
+    let faces = Faces {}
+    let text = ""
+    let lines: u64 = 1
+    for word in "The config file has a mistake in line 12, so the settings from before are still in use.".split(" ") {
+        text.push(word)
+        text.push(" ")
+        let now = estimated_lines(text, 12.5, faces, 240.0)
+        assert now >= lines && now <= lines + 1
+        lines = now
+    }
+    assert lines >= 2
+    assert estimated_lines("$text$text", 12.5, faces, 240.0) > lines
+}
+
+test "tabs shrink before any is hidden, and the current one is always in sight" {
+    let m = compact().tabs
+    verify.property(seed: 7400, trials: 3000) { mut t =>
+        let count = t.pick(40) + 1
+        let current = t.pick(count)
+        let room = 60.0 + t.pick(1500).to_f32()
+        let strip = tab_strip(count, current, t.pick(300).to_f32(), room, m)
+        let n = strip.shown.to_f32()
+        let used = n * strip.width + (n - 1.0) * m.gap + 2.0 * m.track_inset + (if strip.arrows { 2.0 * (m.arrow + m.gap) } else { 0.0 })
+        let fits = used <= room || strip.shown == 1
+        fits && strip.first <= current && current < strip.first + strip.shown && strip.first + strip.shown <= count
+            && strip.arrows == (strip.shown < count) && strip.width <= m.max_width
+            && (strip.arrows || count == 1 || strip.width >= m.min_width)
+    }
+}
+
+test "tabs with room to spare are as wide as the longest name" {
+    let m = compact().tabs
+    assert tab_strip(3, 0, 140.2, 900.0, m) == TabStrip { first: 0, shown: 3, width: 141.0, arrows: false }
+    assert tab_strip(3, 0, 20.0, 900.0, m).width == m.min_width
+    assert tab_strip(0, 0, 20.0, 900.0, m).shown == 0
+}
+
+test "a menu stays inside the window and next to the pointer" {
+    let scene = full_scene()
+    let rows = [plain_row(i + 1, "Row $i") for i in 0..8]
+    verify.property(seed: 7500, trials: 1000) { mut t =>
+        let menu = Menu { x: t.pick(1280).to_f32(), y: t.pick(800).to_f32(), rows: rows.clone(), selected: .None }
+        let place = menu_area(scene, menu, 220.0)
+        let inside = place.x >= 8.0 && place.y >= 8.0 && place.right() <= scene.width - 8.0 && place.bottom() <= scene.height - 8.0
+        let near = (place.x - menu.x).abs() <= 8.0 || (place.right() - menu.x).abs() <= 8.0
+        inside && near
+    }
+}
+
+test "the palette shows thirteen rows and no more" {
+    let scene = full_scene()
+    let list = a_list(60, 0)
+    let m = scene.metrics.popup
+    assert rows_height(list, m, 13) == 13.0 * m.row + 12.0 * m.row_gap + 2.0 * m.padding
+    list.rows.truncate(4)
+    assert rows_height(list, m, 13) == 4.0 * m.row + 3.0 * m.row_gap + 2.0 * m.padding
+    assert list_area(scene, a_list(60, 0)).y == 76.0
+    scene.height = 700.0
+    assert list_area(scene, a_list(60, 0)).y == 60.0
+    scene.height = 300.0
+    assert list_area(scene, a_list(60, 0)).bottom() <= 292.0
+}
+
+test "what has to be in sight is in sight, and nothing moves without need" {
+    verify.property(seed: 7600, trials: 3000) { mut t =>
+        let view = 60.0 + t.pick(400).to_f32()
+        let length = view + t.pick(2000).to_f32()
+        let top = t.pick((length - 30.0).to_u64()).to_f32()
+        let reel = Reel { offset: std.num.min(t.pick(2000).to_f32(), length - view), view, length }
+        let to = offset_showing(reel, top, top + 28.0, 5.0)
+        let was_in_sight = top - 5.0 >= reel.offset && top + 33.0 <= reel.offset + view
+        to >= 0.0 && to <= length - view && top >= to && top + 28.0 <= to + view && (!was_in_sight || to == reel.offset)
+    }
+}
+
+test "a line between panes is drawn in the middle of the gap" {
+    let gap = area(500.0, 40.0, 6.0, 700.0)
+    assert divider_line(Divider { line: gap, hot: .Hovered }, comfortable().panes) == rect(502.0, 48.0, 2.0, 684.0)
+    let cold = divider_line(Divider { line: gap, hot: .Cold }, comfortable().panes)
+    assert cold.w == 0.0
+    assert divider_line(Divider { line: area(500.0, 40.0, 0.0, 700.0), hot: .Cold }, compact().panes) == rect(500.0, 40.0, 1.0, 700.0)
+    assert divider_line(Divider { line: area(10.0, 300.0, 400.0, 0.0), hot: .Dragged }, compact().panes) == rect(10.0, 299.0, 400.0, 2.0)
+}
+
+test "cutting a label at its matches loses nothing" {
+    let label = "Déjà vu, a session"
+    verify.property(seed: 7700, trials: 1500) { mut t =>
+        let ranges = [(t.pick(24), t.pick(24)) for _ in 0..t.pick(5)]
+        let whole = ""
+        for piece in label_pieces(label, ranges) { whole.push(piece.text) }
+        whole == label
+    }
+    let pieces = label_pieces("Split below", [(0, 2), (6, 7)])
+    assert [piece.text.clone() for piece in pieces if piece.found] == ["Sp", "b"]
+}
+
+test "a shortcut's keys are drawn one by one" {
+    assert split_chord("Ctrl+Shift+P") == ["Ctrl", "Shift", "P"]
+    assert split_chord("Ctrl++") == ["Ctrl", "+"]
+    assert split_chord("+") == ["+"] && split_chord("F2") == ["F2"]
+}
+
+test "a wash looks the same in linear light as it was meant to in sRGB" {
+    let white = rex.look.WHITE
+    let black = rex.look.BLACK
+    let half = glaze(rex.look.Wash { color: black, alpha: 0.5 }, white)
+    let shown = 1.0 - half.a
+    let meant = brightness(solid(rex.look.over(black, white, 0.5)))
+    assert (shown - meant).abs() < 0.01
+    assert glaze(rex.look.Wash { color: white, alpha: 0.3 }, white).a == 0.3
+}

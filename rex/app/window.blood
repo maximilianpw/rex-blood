@@ -1,0 +1,161 @@
+namespace rex.app
+
+/// A window of the desktop and what it is drawn with. It belongs to the thread that opened it.
+pub struct Window {
+    host: ui.Window
+    scene: ui.Scene<rex.chrome.Intent>
+    events: buf<ui.engine.HostEvent>
+    composed: buf<u8>
+    faces: rex.chrome.Faces
+    scrolled: rex.chrome.Memory = rex.chrome.Memory.new()
+    width: f32
+    height: f32
+    cursor: ui.PointerCursor = .Default
+    caret: Option<rex.model.Area> = .None
+    presented_at: Option<u64> = .None
+    shown: bool = false
+}
+
+priv const MAX_EVENTS: u64 = 128
+priv const MAX_COMPOSED: u64 = 4096
+/// Output alone draws no more often than this.
+priv const FRAME: u64 = 8_000_000
+priv const MILLISECOND: u64 = 1_000_000
+
+/// `.None` when this computer can't open one.
+pub fn Window.open(width: f32, height: f32, dark: bool) -> Option<Window> needs { ui.WindowHost, ui.LinuxHost } {
+    let mode = ui.SurfaceMode.Standard { start_hidden: true, min_w_pt: 480.0, min_h_pt: 320.0 }
+    let host = ui.Window.open(width, height, "rex-blood", if dark { .Dark } else { .Light }, mode)
+    if !host.is_open() { return .None }
+    let _ = host.set_app_id("rex-blood")
+    let scene = ui.Scene.open<rex.chrome.Intent>(4096, width, height)
+    scene.prefer(.Instant)
+    let faces = rex.chrome.bind_faces(mut host)
+    .Some(Window {
+        host: move host
+        scene: move scene
+        events: std.buf.filled(MAX_EVENTS, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
+        composed: std.buf.filled(MAX_COMPOSED, 0u8)
+        faces
+        width
+        height
+    })
+}
+
+pub fn Window.close(mut w: Window) needs { ui.WindowHost } {
+    w.scene.close()
+    w.host.close()
+}
+
+/// Binds and measures the font, with a sentence when it isn't the one asked for.
+pub fn Window.look(mut w: Window, font: rex.config.Font, config: rex.config.Config, theme: rex.look.Theme) -> (rex.screen.Look, Option<str>)
+    needs { ui.WindowHost, ui.LinuxHost }
+{
+    let fonts = bind_fonts(mut w.host, font)
+    let look = rex.screen.Look {
+        faces: fonts.faces
+        cells: measure_cells(w.host, fonts.faces.regular, font, config.panes)
+        font_pixels: font_pixels(font.size)
+        theme: theme.clone()
+        settings: config.terminal
+        copy_on_select: config.clipboard.copy_on_select
+    }
+    (look, fonts.missing)
+}
+
+/// Waits until something happens or `until` comes, then hands what the window heard to the app.
+fn Window.listen(mut w: Window, mut app: App, mut files: Files, until: u64)
+    needs { ui.WindowHost, ui.LinuxHost, rex.link.Rex, rex.desktop.Desktop, std.sys.Clock, std.sys.Fs }
+{
+    let now = std.sys.Clock.now()
+    let wait = if until <= now { 0 } else { (until - now + MILLISECOND - 1) / MILLISECOND }
+    let count = w.host.poll(wait, mut std.buf.slice_mut(mut w.events, 0, MAX_EVENTS))
+    let now = std.sys.Clock.now()
+    for i in 0..count {
+        let event = w.events.get(i)
+        let text = w.composed_text(event.kind)
+        let scale = window_scale(w.host)
+        if event.kind == ui.engine.EV_RESIZE && scale != app.look.cells.scale_factor { app.errands.push(.Refont) }
+        let heard = app.hear(event, text, now)
+        if heard == .Chrome || event.kind == ui.engine.EV_RESIZE {
+            let (x, y) = app.pointer ?? (0.0, 0.0)
+            if event.input(x, y) is .Some(input) { w.scene.input_with(mut app, input, draw, take_intent) }
+            app.on_intents(now)
+            rex.chrome.settle(mut w.scrolled, mut app.picture, mut w.scene)
+        }
+        // A paste goes to the pane and comes before the keys that it had when it was asked for.
+        w.run_errands(mut app, mut files, now)
+    }
+    if count > 0 { w.follow(app) }
+}
+
+/// What an input method holds must be read before the next `poll`.
+priv fn Window.composed_text(mut w: Window, kind: u32) -> str needs { ui.WindowHost } {
+    if kind != ui.engine.EV_PREEDIT && kind != ui.engine.EV_COMMIT { return "" }
+    let into = std.buf.slice_u8_mut(mut w.composed, 0, MAX_COMPOSED)
+    let len = if kind == ui.engine.EV_PREEDIT { w.host.ime_preedit(mut into) } else { w.host.ime_commit(mut into) }
+    let bytes = std.bytes.Bytes.new()
+    for i in 0..len { bytes.push_byte(w.composed.get(i)) }
+    bytes.into_str_lossy()
+}
+
+priv fn draw(app: App, mut v: ui.View<rex.chrome.Intent>) {
+    rex.chrome.draw(app.picture, mut v, { mut v, id =>
+        for terminal in app.terminals { if terminal.id == id { terminal.screen.view(mut v) } }
+    })
+}
+
+priv fn take_intent(mut app: App, move intent: rex.chrome.Intent, move cmds: ui.Cmds<rex.chrome.Intent>) -> ui.Cmds<rex.chrome.Intent> {
+    app.intents.push(intent)
+    cmds
+}
+
+/// When the next frame is due.
+pub fn Window.next_frame(w: Window, app: App) -> Option<u64> {
+    let dirty = app.terminals.any { t => t.screen.is_dirty() && app.is_visible(t.id) }
+    if app.stale || dirty || w.scene.wants_frame() { .Some((w.presented_at ?? 0) + FRAME) } else { .None }
+}
+
+/// Draws what changed and hands it to the compositor.
+pub fn Window.present(mut w: Window, mut app: App, now: u64) needs { ui.WindowHost } {
+    let waiting = w.host.has_pending_submit()
+    let stale = app.stale
+    if stale {
+        app.compose(now)
+        rex.chrome.settle(mut w.scrolled, mut app.picture, mut w.scene)
+    }
+    let changed = stale
+    for i in 0..app.terminals.len() {
+        if !app.is_visible(app.terminals[i].id) { continue }
+        app.terminals[i].screen.prepare(mut w.host)
+        if app.terminals[i].screen.is_dirty() { changed = true }
+    }
+    if !changed && !waiting && !w.scene.wants_frame() { return }
+    if !waiting && now < (w.presented_at ?? 0) + FRAME {
+        app.stale = stale
+        return
+    }
+    if changed { w.scene.invalidate() }
+    let kind = w.scene.step_host_with(app, mut w.host, draw)
+    if kind is .Idle && !waiting { return }
+    let _ = w.host.present(mut w.scene, kind, w.scene.wants_frame())
+    w.presented_at = .Some(now)
+    if w.host.has_pending_submit() { return }
+    for i in 0..app.terminals.len() { if app.is_visible(app.terminals[i].id) { app.terminals[i].screen.presented() } }
+    if !w.shown { w.host.set_visible(true); w.shown = true }
+    w.follow(app)
+}
+
+/// Puts the pointer's shape and the input method where the app wants them.
+priv fn Window.follow(mut w: Window, app: App) needs { ui.WindowHost } {
+    let (x, y) = app.pointer ?? (-1.0, -1.0)
+    let cursor = app.cursor() ?? rex.chrome.pointer(app.picture, w.scene, x, y)
+    if cursor != w.cursor && w.host.set_cursor(cursor) { w.cursor = cursor }
+    let caret = app.caret()
+    if caret == w.caret { return }
+    w.caret = caret
+    let _ = w.host.set_ime_cursor(match caret {
+        .Some(at) => ui.ImeCursor.at(ui.Rect.new(at.x, at.y, at.w, at.h), 0, 0),
+        .None => ui.ImeCursor.inactive(),
+    })
+}

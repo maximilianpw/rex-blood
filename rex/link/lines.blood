@@ -1,43 +1,164 @@
 namespace rex.link
 
+/// One host the worker looks after.
+pub struct Desked {
+    host: HostId,
+    /// `Worker.openings` when this one was opened.
+    opening: u64,
+    endpoint: rex.wire.Endpoint,
+    machine: Machine,
+    lines: Vec<Line>,
+    /// Sockets that wait for the host's address.
+    looking: Vec<u64>,
+    route: Route,
+    closing: bool,
+}
+
+/// An open or opening socket.
+pub struct Line {
+    socket: u64,
+    fd: std.os.Fd,
+    /// Nothing for a Unix socket.
+    address: Option<std.sys.SocketAddr>,
+    connected: bool,
+    /// What the poller watches: 0 nothing, 1 reading, 2 writing, 3 both.
+    watched: u8,
+}
+
+priv const READ_SIZE: u64 = 65536
+/// How much one socket may bring before the others get a turn.
+priv const READ_TURN: u64 = 262_144
+
+fn Desked.new(host: HostId, opening: u64, move endpoint: rex.wire.Endpoint, identity: Identity, preferred: Option<str>) -> Desked
+    needs { std.sys.Random }
+{
+    let address = match endpoint {
+        .Unix { .. } => "localhost",
+        .Tcp { host: name, port } => if name.contains(":") { "[$name]:$port" } else { "$name:$port" },
+    }
+    // Only for WebSocket masks and nonces, which guard against confused proxies, not against anyone here.
+    let seed = 0u64
+    for byte in std.sys.Random.bytes(8) ?? [7u8] { seed = (seed << 8) | byte.to_u64() }
+    Desked {
+        host
+        opening
+        endpoint: move endpoint
+        machine: Machine.new(host, address, identity, preferred, seed)
+        lines: Vec.new()
+        looking: Vec.new()
+        route: Route {}
+        closing: false
+    }
+}
+
+fn Desked.release(move h: Desked) needs { std.sys.Net } {
+    let Desked { lines, .. } = move h
+    for line in move lines {
+        let Line { fd, .. } = move line
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+fn Desked.leave(mut h: Desked, now: u64) {
+    if h.closing { return }
+    h.machine.leave(now)
+    h.looking.clear()
+    h.closing = true
+}
+
+fn Desked.has_left(h: Desked) -> bool { h.closing && h.lines.is_empty() && h.machine.has_left() }
+
+/// Does what the machine asks for. Returns a name to look up when it needs one.
+fn Desked.turn(mut h: Desked, mut poller: std.sys.Poller, unread: Vec<(PaneId, u64)>, now: u64) -> Option<str>
+    needs { std.sys.Poll, std.sys.Net, std.os.Libc }
+{
+    h.machine.on_unread(unread, now)
+    h.machine.on_tick(now)
+    let wanted: Option<str> = .None
+    for socket in std.mem.replace(mut h.machine.dials, Vec.new()) {
+        match h.endpoint {
+            .Unix { path } => {
+                let opened: Result<std.os.Fd, str> = try { .Ok(std.os.unix_connect_nonblocking(path)?) } catch {
+                    std.os.Errno { code } => .Err(unreachable(code))
+                }
+                match move opened {
+                    .Ok(fd) => h.connected(socket, move fd, .None, now),
+                    .Err(why) => h.machine.on_closed(socket, why, now),
+                }
+            }
+            .Tcp { host: name, port } => {
+                let literal: Vec<std.sys.SocketAddr> = try { [std.sys.SocketAddr.parse_ip(name, port)?] } catch { std.Malformed { .. } => Vec.new() }
+                if !literal.is_empty() { h.route.renew(move literal, now) }
+                if h.route.choice(now) is .Some(address) { h.dial(socket, address, now) } else {
+                    wanted = .Some(name.clone())
+                    h.looking.push(socket)
+                }
+            }
+        }
+    }
+    for i in 0u64..h.lines.len() {
+        if h.lines[i].connected { h.flush(i) }
+    }
+    for socket in std.mem.replace(mut h.machine.overdue, Vec.new()) {
+        if h.line_of(socket) is .Some(i) && h.lines[i].address is .Some(address) { h.route.failed(address) }
+    }
+    for socket in std.mem.replace(mut h.machine.closes, Vec.new()) {
+        h.looking.retain({ s => s != socket })
+        if h.line_of(socket) is .Some(i) { h.hang_up(mut poller, i) }
+    }
+    for i in 0u64..h.lines.len() {
+        let socket = h.lines[i].socket
+        let wants = if !h.lines[i].connected { 2u8 } else {
+            (if h.machine.reads(socket) { 1u8 } else { 0u8 }) | (if h.machine.unsent(socket).len() > 0 { 2u8 } else { 0u8 })
+        }
+        h.watch(mut poller, i, wants)
+    }
+    wanted
+}
+
 fn Desked.line_of(h: Desked, socket: u64) -> Option<u64> {
     for i in 0u64..h.lines.len() { if h.lines[i].socket == socket { return .Some(i) } }
     .None
 }
 
-/// Starts connecting to the host's next address, of which there is at least one.
-fn Desked.dial(mut h: Desked, socket: u64, now: u64) needs { std.sys.Net } {
-    let address = h.addresses[h.next_address % h.addresses.len()]
+fn Desked.dial(mut h: Desked, socket: u64, address: std.sys.SocketAddr, now: u64) needs { std.sys.Net } {
     let started: Result<std.os.TcpConnectStart, str> = try { .Ok(std.sys.Net.connect_start(address)?) } catch {
         std.sys.IoError { .. } => .Err("The host can't be reached.")
     }
     match move started {
-        .Ok(.Connected { fd }) => h.connected(socket, move fd, now),
-        .Ok(.InProgress { fd }) => h.lines.push(Line { socket, fd: move fd, connected: false, watched: 0 }),
+        .Ok(.Connected { fd }) => h.connected(socket, move fd, .Some(address), now),
+        .Ok(.InProgress { fd }) => h.lines.push(Line { socket, fd: move fd, address: .Some(address), connected: false, watched: 0 }),
         .Err(why) => {
-            h.next_address += 1
+            h.route.failed(address)
             h.machine.on_closed(socket, why, now)
         }
     }
 }
 
-fn Desked.connected(mut h: Desked, socket: u64, move fd: std.os.Fd, now: u64) {
-    h.lines.push(Line { socket, fd: move fd, connected: true, watched: 0 })
+fn Desked.connected(mut h: Desked, socket: u64, move fd: std.os.Fd, address: Option<std.sys.SocketAddr>, now: u64) {
+    h.lines.push(Line { socket, fd: move fd, address, connected: true, watched: 0 })
     h.machine.on_open(socket, now)
 }
 
-fn Desked.on_addresses(mut h: Desked, move addresses: Vec<std.sys.SocketAddr>, why: str, now: u64) needs { std.sys.Net } {
-    h.addresses = move addresses
-    h.next_address = 0
-    h.found_at = now
-    let waiting = std.mem.replace(mut h.looking, Vec.new())
-    for socket in waiting {
-        if h.addresses.is_empty() { h.machine.on_closed(socket, why, now) } else { h.dial(socket, now) }
+/// The host's name was looked up. Sockets may have stopped waiting for it.
+fn Desked.on_found(mut h: Desked, found: Result<Vec<str>, str>, now: u64) needs { std.sys.Net } {
+    let .Tcp { host: name, port } = h.endpoint else { return }
+    let (addresses, why): (Vec<std.sys.SocketAddr>, str) = match found {
+        .Ok(texts) => try { (std.sys.SocketAddr.from_dns(texts, port)?, "") } catch {
+            std.Malformed { .. } => (Vec.new(), "The name $name couldn't be looked up.")
+        },
+        .Err(why) => (Vec.new(), why.clone()),
+    }
+    if !addresses.is_empty() { h.route.renew(move addresses, now) }
+    for socket in std.mem.replace(mut h.looking, Vec.new()) {
+        if !why.is_empty() { h.machine.on_closed(socket, why, now) }
+        else if h.route.choice(now) is .Some(address) { h.dial(socket, address, now) }
+        else { h.machine.on_closed(socket, "There is no host called $name.", now) }
     }
 }
 
 fn Desked.on_ready(mut h: Desked, mut poller: std.sys.Poller, event: std.sys.PollEvent, mut buffer: std.bytes.Bytes, now: u64)
-    needs { rex.native.Snapshots, std.sys.Poll, std.sys.Net }
+    needs { std.sys.Poll, std.sys.Net }
 {
     let socket = event.token.raw & 0xFFFF_FFFF
     let .Some(i) = h.line_of(socket) else { return }
@@ -45,9 +166,10 @@ fn Desked.on_ready(mut h: Desked, mut poller: std.sys.Poller, event: std.sys.Pol
         let done = try { std.sys.Net.connect_finish(h.lines[i].fd)?; true } catch { std.sys.IoError { .. } => false }
         if done {
             h.lines[i].connected = true
+            if h.lines[i].address is .Some(address) { h.route.worked(address) }
             h.machine.on_open(socket, now)
         } else {
-            h.next_address += 1
+            if h.lines[i].address is .Some(address) { h.route.failed(address) }
             h.lose(mut poller, i, "The host can't be reached.", now)
         }
         return
@@ -104,7 +226,7 @@ fn Desked.hang_up(mut h: Desked, mut poller: std.sys.Poller, i: u64) needs { std
 /// Watches line `i` for reading (1), writing (2), both or neither.
 fn Desked.watch(mut h: Desked, mut poller: std.sys.Poller, i: u64, wants: u8) needs { std.sys.Poll } {
     if h.lines[i].watched == wants { return }
-    let token = std.sys.Token { raw: (h.host.raw.to_u64() << 32) | h.lines[i].socket }
+    let token = std.sys.Token { raw: (h.opening << 32) | h.lines[i].socket }
     let interest = match wants {
         1 => std.sys.Interest.of(.Readable),
         2 => std.sys.Interest.of(.Writable),

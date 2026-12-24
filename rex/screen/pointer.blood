@@ -1,0 +1,321 @@
+namespace rex.screen
+
+@derive(Copy, Eq, Show)
+pub enum Button { Left, Middle, Right }
+
+@derive(Copy, Eq, Show)
+pub enum Pointer {
+    Pressed { button: Button, x: f32, y: f32 }
+    Moved { x: f32, y: f32 }
+    Released { button: Button, x: f32, y: f32 }
+    /// In points; positive scrolls towards the newest output and to the right. `steps` is true for a
+    /// wheel with notches.
+    Wheel { x: f32, y: f32, delta_x: f32, delta_y: f32, steps: bool }
+    Left
+}
+
+/// What the pointer is doing.
+struct Mouse {
+    at: Option<(f32, f32)> = .None
+    mods: rex.keys.Mods = rex.keys.Mods {}
+    /// The button that the program was told is down. It hears about the release whatever happens.
+    told_down: Option<Button> = .None
+    /// The last cell that the program was told of.
+    told_at: Option<(u16, u16)> = .None
+    clicks: ui.terminal.ClickTracker = ui.terminal.ClickTracker.new()
+    drag: Option<Drag> = .None
+    /// When a drag past the edge scrolls next.
+    edge_at: Option<u64> = .None
+    /// The link that a click with Ctrl would open.
+    link: Option<ui.terminal.HoverLink> = .None
+}
+
+/// A selection being made. `from` has a number for good, so new output doesn't move it.
+@derive(Copy)
+priv struct Drag { from: Place, full_screen: bool, kind: vt.SelectionKind, moved: bool }
+
+/// What a wheel or touchpad has turned without making up a line yet.
+@derive(Copy)
+struct WheelRest { x: f32 = 0.0, y: f32 = 0.0, for_program: bool = false }
+
+/// Points that one notch of a wheel is reported as, and the lines it scrolls.
+priv const NOTCH: f32 = 24.0
+priv const NOTCH_LINES: f32 = 3.0
+priv const MAX_WHEEL_LINES: f32 = 1000.0
+/// How far one event of the wheel scrolls a program, as in Rex Rune.
+priv const MAX_TURNS: u64 = 8
+priv const EDGE_EVERY: u64 = 50_000_000
+/// At the edge of the desktop the pointer can't leave a terminal, so its last points count as outside.
+priv const EDGE: f32 = 2.0
+
+fn Mouse.forget_drag(mut m: Mouse) {
+    m.drag = .None
+    m.edge_at = .None
+}
+
+priv fn Screen.is_tracked(s: Screen) -> bool { s.pane.term.modes().mouse_tracking != .None }
+
+/// Whether a press here goes to the program and not to the window's own menu or selection.
+pub fn Screen.wants_mouse(s: Screen, mods: rex.keys.Mods) -> bool {
+    if s.mouse.at is .Some((x, y)) && s.find_part_at(x, y) is .Some(_) { return false }
+    s.is_tracked() && !mods.shift && (s.copying is .None)
+}
+
+pub fn Screen.cursor_shape(s: Screen) -> ui.PointerCursor {
+    if s.mouse.at is .Some((x, y)) && s.find_part_at(x, y) is .Some(part) {
+        return match part { .Field => .Text, .Newer | .Older | .Close => .Pointer, .Bar => .Default }
+    }
+    if s.mouse.link is .Some(_) { return .Pointer }
+    if s.wants_mouse(s.mouse.mods) { .Default } else { .Text }
+}
+
+/// Send `Moved` again when a modifier key goes down or up: Ctrl shows links and Shift selects text in a
+/// program that follows the mouse.
+pub fn Screen.pointer(mut s: Screen, event: Pointer, mods: rex.keys.Mods, now: u64, mut acts: Vec<Act>) {
+    s.mouse.mods = mods
+    match event {
+        .Pressed { x, y, .. } | .Moved { x, y } | .Released { x, y, .. } | .Wheel { x, y, .. } => s.mouse.at = .Some((x, y)),
+        .Left => s.mouse.at = .None,
+    }
+    match event {
+        .Pressed { button, x, y } => s.press(button, x, y, mods, now, mut acts),
+        .Moved { x, y } => s.move_to(x, y, mods, now, mut acts),
+        .Released { button, x, y } => s.let_go(button, x, y, mods, mut acts),
+        .Wheel { x, y, delta_x, delta_y, steps } => s.turn_wheel(x, y, delta_x, delta_y, steps, mods, mut acts),
+        .Left => {}
+    }
+    s.look_for_link()
+    s.point_at_find()
+}
+
+/// Which cell is under a point. Outside the grid it is the nearest one.
+priv fn Screen.cell_at(s: Screen, x: f32, y: f32) -> (u64, u64) { s.pane.metrics.hit_cell(x, y, s.pane.term.size()) }
+
+priv fn Screen.place_at(s: Screen, x: f32, y: f32) -> Place {
+    let (col, row) = s.cell_at(x, y)
+    Place { row: s.top_row() + row, col }
+}
+
+priv fn Screen.press(mut s: Screen, button: Button, x: f32, y: f32, mods: rex.keys.Mods, now: u64, mut acts: Vec<Act>) {
+    if s.find_part_at(x, y) is .Some(part) {
+        if button == .Left { s.press_find(part) }
+        return
+    }
+    if button == .Left && mods.ctrl {
+        s.look_for_link()
+        if s.mouse.link is .Some(link) {
+            acts.push(.Open(link.target.clone()))
+            return
+        }
+    }
+    if s.wants_mouse(mods) {
+        s.mouse.told_down = .Some(button)
+        s.tell(.Press(wire_button(button)), x, y, mods, mut acts)
+        return
+    }
+    match button {
+        .Middle => acts.push(.PasteSelected),
+        .Left => s.start_selecting(x, y, mods, now),
+        .Right => {}
+    }
+}
+
+priv fn Screen.start_selecting(mut s: Screen, x: f32, y: f32, mods: rex.keys.Mods, now: u64) {
+    let clicks = s.mouse.clicks.record(.Left, x, y, now)
+    let at = s.place_at(x, y)
+    let lost = s.lost_rows()
+    let full_screen = s.pane.term.is_alt_screen()
+    if s.steered() is .Some(copying) {
+        let mode = move copying
+        mode.mark = .None
+        mode.go(at, s.pane.term)
+        s.steer(mode)
+        s.mouse.drag = .Some(Drag { from: Place { row: at.row + lost, col: at.col }, full_screen, kind: if mods.alt { .Block } else { .Char }, moved: false })
+        return
+    }
+    if clicks == .Single && mods.shift && s.pane.term.selection() is .Some(old) {
+        s.mouse.drag = .Some(Drag { from: Place { row: old.anchor.abs_row + lost, col: old.anchor.col }, full_screen, kind: old.kind, moved: true })
+        s.select(vt.Selection { focus: vt.AbsPoint.new(at.row, at.col), ..old })
+        return
+    }
+    let kind: vt.SelectionKind = match clicks { .Double => .Word, .Triple => .Line, .Single => if mods.alt { .Block } else { .Char } }
+    s.mouse.drag = .Some(Drag { from: Place { row: at.row + lost, col: at.col }, full_screen, kind, moved: clicks != .Single })
+    let chosen: Option<vt.Selection> = if clicks == .Single { .None } else { selection_by(kind, at, at, s.pane.term) }
+    if chosen is .Some(selection) { s.select(selection) } else { s.clear_selection() }
+}
+
+/// What a drag from one cell to another selects. There is no word where nothing was written.
+priv fn selection_by<L: Lines>(kind: vt.SelectionKind, from: Place, to: Place, lines: L) -> Option<vt.Selection> {
+    if kind != .Word { return .Some(selection_between(from, to, kind)) }
+    let first = run_at(lines, from)
+    let last = run_at(lines, to)
+    if first is .None && last is .None && from == to { return .None }
+    let (from_start, from_end) = first ?? (from, from)
+    let (to_start, to_end) = last ?? (to, to)
+    let backwards = (to.row, to.col) < (from.row, from.col)
+    .Some(if backwards { selection_between(from_end, to_start, .Char) } else { selection_between(from_start, to_end, .Char) })
+}
+
+priv fn Screen.move_to(mut s: Screen, x: f32, y: f32, mods: rex.keys.Mods, now: u64, mut acts: Vec<Act>) {
+    if s.mouse.told_down is .Some(button) {
+        if s.pane.term.modes().mouse_tracking is .Button | .Any { s.tell_moved(.Some(wire_button(button)), x, y, mods, mut acts) }
+        return
+    }
+    if s.mouse.drag is .Some(_) {
+        s.extend_to(s.place_at(x, y))
+        if s.past_edge() == 0 { s.mouse.edge_at = .None } else if s.mouse.edge_at is .None { s.mouse.edge_at = .Some(now) }
+        return
+    }
+    if s.wants_mouse(mods) && s.pane.term.modes().mouse_tracking == .Any { s.tell_moved(.None, x, y, mods, mut acts) }
+}
+
+/// The selection goes from where the button went down to `to`.
+priv fn Screen.extend_to(mut s: Screen, to: Place) {
+    let .Some(drag) = s.mouse.drag else { return }
+    if drag.full_screen != s.pane.term.is_alt_screen() {
+        s.mouse.forget_drag()
+        return
+    }
+    let lost = s.lost_rows()
+    let from = if drag.from.row >= lost { Place { row: drag.from.row - lost, col: drag.from.col } } else { Place { row: 0, col: 0 } }
+    if !drag.moved && from == to { return }
+    s.mouse.drag = .Some(Drag { moved: true, ..drag })
+    let .Some(copying) = s.steered() else {
+        if selection_by(drag.kind, from, to, s.pane.term) is .Some(selection) { s.select(selection) }
+        return
+    }
+    let mode = move copying
+    mode.mark = .Some(Mark { at: from, shape: if drag.kind == .Block { .Block } else { .Char } })
+    mode.go(to, s.pane.term)
+    s.steer(mode)
+}
+
+priv fn Screen.let_go(mut s: Screen, button: Button, x: f32, y: f32, mods: rex.keys.Mods, mut acts: Vec<Act>) {
+    if s.mouse.told_down == .Some(button) {
+        s.mouse.told_down = .None
+        if s.pane.term.modes().mouse_tracking is .Normal | .Button | .Any { s.tell(.Release(wire_button(button)), x, y, mods, mut acts) }
+        return
+    }
+    if button != .Left { return }
+    let .Some(drag) = s.mouse.drag else { return }
+    s.mouse.forget_drag()
+    if drag.moved { s.announce_selection(mut acts) }
+}
+
+priv fn wire_button(button: Button) -> rex.wire.ask.MouseButton {
+    match button { .Left => .Left, .Middle => .Middle, .Right => .Right }
+}
+
+priv fn Screen.tell_moved(mut s: Screen, held: Option<rex.wire.ask.MouseButton>, x: f32, y: f32, mods: rex.keys.Mods, mut acts: Vec<Act>) {
+    let (col, row) = s.cell_at(x, y)
+    if s.mouse.told_at == .Some((col.to_u16(), row.to_u16())) { return }
+    s.tell(.Motion(held), x, y, mods, mut acts)
+}
+
+priv fn Screen.tell(mut s: Screen, action: rex.wire.ask.MouseAction, x: f32, y: f32, mods: rex.keys.Mods, mut acts: Vec<Act>) {
+    let (col, row) = s.cell_at(x, y)
+    s.mouse.told_at = .Some((col.to_u16(), row.to_u16()))
+    acts.push(.Mouse { action, col: col.to_u16(), row: row.to_u16(), mods: mods_text(mods) })
+}
+
+priv fn mods_text(mods: rex.keys.Mods) -> str {
+    let names: Vec<str> = []
+    if mods.ctrl { names.push("ctrl") }
+    if mods.alt { names.push("alt") }
+    if mods.shift { names.push("shift") }
+    if mods.cmd { names.push("super") }
+    std.text.join(names, "+")
+}
+
+priv fn Screen.turn_wheel(mut s: Screen, x: f32, y: f32, delta_x: f32, delta_y: f32, steps: bool, mods: rex.keys.Mods, mut acts: Vec<Act>) {
+    let modes = s.pane.term.modes()
+    let for_program = !mods.shift && (s.copying is .None) && (s.is_tracked() || (s.pane.term.is_alt_screen() && modes.alt_scroll))
+    if s.wheel.for_program != for_program { s.wheel = WheelRest { for_program } }
+    let m = s.pane.metrics
+    let speed = s.look.settings.scroll_multiplier.to_f32()
+    let by_line = speed * (if steps { NOTCH_LINES / NOTCH } else { 1.0 / m.cell_h })
+    let by_col = speed * (if steps { NOTCH_LINES / NOTCH } else { 1.0 / m.cell_w })
+    let lines = whole(mut s.wheel.y, delta_y * by_line)
+    let cols = whole(mut s.wheel.x, delta_x * by_col)
+    if !for_program {
+        if lines != 0 { s.scroll_lines(lines) }
+        if s.mouse.drag is .Some(_) { s.extend_to(s.place_at(x, y)) }
+        return
+    }
+    let down = sign(lines)
+    if !s.is_tracked() {
+        for _ in 0..turns(lines) { acts.push(.Arrow { up: down < 0 }) }
+        return
+    }
+    let (col, row) = s.cell_at(x, y)
+    for _ in 0..turns(lines) { acts.push(.Wheel { col: col.to_u16(), row: row.to_u16(), delta_x: 0, delta_y: down }) }
+    for _ in 0..turns(cols) { acts.push(.Wheel { col: col.to_u16(), row: row.to_u16(), delta_x: sign(cols), delta_y: 0 }) }
+}
+
+/// The server looks only at the direction of a turn, so each line is one of its own.
+priv fn turns(lines: i64) -> u64 { std.num.min(std.i64.unsigned_abs(lines), MAX_TURNS) }
+priv fn sign(lines: i64) -> i32 { if lines < 0 { -1 } else { 1 } }
+
+/// Adds to a rest and takes the whole lines out of it.
+priv fn whole(mut rest: f32, more: f32) -> i64 {
+    let sum = rest + more
+    if !std.f32.is_finite(sum) {
+        rest = 0.0
+        return 0
+    }
+    let lines = std.f32.trunc(std.f32.clamp(sum, -MAX_WHEEL_LINES, MAX_WHEEL_LINES))
+    rest = std.f32.clamp(sum - lines, -1.0, 1.0)
+    lines.to_i64()
+}
+
+/// How many lines a drag outside the body scrolls at a time: more the further out it is, and negative
+/// above it.
+priv fn Screen.past_edge(s: Screen) -> i64 {
+    let .Some((_, y)) = s.mouse.at else { return 0 }
+    let (_, height) = s.body_size()
+    let out = if y < EDGE { y - EDGE } else if y > height - EDGE { y - height + EDGE } else { return 0 }
+    let lines = std.f32.clamp(out / s.pane.metrics.cell_h, -10.0, 10.0)
+    lines.to_i64() + (if out < 0.0 { -1 } else { 1 })
+}
+
+fn Screen.drag_past_edge(mut s: Screen, now: u64) {
+    let .Some(due) = s.mouse.edge_at else { return }
+    let .Some((x, y)) = s.mouse.at else { return }
+    let lines = s.past_edge()
+    if now < due || lines == 0 { return }
+    s.scroll_lines(lines)
+    s.extend_to(s.place_at(x, y))
+    s.mouse.edge_at = .Some(now + EDGE_EVERY)
+}
+
+fn Screen.edge_deadline(s: Screen) -> Option<u64> {
+    let offset = s.pane.term.viewport_offset()
+    let more = if s.past_edge() < 0 { offset < s.pane.term.scrollback_len() } else { offset > 0 }
+    if more { s.mouse.edge_at } else { .None }
+}
+
+/// Finds the link under the pointer in what is on the screen, while Ctrl is held.
+fn Screen.look_for_link(mut s: Screen) {
+    let next = s.link_at_pointer()
+    if s.mouse.link == next { return }
+    s.mouse.link = move next
+    s.dirty = true
+}
+
+priv fn Screen.link_at_pointer(mut s: Screen) -> Option<ui.terminal.HoverLink> {
+    let .Some((x, y)) = s.mouse.at else { return .None }
+    let mods = s.mouse.mods
+    if !mods.ctrl || (s.is_tracked() && !mods.shift) || (s.mouse.drag is .Some(_)) || (s.find_part_at(x, y) is .Some(_)) { return .None }
+    let (col, row) = s.cell_at(x, y)
+    if row >= s.pane.snap.rows.len() { return .None }
+    // A program can name a link by any scheme. The window asks before it opens an unusual one.
+    for span in s.pane.snap.rows[row].links {
+        if col >= span.start_col && col < span.end_col {
+            return .Some(ui.terminal.HoverLink { row, start_col: span.start_col, end_col: span.end_col, target: .Url(span.uri.clone()) })
+        }
+    }
+    // Shift keeps the terminal from taking this for a move that the program should hear of.
+    let actions: Vec<ui.terminal.PaneAction> = []
+    s.pane.handle_input(.PointerMove { col, row, x_pt: x, y_pt: y, mods: vt.KeyMods { shift: true, ..vt.KeyMods.none() } }, 0, mut actions)
+    std.mem.replace(mut s.pane.hover, Option.None)
+}

@@ -1,0 +1,182 @@
+namespace rex.panels
+
+/// The sessions of every host, the one on show last, and their tabs once something is typed.
+fn session_items(facts: Facts) -> Vec<Item> {
+    let items: Vec<Item> = []
+    let current: Vec<Item> = []
+    let tabs: Vec<Item> = []
+    for host in facts.hosts {
+        for session in host.sessions {
+            let shown = is_shown(facts, host.host, session.session)
+            let item = Item {
+                key: "session:${host.host.raw}:${session.session}",
+                label: session.name.clone(),
+                detail: session_detail(facts, host, session),
+                keywords: host.name.clone(),
+                icon: .Session,
+                word: session.word,
+                checked: if shown { .Some(true) } else { .None },
+                leads: .Do(.Show { host: host.host, session: session.session.clone(), window: .None }),
+            }
+            if shown { current.push(move item) } else { items.push(move item) }
+            tabs.append_move(tab_items(facts, host, session))
+        }
+    }
+    items.append_move(move current)
+    items.append_move(move tabs)
+    items
+}
+
+fn is_shown(facts: Facts, host: rex.link.HostId, session: str) -> bool {
+    facts.shown is .Session { host: on, session: id, .. } && on == host && id == session
+}
+
+priv fn session_detail(facts: Facts, host: rex.client.HostRow, session: rex.client.SessionRow) -> str {
+    let parts: Vec<str> = []
+    if !session.tabs.is_empty() { parts.push(counted(session.tabs.len(), "tab")) }
+    if facts.hosts.len() > 1 { parts.push(host.name.clone()) }
+    if !(host.phase is .Online) { parts.push(phase_text(host.phase)) }
+    std.text.join(parts, " · ")
+}
+
+fn counted(count: u64, thing: str) -> str { if count == 1 { "1 $thing" } else { "$count ${thing}s" } }
+
+fn phase_text(phase: rex.client.Phase) -> str {
+    match phase {
+        .Online => "Online",
+        .Connecting => "Connecting",
+        .Waiting { .. } => "Offline",
+        .Unsupported { .. } => "Not supported",
+    }
+}
+
+fn host_items(facts: Facts) -> Vec<Item> {
+    let shown = shown_host(facts)
+    let items = [host_item(row, shown == .Some(row.host)) for row in facts.hosts]
+    items.sort_by { a, b => a.checked.is_some().cmp(b.checked.is_some()) }
+    items
+}
+
+priv fn host_item(row: rex.client.HostRow, shown: bool) -> Item {
+    let status = phase_text(row.phase)
+    let (detail, leads) = if row.sessions.is_empty() {
+        if row.phase is .Online {
+            ("No sessions. Enter starts one.", Leads.Do(.NewSession { host: row.host }))
+        } else {
+            ("$status. Enter tries again.", Leads.Do(.Reconnect { host: row.host }))
+        }
+    } else {
+        let at = row.sessions.find_index({ session => session.current }) ?? 0
+        let there: Does = .Show { host: row.host, session: row.sessions[at].session.clone(), window: .None }
+        ("${counted(row.sessions.len(), "session")} · $status", Leads.Do(move there))
+    }
+    Item {
+        key: "host:${row.host.raw}",
+        label: row.name.clone(),
+        detail,
+        icon: .Host,
+        checked: if shown { .Some(true) } else { .None },
+        leads,
+    }
+}
+
+/// Whether the app keeps this host, so that it can be removed here.
+fn added_here(facts: Facts, row: rex.client.HostRow) -> bool {
+    !row.local && facts.state.hosts.any({ host => host.name == row.name })
+}
+
+fn in_file(facts: Facts, row: rex.client.HostRow) -> bool {
+    !row.local && !added_here(facts, row) && facts.config.hosts.any({ host => host.name == row.name })
+}
+
+fn removal(row: rex.client.HostRow) -> Leads {
+    .Ask {
+        confirm: rex.client.Confirm {
+            title: "Remove ${row.name}?",
+            body: "rex-blood forgets this host. Its sessions and programs keep running, and you can add it again.",
+            accept: "Remove Host",
+            destructive: true,
+        },
+        then: .RemoveHost { host: row.host },
+    }
+}
+
+fn removable_items(facts: Facts) -> Vec<Item> {
+    [
+        Item {
+            key: "host:${row.host.raw}",
+            label: row.name.clone(),
+            detail: if added_here(facts, row) { phase_text(row.phase) } else if in_file(facts, row) { "Set in config.toml" } else { "From this computer's Rex server" },
+            icon: .Host,
+            enabled: added_here(facts, row),
+            leads: removal(row),
+        }
+        for row in facts.hosts if !row.local
+    ]
+}
+
+fn reconnect_items(facts: Facts) -> Vec<Item> {
+    [
+        Item {
+            key: "host:${row.host.raw}",
+            label: row.name.clone(),
+            detail: phase_text(row.phase),
+            icon: .Host,
+            leads: .Do(.Reconnect { host: row.host }),
+        }
+        for row in facts.hosts if !(row.phase is .Online)
+    ]
+}
+
+fn session_target_items(facts: Facts, host: rex.link.HostId, session: str, window: str) -> Vec<Item> {
+    let .Some(row) = host_row(facts, host) else { return [] }
+    [
+        Item {
+            key: "session:${host.raw}:${target.session}",
+            label: target.name.clone(),
+            detail: if target.tabs.is_empty() { "" } else { counted(target.tabs.len(), "tab") },
+            icon: .Session,
+            word: target.word,
+            leads: .Do(.SendTab { host, session: session.clone(), window: window.clone(), to_session: target.session.clone() }),
+        }
+        for target in row.sessions if target.session != session
+    ]
+}
+
+fn tab_target_items(facts: Facts) -> Vec<Item> {
+    let .Session { host, session, window } = facts.shown else { return [] }
+    let .Some(row) = session_row(facts, host, session) else { return [] }
+    [
+        Item {
+            key: "tab:${tab.window}",
+            label: tab.name.clone(),
+            detail: if tab.panes > 1 { counted(tab.panes, "pane") } else { "" },
+            icon: .Terminal,
+            word: tab.word,
+            leads: .Do(.SendPane { to_window: tab.window.clone() }),
+        }
+        for tab in row.tabs if window != .Some(tab.window.clone())
+    ]
+}
+
+fn host_row(facts: Facts, host: rex.link.HostId) -> Option<view rex.client.HostRow> from { facts } {
+    facts.hosts.get_view(facts.hosts.find_index({ row => row.host == host })?)
+}
+
+fn session_row(facts: Facts, host: rex.link.HostId, session: str) -> Option<view rex.client.SessionRow> from { facts } {
+    let at = facts.hosts.find_index({ row => row.host == host })?
+    let sessions = facts.hosts[at].sessions
+    sessions.get_view(sessions.find_index({ row => row.session == session })?)
+}
+
+/// What the session, tab or pane is called now. `.None` when it is gone.
+fn name_of(facts: Facts, what: rex.client.Named) -> Option<str> {
+    match what {
+        .Session { host, session } => .Some(session_row(facts, host, session)?.name.clone()),
+        .Tab { host, session, window } => {
+            let tabs = session_row(facts, host, session)?.tabs
+            .Some(tabs[tabs.find_index({ tab => tab.window == window })?].name.clone())
+        },
+        .Pane(id) => if facts.pane is .Some(named) && named.0 == id { .Some(named.1.clone()) } else { .None },
+    }
+}

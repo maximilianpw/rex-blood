@@ -1,0 +1,337 @@
+namespace rex.panels
+
+/// What a choice, a button or a dialog leads to. The window carries it out.
+@derive(Eq, Show)
+pub enum Does {
+    /// Not asked about yet, like everything else here but `Confirmed`.
+    Run(rex.keys.Command)
+    /// A server's own action. `args` is JSON.
+    Invoke { action: str, args: str }
+    Show { host: rex.link.HostId, session: str, window: Option<str> }
+    NewSession { host: rex.link.HostId }
+    CloseTab { host: rex.link.HostId, session: str, window: str }
+    CloseSession { host: rex.link.HostId, session: str }
+    /// Puts a tab in front of `before`, or last.
+    MoveTab { host: rex.link.HostId, session: str, window: str, before: Option<str> }
+    /// Moves a tab, which need not be the one on show, to another session of its host.
+    SendTab { host: rex.link.HostId, session: str, window: str, to_session: str }
+    /// Moves the focused pane to another tab of its session.
+    SendPane { to_window: str }
+    AskName(rex.client.Named)
+    Rename { what: rex.client.Named, label: str }
+    AddHost { name: str, address: str }
+    RemoveHost { host: rex.link.HostId }
+    Reconnect { host: rex.link.HostId }
+    /// Shows a theme without keeping it, while the chooser is open. `.None` goes back.
+    TryTheme(Option<str>)
+    Answer { call_id: str, answer: rex.client.Answer }
+    /// The settings that the app keeps are now these.
+    Save(rex.config.State)
+    Copy(str)
+    OpenUrl(str)
+    /// The person said yes to this. Do it without asking again.
+    Confirmed(Does)
+}
+
+pub struct Facts {
+    /// In force: the file's settings, then those of `state`.
+    pub config: rex.config.Config
+    /// The settings that the file has, for `rex.config.is_managed`.
+    pub set: Vec<str>
+    pub state: rex.config.State
+    pub config_path: str
+    pub config_writable: bool
+    pub state_path: str
+    pub commands: Vec<rex.client.CommandRow>
+    pub hosts: Vec<rex.client.HostRow>
+    pub shown: rex.client.Shown
+    pub dark: bool
+    /// The ID of the one in use.
+    pub theme: str
+    pub version: str
+    /// Of the config, the shortcuts and the servers' configs. One sentence each.
+    pub problems: Vec<str>
+    /// The focused pane and its name.
+    pub pane: Option<(rex.link.PaneId, str)> = .None
+    /// The keymap in force, as `rex.wire.Keymap.bindings` has it. When it's empty, the settings list
+    /// the shortcuts of `commands` instead.
+    pub bindings: Vec<rex.wire.Binding> = []
+}
+
+/// What was clicked with the right button.
+@derive(Eq, Show)
+pub enum About {
+    Host(rex.link.HostId)
+    Session { host: rex.link.HostId, session: str }
+    Tab { host: rex.link.HostId, session: str, window: str }
+    /// The focused pane. `link` is the address under the pointer.
+    Pane { selection: bool, link: Option<str> }
+    Sidebar
+}
+
+enum Panel {
+    List(Listing)
+    Themes(ThemeChooser)
+    Question(PickQuestion)
+    Menu(MenuPanel)
+    Settings(SettingsPanel)
+    Confirm(Confirming)
+    Entry(EntryPanel)
+}
+
+struct Confirming { confirm: rex.client.Confirm, then: Does }
+
+enum After {
+    Stay
+    Close
+    Replace(Panel)
+    /// Over the one that was told.
+    Open(Panel)
+}
+
+/// Everything open over the window, the newest on top.
+pub struct Panels {
+    priv stack: Vec<Panel> = []
+    /// The palette's rows that were chosen in this run, newest first.
+    priv recent: Vec<str> = []
+}
+
+pub fn Panels.new() -> Panels { Panels {} }
+
+pub fn Panels.is_open(p: Panels) -> bool { !p.stack.is_empty() }
+
+pub fn Panels.overlay(p: Panels, facts: Facts) -> rex.chrome.Overlay {
+    if p.stack.is_empty() { return .None }
+    match p.stack[p.stack.len() - 1] {
+        .List(listing) => listing.overlay(facts, p.recent),
+        .Themes(chooser) => chooser.overlay(facts),
+        .Question(question) => question.overlay(),
+        .Menu(menu) => menu.overlay(facts),
+        .Settings(settings) => settings.overlay(facts),
+        .Confirm(asking) => .Confirm(rex.chrome.Confirm {
+            title: asking.confirm.title.clone(),
+            body: asking.confirm.body.clone(),
+            accept: asking.confirm.accept.clone(),
+            destructive: asking.confirm.destructive,
+        }),
+        .Entry(entry) => entry.overlay(facts),
+    }
+}
+
+/// Opens what a command of the window's own asks for: the palette, the choosers, the settings and the
+/// questions for a name. Asking for what is on top already closes it. False when the command isn't one
+/// of these, or names what it wants, as `ChooseTheme` with a name does.
+pub fn Panels.open(mut p: Panels, command: rex.keys.Command, facts: Facts) -> bool {
+    let .Some(panel) = panel_for(command, facts) else { return false }
+    p.close_menus()
+    let .Some(at) = p.stack.find_index({ open => same_panel(open, panel) }) else {
+        p.stack.push(move panel)
+        return true
+    }
+    // The chooser stays: closing it would have to take back the theme it is trying.
+    let toggles = at + 1 == p.stack.len() && !(panel is .Themes(_))
+    if p.stack.try_remove(at) is .Some(open) && !toggles { p.stack.push(move open) }
+    true
+}
+
+priv fn panel_for(command: rex.keys.Command, facts: Facts) -> Option<Panel> {
+    match command {
+        .TogglePalette => .Some(.List(Listing.new(.Palette))),
+        .SwitchSession => .Some(.List(Listing.new(.Sessions))),
+        .SwitchHost => .Some(.List(Listing.new(.Hosts))),
+        .RemoveHost => .Some(.List(Listing.new(.RemoveHost))),
+        .ReconnectHost { host: .None } => .Some(.List(Listing.new(.Reconnect))),
+        .MovePaneToTab => .Some(.List(Listing.new(.SendPane))),
+        .MoveTabToSession { to: .Choose } => match facts.shown {
+            .Session { host, session, window: .Some(window) } => .Some(.List(Listing.new(.SendTab { host, session: session.clone(), window: window.clone() }))),
+            _ => .None,
+        },
+        .ChooseTheme { name: .None } => .Some(.Themes(ThemeChooser.new(if facts.dark { .Dark } else { .Light }, facts))),
+        .OpenSettings => .Some(.Settings(SettingsPanel.new())),
+        .AddHost => .Some(.Entry(EntryPanel.new(.Address, ""))),
+        .RenameSession => rename_shown(facts, false),
+        .RenameTab => rename_shown(facts, true),
+        .RenamePane => match facts.pane {
+            .Some(named) => .Some(.Entry(EntryPanel.rename(.Pane(named.0), named.1))),
+            .None => .None,
+        },
+        _ => .None,
+    }
+}
+
+priv fn rename_shown(facts: Facts, tab: bool) -> Option<Panel> {
+    let .Session { host, session, window } = facts.shown else { return .None }
+    let what: rex.client.Named = if !tab {
+        .Session { host, session: session.clone() }
+    } else if window is .Some(id) {
+        .Tab { host, session: session.clone(), window: id.clone() }
+    } else {
+        return .None
+    }
+    .Some(.Entry(EntryPanel.rename(what, name_of(facts, what) ?? "")))
+}
+
+/// Whether opening `b` while `a` is open would show the same thing twice.
+priv fn same_panel(a: Panel, b: Panel) -> bool {
+    match a {
+        .List(one) => b is .List(other) && one.kind == other.kind,
+        .Themes(_) => b is .Themes(_),
+        .Settings(_) => b is .Settings(_),
+        .Entry(one) => b is .Entry(other) && one.wanted == other.wanted,
+        .Question(_) | .Menu(_) | .Confirm(_) => false,
+    }
+}
+
+pub fn Panels.open_menu(mut p: Panels, about: About, x: f32, y: f32, facts: Facts) {
+    p.close_menus()
+    let menu = MenuPanel { about: about.clone(), x, y, key: "" }
+    if !menu.items(facts).is_empty() { p.stack.push(.Menu(move menu)) }
+}
+
+/// Asks before doing `then`, which comes back as `Does.Confirmed`.
+pub fn Panels.confirm(mut p: Panels, confirm: rex.client.Confirm, then: Does) {
+    p.close_menus()
+    p.stack.push(.Confirm(Confirming { confirm: confirm.clone(), then: then.clone() }))
+}
+
+pub fn Panels.ask_name(mut p: Panels, what: rex.client.Named, current: str) {
+    p.close_menus()
+    let panel: Panel = .Entry(EntryPanel.rename(what, current))
+    p.stack.retain { open => !same_panel(open, panel) }
+    p.stack.push(move panel)
+}
+
+/// A custom action's question. One that nobody answers is answered with `.Cancelled` when it is
+/// dismissed. It waits under anything that is being typed in or confirmed, so that it never takes keys
+/// meant for something else.
+pub fn Panels.ask(mut p: Panels, prompt: rex.wire.Prompt) {
+    if p.stack.any({ open => call_of(open) == .Some(prompt.call_id.clone()) }) { return }
+    p.close_menus()
+    let at = p.stack.len()
+    while at > 0 && !(p.stack[at - 1] is .Settings(_)) { at -= 1 }
+    p.stack.insert(at, question_panel(prompt)) ?? ()
+}
+
+/// The question was answered elsewhere or withdrawn.
+pub fn Panels.ended(mut p: Panels, call_id: str) {
+    p.stack.retain { open => call_of(open) != .Some(call_id.clone()) }
+}
+
+priv fn call_of(panel: Panel) -> Option<str> {
+    match panel {
+        .Question(question) => .Some(question.call_id.clone()),
+        .Entry(entry) => if entry.wanted is .Answer { call_id, .. } { .Some(call_id.clone()) } else { .None },
+        .List(_) | .Themes(_) | .Menu(_) | .Settings(_) | .Confirm(_) => .None,
+    }
+}
+
+pub fn Panels.close_all(mut p: Panels, mut does: Vec<Does>) {
+    while p.stack.try_pop() is .Some(panel) { give_up(panel, mut does) }
+}
+
+priv fn give_up(panel: Panel, mut does: Vec<Does>) {
+    if call_of(panel) is .Some(call_id) { does.push(.Answer { call_id, answer: .Cancelled }) }
+    if panel is .Themes(chooser) && chooser.tried.is_some() { does.push(.TryTheme(.None)) }
+}
+
+priv fn Panels.close_menus(mut p: Panels) { p.stack.retain { open => !(open is .Menu(_)) } }
+
+/// A key while something is open. True when it was used. A panel uses every key but the shortcuts of
+/// commands that make sense over it, such as `TogglePalette`: for those it is false, and the window
+/// runs the command. The shortcut that closes panes closes the panel.
+pub fn Panels.press(mut p: Panels, press: rex.keys.Press, facts: Facts, mut does: Vec<Does>) -> bool {
+    if p.stack.is_empty() { return false }
+    let stroke = read_stroke(press)
+    if stroke == .Other {
+        match bound_command(press.chord(), facts) {
+            .Some(.Close) => if !press.repeat { stroke = .Dismiss },
+            .Some(.Copy) => stroke = .Copy,
+            .Some(.Paste) => stroke = .Paste,
+            .Some(.SelectAll) => stroke = .Edit { key: .SelectAll, mods: rex.chrome.EditMods {} },
+            .Some(command) => if makes_sense_over(command) { return false },
+            .None => {},
+        }
+    }
+    p.tell(.Stroke(move stroke), facts, mut does)
+    true
+}
+
+priv fn makes_sense_over(command: rex.keys.Command) -> bool {
+    command is .TogglePalette | .SwitchSession | .SwitchHost | .OpenSettings | .ToggleFullscreen
+}
+
+pub fn Panels.paste(mut p: Panels, text: str, facts: Facts, mut does: Vec<Does>) {
+    p.tell(.Paste(text.clone()), facts, mut does)
+}
+
+pub fn Panels.on(mut p: Panels, intent: rex.chrome.Intent, facts: Facts, mut does: Vec<Does>) {
+    match intent {
+        .Row { id } => p.tell(.Row { id }, facts, mut does),
+        .Hover { id } => p.tell(.Hover { id }, facts, mut does),
+        .Page { index } => p.tell(.Page { index }, facts, mut does),
+        .Change { id, to } => p.tell(.Change { id, to }, facts, mut does),
+        .Accept => p.tell(.Stroke(.Accept), facts, mut does),
+        .Dismiss => p.tell(.Stroke(.Dismiss), facts, mut does),
+        _ => {},
+    }
+}
+
+priv fn Panels.tell(mut p: Panels, input: Input, facts: Facts, mut does: Vec<Does>) {
+    let .Some(top) = p.stack.try_pop() else { return }
+    if input == .Stroke(.Dismiss) {
+        give_up(top, mut does)
+        return
+    }
+    let recent = std.mem.take(mut p.recent)
+    let (panel, after) = told(move top, input, facts, mut recent, mut does)
+    p.recent = recent
+    match move after {
+        .Stay => p.stack.push(move panel),
+        .Close => {},
+        .Replace(next) => p.stack.push(move next),
+        .Open(next) => {
+            p.stack.push(move panel)
+            p.stack.push(move next)
+        },
+    }
+}
+
+priv fn told(move panel: Panel, input: Input, facts: Facts, mut recent: Vec<str>, mut does: Vec<Does>) -> (Panel, After) {
+    match move panel {
+        .List(it) => {
+            let listing = it
+            let after = listing.tell(input, facts, mut recent, mut does)
+            (.List(move listing), move after)
+        },
+        .Themes(it) => {
+            let chooser = it
+            let after = chooser.tell(input, facts, mut does)
+            (.Themes(move chooser), move after)
+        },
+        .Question(it) => {
+            let question = it
+            let after = question.tell(input, mut does)
+            (.Question(move question), move after)
+        },
+        .Menu(it) => {
+            let menu = it
+            let after = menu.tell(input, facts, mut does)
+            (.Menu(move menu), move after)
+        },
+        .Settings(it) => {
+            let settings = it
+            let after = settings.tell(input, facts, mut does)
+            (.Settings(move settings), move after)
+        },
+        .Confirm(asking) => {
+            if input != .Stroke(.Accept) { return (.Confirm(move asking), .Stay) }
+            does.push(.Confirmed(asking.then.clone()))
+            (.Confirm(move asking), .Close)
+        },
+        .Entry(it) => {
+            let entry = it
+            let after = entry.tell(input, facts, mut does)
+            (.Entry(move entry), move after)
+        },
+    }
+}

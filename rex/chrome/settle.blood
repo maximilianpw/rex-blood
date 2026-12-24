@@ -1,0 +1,194 @@
+namespace rex.chrome
+
+/// What lists have been scrolled to. Keep one for each window.
+@derive(Copy, Eq, Show)
+pub struct Memory {
+    priv revealed: Option<u64> = .None
+    priv chosen: Option<Chosen> = .None
+    priv page: Option<u64> = .None
+}
+
+pub fn Memory.new() -> Memory { Memory {} }
+
+/// A row of a list or a menu, and how many rows it was among.
+@derive(Copy, Eq, Show)
+priv struct Chosen { id: u64, rows: u64 }
+
+/// Call this on every new scene, before the window draws it or gets a click for it. It scrolls to a
+/// row that was selected with the keyboard or has to be in sight, and finds where a dragged tab
+/// would land. Without it everything else still works.
+pub fn settle(mut memory: Memory, mut scene: Scene, mut w: ui.Scene<Intent>) {
+    let moved = reveal_in_sidebar(mut memory, scene, mut w)
+    if reveal_in_popup(mut memory, scene, mut w) { moved = true }
+    if first_page(mut memory, scene, mut w) { moved = true }
+    let dragged = dragged_tab(scene, w)
+    if dragged != scene.dragged {
+        scene.dragged = dragged
+        moved = true
+    }
+    if moved { w.invalidate() }
+}
+
+/// The pointer's shape over the chrome.
+pub fn pointer(scene: Scene, w: ui.Scene<Intent>, x: f32, y: f32) -> ui.PointerCursor {
+    let handle = root_id().child("edge").child("handle")
+    if w.drag_id() == handle { return .ResizeEW }
+    if scene.sidebar is .None || !(scene.overlay is .None) || y < 0.0 { return .Default }
+    if (x - sidebar_edge(scene)).abs() <= scene.metrics.sidebar.handle / 2.0 { .ResizeEW } else { .Default }
+}
+
+priv fn root_id() -> ui.Id { ui.key("chrome") }
+priv fn side_list_id() -> ui.Id { root_id().child("sidebar").child("rows").child("list") }
+priv fn strip_id() -> ui.Id { root_id().child("bar").child("row").child("tabs").child("track") }
+priv fn popup_id() -> ui.Id { root_id().child("overlay").child("popup") }
+
+/// The part of a list that is in sight, and how long the list is.
+@derive(Copy)
+priv struct Reel { offset: f32, view: f32, length: f32 }
+
+/// Where to scroll to, so that what lies from `top` to `bottom` is in sight with `margin` around it.
+priv fn offset_showing(reel: Reel, top: f32, bottom: f32, margin: f32) -> f32 {
+    let most = std.num.max(reel.length - reel.view, 0.0)
+    let to = if top - margin < reel.offset {
+        top - margin
+    } else if bottom + margin > reel.offset + reel.view {
+        bottom + margin - reel.view
+    } else {
+        reel.offset
+    }
+    std.num.clamp(to, 0.0, most)
+}
+
+priv fn scroll_into_sight(mut w: ui.Scene<Intent>, id: ui.Id, view: f32, length: f32, top: f32, bottom: f32, margin: f32) -> bool {
+    let reel = Reel { offset: w.scroll_of(id), view, length }
+    let to = offset_showing(reel, top, bottom, margin)
+    w.eph.scroll_by(id, to - reel.offset, std.num.max(length - view, 0.0), w.now_ns)
+}
+
+priv fn reveal_in_sidebar(mut memory: Memory, scene: Scene, mut w: ui.Scene<Intent>) -> bool {
+    let Some(bar) = scene.sidebar else { return false }
+    if bar.reveal == memory.revealed { return false }
+    let Some(id) = bar.reveal else {
+        memory.revealed = .None
+        return false
+    }
+    let m = scene.metrics.sidebar
+    let y = SIDE_TOP
+    let found: Option<(f32, f32)> = .None
+    for row in side_rows(bar) {
+        let h = side_height(scene, bar, row)
+        if side_row_id(bar, row) == .Some(id) { found = .Some((y, y + h)) }
+        y += h + m.row_gap
+    }
+    let Some((top, bottom)) = found else { return false }
+    memory.revealed = .Some(id)
+    let length = y - m.row_gap + m.padding_side
+    scroll_into_sight(mut w, side_list_id(), side_list_height(scene, bar), length, top, bottom, m.session_row)
+}
+
+priv fn side_row_id(bar: Sidebar, row: SideRow) -> Option<u64> {
+    match row {
+        .Gap { .. } | .Note { .. } => .None
+        .Host { host } => .Some(bar.hosts[host].id)
+        .Session { host, session } => .Some(bar.hosts[host].sessions[session].id)
+        .Tab { host, session, tab } => .Some(bar.hosts[host].sessions[session].tabs[tab].id)
+    }
+}
+
+priv fn reveal_in_popup(mut memory: Memory, scene: Scene, mut w: ui.Scene<Intent>) -> bool {
+    match scene.overlay {
+        .List(list) => {
+            let selected: Option<u64> = if list.selected < list.rows.len() { .Some(list.selected) } else { .None }
+            let view = rows_height(list, scene.metrics.popup, scene.metrics.palette.visible_rows)
+            reveal_row(mut memory, scene, list.rows, selected, popup_id().child("list").child("place").child("rows"), view, mut w)
+        }
+        .Menu(menu) => {
+            let view = menu_area(scene, menu, scene.metrics.popup.menu_min_width).h
+            reveal_row(mut memory, scene, menu.rows, menu.selected, popup_id().child("menu").child("rows"), view, mut w)
+        }
+        _ => {
+            memory.chosen = .None
+            false
+        }
+    }
+}
+
+priv fn reveal_row(
+    mut memory: Memory, scene: Scene, rows: [Row], selected: Option<u64>, id: ui.Id, view: f32, mut w: ui.Scene<Intent>,
+) -> bool {
+    let chosen: Option<Chosen> = match selected {
+        .Some(i) if i < rows.len() => .Some(Chosen { id: rows[i].id, rows: rows.len() })
+        _ => .None
+    }
+    if chosen == memory.chosen { return false }
+    let opened = memory.chosen is .None
+    memory.chosen = chosen
+    let Some(row) = chosen else { return false }
+    // The pointer picked this row, so it is in sight already, and moving it away would pick another.
+    if !opened && w.hovered() == id.index(row.id) { return false }
+    let m = scene.metrics.popup
+    let y = m.padding
+    let top = y
+    let bottom = y
+    let first = true
+    for i in 0..rows.len() {
+        let h = row_height(rows[i], m)
+        if selected == .Some(i) {
+            top = if first { 0.0 } else { y }
+            bottom = y + h
+        }
+        if rows[i].kind == .Choice { first = false }
+        y += h + m.row_gap
+    }
+    scroll_into_sight(mut w, id, view, y - m.row_gap + m.padding, top, bottom, m.padding)
+}
+
+/// Another page of the settings starts at its top.
+priv fn first_page(mut memory: Memory, scene: Scene, mut w: ui.Scene<Intent>) -> bool {
+    let page: Option<u64> = if scene.overlay is .Settings(settings) { .Some(settings.page) } else { .None }
+    if page == memory.page { return false }
+    memory.page = page
+    let id = root_id().child("overlay").child("place").child("settings").child("content").child("page")
+    w.eph.scroll_by(id, -w.scroll_of(id), 0.0, w.now_ns)
+}
+
+/// The tab that is being dragged and the one it would land in front of. It is in front of itself as
+/// long as it would stay where it is.
+priv fn dragged_tab(scene: Scene, w: ui.Scene<Intent>) -> Option<Dragged> {
+    let Some(grip) = w.eph.drag else { return .None }
+    let x = w.eph.pointer_x
+    let y = w.eph.pointer_y
+    if std.num.max((x - grip.start_x).abs(), (y - grip.start_y).abs()) < scene.metrics.tabs.drag_slop { return .None }
+    let id = w.drag_id()
+    if scene.bar is .Some(bar) && bar.tabs is .Some(tabs) {
+        for tab in tabs {
+            if strip_id().index(tab.id).child("tab") == id { return .Some(Dragged { id: tab.id, before: landing(tabs, tab.id, true, w) }) }
+        }
+    }
+    if scene.sidebar is .Some(bar) {
+        for host in bar.hosts {
+            for session in host.sessions {
+                for tab in session.tabs {
+                    if side_list_id().index(tab.id) == id { return .Some(Dragged { id: tab.id, before: landing(session.tabs, tab.id, false, w) }) }
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn landing(tabs: [Tab], dragged: u64, across: bool, w: ui.Scene<Intent>) -> u64 {
+    let place = tabs.len()
+    for i in 0..tabs.len() {
+        let row = if across { strip_id().index(tabs[i].id).child("tab") } else { side_list_id().index(tabs[i].id) }
+        let Some(area) = w.rect_of(row) else { continue }
+        let ahead = if across { w.eph.pointer_x < area.x + area.w / 2.0 } else { w.eph.pointer_y < area.y + area.h / 2.0 }
+        if ahead {
+            place = i
+            break
+        }
+        place = i + 1
+    }
+    let stays = place < tabs.len() && tabs[place].id == dragged || place > 0 && tabs[place - 1].id == dragged
+    if stays { dragged } else if place < tabs.len() { tabs[place].id } else { 0 }
+}

@@ -1,0 +1,60 @@
+namespace rex.link
+
+/// Work that would keep the sockets waiting.
+priv enum Job {
+    LookUp { name: str },
+    Decode { opening: u64, pane: PaneId, attempt: u64, snapshot: Vec<u8> },
+}
+
+/// Looks up host names and decodes snapshots for `work`, until `Bridge.close`. Fork it a few times: the
+/// helpers share the jobs, and as long as there are two, one is never kept from decoding by a name.
+/// `caller` is as for `work`.
+///
+/// Nothing can cut a look-up short, and some take half a minute. A program that doesn't want to wait
+/// for `help` to return can call `std.os.exit` once `Bridge.has_left`.
+pub fn help(move bridge: Bridge, caller: u64) needs { rex.native.Snapshots, std.sys.Dns } {
+    defer Bridge.release(move bridge)
+    if std.perf.thread_id() == caller { return }
+    std.sync.Shared.with_mutex(bridge.desk) { mut d => d[0].helpers += 1 }
+    loop {
+        while take_job(bridge) is .Some(job) {
+            let (order, was_name): (Order, bool) = match move job {
+                .LookUp { name } => {
+                    let found = look_up(name)
+                    (.Found { name: move name, found: move found }, true)
+                }
+                .Decode { opening, pane, attempt, snapshot } => {
+                    let contents = try rex.native.Snapshots.decode(snapshot)
+                    (.Decoded { opening, pane, attempt, contents: move contents }, false)
+                }
+            }
+            std.sync.Shared.with_mutex(bridge.desk) { mut d => if was_name { d[0].looking_up -= 1 } else { d[0].decoding -= 1 } }
+            bridge.order(move order)
+        }
+        let more = bridge.job_bell.with { bell => try { bell.recv()?; true } catch { std.sync.ChannelClosed { .. } => false } }
+        if !more { break }
+    }
+}
+
+priv fn take_job(bridge: Bridge) -> Option<Job> {
+    std.sync.Shared.with_mutex(bridge.desk) { mut d =>
+        if d[0].closing { return .None }
+        for i in 0u64..d[0].jobs.len() {
+            if d[0].jobs[i] is .Decode { .. } {
+                d[0].decoding += 1
+                return d[0].jobs.try_remove(i)
+            }
+        }
+        if d[0].jobs.is_empty() || (d[0].helpers > 1 && d[0].looking_up + 1 >= d[0].helpers) { return .None }
+        d[0].looking_up += 1
+        d[0].jobs.try_remove(0)
+    }
+}
+
+priv fn look_up(name: str) -> Result<Vec<str>, str> needs { std.sys.Dns } {
+    try { .Ok(std.sys.Dns.resolve(name)?) } catch {
+        std.sys.DnsError.NotFound { .. } | std.sys.DnsError.InvalidHost { .. } => .Err("There is no host called $name.")
+        std.sys.DnsError.TemporaryFailure { .. } | std.sys.DnsError.ServerFailure { .. } | std.sys.DnsError.OutOfMemory { .. }
+            | std.sys.DnsError.Platform { .. } => .Err("The name $name couldn't be looked up.")
+    }
+}

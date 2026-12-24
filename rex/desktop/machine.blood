@@ -1,0 +1,317 @@
+namespace rex.desktop
+
+/// The connection to the session's message bus, and what is asked over it, as a state machine that
+/// never touches a socket.
+///
+/// The caller opens the socket that `socket` names and closes any other, passes in what happens to it
+/// and writes out what `unsent` holds.
+pub struct Machine {
+    priv uid: u32,
+    priv phase: Phase,
+    priv socket: u64,
+    priv failures: u32,
+    /// What came before the end of the bus's first line.
+    priv greeting: Vec<u8>,
+    priv frames: Frames,
+    priv out: Vec<u8>,
+    priv next_serial: u32,
+    priv calls: Vec<InFlight>,
+    priv notices: Vec<Notice>,
+    /// The bus's own name for the program that shows notifications, once that program has answered.
+    priv server: Option<str>,
+    priv abilities: Option<Abilities>,
+    /// The same for the program that knows the colour scheme.
+    priv portal: Option<str>,
+    /// The person knows that notifications don't work.
+    priv complained: bool,
+    priv leave_by: Option<u64>,
+    pub scheme: Option<Scheme>,
+    pub events: Vec<Event>,
+}
+
+@derive(Copy, Eq, Show)
+priv enum Phase {
+    Waiting { retry_at: u64 },
+    Dialing,
+    Greeting { until: u64 },
+    /// Until the bus has given this connection a name.
+    Naming { until: u64 },
+    Online,
+    /// There is no bus, or nothing more is wanted from it.
+    Stopped,
+}
+
+priv struct InFlight {
+    serial: u32,
+    purpose: Purpose,
+    /// When to tell the person that no answer came. The answer still counts after that.
+    patience: Option<u64>,
+}
+
+@derive(Eq, Show)
+priv enum Purpose {
+    Hello,
+    Abilities,
+    Show { key: str },
+    Withdraw,
+    Scheme { method: SchemeMethod },
+}
+
+/// An object to call, and who has it.
+priv struct Target { name: str, path: str, interface: str }
+
+priv const BUS: Target = Target { name: "org.freedesktop.DBus", path: "/org/freedesktop/DBus", interface: "org.freedesktop.DBus" }
+
+priv const SECOND: u64 = 1_000_000_000
+priv const GREETING_TIMEOUT: u64 = 10 * SECOND
+priv const LEAVE_TIMEOUT: u64 = SECOND
+priv const MAX_GREETING: u64 = 4096
+/// A bus that doesn't read gets nothing more to read.
+priv const MAX_UNSENT: u64 = 262_144
+
+/// `has_bus` is false in a session without one, where nothing is ever dialed.
+pub fn Machine.new(uid: u32, has_bus: bool) -> Machine {
+    Machine {
+        uid
+        phase: if has_bus { .Waiting { retry_at: 0 } } else { .Stopped }
+        socket: 0
+        failures: 0
+        greeting: Vec.new()
+        frames: Frames.new()
+        out: Vec.new()
+        next_serial: 1
+        calls: Vec.new()
+        notices: Vec.new()
+        server: .None
+        abilities: .None
+        portal: .None
+        complained: false
+        leave_by: .None
+        scheme: .None
+        events: Vec.new()
+    }
+}
+
+/// The number of the socket that should be open. Every connection has its own.
+pub fn Machine.socket(m: Machine) -> Option<u64> {
+    match m.phase {
+        .Waiting { .. } | .Stopped => .None,
+        .Dialing | .Greeting { .. } | .Naming { .. } | .Online => .Some(m.socket),
+    }
+}
+
+pub fn Machine.unsent(m: Machine) -> [u8] { m.out.view_of() }
+
+pub fn Machine.sent(mut m: Machine, count: u64) { m.out.consume(count) }
+
+pub fn Machine.on_open(mut m: Machine, now: u64) {
+    // A zero comes first, which carries the user's identity on systems other than Linux.
+    m.out.push(0)
+    m.out.push_str("AUTH EXTERNAL ${std.enc.hex_str(std.bytes.of_str("${m.uid}"))}\r\n")
+    m.phase = .Greeting { until: now + GREETING_TIMEOUT }
+}
+
+/// The socket is gone, or never opened.
+pub fn Machine.on_closed(mut m: Machine, now: u64) {
+    let wait = match m.failures {
+        0 => SECOND,
+        1 => 2 * SECOND,
+        2 => 5 * SECOND,
+        _ => 10 * SECOND,
+    }
+    m.failures = std.num.min(m.failures + 1, 3)
+    m.phase = if m.leave_by is .Some(_) { .Stopped } else { .Waiting { retry_at: now + wait } }
+    m.greeting.clear()
+    m.frames = Frames.new()
+    m.out.clear()
+    m.calls.clear()
+    m.forget_shown()
+    m.server = .None
+    m.portal = .None
+}
+
+pub fn Machine.on_bytes(mut m: Machine, bytes: [u8], now: u64) {
+    if !(m.phase is .Greeting { .. }) {
+        m.receive(bytes, now)
+        return
+    }
+    m.greeting.push_bytes(bytes)
+    let end = std.bytes.find(m.greeting, 0, m.greeting.len(), b"\r\n")
+    if end == m.greeting.len() {
+        if end > MAX_GREETING { m.on_closed(now) }
+        return
+    }
+    if !str.from_utf8_lossy(m.greeting[..end]).starts_with("OK ") {
+        m.on_closed(now)
+        return
+    }
+    let rest = m.greeting[end + 2..].to_vec()
+    m.greeting.clear()
+    m.out.push_str("BEGIN\r\n")
+    m.phase = .Naming { until: now + GREETING_TIMEOUT }
+    m.call(BUS, "Hello", Vec.new(), .Hello, .None)
+    m.receive(rest, now)
+}
+
+/// When `on_tick` next has something to do.
+pub fn Machine.deadline(m: Machine) -> Option<u64> {
+    let next = match m.phase {
+        .Waiting { retry_at } => retry_at,
+        .Greeting { until } | .Naming { until } => until,
+        .Dialing | .Online => std.u64.MAX,
+        .Stopped => return .None,
+    }
+    for call in m.calls { next = std.num.min(next, call.patience ?? next) }
+    for notice in m.notices { if notice.waits_until() is .Some(until) { next = std.num.min(next, until) } }
+    next = std.num.min(next, m.leave_by ?? next)
+    if next == std.u64.MAX { .None } else { .Some(next) }
+}
+
+pub fn Machine.on_tick(mut m: Machine, now: u64) {
+    match m.phase {
+        .Waiting { retry_at } => if now >= retry_at {
+            m.socket += 1
+            m.phase = .Dialing
+        },
+        .Greeting { until } | .Naming { until } => if now >= until { m.on_closed(now) },
+        .Dialing | .Online | .Stopped => {}
+    }
+    for i in 0..m.calls.len() {
+        if m.calls[i].patience is .Some(until) && now >= until {
+            m.calls[i].patience = .None
+            m.complain("Notifications don't work at the moment: the program that shows them doesn't answer.")
+        }
+    }
+    m.give_up_notes(now)
+    if m.leave_by is .Some(until) && now >= until { m.phase = .Stopped }
+}
+
+/// Takes back every notification, because nobody is left to answer a click. The machine is of no use after this
+/// but for what is still unsent.
+pub fn Machine.leave(mut m: Machine, now: u64) {
+    m.leave_by = .Some(now + LEAVE_TIMEOUT)
+    if !(m.phase is .Online) { m.phase = .Stopped }
+    for notice in mut m.notices { notice.next = .Withdraw }
+    m.serve_notices(now)
+}
+
+/// Whether the notifications are gone, or it took too long.
+pub fn Machine.has_left(m: Machine) -> bool {
+    let is_busy = m.calls.any({ call => call.purpose is .Show { .. } | .Withdraw })
+    m.leave_by is .Some(_) && (!(m.phase is .Online) || !is_busy)
+}
+
+fn Machine.receive(mut m: Machine, bytes: [u8], now: u64) {
+    let messages: Vec<Message> = Vec.new()
+    let is_sound = (try m.frames.receive(bytes, mut messages)).is_ok()
+    for message in messages {
+        if !(m.phase is .Naming { .. } | .Online) { return }
+        match message.kind {
+            .Answer | .Error => m.on_answer(message, now),
+            .Signal => m.on_signal(message),
+            .Call => m.refuse(message),
+        }
+    }
+    if !is_sound && m.phase is .Naming { .. } | .Online { m.on_closed(now) }
+    m.serve_notices(now)
+}
+
+fn Machine.on_answer(mut m: Machine, message: Message, now: u64) {
+    let index = m.calls.find_index({ call => message.answers == .Some(call.serial) })
+    let .Some(call) = m.calls.try_remove(index ?? m.calls.len()) else { return }
+    match call.purpose {
+        .Hello => if message.kind is .Answer { m.on_named() } else { m.on_closed(now) },
+        .Abilities => m.on_abilities(message),
+        .Show { key } => m.on_shown(key, message),
+        .Withdraw => {}
+        .Scheme { method } => m.on_scheme(method, message),
+    }
+}
+
+fn Machine.on_named(mut m: Machine) {
+    m.phase = .Online
+    m.failures = 0
+    for target in [NOTIFICATIONS, SETTINGS] {
+        m.watch(BUS, ",member='NameOwnerChanged',arg0='${target.name}'")
+    }
+    m.watch(NOTIFICATIONS, "")
+    m.watch(SETTINGS, ",member='SettingChanged',arg0='$APPEARANCE'")
+    m.ask_scheme(.ReadOne)
+}
+
+/// Asks the bus to pass on what `source` signals.
+priv fn Machine.watch(mut m: Machine, source: Target, more: str) {
+    m.tell(BUS, "AddMatch", [.Text("type='signal',sender='${source.name}',interface='${source.interface}'$more")])
+}
+
+/// Only the bus fills in a sender, so a signal can't pretend to come from another program.
+fn Machine.on_signal(mut m: Machine, message: Message) {
+    if message.sender is .None { return }
+    let member = message.member ?? ""
+    if message.sender == .Some(BUS.name) && member == "NameOwnerChanged" { m.on_owner(message) }
+    if message.sender == m.server && message.interface == .Some(NOTIFICATIONS.interface) { m.on_notice(member, message) }
+    if message.sender == m.portal && member == "SettingChanged" { m.on_setting(message) }
+}
+
+/// A program took a name on the bus, gave it up or lost it to another.
+priv fn Machine.on_owner(mut m: Machine, message: Message) {
+    let .Some(.Text(name)) = message.body.get_view(0) else { return }
+    let .Some(.Text(before)) = message.body.get_view(1) else { return }
+    let .Some(.Text(after)) = message.body.get_view(2) else { return }
+    let owner: Option<str> = if after.is_empty() { .None } else { .Some(after.clone()) }
+    // Whoever takes a free name gets the calls that wait for it.
+    let is_first = before.is_empty()
+    if name == NOTIFICATIONS.name {
+        m.server = owner
+        if !is_first { m.forget_shown() }
+    } else if name == SETTINGS.name {
+        m.portal = owner
+        if !is_first { m.calls.retain({ call => !(call.purpose is .Scheme { .. }) }) }
+        if m.portal is .Some(_) && !m.calls.any({ call => call.purpose is .Scheme { .. } }) { m.ask_scheme(.ReadOne) }
+    }
+}
+
+/// A program calls this one, which has nothing to call.
+priv fn Machine.refuse(mut m: Machine, call: Message) {
+    if call.quiet || m.out.len() > MAX_UNSENT { return }
+    let serial = m.serial()
+    m.out.push_bytes(Message {
+        kind: .Error
+        serial
+        answers: .Some(call.serial)
+        error: .Some("org.freedesktop.DBus.Error.UnknownMethod")
+        destination: call.sender.clone()
+        body: [.Text("rex-blood has no methods.")]
+    }.encode())
+}
+
+fn Machine.call(mut m: Machine, target: Target, member: str, move body: Vec<Value>, move purpose: Purpose, patience: Option<u64>) {
+    let serial = m.send(target, member, move body, false)
+    m.calls.push(InFlight { serial, purpose: move purpose, patience })
+}
+
+/// A call whose answer doesn't matter.
+fn Machine.tell(mut m: Machine, target: Target, member: str, move body: Vec<Value>) {
+    let _ = m.send(target, member, move body, true)
+}
+
+priv fn Machine.send(mut m: Machine, target: Target, member: str, move body: Vec<Value>, quiet: bool) -> u32 {
+    let serial = m.serial()
+    m.out.push_bytes(Message {
+        kind: .Call
+        quiet
+        serial
+        path: .Some(target.path.clone())
+        interface: .Some(target.interface.clone())
+        member: .Some(member.clone())
+        destination: .Some(target.name.clone())
+        body: move body
+    }.encode())
+    serial
+}
+
+priv fn Machine.serial(mut m: Machine) -> u32 {
+    let serial = m.next_serial
+    m.next_serial = if serial == std.u32.MAX { 1 } else { serial + 1 }
+    serial
+}

@@ -3,7 +3,7 @@ namespace rex.link
 /// One host's connections, as a state machine that never touches a socket.
 ///
 /// The caller opens the sockets in `dials`, closes the ones in `closes`, passes in what happens to
-/// them and writes out what `unsent` holds.
+/// them, writes out what `unsent` holds and has the snapshots in `undecoded` decoded.
 pub struct Machine {
     priv host: HostId,
     priv address: str,
@@ -12,9 +12,13 @@ pub struct Machine {
     priv rng: std.rand.Rng,
     priv next_socket: u64,
     priv next_request: u64,
+    priv next_attempt: u64,
     priv control: Control,
     priv panes: Vec<Pane>,
+    /// In the order they were sent.
     priv calls: Vec<InFlight>,
+    /// When the server last finished a request that waited for a person.
+    priv person_at: u64,
     /// Sessions this client has attached to, which it needs before it may stream their terminals.
     priv attached: Vec<str>,
     /// Events that came before the answer to `session.bootstrap`.
@@ -22,8 +26,14 @@ pub struct Machine {
     priv leaving: Vec<Leaving>,
     pub dials: Vec<u64>,
     pub closes: Vec<u64>,
+    /// Which of `closes` took too long to open.
+    pub overdue: Vec<u64>,
+    pub undecoded: Vec<Undecoded>,
     pub events: Vec<Event>,
 }
+
+/// A snapshot to decode. What comes of it goes to `Machine.on_decoded`.
+pub struct Undecoded { pane: PaneId, attempt: u64, snapshot: Vec<u8> }
 
 priv struct Control {
     phase: ControlPhase,
@@ -33,8 +43,6 @@ priv struct Control {
     token: Option<str>,
     failures: u32,
     max_message: u64,
-    heard_at: u64,
-    pinged: bool,
 }
 
 @derive(Copy, Eq, Show)
@@ -43,12 +51,18 @@ priv enum ControlPhase {
     Dialing { until: u64 },
     Greeting { until: u64 },
     Bootstrapping { until: u64 },
-    Online,
+    Online { pulse: Pulse },
     Stopped,
 }
 
+/// When a socket was last heard, and whether it was pinged since.
+@derive(Copy, Eq, Show)
+pub struct Pulse { heard_at: u64, pinged: bool }
+
 priv struct Pane {
     id: PaneId,
+    /// Which try at a stream this is, of all panes. What was asked for an earlier one is ignored.
+    attempt: u64,
     session: str,
     block: str,
     phase: PanePhase,
@@ -61,41 +75,51 @@ priv struct Pane {
     stream: rex.wire.TerminalStream,
     /// How long the server keeps the stream for `RetryResume`.
     resume_until: u64,
-    failures: u32,
-    rebuild: Option<Rebuild>,
+    /// How often in a row it had to start over, and how often of those the server was to blame.
+    restarts: u32,
+    refusals: u32,
+    contents: Contents,
+    /// What the stream brought since the snapshot, while `contents` are on their way.
+    later: Vec<PaneEvent>,
+    /// How many bytes of the stream `later` stands for.
+    later_len: u64,
 }
 
 @derive(Copy, Eq, Show)
 priv enum PanePhase {
     /// Until the control connection can ask for a ticket.
     Idle,
+    AwaitingSession,
     AwaitingTicket,
     RetryTicket { at: u64 },
     /// `resuming` when the socket goes on with the stream in `mark`.
     Dialing { until: u64, resuming: bool },
     Greeting { until: u64, resuming: bool },
-    Live,
+    /// Without a `pulse`, the window has so much left to read that the socket isn't read.
+    Live { pulse: Option<Pulse> },
     RetryResume { at: u64 },
     Ended,
 }
 
-/// Contents asked for as text, because the snapshot couldn't be read.
-priv struct Rebuild {
-    vt: Vec<u8>,
-    size: Option<rex.wire.GridSize>,
-    /// What the stream brought meanwhile.
-    later: Vec<PaneEvent>,
+/// How the window gets to know what the terminal showed when the stream began.
+priv enum Contents {
+    Missing,
+    /// The snapshot is in `Machine.undecoded`, or with whoever took it from there.
+    Decoding,
+    /// Asked for as text, because the snapshot couldn't be read. The server keeps the rest under `id`.
+    Fetching { vt: Vec<u8>, id: Option<u64> },
+    Shown,
 }
 
-priv struct InFlight { id: u64, purpose: Purpose }
+priv struct InFlight { id: u64, purpose: Purpose, sent_at: u64, waits_for_person: bool }
 
 @derive(Eq, Show)
 priv enum Purpose {
     Caller { id: u64 },
     Bootstrap,
     AttachSession { session: str },
-    Ticket { pane: PaneId },
-    Contents { pane: PaneId },
+    Ticket { pane: PaneId, attempt: u64 },
+    Contents { pane: PaneId, attempt: u64 },
 }
 
 /// The last words for a socket nobody needs any more.
@@ -105,14 +129,18 @@ priv const SECOND: u64 = 1_000_000_000
 priv const DIAL_TIMEOUT: u64 = 10 * SECOND
 priv const REPLY_TIMEOUT: u64 = 8 * SECOND
 priv const LEAVE_TIMEOUT: u64 = SECOND
-priv const PING_AFTER: u64 = 15 * SECOND
-priv const DEAD_AFTER: u64 = 40 * SECOND
+priv const PING_AFTER: u64 = 10 * SECOND
+priv const DEAD_AFTER: u64 = 20 * SECOND
+priv const ANSWER_TIMEOUT: u64 = 60 * SECOND
 priv const RESUME_EVERY: u64 = SECOND / 2
 /// How often in a row a server may fail to stream a terminal.
-priv const MAX_FAILURES: u32 = 6
+priv const MAX_REFUSALS: u32 = 6
 priv const CONTENTS_PART: u64 = 262_144
-priv const MAX_CONTENTS: u64 = 67_108_864
 priv const MAX_UNSENT: u64 = 8_388_608
+/// How many requests the server may owe an answer before callers have to wait.
+priv const MAX_CALLS: u64 = 4096
+/// How much a pane's window may have left to read before its socket has to wait.
+priv const MAX_UNREAD: u64 = 2_097_152
 priv const MAX_FRAME: u64 = 16_777_216
 priv const CONTROL_PROTOCOL: str = "rex.control.v1"
 
@@ -126,6 +154,7 @@ pub fn Machine.new(host: HostId, address: str, identity: Identity, preferred: Op
         rng: std.rand.seeded(seed)
         next_socket: 1
         next_request: 1
+        next_attempt: 1
         control: Control {
             phase: .Waiting { retry_at: 0 }
             socket: 0
@@ -133,28 +162,25 @@ pub fn Machine.new(host: HostId, address: str, identity: Identity, preferred: Op
             token: .None
             failures: 0
             max_message: 65536
-            heard_at: 0
-            pinged: false
         }
         panes: Vec.new()
         calls: Vec.new()
+        person_at: 0
         attached: Vec.new()
         early: Vec.new()
         leaving: Vec.new()
         dials: Vec.new()
         closes: Vec.new()
+        overdue: Vec.new()
+        undecoded: Vec.new()
         events: Vec.new()
     }
 }
 
 pub fn Machine.command(mut m: Machine, move command: Command, now: u64) {
     match move command {
-        .Call { id, request } => m.call(id, request),
-        .Input { pane, id, request } => {
-            if m.pane_at(pane) is .Some(i) && m.panes[i].phase is .Live {
-                m.call(id, request)
-            } else { m.events.push(.Answered { host: m.host, id, result: .Err(.NotSent) }) }
-        }
+        .Call { id, request } => m.call(id, request, now),
+        .Input { pane, id, request } => if m.is_live(pane) { m.call(id, request, now) } else { m.answer(id, .Err(.NotSent)) },
         .Attach { pane, session, block } => m.attach(pane, session, block, now),
         .Detach { pane } => m.detach(pane, now),
         .Reconnect => if m.control.phase is .Waiting { .. } | .Stopped { m.dial_control(now) },
@@ -207,16 +233,26 @@ pub fn Machine.sent(mut m: Machine, socket: u64, count: u64) {
     }
 }
 
-/// The pane whose terminal `socket` carries.
-pub fn Machine.pane_of(m: Machine, socket: u64) -> Option<PaneId> {
-    match m.pane_on(socket) { .Some(i) => .Some(m.panes[i].id), .None => .None }
+/// Takes in how much of each pane's output the window hasn't read yet, before `on_tick`.
+pub fn Machine.on_unread(mut m: Machine, unread: Vec<(PaneId, u64)>, now: u64) {
+    for i in 0u64..m.panes.len() {
+        let .Live { pulse } = m.panes[i].phase else { continue }
+        let waiting = m.panes[i].later_len
+        for (pane, count) in unread { if pane == m.panes[i].id { waiting += count } }
+        if waiting >= MAX_UNREAD { m.panes[i].phase = .Live { pulse: .None } }
+        else if pulse is .None { m.panes[i].phase = .Live { pulse: .Some(Pulse.new(now)) } }
+    }
+}
+
+/// Whether to take what `socket` brings. If not, leaving it there slows the terminal's program down.
+pub fn Machine.reads(m: Machine, socket: u64) -> bool {
+    match m.pane_on(socket) { .Some(i) => !(m.panes[i].phase is .Live { pulse: .None }), .None => true }
 }
 
 pub fn Machine.on_open(mut m: Machine, socket: u64, now: u64) {
     if socket == m.control.socket {
         m.control.ws = m.websocket("/api/control", CONTROL_PROTOCOL)
         m.control.phase = .Greeting { until: now + REPLY_TIMEOUT }
-        m.control.heard_at = now
         return
     }
     let .Some(i) = m.pane_on(socket) else { return }
@@ -225,11 +261,10 @@ pub fn Machine.on_open(mut m: Machine, socket: u64, now: u64) {
     m.panes[i].phase = .Greeting { until: now + REPLY_TIMEOUT, resuming }
 }
 
-pub fn Machine.on_bytes(mut m: Machine, socket: u64, bytes: [u8], now: u64) needs { rex.native.Snapshots } {
+pub fn Machine.on_bytes(mut m: Machine, socket: u64, bytes: [u8], now: u64) {
     let seen: Vec<http.WsEvent> = Vec.new()
     if socket == m.control.socket {
-        m.control.heard_at = now
-        m.control.pinged = false
+        if m.control.phase is .Online { .. } { m.control.phase = .Online { pulse: Pulse.new(now) } }
         let broken: Option<http.WsError> = try { m.control.ws.receive(bytes, mut seen)?; .None } catch { e => .Some(e) }
         while m.control.ws.has_pending_reply() { let _ = m.control.ws.encode_next_reply(m.mask()) }
         for event in move seen {
@@ -240,6 +275,7 @@ pub fn Machine.on_bytes(mut m: Machine, socket: u64, bytes: [u8], now: u64) need
         return
     }
     let .Some(i) = m.pane_on(socket) else { return }
+    if m.panes[i].phase is .Live { pulse: .Some(_) } { m.panes[i].phase = .Live { pulse: .Some(Pulse.new(now)) } }
     let broken: Option<http.WsError> = try { m.panes[i].ws.receive(bytes, mut seen)?; .None } catch { e => .Some(e) }
     while m.panes[i].ws.has_pending_reply() { let _ = m.panes[i].ws.encode_next_reply(m.mask()) }
     for event in move seen {
@@ -265,17 +301,19 @@ pub fn Machine.deadline(m: Machine) -> Option<u64> {
     let next = match m.control.phase {
         .Waiting { retry_at } => retry_at,
         .Dialing { until } | .Greeting { until } | .Bootstrapping { until } => until,
-        .Online => m.control.heard_at + if m.control.pinged { DEAD_AFTER } else { PING_AFTER },
+        .Online { pulse } => pulse.deadline(),
         .Stopped => std.u64.MAX,
     }
     for pane in m.panes {
         let at = match pane.phase {
             .RetryTicket { at } | .RetryResume { at } => at,
             .Dialing { until, .. } | .Greeting { until, .. } => until,
-            .Idle | .AwaitingTicket | .Live | .Ended => std.u64.MAX,
+            .Live { pulse: .Some(pulse) } => pulse.deadline(),
+            .Idle | .AwaitingSession | .AwaitingTicket | .Live { pulse: .None } | .Ended => std.u64.MAX,
         }
         next = std.num.min(next, at)
     }
+    if m.next_lapse() is .Some((_, at)) { next = std.num.min(next, at) }
     for l in m.leaving { next = std.num.min(next, l.until) }
     if next == std.u64.MAX { .None } else { .Some(next) }
 }
@@ -283,34 +321,52 @@ pub fn Machine.deadline(m: Machine) -> Option<u64> {
 pub fn Machine.on_tick(mut m: Machine, now: u64) {
     match m.control.phase {
         .Waiting { retry_at } => if now >= retry_at { m.dial_control(now) },
-        .Dialing { until } => if now >= until { m.lose_control("The host didn't answer.", now) },
+        .Dialing { until } => if now >= until {
+            m.overdue.push(m.control.socket)
+            m.lose_control("The host didn't answer.", now)
+        }
         .Greeting { until } | .Bootstrapping { until } => {
             if now >= until { m.lose_control("The Rex server didn't answer.", now) }
         }
-        .Online => {
-            let silent = now - std.num.min(now, m.control.heard_at)
-            if silent >= DEAD_AFTER {
-                m.lose_control("The host stopped answering.", now)
-                // The terminals' sockets go the same way, and would only say so much later.
-                for i in 0u64..m.panes.len() { if m.panes[i].phase is .Live { m.interrupt(i, now) } }
-            } else if silent >= PING_AFTER && !m.control.pinged {
-                m.control.pinged = true
+        .Online { pulse } => if now >= pulse.deadline() {
+            if pulse.pinged { m.lose_control("The host stopped answering.", now) } else {
+                m.control.phase = .Online { pulse: Pulse { pinged: true, ..pulse } }
                 try { m.control.ws.send_ping([], m.mask())? } catch { e => m.lose_control(broken_socket(e), now) }
             }
         }
         .Stopped => {}
     }
+    while m.next_lapse() is .Some((i, at)) {
+        if now < at { break }
+        m.lapse(i, now)
+    }
     for i in 0u64..m.panes.len() {
         match m.panes[i].phase {
-            .RetryTicket { at } => if now >= at { m.ask_ticket(i) },
+            .RetryTicket { at } => if now >= at { m.ask_ticket(i, now) },
             .RetryResume { at } => if now >= at { m.dial_pane(i, true, now) },
-            .Dialing { until, .. } | .Greeting { until, .. } => if now >= until { m.interrupt(i, now) },
-            .Idle | .AwaitingTicket | .Live | .Ended => {}
+            .Dialing { until, .. } => if now >= until {
+                m.overdue.push(m.panes[i].socket)
+                m.interrupt(i, now)
+            }
+            .Greeting { until, .. } => if now >= until { m.interrupt(i, now) },
+            .Live { pulse: .Some(pulse) } => if now >= pulse.deadline() {
+                if pulse.pinged { m.interrupt(i, now) } else {
+                    m.panes[i].phase = .Live { pulse: .Some(Pulse { pinged: true, ..pulse }) }
+                    let sent: Result<(), http.WsError> = try { .Ok(m.panes[i].ws.send_ping([], m.mask())?) } catch { e => .Err(e) }
+                    if sent is .Err(_) { m.interrupt(i, now) }
+                }
+            }
+            .Idle | .AwaitingSession | .AwaitingTicket | .Live { pulse: .None } | .Ended => {}
         }
     }
     for l in m.leaving { if now >= l.until { m.closes.push(l.socket) } }
     m.leaving.retain({ l => now < l.until })
 }
+
+fn Pulse.new(now: u64) -> Pulse { Pulse { heard_at: now, pinged: false } }
+
+/// When the silence asks for a ping or, after one, means the socket is dead.
+fn Pulse.deadline(pulse: Pulse) -> u64 { pulse.heard_at + if pulse.pinged { DEAD_AFTER } else { PING_AFTER } }
 
 fn Machine.pane_on(m: Machine, socket: u64) -> Option<u64> {
     if socket == 0 { return .None }
@@ -318,8 +374,14 @@ fn Machine.pane_on(m: Machine, socket: u64) -> Option<u64> {
     .None
 }
 
-fn Machine.pane_at(m: Machine, id: PaneId) -> Option<u64> {
+fn Machine.pane(m: Machine, id: PaneId) -> Option<u64> {
     for i in 0u64..m.panes.len() { if m.panes[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// The pane, unless it has given up on try `attempt`.
+fn Machine.pane_at(m: Machine, id: PaneId, attempt: u64) -> Option<u64> {
+    for i in 0u64..m.panes.len() { if m.panes[i].id == id && m.panes[i].attempt == attempt { return .Some(i) } }
     .None
 }
 

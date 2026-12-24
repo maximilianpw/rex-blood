@@ -7,32 +7,46 @@ rex-blood has two files.
 | `$XDG_CONFIG_HOME/rex-blood/config.toml` (usually `~/.config/rex-blood/config.toml`) | You, or Nix | Your settings, hosts and shortcuts. rex-blood only reads it, so it can be read-only. |
 | `$XDG_STATE_HOME/rex-blood/state.toml` (usually `~/.local/state/rex-blood/state.toml`) | rex-blood | The window size, recent sessions, hosts you added in the app and settings you changed in the app. |
 
-A setting in `config.toml` always wins. A setting changed in the app applies only while `config.toml`
-doesn't have it. Hosts from both files are listed.
+A setting in `config.toml` always wins, and the app can't change it. So leave out what you want to change
+in the app and have remembered, such as `sidebar.open`. Hosts from both files are listed. Shortcuts are only
+in `config.toml`.
 
 Both files are optional. [`examples/config.toml`](examples/config.toml) has every setting in it.
 
 ## When something is wrong
 
-A setting with a mistake keeps its default and the rest of the file applies. rex-blood says where the
-mistake is:
+A setting with a mistake keeps the value it had before, and everything else in the file applies. When
+rex-blood starts, that is the default. When you change the file while it runs, it is the value in use.
+rex-blood says where the mistake is:
 
 ```
 2:8 font.size: Use a number from 8 to 48.
 5:1 pane_density: There is no such setting. Did you mean panes.density?
 ```
 
-A host or a shortcut with a mistake is left out whole. If the file isn't valid TOML, nothing in it can be
-used and you get one message with its place.
+- A host or a shortcut with a mistake is left out whole. If you made the mistake while rex-blood runs, the
+  hosts or shortcuts from before stay until you fix it, so a typo doesn't take one away.
+- `shortcuts.replace_defaults` is ignored while a shortcut has a mistake, so a typo can't leave you without
+  keys.
+- If the file isn't valid TOML, nothing in it applies. You get one message with its place, and everything
+  stays as it was.
+
+`rex-blood check-config` lists the mistakes and does nothing else.
 
 ## Settings
+
+Font sizes are in points, which are 1/72 inch. There are 96 pixels to the inch, so 14.5 points are about 19.3
+pixels. The sizes of the window's own parts are in pixels. Both grow with the scale of your display.
+
+Every setting can be written under its table or in one line: `[font]` and then `size = 13` is the same as
+`font.size = 13`. In a setting that takes one of a few words, `-` and `_` are the same.
 
 ### Font
 
 | Setting | Default | Use | What it does |
 |---|---|---|---|
 | `font.family` | `"Maple Mono NF"` | text in quotes that isn't empty | The terminal font. |
-| `font.size` | `14.5` | a number from 8 to 48 | In points. |
+| `font.size` | `14.5` | a number from 8 to 48 | In points, which are 1/72 inch. |
 | `font.weight` | `500` | a whole number from 1 to 1000 | 400 is regular, 500 medium, 700 bold. |
 | `font.bold_weight` | none | a whole number from 1 to 1000 | The weight of bold text. Left out, it is 300 more than `font.weight`, up to 900. |
 | `font.fallbacks` | `[]` | a list of text, such as ["one", "two"] | Fonts to try, in order, for characters the font lacks. |
@@ -53,7 +67,7 @@ used and you get one message with its place.
 | Setting | Default | Use | What it does |
 |---|---|---|---|
 | `sidebar.open` | `true` | true or false | Whether the sidebar is open. |
-| `sidebar.width` | `236` | a whole number from 200 to 360 | In points. |
+| `sidebar.width` | `236` | a whole number from 200 to 360 | In pixels. |
 
 ### Tabs
 
@@ -70,7 +84,7 @@ used and you get one message with its place.
 |---|---|---|---|
 | `panes.density` | `"compact"` | "compact" or "comfortable" | Panes edge to edge, or with space around them. |
 | `panes.headers` | `"auto"` | "auto", "always" or "hidden" | `auto` shows a header on comfortable panes and none on compact ones. |
-| `panes.padding` | `8.0` | a number from 0 to 32 | Space around the terminal, in points. |
+| `panes.padding` | `8.0` | a number from 0 to 32 | Space around the terminal, in pixels. |
 | `panes.padding_vertical` | none | a number from 0 to 32 | Space above and below, when it differs from `panes.padding`. |
 | `panes.fade_inactive` | `true` | true or false | Dims the terminals that don't have the keyboard. |
 | `panes.fade_inactive_headers` | `true` | true or false | Dims their headers. |
@@ -82,9 +96,9 @@ used and you get one message with its place.
 
 | Setting | Default | Use | What it does |
 |---|---|---|---|
-| `notifications.show_in_tabs` | `false` | true or false | Shows on each tab what its agents and programs are doing. |
+| `notifications.show_in_tabs` | `true` | true or false | Shows on each tab what its agents and programs are doing. |
 | `notifications.show_working_in_tabs` | `false` | true or false | Also says when one is working. Needs `show_in_tabs`. |
-| `notifications.system_notifications` | `true` | true or false | Desktop notifications. Off turns off all of those below. |
+| `notifications.desktop` | `true` | true or false | Desktop notifications. Off turns off all of those below. |
 | `notifications.blocked` | `true` | true or false | Notifies when an agent needs you. |
 | `notifications.error` | `true` | true or false | Notifies when an agent or program fails. |
 | `notifications.done` | `true` | true or false | Notifies when one finishes. |
@@ -113,21 +127,21 @@ used and you get one message with its place.
 | Setting | Default | Use | What it does |
 |---|---|---|---|
 | `closing.confirm` | `"always"` | "always", "never" or "if_program" | Asks before closing. `if_program` asks only while a program runs. |
-| `closing.undo` | `"1m"` | "off", "30s", "1m", "2m" or "5m" | How long something closed can be brought back. |
+| `closing.undo` | `"1m"` | "off", or a time in seconds or minutes from "1s" to "10m" | How long something closed can be brought back. Rex servers older than 1.0.2 always keep it for about a minute. |
 
 ### This client
 
 | Setting | Default | Use | What it does |
 |---|---|---|---|
 | `client.label` | none | text in quotes that isn't empty | What servers call this client. Left out, it is the computer's name. |
-| `client.remote_control` | `false` | true or false | Lets other clients and `rex do` run actions in this one. |
+| `client.remote_control` | `false` | true or false | Lets `rex do` and other clients of this computer's own server run actions in this one. |
 | `client.local_rex_config` | `true` | true or false | Uses this computer's Rex config in sessions on other hosts too. |
 
 ### Hosts
 
 | Setting | Default | Use | What it does |
 |---|---|---|---|
-| `hosts` | none | a list of tables, each under [[hosts]] | Rex servers on other computers. Each has a `name` and an `address`. |
+| `hosts` | none | a list of tables, each under [[hosts]] | Rex servers on other computers. Each has a `name` and an `address`, and may have `remote_control`. |
 
 ### Shortcuts
 
@@ -137,8 +151,25 @@ used and you get one message with its place.
 | `shortcuts.bindings` | none | a list of tables, each under [[shortcuts.bindings]] | Shortcuts to add. Each has `keys` and an `action`, and may have `args`, `when` and `mode`. |
 | `shortcuts.removals` | none | a list of tables, each under [[shortcuts.removals]] | Keys to free. Each has `keys`, and may have an `action` and a `mode`. |
 
-Every setting can be written under its table or in one line: `[font]` and then `size = 13` is the same as
-`font.size = 13`.
+## Hosts in detail
+
+```toml
+[[hosts]]
+name = "Build machine"
+address = "http://build.example:7297"
+remote_control = true
+```
+
+- `address` is `http://` with a name or an IP address and a port, or the path of a Unix socket, such as
+  `unix:///run/build/rex.sock`. You can leave out `http://` and `unix://`. An IPv6 address goes in brackets:
+  `http://[2001:db8::7]:7297`.
+- rex-blood can't connect over HTTPS or SSH itself. You can forward the server's socket or port with `ssh -L`
+  and use the forwarded one.
+- Two hosts can't have the same address.
+- `remote_control = true` lets that server and its other clients run actions in this one, such as closing a
+  tab. It is off unless you turn it on, because it trusts everyone who can use that server.
+- This computer's own server is always there. You don't list it, and `client.remote_control` is the setting
+  for it.
 
 ## Shortcuts in detail
 
@@ -163,20 +194,40 @@ action = "session.switch"
 - `action` is the name of an action of rex-blood, of Rex or of your own Rex config.
 - `args` is a table of the action's arguments.
 - `when = "searching"` makes a shortcut work only while Find is open. The same keys can do something else
-  the rest of the time.
+  the rest of the time. `when = "always"` is the same as leaving it out.
 - `mode` puts a shortcut in one of Rex's key modes, such as `resize`.
 - A removal frees the keys from rex-blood's own shortcuts and from those of the Rex config. With an
   `action` it frees them from that action only. It never touches your own `bindings`, so to replace a
   shortcut, remove the keys and bind them again.
 - `replace_defaults = true` starts without any of rex-blood's own shortcuts.
 
-When two bindings have the same keys, the later one is tried first.
+When two bindings have the same keys, the later one is tried first. When keys are bound in several places, the
+first of these wins:
+
+1. `config.toml`
+2. `init.lua` on this computer
+3. `init.lua` on the host that has the session
+4. rex-blood's own shortcuts
+
+For a session on this computer, 2 and 3 are the same file. `client.local_rex_config = false` leaves out 2 for
+sessions on other hosts.
 
 ## With Home Manager
 
-`nix/home-module.nix` adds `programs.rex-blood`. `settings` becomes `config.toml` as it is, so its names
-are the ones above. TOML has no `null`, so leave a setting out instead of setting it to `null`, and write a
-shortcut without an action as a removal.
+The flake's Home Manager module, `homeModules.default`, adds `programs.rex-blood`. `settings` becomes
+`config.toml` as it is, so its names are the ones above. TOML has no `null`, so leave a setting out instead of
+setting it to `null`, and write a shortcut without an action as a removal.
+
+Building your configuration runs `rex-blood check-config` on the file, so a mistake stops
+`home-manager switch`:
+
+```
+rex-blood can't use all of programs.rex-blood.settings. Lines and columns are those of the file made from it:
+/nix/store/...-rex-blood-config.toml:2:1: font.siz: There is no such setting. Did you mean font.size?
+```
+
+The module installs the flake's own package. Set `package` to use another one. With `package = null` it
+installs nothing and doesn't check the file.
 
 ```nix
 let
@@ -199,7 +250,6 @@ in {
         terminal_theme = "follow_window";
         background_opacity = 0.95;
       };
-      sidebar.open = true;
       tabs = {
         position = "sidebar";
         icon_color = "never";
@@ -213,7 +263,7 @@ in {
       hosts = [
         {
           name = "Build machine";
-          address = "ws://build.example:7000";
+          address = "http://build.example:7297";
         }
       ];
 
@@ -238,6 +288,16 @@ in {
 }
 ```
 
+When several modules set `bindings`, Nix joins their lists, and `removals` don't take anything out of them. To
+change a shortcut from a shared module, bind its keys again with `lib.mkAfter`, because the later one is tried
+first. Bind them to `client.key.forward` to give them to the program in the pane:
+
+```nix
+programs.rex-blood.settings.shortcuts.bindings = lib.mkAfter [
+  (bind "alt+n" "client.key.forward")
+];
+```
+
 ### Coming from a Nix module for Rex Rune
 
 | Rex Rune | rex-blood |
@@ -256,18 +316,22 @@ in {
 | `interface.tab_icon_count`, `interface.tab_icon_color` | `tabs.icon_count`, `tabs.icon_color` |
 | `terminal.new_tab_cwd` | `tabs.new_tab_directory` |
 | `pane_density`, `pane_header`, `pane_padding` | `panes.density`, `panes.headers`, `panes.padding` |
+| `interface.pane_padding_vertical` | `panes.padding_vertical` |
 | `interface.fade_inactive_panes` | `panes.fade_inactive` |
 | `interface.fade_inactive_pane_headers` | `panes.fade_inactive_headers` |
 | `interface.fade_pane_headers_in_inactive_window` | `panes.fade_headers_in_inactive_window` |
 | `interface.highlight_active_pane` | `panes.highlight_active` |
 | `interface.focus_follows_mouse` | `panes.focus_follows_mouse` |
-| `notifications.*` | The same names |
+| `notifications.system_notifications` | `notifications.desktop` |
+| The rest of `notifications.*` | The same names |
 | `terminal.copy_on_selection` | `clipboard.copy_on_select` |
 | `terminal.cursor_style`, `terminal.cursor_blink`, `terminal.scroll_multiplier`, `terminal.links_open_apps` | The same names |
 | `interface.close_confirm`, `interface.undo_close` | `closing.confirm`, `closing.undo` |
 | `client_label`, `local_rex_config` | `client.label`, `client.local_rex_config` |
+| `hosts = [ { label; endpoint; } ]` | `hosts = [ { name; address; } ]`, with `http://` for `ws://`. Leave out this computer's own server. |
+| `hosts[].remote_control` | `hosts[].remote_control`, or `client.remote_control` for this computer's own server |
 | `shortcuts = [ { keys; action; args; } ]` | `shortcuts.bindings`, the same entries |
-| `args.when = "searching"` | `when = "searching"`. The old form works too. |
+| `args.when = "searching"` | `when = "searching"`. The old form works too, for `client.find.next` and `client.find.previous` only. |
 | `{ keys; action = null; }` | `{ keys; }` in `shortcuts.removals` |
 | `recorded_shortcuts = [ { keys; action; remove = true; } ]` | `{ keys; action; }` in `shortcuts.removals` |
 

@@ -48,9 +48,9 @@ fade_headers_in_inactive_window = false
 highlight_active = true
 focus_follows_mouse = true
 [notifications]
-show_in_tabs = true
+show_in_tabs = false
 show_working_in_tabs = true
-system_notifications = false
+desktop = false
 blocked = false
 error = false
 done = false
@@ -67,14 +67,15 @@ links_open_apps = "never_open"
 images = false
 [closing]
 confirm = "if_program"
-undo = "5m"
+undo = "90s"
 [client]
 label = "desk"
 remote_control = true
 local_rex_config = false
 [[hosts]]
 name = "Garden"
-address = "ws://garden.example:7000"
+address = "http://garden.example:7000"
+remote_control = true
 [shortcuts]
 replace_defaults = true
 [[shortcuts.bindings]]
@@ -111,14 +112,22 @@ test "every field of Config and State is a setting" {
 
 priv fn without_lines(config: Config) -> Config {
     let plain = config.clone()
-    for shortcut in mut plain.shortcuts.bindings { shortcut.binding.source = "" }
+    for shortcut in mut plain.shortcuts.bindings {
+        shortcut.binding.source = ""
+        shortcut.place = .None
+    }
     plain
 }
 
 test "every setting is documented and shown in the example" {
     provide { std.sys.SystemFs } {
         let reference = std.sys.Fs.read_text("docs/config.md")?
-        let example = parse(std.sys.Fs.read_text("docs/examples/config.toml")?)?
+        let text = std.sys.Fs.read_text("docs/examples/config.toml")?
+        for name in ["bold_weight", "padding_vertical", "label"] {
+            assert text.contains("\n# $name = ")
+            text = text.replace("\n# $name = ", "\n$name = ")
+        }
+        let example = parse(text)?
         assert example.problems == []
         for setting in settings() {
             let default = if setting.default is .Some(text) { "`$text`" } else { "none" }
@@ -129,13 +138,9 @@ test "every setting is documented and shown in the example" {
     }
 }
 
-test "the example's scalar settings are the defaults" {
+test "the example's settings are the defaults, apart from hosts and shortcuts" {
     provide { std.sys.SystemFs } {
         let config = parse(std.sys.Fs.read_text("docs/examples/config.toml")?)?.config
-        assert config.font.bold() == Config {}.font.bold()
-        config.font.bold_weight = .None
-        config.panes.padding_vertical = .None
-        config.client.label = .None
         config.hosts = []
         config.shortcuts = Shortcuts {}
         assert config == Config {}
@@ -163,6 +168,9 @@ test "numbers have to be of the right kind and in range" {
     assert problems_of("font.size = 7.99")?.len() == 1
     assert problems_of("font.size = nan")?.len() == 1
     assert problems_of("font.size = inf")?.len() == 1
+    assert problems_of("sidebar.width = 240.0")? == []
+    assert parse("sidebar.width = 240.0\nfont.weight = 4e2")?.config == Config { sidebar: Sidebar { width: 240 }, font: Font { weight: 400 } }
+    assert problems_of("sidebar.width = nan")?.len() == 1
     assert problems_of("sidebar.width = 236.5")? == ["1:17 sidebar.width: Use a whole number from 200 to 360."]
     assert problems_of("sidebar.width = -9223372036854775808")?.len() == 1
     assert problems_of("sidebar.width = 9223372036854775807")?.len() == 1
@@ -175,8 +183,42 @@ test "a misspelt name gets the nearest one" {
     assert problems_of("[fnt]\nsize = 12")? == ["1:2 fnt: There is no such table. Did you mean font?"]
     assert problems_of("font_size = 12")? == ["1:1 font_size: There is no such setting. Did you mean font.size?"]
     assert problems_of("pane_density = \"compact\"")? == ["1:1 pane_density: There is no such setting. Did you mean panes.density?"]
+    assert problems_of("[tabs]\ns = 1")? == ["2:1 tabs.s: There is no such setting."]
+    assert problems_of("tab = 1")? == ["1:1 tab: There is no such setting. Did you mean tabs?"]
     assert problems_of("something_else_entirely = 1")? == ["1:1 something_else_entirely: There is no such setting."]
     assert problems_of("\"font.size\" = 12")?.len() == 1
+}
+
+test "words can be written with hyphens or underscores" {
+    let underscores = parse("appearance.terminal_theme = \"follow_server\"\nclosing.confirm = \"if_program\"\nterminal.links_open_apps = \"never_open\"")?
+    let hyphens = parse("appearance.terminal_theme = \"follow-server\"\nclosing.confirm = \"if-program\"\nterminal.links_open_apps = \"never-open\"")?
+    assert underscores.problems == []
+    assert hyphens.config == underscores.config
+    assert underscores.config == Config {
+        appearance: Appearance { terminal_theme: .FollowServer },
+        closing: Closing { confirm: .IfProgram },
+        terminal: Terminal { links_open_apps: .NeverOpen },
+    }
+}
+
+test "undo takes off, or seconds or minutes up to ten" {
+    let times: Vec<(str, u32)> = [("off", 0), ("1s", 1), ("90s", 90), ("600s", 600), ("1m", 60), ("10m", 600)]
+    for (text, seconds) in times {
+        assert parse("closing.undo = \"$text\"")?.config.closing.undo.seconds() == seconds
+    }
+    for text in ["0s", "601s", "11m", "9999m", "1h", "30", "s", "", "-1m", "+1m", "1.5m", "1 m", "99999999999999999999s", "éés"] {
+        assert problems_of("closing.undo = \"$text\"")? == [
+            "1:16 closing.undo: Use \"off\", or a time in seconds or minutes from \"1s\" to \"10m\".",
+        ]
+    }
+    assert problems_of("closing.undo = 30")?.len() == 1
+}
+
+test "the places of theme names are known, and only of those that could be read" {
+    let parsed = parse("[appearance]\ndark_theme = \"no-such-theme\"\nlight_theme = 5\n")?
+    assert parsed.theme_places == ThemePlaces { dark: .Some(Place { line: 2, column: 14 }) }
+    let inline = parse("appearance = { light_theme = \"a\", terminal_theme = \"b\" }")?.theme_places
+    assert inline == ThemePlaces { light: .Some(Place { line: 1, column: 30 }), terminal: .Some(Place { line: 1, column: 52 }) }
 }
 
 test "a value where a table belongs, and the other way round" {
@@ -219,6 +261,7 @@ when = "searching"
             args: "{\"direction\":\"down\",\"amount\":5,\"exact\":true,\"sizes\":[1.5,2]}",
             source: "config.toml:1",
         },
+        place: .Some(Place { line: 2, column: 8 }),
     }
     assert bindings[1].binding.keys == ["ctrl+b", "shift+>"]
     assert bindings[1].binding.mode == .Some("resize")
@@ -226,17 +269,26 @@ when = "searching"
     assert bindings[2].when == .Searching
 }
 
-test "Rex Rune's spelling of when is understood for Find" {
+test "when can be written out, and the steps of a shortcut can have spaces around them" {
+    let parsed = parse("shortcuts.bindings = [{ keys = [\" ctrl+b \", \" d\"], action = \" pane.zoom \", when = \"always\" }]")?
+    assert parsed.problems == []
+    let shortcut = parsed.config.shortcuts.bindings[0]
+    assert shortcut.binding.keys == ["ctrl+b", "d"] && shortcut.binding.action == "pane.zoom" && shortcut.when == .Always
+}
+
+test "Rex Rune's spelling of when is understood for the next and the previous match" {
     let parsed = parse("""
 shortcuts.bindings = [
     { keys = "alt+g", action = "client.find.next", args = { when = "searching" } },
+    { keys = "alt+shift+g", action = "client.find.previous", args = { when = "searching" } },
     { keys = "alt+h", action = "my_action", args = { when = "searching" } },
 ]
 """)?
     assert parsed.problems == []
     let bindings = parsed.config.shortcuts.bindings
     assert bindings[0].when == .Searching && bindings[0].binding.args == "{}"
-    assert bindings[1].when == .Always && bindings[1].binding.args == "{\"when\":\"searching\"}"
+    assert bindings[1].when == .Searching && bindings[1].binding.args == "{}"
+    assert bindings[2].when == .Always && bindings[2].binding.args == "{\"when\":\"searching\"}"
 }
 
 test "a shortcut with a mistake is left out whole and the others stay" {
@@ -264,11 +316,27 @@ action = "pane.zoom"
         "3:1 shortcuts.bindings[0].acton: There is no such setting. Did you mean action?",
         "5:8 shortcuts.bindings[1].keys: Use a shortcut such as \"alt+t\" or \"ctrl+b > c\", or a list of its steps.",
         "13:8 shortcuts.bindings[3].args: Use a table of text, numbers, true, false and lists, such as { index = 1 }.",
-        "14:8 shortcuts.bindings[3].when: Use \"searching\", or leave it out.",
+        "14:8 shortcuts.bindings[3].when: Use \"always\" or \"searching\".",
         "15:1 shortcuts.removals[0].keys: Add keys.",
     ]
     assert [shortcut.binding.keys[0].clone() for shortcut in parsed.config.shortcuts.bindings] == ["alt+b"]
     assert parsed.config.shortcuts.removals == []
+}
+
+test "keys that aren't keys are named, in bindings and removals" {
+    assert problems_of("""
+shortcuts.bindings = [
+    { keys = "ctrl+", action = "pane.zoom" },
+    { keys = ["ctrl+b", "hyper+x"], action = "pane.zoom" },
+    { keys = "ctrl+[KeyT] > >", action = "pane.zoom" },
+]
+shortcuts.removals = [{ keys = "not a key" }]
+""")? == [
+        "2:14 shortcuts.bindings[0].keys: \"ctrl+\" can't be used, because there is no key after the modifiers.",
+        "3:14 shortcuts.bindings[1].keys: \"hyper+x\" can't be used, because \"hyper\" isn't a modifier.",
+        "4:14 shortcuts.bindings[2].keys: Use a shortcut such as \"alt+t\" or \"ctrl+b > c\", or a list of its steps.",
+        "6:32 shortcuts.removals[0].keys: \"not a key\" can't be used, because \"not a key\" isn't a key rex-blood knows.",
+    ]
 }
 
 test "removals name keys and may name an action and a mode" {
@@ -279,16 +347,151 @@ test "removals name keys and may name an action and a mode" {
     ]
 }
 
-test "a host keeps its address as text" {
-    let parsed = parse("hosts = [{ name = \"A\", address = \"not an address\" }, { name = \" \", address = \"ws://b\" }]")?
-    assert parsed.config.hosts == [Host { name: "A", address: "not an address" }]
-    assert [spelled(problem) for problem in parsed.problems] == ["1:63 hosts[1].name: Use text in quotes that isn't empty."]
+test "a host has a name, an address rex-blood can connect to and maybe remote control" {
+    let parsed = parse("""
+hosts = [
+    { name = " Garden ", address = " Garden.example:7297 ", remote_control = true },
+    { name = "Shed", address = "/run/shed/rex.sock" },
+    { name = "Far", address = "ssh://far.example" },
+    { name = " ", address = "http://b.example:1" },
+    { name = "Garden again", address = "http://garden.example:7297" },
+    { name = "Attic", address = "http://c.example:1", remote_control = "yes" },
+]
+""")?
+    assert parsed.config.hosts == [
+        Host { name: "Garden", address: "http://garden.example:7297", remote_control: true },
+        Host { name: "Shed", address: "unix:///run/shed/rex.sock" },
+    ]
+    assert [spelled(problem) for problem in parsed.problems] == [
+        "4:31 hosts[2].address: rex-blood doesn't support SSH addresses. Forward the server's socket yourself and use its path.",
+        "5:14 hosts[3].name: Use text in quotes that isn't empty.",
+        "6:40 hosts[4].address: Another host has this address already.",
+        "7:72 hosts[5].remote_control: Use true or false.",
+    ]
 }
 
 test "a setting is managed when the file gives it or something below it" {
     let set = parse("font.size = 12\nhosts = []")?.set
     assert is_managed(set, "font.size") && is_managed(set, "font") && is_managed(set, "hosts")
     assert !is_managed(set, "font.family") && !is_managed(set, "fon") && !is_managed(set, "font.siz")
+    let mistyped = parse("font = \"Invented Mono\"")?.set
+    assert is_managed(mistyped, "font.size") && !is_managed(mistyped, "fonts.size")
+}
+
+/// `text` read while `before` is in use.
+priv fn reloaded(before: str, text: str) -> Parsed fails { SyntaxError } { reload(parse(before)?, text) }
+
+test "a setting with a mistake keeps its value from before and the rest applies" {
+    let after = reloaded(
+        "font = { size = 13, family = \"Invented Mono\" }\npanes.padding = 4\nclosing.undo = \"5m\"\nclient.label = \"desk\"",
+        "font = { size = 130, weight = 400 }\npanes = \"wide\"\nclosing.undo = \"6h\"\nclient.label = 5",
+    )?
+    assert after.config == Config {
+        font: Font { size: 13.0, weight: 400 },
+        panes: Panes { padding: 4.0 },
+        closing: Closing { undo: .Seconds(300) },
+        client: Client { label: .Some("desk") },
+    }
+    assert [problem.path.clone() for problem in after.problems] == ["font.size", "panes", "closing.undo", "client.label"]
+    assert after.set == ["font.size", "font.weight", "closing.undo", "client.label", "panes"]
+}
+
+test "every setting keeps its value from before, whether it or its table has the mistake" {
+    let before = parse(EVERYTHING)?
+    let tables = ""
+    let each = ""
+    for setting in settings() {
+        let table = table_of(setting.path)
+        let line = "${if table.is_empty() { setting.path } else { table }} = 5\n"
+        if !tables.contains(line) { tables.push(line) }
+        each.push("${setting.path} = 2026-01-01\n")
+    }
+    for text in [tables, each] {
+        let after = reload(before, text)
+        assert without_lines(after.config) == without_lines(before.config)
+        assert after.theme_places == ThemePlaces {}
+        assert (for setting in settings() { if !is_managed(after.set, setting.path) { break false } } else { true })
+    }
+    assert reload(before, "font.size = 12") == parse("font.size = 12")?
+}
+
+test "a value from before outlives several mistakes and gives way to the file at last" {
+    let first = parse("font.size = 13")?
+    let second = reload(first, "font.size = 130")
+    let third = reload(second, "font.size = \"13\"")
+    assert third.config.font.size == 13.0
+    assert reload(third, "font.size = 14").config.font.size == 14.0
+    assert reload(third, "") == Parsed {}
+}
+
+test "text that isn't TOML changes nothing" {
+    let before = parse(EVERYTHING)?
+    let after = reload(before, "[font]\nsize = \n")
+    assert after.problems.len() == 1
+    assert after.problems[0].line == 2 && after.problems[0].path == "" && !after.problems[0].message.is_empty()
+    after.problems = []
+    assert after == before
+}
+
+test "while a host has a mistake, the hosts from before stay" {
+    let before = "hosts = [{ name = \"A\", address = \"a:1\" }, { name = \"B\", address = \"b:1\" }]"
+    let broken = reloaded(before, "hosts = [{ name = \"A\", address = \"a:one\" }, { name = \"New B\", address = \"b:1\" }]")?
+    assert broken.config.hosts == [Host { name: "A", address: "http://a:1" }, Host { name: "New B", address: "http://b:1" }]
+    let mended = reload(broken, "hosts = [{ name = \"New B\", address = \"b:1\" }]")
+    assert mended.config.hosts == [Host { name: "New B", address: "http://b:1" }]
+    assert reloaded(before, "hosts = 5")?.config.hosts.len() == 2
+    assert reloaded(before, "")?.config.hosts == []
+}
+
+test "while a shortcut has a mistake, those from before stay below the new ones" {
+    let after = reloaded(
+        """
+shortcuts.bindings = [
+    { keys = "alt+a", action = "pane.zoom" },
+    { keys = "shift+alt+b", action = "pane.zoom" },
+    { keys = "alt+c", action = "client.find.next", when = "searching" },
+]
+shortcuts.removals = [{ keys = "ctrl+k" }]
+""",
+        """
+shortcuts.bindings = [
+    { keys = "alt+a", acton = "pane.close" },
+    { keys = "alt+shift+b", action = "pane.close" },
+    { keys = "alt+c", action = "pane.close" },
+]
+""",
+    )?
+    assert [(shortcut.binding.keys[0].clone(), shortcut.binding.action.clone(), shortcut.binding.source.clone()) for shortcut in after.config.shortcuts.bindings] == [
+        ("alt+a", "pane.zoom", "config.toml"),
+        ("alt+c", "client.find.next", "config.toml"),
+        ("alt+shift+b", "pane.close", "config.toml:3"),
+        ("alt+c", "pane.close", "config.toml:4"),
+    ]
+    assert [shortcut.place.is_some() for shortcut in after.config.shortcuts.bindings] == [false, false, true, true]
+    assert after.config.shortcuts.removals == []
+}
+
+test "replace_defaults is ignored while a shortcut has a mistake" {
+    let note = "shortcuts.replace_defaults: This is ignored while there is a mistake in the shortcuts, so that it can't leave you without keys."
+    for broken in [
+        "[[shortcuts.bindings]]\nkeys = \"alt+a\"\nacton = \"pane.zoom\"",
+        "[[shortcuts.bindings]]\nkeys = \"alt+\"\naction = \"pane.zoom\"",
+        "[shortcuts.bindings]\nkeys = \"alt+a\"\naction = \"pane.zoom\"",
+        "[[shortcuts.binding]]\nkeys = \"alt+a\"\naction = \"pane.zoom\"",
+    ] {
+        let text = "[shortcuts]\nreplace_defaults = true\n$broken"
+        let first = parse(text)?
+        assert !first.config.shortcuts.replace_defaults
+        assert spelled(first.problems[0]) == "2:20 $note"
+        assert first.set.contains("shortcuts.replace_defaults")
+        assert reloaded("shortcuts.replace_defaults = true", text)?.config.shortcuts.replace_defaults
+    }
+}
+
+test "replace_defaults holds when the mistake is elsewhere" {
+    let parsed = parse("font.size = 1\n[shortcuts]\nreplace_defaults = true\n[[shortcuts.removals]]\nkey = \"ctrl+k\"")?
+    assert parsed.config.shortcuts.replace_defaults
+    assert problems_of("shortcuts = { replace_defaults = false, bindings = [{}] }")?.len() == 2
 }
 
 test "any text parses or is refused without trapping" (seed: u64) {
@@ -297,7 +500,8 @@ test "any text parses or is refused without trapping" (seed: u64) {
         let text = ""
         for _ in 0..t.uint_span(0, 24) { text.push(words[t.pick(words.len())]) }
         let read = read_state(text)
+        let after = reload(Parsed {}, text)
         let parsed = try { parse(text)?.problems.len() } catch { SyntaxError { line, .. } => line }
-        parsed < 1000 && read.problems.len() < 1000
+        parsed < 1000 && read.problems.len() < 1000 && after.problems.len() < 1000
     }
 }

@@ -1,0 +1,1187 @@
+Linux: the pointer's right and middle button, wheel turns by whole notches in both directions, smooth
+finger scrolling with its phases, modifiers and leaving the window, and the cursor's shape. ui.Input
+names the button too, so that View.on_right_click works in a program that feeds a Scene itself.
+
+diff --git a/pkg/ui/input_handler_tests.blood b/pkg/ui/input_handler_tests.blood
+index 6d39371..fafd49b 100644
+--- a/pkg/ui/input_handler_tests.blood
++++ b/pkg/ui/input_handler_tests.blood
+@@ -934,6 +934,45 @@ test "canvas_static skips paint during on_input Take and Pass probes but on_inpu
+     }
+ }
+ 
++priv fn menu_draw(at: (f32, f32), mut v: ui.View<(f32, f32)>) {
++    v.col("root", ui.Box { style: v.style(ui.Style { pad: ui.Insets.all(20.0) }), w: .Fill, h: .Fill }) { mut v =>
++        v.row("tab", ui.Box { style: v.style(ui.Style {}), w: .Fixed { pt: 80.0 }, h: .Fixed { pt: 30.0 } }) { mut v => v.text("name", "tab", ui.StyleId.none()) }
++        v.on_right_click { x, y => (x, y) }
++    }
++}
++
++priv fn menu_on(mut at: (f32, f32), move message: (f32, f32), move cmds: ui.Cmds<(f32, f32)>) -> ui.Cmds<(f32, f32)> {
++    at = message
++    cmds
++}
++
++test "a right press reaches on_right_click with its place in the window, through a plain Input too" {
++    let text = ui.OutlineText {}
++    provide { ui.WindowHost } {
++        let sh = ui.Window.headless(.Dark)
++        let at: (f32, f32) = (0.0, 0.0)
++        let w = ui.Scene.open<(f32, f32)>(64u64, 320.0, 200.0)
++        w.prefer(.Instant)
++        let _ = w.step_with(at, mut sh, text, menu_draw)
++        let bits = ui.engine.mac_mod_bits(ui.Mods { shift: true })
++        let presses: Vec<(u32, f32, f32)> = [(0, 0.0, 0.0), (2, 0.0, 0.0), (1, 41.0, 33.5)]
++        for (button, x, y) in presses {
++            for kind in [ui.engine.EV_DOWN, ui.engine.EV_UP] {
++                let .Some(input) = host_ev(kind, bits | (button << ui.engine.BUTTON_SHIFT), 41 * 16, 33 * 16 + 8, 1u64).input(0.0, 0.0) else { return }
++                w.input_with(mut at, input, menu_draw, menu_on)
++            }
++            assert at.0 == x && at.1 == y
++        }
++    }
++}
++
++test "wheel_notches counts a wheel's steps and leaves smooth scrolling out" {
++    assert host_ev(ui.engine.EV_SCROLL, 0u32, 0, -768, 0u64).wheel_notches() == .Some((0.0, 2.0))
++    assert host_ev(ui.engine.EV_SCROLL, 2u32, 384, 0, 0u64).wheel_notches() == .Some((-1.0, 0.0))
++    assert host_ev(ui.engine.EV_SCROLL, ui.engine.WHEEL_PRECISE, 0, -768, 0u64).wheel_notches() is .None
++    assert host_ev(ui.engine.EV_MOVE, 0u32, 384, 0, 0u64).wheel_notches() is .None
++}
++
+ test "button_from_mods, ev_needs_routes, and HostEvent keys/mods/text/right-button through RouteDriver.begin_dispatch" {
+     assert ui.engine.button_from_mods(0u32) is .Left
+     assert ui.engine.button_from_mods(1u32 << ui.engine.BUTTON_SHIFT) is .Right
+diff --git a/pkg/ui/linux/protocols_linux.c b/pkg/ui/linux/protocols_linux.c
+index 51ab611..b0a853c 100644
+--- a/pkg/ui/linux/protocols_linux.c
++++ b/pkg/ui/linux/protocols_linux.c
+@@ -11,6 +11,10 @@ UI_LINUX_DEP_LIB("wayland-client");
+ #include "third_party/fractional-scale-v1-protocol.c"
+ #undef WL_PRIVATE
+ #include "third_party/viewporter-protocol.c"
++#undef WL_PRIVATE
++// cursor-shape names the tablet protocol's tools, and this host has none.
++static const struct wl_interface zwp_tablet_tool_v2_interface = { "zwp_tablet_tool_v2", 1, 0, NULL, 0, NULL };
++#include "third_party/cursor-shape-v1-protocol.c"
+ #if UI_LINUX_HAS_TEXT_INPUT && __has_include("third_party/text-input-unstable-v3-protocol.c")
+ #undef WL_PRIVATE
+ #include "third_party/text-input-unstable-v3-protocol.c"
+diff --git a/pkg/ui/linux/shell_linux.c b/pkg/ui/linux/shell_linux.c
+index 6dd0609..639d64f 100644
+--- a/pkg/ui/linux/shell_linux.c
++++ b/pkg/ui/linux/shell_linux.c
+@@ -286,8 +286,8 @@ UI_LINUX_INTERNAL int32_t clamp_fp16(double v) {
+     return (int32_t)llround(scaled);
+ }
+ 
+-UI_LINUX_INTERNAL void push_point(LinuxShell *s, uint32_t kind, double x_pt, double y_pt) {
+-    push(s, (HostEvent){ .kind = kind, .a = clamp_fp16(x_pt), .b = clamp_fp16(y_pt), .t_ns = mono_ns() });
++UI_LINUX_INTERNAL void push_point(LinuxShell *s, uint32_t kind, uint32_t mods, double x_pt, double y_pt) {
++    push(s, (HostEvent){ .kind = kind, .mods = mods, .a = clamp_fp16(x_pt), .b = clamp_fp16(y_pt), .t_ns = mono_ns() });
+ }
+ 
+ UI_LINUX_INTERNAL float ui_scale_of(const LinuxShell *s) {
+@@ -1511,6 +1511,7 @@ uint64_t blood_ui_set_cursor(uint64_t host, uint32_t kind) {
+     if (kind > UI_CURSOR_RESIZE_NS) return 0u;
+     BORROW_SHELL(s, host);
+     if (!s || s->dead) return 0u;
++    if (s->kind == UI_SURFACE_WAYLAND) return wayland_set_cursor(s, kind);
+     return s->kind == UI_SURFACE_HEADLESS ? 1u : 0u;
+ }
+ 
+diff --git a/pkg/ui/linux/shell_linux.h b/pkg/ui/linux/shell_linux.h
+index 7077654..08ee2d3 100644
+--- a/pkg/ui/linux/shell_linux.h
++++ b/pkg/ui/linux/shell_linux.h
+@@ -12,6 +12,7 @@
+ #include "third_party/xdg-decoration-unstable-v1-client-protocol.h"
+ #include "third_party/fractional-scale-v1-client-protocol.h"
+ #include "third_party/viewporter-client-protocol.h"
++#include "third_party/cursor-shape-v1-client-protocol.h"
+ #if UI_LINUX_HAS_TEXT_INPUT
+ #include "third_party/text-input-unstable-v3-client-protocol.h"
+ #endif
+@@ -97,6 +98,13 @@ typedef struct LinuxHeldKey {
+ 
+ #define HELD_KEY_CAP 16u
+ 
++// How far one scroll axis moved since the last wl_pointer.frame.
++typedef struct {
++    double  points;
++    int32_t wheel_120;
++    bool    stopped;
++} LinuxAxis;
++
+ typedef struct LinuxShell {
+     UiSurfaceKind kind;
+     UiGpu        *gpu;
+@@ -180,7 +188,13 @@ typedef struct LinuxShell {
+     int32_t               pending_w, pending_h;
+     bool                  pending_full;
+     double                ptr_x, ptr_y;
+-    bool                  axis_fine;
++    LinuxAxis             axis[2]; // by WL_POINTER_AXIS_*
++    uint32_t              axis_source;
++    bool                  finger_scrolls;
++    struct wp_cursor_shape_manager_v1 *cursor_mgr;
++    struct wp_cursor_shape_device_v1  *cursor_dev;
++    uint32_t              cursor;
++    uint32_t              ptr_enter_serial;
+ 
+     // Keyboard: xkbcommon state, and key repeat on Wayland (X11 repeats on its own).
+     struct xkb_context   *xkb_ctx;
+@@ -274,7 +288,8 @@ UI_LINUX_INTERNAL void     ui_linux_request_repaint(LinuxShell *s);
+ UI_LINUX_INTERNAL void     drain_wake(LinuxShell *s);
+ UI_LINUX_INTERNAL void     set_focus(LinuxShell *s, bool on);
+ UI_LINUX_INTERNAL int32_t  clamp_fp16(double v);
+-UI_LINUX_INTERNAL void     push_point(LinuxShell *s, uint32_t kind, double x_pt, double y_pt);
++UI_LINUX_INTERNAL void     push_point(LinuxShell *s, uint32_t kind, uint32_t mods, double x_pt, double y_pt);
++UI_LINUX_INTERNAL uint64_t wayland_set_cursor(LinuxShell *s, uint32_t kind);
+ UI_LINUX_INTERNAL float    ui_scale_of(const LinuxShell *s);
+ UI_LINUX_INTERNAL float    effective_scale(const LinuxShell *s);
+ UI_LINUX_INTERNAL void     ui_linux_wayland_gpu_dims(LinuxShell *s, float es, uint32_t *gw_out, uint32_t *gh_out, float *es_out);
+diff --git a/pkg/ui/linux/third_party/cursor-shape-v1-client-protocol.h b/pkg/ui/linux/third_party/cursor-shape-v1-client-protocol.h
+new file mode 100644
+index 0000000..2e64002
+--- /dev/null
++++ b/pkg/ui/linux/third_party/cursor-shape-v1-client-protocol.h
+@@ -0,0 +1,452 @@
++/* Generated by wayland-scanner 1.26.0 */
++
++#ifndef CURSOR_SHAPE_V1_CLIENT_PROTOCOL_H
++#define CURSOR_SHAPE_V1_CLIENT_PROTOCOL_H
++
++#include <stdint.h>
++#include <stddef.h>
++#include "wayland-client.h"
++
++#ifdef  __cplusplus
++extern "C" {
++#endif
++
++/**
++ * @page page_cursor_shape_v1 The cursor_shape_v1 protocol
++ * @section page_ifaces_cursor_shape_v1 Interfaces
++ * - @subpage page_iface_wp_cursor_shape_manager_v1 - cursor shape manager
++ * - @subpage page_iface_wp_cursor_shape_device_v1 - cursor shape for a device
++ * @section page_copyright_cursor_shape_v1 Copyright
++ * <pre>
++ *
++ * Copyright 2018 The Chromium Authors
++ * Copyright 2023 Simon Ser
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining a
++ * copy of this software and associated documentation files (the "Software"),
++ * to deal in the Software without restriction, including without limitation
++ * the rights to use, copy, modify, merge, publish, distribute, sublicense,
++ * and/or sell copies of the Software, and to permit persons to whom the
++ * Software is furnished to do so, subject to the following conditions:
++ * The above copyright notice and this permission notice (including the next
++ * paragraph) shall be included in all copies or substantial portions of the
++ * Software.
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL
++ * THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
++ * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
++ * DEALINGS IN THE SOFTWARE.
++ * </pre>
++ */
++struct wl_pointer;
++struct wp_cursor_shape_device_v1;
++struct wp_cursor_shape_manager_v1;
++struct zwp_tablet_tool_v2;
++
++#ifndef WP_CURSOR_SHAPE_MANAGER_V1_INTERFACE
++#define WP_CURSOR_SHAPE_MANAGER_V1_INTERFACE
++/**
++ * @page page_iface_wp_cursor_shape_manager_v1 wp_cursor_shape_manager_v1
++ * @section page_iface_wp_cursor_shape_manager_v1_desc Description
++ *
++ * This global offers an alternative, optional way to set cursor images. This
++ * new way uses enumerated cursors instead of a wl_surface like
++ * wl_pointer.set_cursor does.
++ *
++ * Warning! The protocol described in this file is currently in the testing
++ * phase. Backward compatible changes may be added together with the
++ * corresponding interface version bump. Backward incompatible changes can
++ * only be done by creating a new major version of the extension.
++ * @section page_iface_wp_cursor_shape_manager_v1_api API
++ * See @ref iface_wp_cursor_shape_manager_v1.
++ */
++/**
++ * @defgroup iface_wp_cursor_shape_manager_v1 The wp_cursor_shape_manager_v1 interface
++ *
++ * This global offers an alternative, optional way to set cursor images. This
++ * new way uses enumerated cursors instead of a wl_surface like
++ * wl_pointer.set_cursor does.
++ *
++ * Warning! The protocol described in this file is currently in the testing
++ * phase. Backward compatible changes may be added together with the
++ * corresponding interface version bump. Backward incompatible changes can
++ * only be done by creating a new major version of the extension.
++ */
++extern const struct wl_interface wp_cursor_shape_manager_v1_interface;
++#endif
++#ifndef WP_CURSOR_SHAPE_DEVICE_V1_INTERFACE
++#define WP_CURSOR_SHAPE_DEVICE_V1_INTERFACE
++/**
++ * @page page_iface_wp_cursor_shape_device_v1 wp_cursor_shape_device_v1
++ * @section page_iface_wp_cursor_shape_device_v1_desc Description
++ *
++ * This interface allows clients to set the cursor shape.
++ * @section page_iface_wp_cursor_shape_device_v1_api API
++ * See @ref iface_wp_cursor_shape_device_v1.
++ */
++/**
++ * @defgroup iface_wp_cursor_shape_device_v1 The wp_cursor_shape_device_v1 interface
++ *
++ * This interface allows clients to set the cursor shape.
++ */
++extern const struct wl_interface wp_cursor_shape_device_v1_interface;
++#endif
++
++#define WP_CURSOR_SHAPE_MANAGER_V1_DESTROY 0
++#define WP_CURSOR_SHAPE_MANAGER_V1_GET_POINTER 1
++#define WP_CURSOR_SHAPE_MANAGER_V1_GET_TABLET_TOOL_V2 2
++
++
++/**
++ * @ingroup iface_wp_cursor_shape_manager_v1
++ */
++#define WP_CURSOR_SHAPE_MANAGER_V1_DESTROY_SINCE_VERSION 1
++/**
++ * @ingroup iface_wp_cursor_shape_manager_v1
++ */
++#define WP_CURSOR_SHAPE_MANAGER_V1_GET_POINTER_SINCE_VERSION 1
++/**
++ * @ingroup iface_wp_cursor_shape_manager_v1
++ */
++#define WP_CURSOR_SHAPE_MANAGER_V1_GET_TABLET_TOOL_V2_SINCE_VERSION 1
++
++/** @ingroup iface_wp_cursor_shape_manager_v1 */
++static inline void
++wp_cursor_shape_manager_v1_set_user_data(struct wp_cursor_shape_manager_v1 *wp_cursor_shape_manager_v1, void *user_data)
++{
++	wl_proxy_set_user_data((struct wl_proxy *) wp_cursor_shape_manager_v1, user_data);
++}
++
++/** @ingroup iface_wp_cursor_shape_manager_v1 */
++static inline void *
++wp_cursor_shape_manager_v1_get_user_data(struct wp_cursor_shape_manager_v1 *wp_cursor_shape_manager_v1)
++{
++	return wl_proxy_get_user_data((struct wl_proxy *) wp_cursor_shape_manager_v1);
++}
++
++static inline uint32_t
++wp_cursor_shape_manager_v1_get_version(struct wp_cursor_shape_manager_v1 *wp_cursor_shape_manager_v1)
++{
++	return wl_proxy_get_version((struct wl_proxy *) wp_cursor_shape_manager_v1);
++}
++
++/**
++ * @ingroup iface_wp_cursor_shape_manager_v1
++ *
++ * Destroy the cursor shape manager.
++ */
++static inline void
++wp_cursor_shape_manager_v1_destroy(struct wp_cursor_shape_manager_v1 *wp_cursor_shape_manager_v1)
++{
++	wl_proxy_marshal_flags((struct wl_proxy *) wp_cursor_shape_manager_v1,
++			 WP_CURSOR_SHAPE_MANAGER_V1_DESTROY, NULL, wl_proxy_get_version((struct wl_proxy *) wp_cursor_shape_manager_v1), WL_MARSHAL_FLAG_DESTROY);
++}
++
++/**
++ * @ingroup iface_wp_cursor_shape_manager_v1
++ *
++ * Obtain a wp_cursor_shape_device_v1 for a wl_pointer object.
++ *
++ * When the pointer capability is removed from the wl_seat, the
++ * wp_cursor_shape_device_v1 object becomes inert.
++ */
++static inline struct wp_cursor_shape_device_v1 *
++wp_cursor_shape_manager_v1_get_pointer(struct wp_cursor_shape_manager_v1 *wp_cursor_shape_manager_v1, struct wl_pointer *pointer)
++{
++	struct wl_proxy *cursor_shape_device;
++
++	cursor_shape_device = wl_proxy_marshal_flags((struct wl_proxy *) wp_cursor_shape_manager_v1,
++			 WP_CURSOR_SHAPE_MANAGER_V1_GET_POINTER, &wp_cursor_shape_device_v1_interface, wl_proxy_get_version((struct wl_proxy *) wp_cursor_shape_manager_v1), 0, NULL, pointer);
++
++	return (struct wp_cursor_shape_device_v1 *) cursor_shape_device;
++}
++
++/**
++ * @ingroup iface_wp_cursor_shape_manager_v1
++ *
++ * Obtain a wp_cursor_shape_device_v1 for a zwp_tablet_tool_v2 object.
++ *
++ * When the zwp_tablet_tool_v2 is removed, the wp_cursor_shape_device_v1
++ * object becomes inert.
++ */
++static inline struct wp_cursor_shape_device_v1 *
++wp_cursor_shape_manager_v1_get_tablet_tool_v2(struct wp_cursor_shape_manager_v1 *wp_cursor_shape_manager_v1, struct zwp_tablet_tool_v2 *tablet_tool)
++{
++	struct wl_proxy *cursor_shape_device;
++
++	cursor_shape_device = wl_proxy_marshal_flags((struct wl_proxy *) wp_cursor_shape_manager_v1,
++			 WP_CURSOR_SHAPE_MANAGER_V1_GET_TABLET_TOOL_V2, &wp_cursor_shape_device_v1_interface, wl_proxy_get_version((struct wl_proxy *) wp_cursor_shape_manager_v1), 0, NULL, tablet_tool);
++
++	return (struct wp_cursor_shape_device_v1 *) cursor_shape_device;
++}
++
++#ifndef WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_ENUM
++#define WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_ENUM
++/**
++ * @ingroup iface_wp_cursor_shape_device_v1
++ * cursor shapes
++ *
++ * This enum describes cursor shapes.
++ *
++ * The names are taken from the CSS W3C specification:
++ * https://w3c.github.io/csswg-drafts/css-ui/#cursor
++ * with a few additions.
++ *
++ * Note that there are some groups of cursor shapes that are related:
++ * The first group is drag-and-drop cursors which are used to indicate
++ * the selected action during dnd operations. The second group is resize
++ * cursors which are used to indicate resizing and moving possibilities
++ * on window borders. It is recommended that the shapes in these groups
++ * should use visually compatible images and metaphors.
++ */
++enum wp_cursor_shape_device_v1_shape {
++	/**
++	 * default cursor
++	 */
++	WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT = 1,
++	/**
++	 * a context menu is available for the object under the cursor
++	 */
++	WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_CONTEXT_MENU = 2,
++	/**
++	 * help is available for the object under the cursor
++	 */
++	WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_HELP = 3,
++	/**
++	 * pointer that indicates a link or another interactive element
++	 */
++	WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_POINTER = 4,
++	/**
++	 * progress indicator
++	 */
++	WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_PROGRESS = 5,
++	/**
++	 * program is busy, user should wait
++	 */
++	WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_WAIT = 6,
++	/**
++	 * a cell or set of cells may be selected
++	 */
++	WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_CELL = 7,
++	/**
++	 * simple crosshair
++	 */
++	WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_CROSSHAIR = 8,
++	/**
++	 * text may be selected
++	 */
++	WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_TEXT = 9,
++	/**
++	 * vertical text may be selected
++	 */
++	WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_VERTICAL_TEXT = 10,
++	/**
++	 * drag-and-drop: alias of/shortcut to something is to be created
++	 */
++	WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_ALIAS = 11,
++	/**
++	 * drag-and-drop: something is to be copied
++	 */
++	WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_COPY = 12,
++	/**
++	 * drag-and-drop: something is to be moved
++	 */
++	WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_MOVE = 13,
++	/**
++	 * drag-and-drop: the dragged item cannot be dropped at the current cursor location
++	 */
++	WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_NO_DROP = 14,
++	/**
++	 * drag-and-drop: the requested action will not be carried out
++	 */
++	WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_NOT_ALLOWED = 15,
++	/**
++	 * drag-and-drop: something can be grabbed
++	 */
++	WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_GRAB = 16,
++	/**
++	 * drag-and-drop: something is being grabbed
++	 */
++	WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_GRABBING = 17,
++	/**
++	 * resizing: the east border is to be moved
++	 */
++	WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_E_RESIZE = 18,
++	/**
++	 * resizing: the north border is to be moved
++	 */
++	WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_N_RESIZE = 19,
++	/**
++	 * resizing: the north-east corner is to be moved
++	 */
++	WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_NE_RESIZE = 20,
++	/**
++	 * resizing: the north-west corner is to be moved
++	 */
++	WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_NW_RESIZE = 21,
++	/**
++	 * resizing: the south border is to be moved
++	 */
++	WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_S_RESIZE = 22,
++	/**
++	 * resizing: the south-east corner is to be moved
++	 */
++	WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_SE_RESIZE = 23,
++	/**
++	 * resizing: the south-west corner is to be moved
++	 */
++	WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_SW_RESIZE = 24,
++	/**
++	 * resizing: the west border is to be moved
++	 */
++	WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_W_RESIZE = 25,
++	/**
++	 * resizing: the east and west borders are to be moved
++	 */
++	WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_EW_RESIZE = 26,
++	/**
++	 * resizing: the north and south borders are to be moved
++	 */
++	WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_NS_RESIZE = 27,
++	/**
++	 * resizing: the north-east and south-west corners are to be moved
++	 */
++	WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_NESW_RESIZE = 28,
++	/**
++	 * resizing: the north-west and south-east corners are to be moved
++	 */
++	WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_NWSE_RESIZE = 29,
++	/**
++	 * resizing: that the item/column can be resized horizontally
++	 */
++	WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_COL_RESIZE = 30,
++	/**
++	 * resizing: that the item/row can be resized vertically
++	 */
++	WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_ROW_RESIZE = 31,
++	/**
++	 * something can be scrolled in any direction
++	 */
++	WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_ALL_SCROLL = 32,
++	/**
++	 * something can be zoomed in
++	 */
++	WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_ZOOM_IN = 33,
++	/**
++	 * something can be zoomed out
++	 */
++	WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_ZOOM_OUT = 34,
++	/**
++	 * drag-and-drop: the user will select which action will be carried out (non-css value)
++	 * @since 2
++	 */
++	WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DND_ASK = 35,
++	/**
++	 * resizing: something can be moved or resized in any direction (non-css value)
++	 * @since 2
++	 */
++	WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_ALL_RESIZE = 36,
++};
++/**
++ * @ingroup iface_wp_cursor_shape_device_v1
++ */
++#define WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DND_ASK_SINCE_VERSION 2
++/**
++ * @ingroup iface_wp_cursor_shape_device_v1
++ */
++#define WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_ALL_RESIZE_SINCE_VERSION 2
++#endif /* WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_ENUM */
++
++#ifndef WP_CURSOR_SHAPE_DEVICE_V1_ERROR_ENUM
++#define WP_CURSOR_SHAPE_DEVICE_V1_ERROR_ENUM
++enum wp_cursor_shape_device_v1_error {
++	/**
++	 * the specified shape value is invalid
++	 */
++	WP_CURSOR_SHAPE_DEVICE_V1_ERROR_INVALID_SHAPE = 1,
++};
++#endif /* WP_CURSOR_SHAPE_DEVICE_V1_ERROR_ENUM */
++
++#define WP_CURSOR_SHAPE_DEVICE_V1_DESTROY 0
++#define WP_CURSOR_SHAPE_DEVICE_V1_SET_SHAPE 1
++
++
++/**
++ * @ingroup iface_wp_cursor_shape_device_v1
++ */
++#define WP_CURSOR_SHAPE_DEVICE_V1_DESTROY_SINCE_VERSION 1
++/**
++ * @ingroup iface_wp_cursor_shape_device_v1
++ */
++#define WP_CURSOR_SHAPE_DEVICE_V1_SET_SHAPE_SINCE_VERSION 1
++
++/** @ingroup iface_wp_cursor_shape_device_v1 */
++static inline void
++wp_cursor_shape_device_v1_set_user_data(struct wp_cursor_shape_device_v1 *wp_cursor_shape_device_v1, void *user_data)
++{
++	wl_proxy_set_user_data((struct wl_proxy *) wp_cursor_shape_device_v1, user_data);
++}
++
++/** @ingroup iface_wp_cursor_shape_device_v1 */
++static inline void *
++wp_cursor_shape_device_v1_get_user_data(struct wp_cursor_shape_device_v1 *wp_cursor_shape_device_v1)
++{
++	return wl_proxy_get_user_data((struct wl_proxy *) wp_cursor_shape_device_v1);
++}
++
++static inline uint32_t
++wp_cursor_shape_device_v1_get_version(struct wp_cursor_shape_device_v1 *wp_cursor_shape_device_v1)
++{
++	return wl_proxy_get_version((struct wl_proxy *) wp_cursor_shape_device_v1);
++}
++
++/**
++ * @ingroup iface_wp_cursor_shape_device_v1
++ *
++ * Destroy the cursor shape device.
++ *
++ * The device cursor shape remains unchanged.
++ */
++static inline void
++wp_cursor_shape_device_v1_destroy(struct wp_cursor_shape_device_v1 *wp_cursor_shape_device_v1)
++{
++	wl_proxy_marshal_flags((struct wl_proxy *) wp_cursor_shape_device_v1,
++			 WP_CURSOR_SHAPE_DEVICE_V1_DESTROY, NULL, wl_proxy_get_version((struct wl_proxy *) wp_cursor_shape_device_v1), WL_MARSHAL_FLAG_DESTROY);
++}
++
++/**
++ * @ingroup iface_wp_cursor_shape_device_v1
++ *
++ * Sets the device cursor to the specified shape. The compositor will
++ * change the cursor image based on the specified shape.
++ *
++ * The cursor actually changes only if the input device focus is one of
++ * the requesting client's surfaces. If any, the previous cursor image
++ * (surface or shape) is replaced.
++ *
++ * The "shape" argument must be a valid enum entry, otherwise the
++ * invalid_shape protocol error is raised.
++ *
++ * This is similar to the wl_pointer.set_cursor and
++ * zwp_tablet_tool_v2.set_cursor requests, but this request accepts a
++ * shape instead of contents in the form of a surface. Clients can mix
++ * set_cursor and set_shape requests.
++ *
++ * The serial parameter must match the latest wl_pointer.enter or
++ * zwp_tablet_tool_v2.proximity_in serial number sent to the client.
++ * Otherwise the request will be ignored.
++ */
++static inline void
++wp_cursor_shape_device_v1_set_shape(struct wp_cursor_shape_device_v1 *wp_cursor_shape_device_v1, uint32_t serial, uint32_t shape)
++{
++	wl_proxy_marshal_flags((struct wl_proxy *) wp_cursor_shape_device_v1,
++			 WP_CURSOR_SHAPE_DEVICE_V1_SET_SHAPE, NULL, wl_proxy_get_version((struct wl_proxy *) wp_cursor_shape_device_v1), 0, serial, shape);
++}
++
++#ifdef  __cplusplus
++}
++#endif
++
++#endif
+diff --git a/pkg/ui/linux/third_party/cursor-shape-v1-protocol.c b/pkg/ui/linux/third_party/cursor-shape-v1-protocol.c
+new file mode 100644
+index 0000000..02e2a41
+--- /dev/null
++++ b/pkg/ui/linux/third_party/cursor-shape-v1-protocol.c
+@@ -0,0 +1,75 @@
++/* Generated by wayland-scanner 1.26.0 */
++
++/*
++ * Copyright 2018 The Chromium Authors
++ * Copyright 2023 Simon Ser
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining a
++ * copy of this software and associated documentation files (the "Software"),
++ * to deal in the Software without restriction, including without limitation
++ * the rights to use, copy, modify, merge, publish, distribute, sublicense,
++ * and/or sell copies of the Software, and to permit persons to whom the
++ * Software is furnished to do so, subject to the following conditions:
++ * The above copyright notice and this permission notice (including the next
++ * paragraph) shall be included in all copies or substantial portions of the
++ * Software.
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL
++ * THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
++ * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
++ * DEALINGS IN THE SOFTWARE.
++ */
++
++#include <stdbool.h>
++#include <stdlib.h>
++#include <stdint.h>
++#include "wayland-util.h"
++
++#ifndef __has_attribute
++# define __has_attribute(x) 0  /* Compatibility with non-clang compilers. */
++#endif
++
++#if (__has_attribute(visibility) || defined(__GNUC__) && __GNUC__ >= 4)
++#define WL_PRIVATE __attribute__ ((visibility("hidden")))
++#else
++#define WL_PRIVATE
++#endif
++
++extern const struct wl_interface wl_pointer_interface;
++extern const struct wl_interface wp_cursor_shape_device_v1_interface;
++extern const struct wl_interface zwp_tablet_tool_v2_interface;
++
++static const struct wl_interface *cursor_shape_v1_types[] = {
++	NULL,
++	NULL,
++	&wp_cursor_shape_device_v1_interface,
++	&wl_pointer_interface,
++	&wp_cursor_shape_device_v1_interface,
++	&zwp_tablet_tool_v2_interface,
++};
++
++static const struct wl_message wp_cursor_shape_manager_v1_requests[] = {
++	{ "destroy", "", cursor_shape_v1_types + 0 },
++	{ "get_pointer", "no", cursor_shape_v1_types + 2 },
++	{ "get_tablet_tool_v2", "no", cursor_shape_v1_types + 4 },
++};
++
++WL_PRIVATE const struct wl_interface wp_cursor_shape_manager_v1_interface = {
++	"wp_cursor_shape_manager_v1", 2,
++	3, wp_cursor_shape_manager_v1_requests,
++	0, NULL,
++};
++
++static const struct wl_message wp_cursor_shape_device_v1_requests[] = {
++	{ "destroy", "", cursor_shape_v1_types + 0 },
++	{ "set_shape", "uu", cursor_shape_v1_types + 0 },
++};
++
++WL_PRIVATE const struct wl_interface wp_cursor_shape_device_v1_interface = {
++	"wp_cursor_shape_device_v1", 2,
++	2, wp_cursor_shape_device_v1_requests,
++	0, NULL,
++};
++
+diff --git a/pkg/ui/linux/wayland_linux.c b/pkg/ui/linux/wayland_linux.c
+index d9a9826..12fd027 100644
+--- a/pkg/ui/linux/wayland_linux.c
++++ b/pkg/ui/linux/wayland_linux.c
+@@ -452,47 +452,131 @@ static const struct wl_keyboard_listener kbd_l = {
+     .key = kbd_key, .modifiers = kbd_mods, .repeat_info = kbd_repeat,
+ };
+ 
+-static void ptr_enter(void *d, struct wl_pointer *p, uint32_t ser, struct wl_surface *sf, wl_fixed_t x, wl_fixed_t y) {
+-    (void)p; (void)ser; (void)sf;
+-    LinuxShell *s = d;
++// The modifiers held during a pointer event, known only while the window has the keyboard.
++static uint32_t pointer_mods(const LinuxShell *s) {
++    return s->focused && s->xkb_st ? xkb_mods(s->xkb_st) : 0u;
++}
++
++static void show_cursor(LinuxShell *s) {
++    static const uint32_t shapes[] = {
++        [UI_CURSOR_DEFAULT] = WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT,
++        [UI_CURSOR_POINTER] = WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_POINTER,
++        [UI_CURSOR_TEXT] = WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_TEXT,
++        [UI_CURSOR_RESIZE_EW] = WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_EW_RESIZE,
++        [UI_CURSOR_RESIZE_NS] = WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_NS_RESIZE,
++    };
++    if (s->cursor_dev && s->ptr_enter_serial != 0u) wp_cursor_shape_device_v1_set_shape(s->cursor_dev, s->ptr_enter_serial, shapes[s->cursor]);
++}
++
++UI_LINUX_INTERNAL uint64_t wayland_set_cursor(LinuxShell *s, uint32_t kind) {
++    if (!s->cursor_mgr) return 0u;
++    s->cursor = kind;
++    show_cursor(s);
++    return 1u;
++}
++
++static void move_pointer(LinuxShell *s, wl_fixed_t x, wl_fixed_t y) {
+     double us = (double)ui_scale_of(s);
+     s->ptr_x = wl_fixed_to_double(x) / us;
+     s->ptr_y = wl_fixed_to_double(y) / us;
++    push_point(s, EV_MOVE, pointer_mods(s), s->ptr_x, s->ptr_y);
++}
++static void ptr_enter(void *d, struct wl_pointer *p, uint32_t ser, struct wl_surface *sf, wl_fixed_t x, wl_fixed_t y) {
++    (void)p; (void)sf;
++    LinuxShell *s = d;
++    s->ptr_enter_serial = ser;
++    show_cursor(s);
++    move_pointer(s, x, y);
++}
++// Like the Mac host, a pointer that left is one point outside the window.
++static void ptr_leave(void *d, struct wl_pointer *p, uint32_t ser, struct wl_surface *sf) {
++    (void)p; (void)ser; (void)sf;
++    LinuxShell *s = d;
++    s->ptr_enter_serial = 0u;
++    push_point(s, EV_MOVE, pointer_mods(s), -1.0, -1.0);
+ }
+-static void ptr_leave(void *d, struct wl_pointer *p, uint32_t ser, struct wl_surface *sf) { (void)d; (void)p; (void)ser; (void)sf; }
+ static void ptr_motion(void *d, struct wl_pointer *p, uint32_t t, wl_fixed_t x, wl_fixed_t y) {
+     (void)p; (void)t;
+-    LinuxShell *s = d;
+-    double us = (double)ui_scale_of(s);
+-    s->ptr_x = wl_fixed_to_double(x) / us;
+-    s->ptr_y = wl_fixed_to_double(y) / us;
+-    push_point(s, EV_MOVE, s->ptr_x, s->ptr_y);
++    move_pointer(d, x, y);
+ }
+ // A press and a release carry the point they happened at, so the host can tell a click from a drag.
+ static void ptr_button(void *d, struct wl_pointer *p, uint32_t ser, uint32_t t, uint32_t button, uint32_t state) {
+     (void)p; (void)t;
+     LinuxShell *s = d;
+-    if (state == WL_POINTER_BUTTON_STATE_PRESSED) wl_clip_set_serial(s, ser);
+-    if (button == 0x110u) push_point(s, state == WL_POINTER_BUTTON_STATE_PRESSED ? EV_DOWN : EV_UP, s->ptr_x, s->ptr_y);
++    bool pressed = state == WL_POINTER_BUTTON_STATE_PRESSED;
++    if (pressed) wl_clip_set_serial(s, ser);
++    uint32_t which;
++    switch (button) {
++        case 0x110u: which = UI_BUTTON_LEFT; break;
++        case 0x111u: which = UI_BUTTON_RIGHT; break;
++        case 0x112u: which = UI_BUTTON_MIDDLE; break;
++        default: return;
++    }
++    push_point(s, pressed ? EV_DOWN : EV_UP, pointer_mods(s) | (which << UI_BUTTON_SHIFT), s->ptr_x, s->ptr_y);
++}
++
++// A wheel notch is 24 points; one that names no notches moves 10 of Wayland's units.
++static int32_t wheel_fp16(const LinuxAxis *axis) {
++    return axis->wheel_120 != 0 ? -axis->wheel_120 * (24 * 16) / 120 : clamp_fp16(-axis->points * 2.4);
++}
++
++// Wayland says where the view goes, and EV_SCROLL where the content goes.
++static void scroll_axes(LinuxShell *s) {
++    const LinuxAxis h = s->axis[WL_POINTER_AXIS_HORIZONTAL_SCROLL];
++    const LinuxAxis v = s->axis[WL_POINTER_AXIS_VERTICAL_SCROLL];
++    bool finger = s->axis_source == WL_POINTER_AXIS_SOURCE_FINGER;
++    bool precise = finger || s->axis_source == WL_POINTER_AXIS_SOURCE_CONTINUOUS;
++    memset(s->axis, 0, sizeof(s->axis));
++    s->axis_source = WL_POINTER_AXIS_SOURCE_WHEEL;
++    HostEvent ev = {
++        .kind = EV_SCROLL,
++        .mods = pointer_mods(s) | (precise ? UI_WHEEL_PRECISE : 0u),
++        .a = precise ? clamp_fp16(-h.points) : wheel_fp16(&h),
++        .b = precise ? clamp_fp16(-v.points) : wheel_fp16(&v),
++        .t_ns = mono_ns(),
++    };
++    bool moved = ev.a != 0 || ev.b != 0;
++    if (finger && moved) {
++        ev.mods |= (s->finger_scrolls ? UI_WHEEL_PHASE_CHANGED : UI_WHEEL_PHASE_BEGAN) << UI_WHEEL_PHASE_SHIFT;
++        s->finger_scrolls = true;
++    } else if (s->finger_scrolls && (h.stopped || v.stopped)) {
++        ev.mods |= UI_WHEEL_PHASE_ENDED << UI_WHEEL_PHASE_SHIFT;
++        s->finger_scrolls = false;
++    } else if (!moved) {
++        return;
++    }
++    ui_linux_push(s, ev);
+ }
+-// Wayland scrolls down by positive points; the Mac's deltas run the other way, a wheel notch at 24.
++
+ static void ptr_axis(void *d, struct wl_pointer *p, uint32_t t, uint32_t axis, wl_fixed_t v) {
+     (void)p; (void)t;
+     LinuxShell *s = d;
+-    if (axis != WL_POINTER_AXIS_VERTICAL_SCROLL) return;
+-    double dy = -wl_fixed_to_double(v) * (s->axis_fine ? 1.0 : 2.4);
+-    ui_linux_push(s, (HostEvent){ .kind = EV_SCROLL, .b = clamp_fp16(dy), .t_ns = mono_ns() });
++    if (axis > WL_POINTER_AXIS_HORIZONTAL_SCROLL) return;
++    s->axis[axis].points += wl_fixed_to_double(v);
++    if (s->wl_seat_ver < WL_POINTER_FRAME_SINCE_VERSION) scroll_axes(s);
++}
++static void ptr_frame(void *d, struct wl_pointer *p) { (void)p; scroll_axes(d); }
++static void ptr_source(void *d, struct wl_pointer *p, uint32_t source) { (void)p; ((LinuxShell *)d)->axis_source = source; }
++static void ptr_stop(void *d, struct wl_pointer *p, uint32_t t, uint32_t axis) {
++    (void)p; (void)t;
++    if (axis <= WL_POINTER_AXIS_HORIZONTAL_SCROLL) ((LinuxShell *)d)->axis[axis].stopped = true;
+ }
+-static void ptr_frame(void *d, struct wl_pointer *p) { (void)d; (void)p; }
+-static void ptr_source(void *d, struct wl_pointer *p, uint32_t source) {
++static void ptr_wheel_120(void *d, struct wl_pointer *p, uint32_t axis, int32_t v) {
+     (void)p;
+-    ((LinuxShell *)d)->axis_fine = source == WL_POINTER_AXIS_SOURCE_FINGER || source == WL_POINTER_AXIS_SOURCE_CONTINUOUS;
++    if (axis <= WL_POINTER_AXIS_HORIZONTAL_SCROLL) ((LinuxShell *)d)->axis[axis].wheel_120 += v;
+ }
+-static void ptr_stop(void *d, struct wl_pointer *p, uint32_t t, uint32_t axis) { (void)d; (void)p; (void)t; (void)axis; }
+-static void ptr_discrete(void *d, struct wl_pointer *p, uint32_t axis, int32_t v) { (void)d; (void)p; (void)axis; (void)v; }
++static void ptr_discrete(void *d, struct wl_pointer *p, uint32_t axis, int32_t v) { ptr_wheel_120(d, p, axis, v * 120); }
++#ifdef WL_POINTER_AXIS_VALUE120_SINCE_VERSION
++#  define SEAT_VERSION WL_POINTER_AXIS_VALUE120_SINCE_VERSION
++#else
++#  define SEAT_VERSION 5u
++#endif
+ static const struct wl_pointer_listener ptr_l = {
+     .enter = ptr_enter, .leave = ptr_leave, .motion = ptr_motion, .button = ptr_button, .axis = ptr_axis,
+     .frame = ptr_frame, .axis_source = ptr_source, .axis_stop = ptr_stop, .axis_discrete = ptr_discrete,
++#ifdef WL_POINTER_AXIS_VALUE120_SINCE_VERSION
++    .axis_value120 = ptr_wheel_120,
++#endif
+ };
+ 
+ static void release_wl_keyboard(LinuxShell *s) {
+@@ -506,6 +590,9 @@ static void release_wl_keyboard(LinuxShell *s) {
+ 
+ static void release_wl_pointer(LinuxShell *s) {
+     if (!s->wl_ptr) return;
++    if (s->cursor_dev) wp_cursor_shape_device_v1_destroy(s->cursor_dev);
++    s->cursor_dev = NULL;
++    s->ptr_enter_serial = 0u;
+     if (s->wl_seat_ver >= 3u) wl_pointer_release(s->wl_ptr);
+     else wl_pointer_destroy(s->wl_ptr);
+     s->wl_ptr = NULL;
+@@ -525,6 +612,7 @@ static void seat_caps(void *d, struct wl_seat *seat, uint32_t caps) {
+         if (!s->wl_ptr) {
+             s->wl_ptr = wl_seat_get_pointer(seat);
+             if (s->wl_ptr) wl_pointer_add_listener(s->wl_ptr, &ptr_l, s);
++            if (s->wl_ptr && s->cursor_mgr) s->cursor_dev = wp_cursor_shape_manager_v1_get_pointer(s->cursor_mgr, s->wl_ptr);
+         }
+     } else if (s->wl_ptr) {
+         release_wl_pointer(s);
+@@ -777,6 +865,8 @@ static void reg_global(void *d, struct wl_registry *reg, uint32_t name, const ch
+         s->viewporter = wl_registry_bind(reg, name, &wp_viewporter_interface, 1);
+     } else if (strcmp(iface, wp_fractional_scale_manager_v1_interface.name) == 0 && !s->frac_mgr) {
+         s->frac_mgr = wl_registry_bind(reg, name, &wp_fractional_scale_manager_v1_interface, 1);
++    } else if (strcmp(iface, wp_cursor_shape_manager_v1_interface.name) == 0 && !s->cursor_mgr) {
++        s->cursor_mgr = wl_registry_bind(reg, name, &wp_cursor_shape_manager_v1_interface, 1);
+ #if UI_LINUX_HAS_TEXT_INPUT
+     } else if (strcmp(iface, zwp_text_input_manager_v3_interface.name) == 0 && !s->ti_mgr) {
+         s->ti_mgr = wl_registry_bind(reg, name, &zwp_text_input_manager_v3_interface, 1);
+@@ -792,7 +882,7 @@ static void reg_global(void *d, struct wl_registry *reg, uint32_t name, const ch
+             }
+         }
+     } else if (strcmp(iface, wl_seat_interface.name) == 0 && !s->wl_seat) {
+-        uint32_t bind_ver = ver < 5u ? ver : 5u;
++        uint32_t bind_ver = ver < SEAT_VERSION ? ver : SEAT_VERSION;
+         s->wl_seat = wl_registry_bind(reg, name, &wl_seat_interface, bind_ver);
+         if (s->wl_seat) {
+             s->wl_seat_ver = bind_ver;
+@@ -858,6 +948,7 @@ UI_LINUX_INTERNAL void teardown_wayland(LinuxShell *s) {
+     s->has_active_out = false;
+     if (s->deco_mgr) { zxdg_decoration_manager_v1_destroy(s->deco_mgr); s->deco_mgr = NULL; }
+     if (s->frac_mgr) { wp_fractional_scale_manager_v1_destroy(s->frac_mgr); s->frac_mgr = NULL; }
++    if (s->cursor_mgr) { wp_cursor_shape_manager_v1_destroy(s->cursor_mgr); s->cursor_mgr = NULL; }
+     if (s->viewporter) { wp_viewporter_destroy(s->viewporter); s->viewporter = NULL; }
+     if (s->xdg_base) { xdg_wm_base_destroy(s->xdg_base); s->xdg_base = NULL; }
+     if (s->wl_comp) { wl_compositor_destroy(s->wl_comp); s->wl_comp = NULL; }
+diff --git a/pkg/ui/linux/x11_linux.c b/pkg/ui/linux/x11_linux.c
+index b8854d6..49e7b6e 100644
+--- a/pkg/ui/linux/x11_linux.c
++++ b/pkg/ui/linux/x11_linux.c
+@@ -1069,7 +1069,24 @@ UI_LINUX_INTERNAL bool open_x11(LinuxShell *s) {
+     return s->gpu != NULL;
+ }
+ 
+-// X11's core modifier mask: Shift 1, Control 4, Mod1 (Alt) 8, Mod4 (Super) 64.
++static uint32_t x11_state_mods(uint16_t state) {
++    return ((state & XCB_MOD_MASK_CONTROL) ? UI_MOD_CMD : 0u) | ((state & XCB_MOD_MASK_SHIFT) ? UI_MOD_SHIFT : 0u)
++        | ((state & XCB_MOD_MASK_1) ? UI_MOD_OPT : 0u) | ((state & XCB_MOD_MASK_4) ? UI_MOD_CTRL : 0u);
++}
++
++// The core protocol sends a wheel notch as a press of button 4 to 7: up, down, left and right.
++static void x11_button(LinuxShell *s, const xcb_button_press_event_t *ev, bool pressed) {
++    static const uint32_t buttons[] = { [1] = UI_BUTTON_LEFT, [2] = UI_BUTTON_MIDDLE, [3] = UI_BUTTON_RIGHT };
++    uint32_t mods = x11_state_mods(ev->state);
++    if (ev->detail >= 1 && ev->detail <= 3) {
++        push_point(s, pressed ? EV_DOWN : EV_UP, mods | (buttons[ev->detail] << UI_BUTTON_SHIFT), ev->event_x / effective_scale(s), ev->event_y / effective_scale(s));
++    } else if (pressed && ev->detail >= 4 && ev->detail <= 7) {
++        int32_t notch = (ev->detail % 2 == 0 ? 24 : -24) * 16;
++        bool vertical = ev->detail < 6;
++        ui_linux_push(s, (HostEvent){ .kind = EV_SCROLL, .mods = mods, .a = vertical ? 0 : notch, .b = vertical ? notch : 0, .t_ns = mono_ns() });
++    }
++}
++
+ UI_LINUX_INTERNAL void pump_x11(LinuxShell *s) {
+     X11ClipState *cs = x11_clip_find(s);
+     xcb_generic_event_t *ev;
+@@ -1132,16 +1149,12 @@ UI_LINUX_INTERNAL void pump_x11(LinuxShell *s) {
+         } else if (type == XCB_MOTION_NOTIFY) {
+             if (!s->ignores_mouse) {
+                 const xcb_motion_notify_event_t *mn = (const xcb_motion_notify_event_t *)ev;
+-                push_point(s, EV_MOVE, mn->event_x / effective_scale(s), mn->event_y / effective_scale(s));
++                push_point(s, EV_MOVE, x11_state_mods(mn->state), mn->event_x / effective_scale(s), mn->event_y / effective_scale(s));
+             }
+         } else if (type == XCB_BUTTON_PRESS || type == XCB_BUTTON_RELEASE) {
+             if (!s->ignores_mouse) {
+                 const xcb_button_press_event_t *bp = (const xcb_button_press_event_t *)ev;
+-                if (bp->detail == 1) {
+-                    push_point(s, type == XCB_BUTTON_PRESS ? EV_DOWN : EV_UP, bp->event_x / effective_scale(s), bp->event_y / effective_scale(s));
+-                } else if (type == XCB_BUTTON_PRESS && (bp->detail == 4 || bp->detail == 5)) {
+-                    ui_linux_push(s, (HostEvent){ .kind = EV_SCROLL, .b = (bp->detail == 4 ? 24 : -24) * 16, .t_ns = mono_ns() });
+-                }
++                x11_button(s, bp, type == XCB_BUTTON_PRESS);
+             }
+         } else if (type == XCB_SELECTION_CLEAR) {
+             const xcb_selection_clear_event_t *sc = (const xcb_selection_clear_event_t *)ev;
+diff --git a/pkg/ui/linux_shell_tests.blood b/pkg/ui/linux_shell_tests.blood
+index e17bc71..46f9110 100644
+--- a/pkg/ui/linux_shell_tests.blood
++++ b/pkg/ui/linux_shell_tests.blood
+@@ -2168,6 +2168,88 @@ int main(void) {
+     }
+ }
+ 
++test "a Wayland pointer tells its buttons apart, turns wheels by whole notches and scrolls smoothly under a finger" {
++    if std.os.target_os() != 0u8 { return }
++    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
++        let cflags = match pkg_flags("--cflags")? { Option.Some { value } => value, Option.None => return }
++        let libs = match pkg_flags("--libs")? { Option.Some { value } => value, Option.None => return }
++        let td = std.r#test.TempDir.with_prefix("ui_linux_pointer")?
++        defer std.r#test.TempDir.close_quiet(move td)
++        let cpath: str = td.join("pointer.c")?
++        let bpath: str = td.join("pointer.bin")?
++        let probe: str = r##"#include "pkg/ui/linux/shell_linux.c"
++
++void ui_gpu_resize(UiGpu *, uint32_t, uint32_t, float) {}
++void ui_gpu_resize_exact(UiGpu *, uint32_t, uint32_t, float, uint32_t, uint32_t) {}
++
++static LinuxShell s = { .kind = UI_SURFACE_WAYLAND, .wake_fds = { -1, -1 }, .wl_seat_ver = 8u };
++
++static bool heard(uint32_t kind, uint32_t mods, int32_t a, int32_t b) {
++    if (s.head == s.tail) return false;
++    HostEvent ev = s.inbox[s.head];
++    s.head = (s.head + 1u) % INBOX_CAP;
++    return ev.kind == kind && ev.mods == mods && ev.a == a && ev.b == b;
++}
++
++int main(void) {
++    pthread_mutex_init(&s.mu, NULL);
++    ptr_l.enter(&s, NULL, 1u, NULL, wl_fixed_from_int(10), wl_fixed_from_int(20));
++    if (!heard(EV_MOVE, 0u, 160, 320)) return 1;
++    ptr_l.button(&s, NULL, 2u, 0u, 0x110u, WL_POINTER_BUTTON_STATE_PRESSED);
++    ptr_l.button(&s, NULL, 3u, 0u, 0x111u, WL_POINTER_BUTTON_STATE_PRESSED);
++    ptr_l.button(&s, NULL, 4u, 0u, 0x112u, WL_POINTER_BUTTON_STATE_RELEASED);
++    ptr_l.button(&s, NULL, 5u, 0u, 0x113u, WL_POINTER_BUTTON_STATE_PRESSED);
++    if (!heard(EV_DOWN, UI_BUTTON_LEFT << UI_BUTTON_SHIFT, 160, 320)) return 2;
++    if (!heard(EV_DOWN, UI_BUTTON_RIGHT << UI_BUTTON_SHIFT, 160, 320)) return 3;
++    if (!heard(EV_UP, UI_BUTTON_MIDDLE << UI_BUTTON_SHIFT, 160, 320)) return 4;
++    ptr_l.frame(&s, NULL);
++    if (s.head != s.tail) return 5;
++
++    // Two notches down in one frame, then a quarter of one to the right.
++    ptr_l.axis_source(&s, NULL, WL_POINTER_AXIS_SOURCE_WHEEL);
++    ptr_l.axis_discrete(&s, NULL, WL_POINTER_AXIS_VERTICAL_SCROLL, 2);
++    ptr_l.axis(&s, NULL, 0u, WL_POINTER_AXIS_VERTICAL_SCROLL, wl_fixed_from_int(30));
++    ptr_l.frame(&s, NULL);
++    if (!heard(EV_SCROLL, 0u, 0, -2 * 384)) return 6;
++    ptr_l.axis_value120(&s, NULL, WL_POINTER_AXIS_HORIZONTAL_SCROLL, 30);
++    ptr_l.axis(&s, NULL, 0u, WL_POINTER_AXIS_HORIZONTAL_SCROLL, wl_fixed_from_int(4));
++    ptr_l.frame(&s, NULL);
++    if (!heard(EV_SCROLL, 0u, -96, 0)) return 7;
++
++    // A finger's gesture begins, goes on and ends.
++    uint32_t phases[] = { UI_WHEEL_PHASE_BEGAN, UI_WHEEL_PHASE_CHANGED };
++    for (int i = 0; i < 2; i++) {
++        ptr_l.axis_source(&s, NULL, WL_POINTER_AXIS_SOURCE_FINGER);
++        ptr_l.axis(&s, NULL, 0u, WL_POINTER_AXIS_VERTICAL_SCROLL, wl_fixed_from_double(-1.5));
++        ptr_l.frame(&s, NULL);
++        if (!heard(EV_SCROLL, UI_WHEEL_PRECISE | (phases[i] << UI_WHEEL_PHASE_SHIFT), 0, 24)) return 8 + i;
++    }
++    ptr_l.axis_source(&s, NULL, WL_POINTER_AXIS_SOURCE_FINGER);
++    ptr_l.axis_stop(&s, NULL, 0u, WL_POINTER_AXIS_VERTICAL_SCROLL);
++    ptr_l.frame(&s, NULL);
++    if (!heard(EV_SCROLL, UI_WHEEL_PRECISE | (UI_WHEEL_PHASE_ENDED << UI_WHEEL_PHASE_SHIFT), 0, 0)) return 10;
++
++    ptr_l.leave(&s, NULL, 6u, NULL);
++    if (!heard(EV_MOVE, 0u, -16, -16)) return 11;
++    return s.head == s.tail ? 0 : 12;
++}
++"##
++        std.sys.write_text(cpath, probe)?
++        let argv: Vec<str> = ["clang-23", "-std=c23", "-Wall", "-Wextra", "-Wshadow", "-Werror", "-I."]
++        for f in cflags { argv.push(f.clone()) }
++        for a in [
++            cpath, "pkg/ui/linux/protocols_linux.c",
++            "-ffunction-sections", "-Wl,--gc-sections",
++        ] { argv.push(a.clone()) }
++        for f in libs { argv.push(f.clone()) }
++        for a in ["-lm", "-o", bpath.clone()] { argv.push(a.clone()) }
++        let built = run(argv)?
++        assert built.status is std.sys.Exit.Code { code: 0 }
++        let ran = run([bpath])?
++        assert ran.status is std.sys.Exit.Code { code: 0 }
++    }
++}
++
+ test "X11 core keyboard mapping lookup and _XKB_RULES_NAMES parsing handle remapped non-ASCII keysyms" {
+     provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+         let x11: str = std.sys.Fs.read_text("pkg/ui/linux/x11_linux.c")?
+diff --git a/pkg/ui/step.blood b/pkg/ui/step.blood
+index 2ba985d..015e12e 100644
+--- a/pkg/ui/step.blood
++++ b/pkg/ui/step.blood
+@@ -81,8 +81,8 @@ pub enum ScrollPhase {
+ /// One input from the shell, in the window's unit.
+ pub enum Input {
+     Move { x: f32, y: f32 }
+-    Down { x: f32, y: f32 }
+-    Up { x: f32, y: f32 }
++    Down { x: f32, y: f32, button: ui.Button = ui.Button.Left }
++    Up { x: f32, y: f32, button: ui.Button = ui.Button.Left }
+     /// A wheel or trackpad scroll in viewport-offset points (`+dx` scrolls right, `+dy` scrolls
+     /// down toward `most`; `HostEvent.input` negates `EV_SCROLL`'s content-motion wire deltas).
+     /// `phase` reports the direct-touch gesture lifecycle, `momentum_phase`
+@@ -1582,6 +1582,7 @@ pub struct InputMeta {
+ priv fn default_input_meta(ev: ui.Input, now_ns: u64) -> InputMeta {
+     match ev {
+         ui.Input.Key { mods, .. } => InputMeta { mods, time_ns: now_ns }
++        ui.Input.Down { button, .. } | ui.Input.Up { button, .. } => InputMeta { button, time_ns: now_ns }
+         _ => InputMeta { time_ns: now_ns }
+     }
+ }
+@@ -1841,8 +1842,8 @@ fn InputDriver.abort<Msg>(mut d: InputDriver, mut w: ui.Scene<Msg>) {
+ priv fn clone_input(ev: ui.Input) -> ui.Input {
+     match ev {
+         ui.Input.Move { x, y } => ui.Input.Move { x, y }
+-        ui.Input.Down { x, y } => ui.Input.Down { x, y }
+-        ui.Input.Up { x, y } => ui.Input.Up { x, y }
++        ui.Input.Down { x, y, button } => ui.Input.Down { x, y, button }
++        ui.Input.Up { x, y, button } => ui.Input.Up { x, y, button }
+         ui.Input.Wheel { x, y, dy, dx, phase, momentum_phase, precise } => ui.Input.Wheel { x, y, dy, dx, phase, momentum_phase, precise }
+         ui.Input.Pan { x, y, dy } => ui.Input.Pan { x, y, dy }
+         ui.Input.Key { key, mods } => ui.Input.Key { key, mods }
+diff --git a/pkg/ui/terminal/input.blood b/pkg/ui/terminal/input.blood
+index 7664c01..4e727ff 100644
+--- a/pkg/ui/terminal/input.blood
++++ b/pkg/ui/terminal/input.blood
+@@ -580,6 +580,14 @@ priv fn in_scroll_lines(raw_b: i32, mods: u32, cell_h: f32, mut tracker: InputTr
+     in_accum_scroll(raw_lines, mut tracker.discrete_scroll_accum_y)
+ }
+ 
++priv fn in_mouse_button(ev: ui.engine.HostEvent) -> vt.MouseButton {
++    match ui.engine.button_from_mods(ev.mods) {
++        .Left => .Left
++        .Right => .Right
++        .Middle => .Middle
++    }
++}
++
+ priv fn in_make_key_event(key: vt.Key, mods: vt.KeyMods, action: vt.KeyAction, text: str) -> vt.KeyEvent {
+     vt.KeyEvent {
+         key,
+@@ -635,7 +643,7 @@ pub fn translate_host_event(
+         let x_pt: f32 = ev.a.to_f32() / 16.0
+         let y_pt: f32 = ev.b.to_f32() / 16.0
+         let (col, row) = metrics.hit_cell(x_pt, y_pt, size)
+-        let button: vt.MouseButton = vt.MouseButton.Left
++        let button = in_mouse_button(ev)
+         let kind: ClickKind = tracker.clicks.record(button, x_pt, y_pt, ev.t_ns)
+         return .Some(PaneInput.PointerDown { button, col, row, x_pt, y_pt, clicks: kind, mods: mods_from_host_for(ev.mods | tracker.tracked_mods, context.platform) })
+     }
+@@ -643,7 +651,7 @@ pub fn translate_host_event(
+         let x_pt: f32 = ev.a.to_f32() / 16.0
+         let y_pt: f32 = ev.b.to_f32() / 16.0
+         let (col, row) = metrics.hit_cell(x_pt, y_pt, size)
+-        return .Some(PaneInput.PointerUp { button: vt.MouseButton.Left, col, row, x_pt, y_pt, mods: mods_from_host_for(ev.mods | tracker.tracked_mods, context.platform) })
++        return .Some(PaneInput.PointerUp { button: in_mouse_button(ev), col, row, x_pt, y_pt, mods: mods_from_host_for(ev.mods | tracker.tracked_mods, context.platform) })
+     }
+     if ev.kind == ui.engine.EV_SCROLL {
+         let delta_lines: i64 = in_scroll_lines(ev.b, ev.mods, metrics.cell_h, mut tracker)
+diff --git a/pkg/ui/terminal/input_tests.blood b/pkg/ui/terminal/input_tests.blood
+index eb46e52..dd8cf18 100644
+--- a/pkg/ui/terminal/input_tests.blood
++++ b/pkg/ui/terminal/input_tests.blood
+@@ -203,6 +203,11 @@ test "translate_host_event owns printable text once and accumulates precise scro
+     }
+     assert delta_lines == 3i64 && col == 3u64 && row == 2u64 && x_pt == 35.0 && y_pt == 45.0
+ 
++    // PointerDown and PointerUp name their button.
++    let right = 1u32 << ui.engine.BUTTON_SHIFT
++    assert translate_host_event(int_ev(ui.engine.EV_DOWN, right, 168i32, 336i32, 29u64), m, size, 0.0, 0.0, ctx, "", mut tracker) is .Some(PaneInput.PointerDown { button: .Right, .. })
++    assert translate_host_event(int_ev(ui.engine.EV_UP, right << 1, 168i32, 336i32, 30u64), m, size, 0.0, 0.0, ctx, "", mut tracker) is .Some(PaneInput.PointerUp { button: .Middle, .. })
++
+     // PointerDown and PointerUp carry pane-relative coordinates.
+     let .Some(PaneInput.PointerDown { x_pt: dx, y_pt: dy, .. }) = translate_host_event(int_ev(ui.engine.EV_DOWN, 0u32, 168i32, 336i32, 31u64), m, size, 0.0, 0.0, ctx, "", mut tracker) else {
+         assert false
+diff --git a/pkg/ui/ui_host_abi.h b/pkg/ui/ui_host_abi.h
+index 88c5874..6cc3105 100644
+--- a/pkg/ui/ui_host_abi.h
++++ b/pkg/ui/ui_host_abi.h
+@@ -153,6 +153,11 @@
+ #define UI_MOD_SHIFT 2u
+ #define UI_MOD_OPT   4u
+ #define UI_MOD_CTRL  8u
++// EV_DOWN (kind == 4) and EV_UP (kind == 5) name the button from bit UI_BUTTON_SHIFT up.
++#define UI_BUTTON_LEFT   0u
++#define UI_BUTTON_RIGHT  1u
++#define UI_BUTTON_MIDDLE 2u
++#define UI_BUTTON_SHIFT  16u
+ // Auto-repeat flag set on EV_KEY (kind == 7), EV_TEXT (kind == 8), and uncomposed UI_EV_COMMIT
+ // (kind == 16) events generated by OS key auto-repeat (never on UI_EV_MODS, UI_EV_KEY_UP,
+ // EV_SCROLL (kind == 6), composed UI_EV_COMMIT, or blood_ui_register_hotkey).
+diff --git a/pkg/ui/view.blood b/pkg/ui/view.blood
+index 59de170..90b1cc1 100644
+--- a/pkg/ui/view.blood
++++ b/pkg/ui/view.blood
+@@ -1598,6 +1598,15 @@ pub fn View.on_input<Msg>(mut v: ui.View<Msg>, send: |move ui.InputEvent| -> ui.
+     }
+ }
+ 
++/// Sends a message when the right button is pressed over the node just closed, with where in the
++/// window it was. Uses the node's one `on_input` handler, so call that instead to hear more.
++@inline
++pub fn View.on_right_click<Msg>(mut v: ui.View<Msg>, send: |f32, f32| -> Msg) {
++    v.on_input { move ev =>
++        if ev.kind is .Down { button: .Right, .. } { .Send(send(ev.rect.x + ev.x, ev.rect.y + ev.y)) } else { .Pass }
++    }
++}
++
+ /// A headless toggle switch exposing `Role.Switch` and `CHECKED` state; sends
+ /// `on_toggle(!checked)` when activated by pointer press, Enter or Space, or accessibility press.
+ pub fn View.toggle<Msg>(mut v: ui.View<Msg>, key: str, label: str, checked: bool, on_toggle: fn(bool) -> Msg) {
+diff --git a/pkg/ui/window/core.blood b/pkg/ui/window/core.blood
+index 3efa699..c0433d3 100644
+--- a/pkg/ui/window/core.blood
++++ b/pkg/ui/window/core.blood
+@@ -51,6 +51,8 @@ pub const WHEEL_MOMENTUM_SHIFT: u32 = 19u32
+ pub const WHEEL_PHASE_MASK: u32 = 0x00070000u32
+ pub const WHEEL_MOMENTUM_MASK: u32 = 0x00380000u32
+ pub const WHEEL_PRECISE: u32 = 0x00400000u32
++/// What one notch of a wheel adds to `EV_SCROLL`'s deltas: 24 points.
++priv const WHEEL_NOTCH: f32 = 384.0
+ 
+ /// `EV_DOWN` / `EV_UP` `mods` packing (bits 16..17; `0` = Left, `1` = Right, `2` = Middle).
+ pub const BUTTON_SHIFT: u32 = 16u32
+@@ -519,9 +521,9 @@ pub fn HostEvent.input(ev: ui.engine.HostEvent, pointer_x: f32, pointer_y: f32)
+     } else if ev.kind == ui.engine.EV_MOVE {
+         Option<ui.Input>.Some { value: ui.Input.Move { x: ev.a.to_f32() / 16.0, y: ev.b.to_f32() / 16.0 } }
+     } else if ev.kind == ui.engine.EV_DOWN {
+-        Option<ui.Input>.Some { value: ui.Input.Down { x: ev.a.to_f32() / 16.0, y: ev.b.to_f32() / 16.0 } }
++        Option<ui.Input>.Some { value: ui.Input.Down { x: ev.a.to_f32() / 16.0, y: ev.b.to_f32() / 16.0, button: button_from_mods(ev.mods) } }
+     } else if ev.kind == ui.engine.EV_UP {
+-        Option<ui.Input>.Some { value: ui.Input.Up { x: ev.a.to_f32() / 16.0, y: ev.b.to_f32() / 16.0 } }
++        Option<ui.Input>.Some { value: ui.Input.Up { x: ev.a.to_f32() / 16.0, y: ev.b.to_f32() / 16.0, button: button_from_mods(ev.mods) } }
+     } else if ev.kind == ui.engine.EV_SCROLL {
+         Option<ui.Input>.Some {
+             value: ui.Input.Wheel {
+@@ -1322,6 +1324,14 @@ pub fn wheel_precise(mods: u32) -> bool {
+     (mods & ui.engine.WHEEL_PRECISE) != 0u32
+ }
+ 
++/// How many notches a wheel turned, right and down positive, or `.None` when `ev` scrolls smoothly
++/// or isn't an `EV_SCROLL`. A free-spinning wheel turns fractions of a notch.
++@budget(max_heap_allocs: 0)
++pub fn HostEvent.wheel_notches(ev: HostEvent) -> Option<(f32, f32)> {
++    if ev.kind != EV_SCROLL || wheel_precise(ev.mods) { return .None }
++    .Some((0.0 - ev.a.to_f32() / WHEEL_NOTCH, 0.0 - ev.b.to_f32() / WHEEL_NOTCH))
++}
++
+ /// Packs modifier keys, direct-touch phase, momentum phase, and precision into `EV_SCROLL`'s `HostEvent.mods`.
+ @budget(max_heap_allocs: 0)
+ pub fn pack_wheel_mods(

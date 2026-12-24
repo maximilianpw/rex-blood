@@ -29,31 +29,138 @@ pub fn local_server() -> rex.wire.Endpoint needs { std.sys.Env } fails { rex.wir
     rex.wire.Endpoint.default_local(runtime)
 }
 
-/// What `config.toml` holds, or why nothing in it can be used.
-@derive(Eq, Show)
-pub enum ConfigFile {
-    /// There is no file, which is fine.
-    Missing,
-    Read(rex.config.Parsed),
-    /// `why` is a sentence to show, with its place in the file if it has one.
-    Unusable { why: str },
-}
-
 /// More than any config a person writes.
 priv const MAX_FILE: u64 = 4_194_304
 
-pub fn read_config(path: str) -> ConfigFile needs { std.sys.Fs } {
-    try { .Read(rex.config.parse(std.sys.Fs.read_regular_bounded(path, MAX_FILE)?.to_str()?)?) } catch {
+/// What is at a path.
+@derive(Eq, Show)
+enum Contents {
+    Missing
+    Text(str)
+    /// `why` is a sentence to show.
+    Unreadable { why: str }
+}
+
+fn contents(path: str) -> Contents needs { std.sys.Fs } {
+    try { .Text(std.sys.Fs.read_regular_bounded(path, MAX_FILE)?.to_str()?) } catch {
         std.sys.IoError { kind: .NotFound, .. } => .Missing,
-        std.sys.IoError { .. } => .Unusable { why: "$path can't be read." },
-        std.Malformed { .. } => .Unusable { why: "$path isn't UTF-8 text." },
-        rex.config.SyntaxError { line, column, message } => .Unusable { why: "$path:$line:$column: $message" },
+        std.sys.IoError { .. } => .Unreadable { why: "$path can't be read." },
+        std.Malformed { .. } => .Unreadable { why: "$path isn't UTF-8 text." },
     }
 }
 
-/// One line for each problem in `parsed`, with its place in the file at `path`.
+/// The config in a file. A setting that can't be used keeps its value from `last`.
+fn read_config(last: rex.config.Parsed, found: Contents) -> rex.config.Parsed {
+    match found {
+        .Missing => rex.config.Parsed {},
+        .Text(text) => {
+            let parsed = rex.config.reload(last, text)
+            check_themes(mut parsed, last.config.appearance)
+            parsed
+        }
+        .Unreadable { why } => rex.config.Parsed { problems: [rex.config.Problem { line: 0, column: 0, path: "", message: why.clone() }], ..last.clone() },
+    }
+}
+
+/// Only rex.look knows which themes there are.
+priv fn check_themes(mut parsed: rex.config.Parsed, last: rex.config.Appearance) {
+    let places = parsed.theme_places.clone()
+    let named = parsed.config.appearance.clone()
+    parsed.config.appearance.dark_theme = known_theme(mut parsed, "appearance.dark_theme", places.dark, named.dark_theme, last.dark_theme)
+    parsed.config.appearance.light_theme = known_theme(mut parsed, "appearance.light_theme", places.light, named.light_theme, last.light_theme)
+    if named.terminal_theme is .Named(name) && rex.look.find(name) is .None {
+        let _ = known_theme(mut parsed, "appearance.terminal_theme", places.terminal, name, "")
+        parsed.config.appearance.terminal_theme = last.terminal_theme.clone()
+    }
+}
+
+priv fn known_theme(mut parsed: rex.config.Parsed, path: str, place: Option<rex.config.Place>, name: str, last: str) -> str {
+    let .Some(at) = place else { return name.clone() }
+    if rex.look.find(name) is .Some(_) { return name.clone() }
+    let near = rex.config.suggestion(name, [theme.id.clone() for theme in rex.look.themes()])
+    parsed.problems.push(rex.config.Problem { line: at.line, column: at.column, path: path.clone(), message: "There is no theme called $name.$near" })
+    last.clone()
+}
+
+/// One line for each problem in `parsed`, with its place in the file at `path` if it has one.
 pub fn problem_lines(path: str, parsed: rex.config.Parsed) -> Vec<str> {
-    [
-        "$path:${problem.line}:${problem.column}: ${problem.path}: ${problem.message}" for problem in parsed.problems
-    ]
+    [problem_line(path, problem) for problem in parsed.problems]
+}
+
+priv fn problem_line(path: str, problem: rex.config.Problem) -> str {
+    if problem.line == 0 { return problem.message.clone() }
+    let place = "$path:${problem.line}:${problem.column}"
+    if problem.path.is_empty() { "$place: ${problem.message}" } else { "$place: ${problem.path}: ${problem.message}" }
+}
+
+/// The config and the state as last read or written.
+struct Files {
+    paths: Paths
+    seen: Contents
+    parsed: rex.config.Parsed
+    state: rex.config.State
+    /// Why the state from before can't be used.
+    state_problem: Option<str>
+}
+
+/// Reads both files. What can't be used gives way to the defaults.
+fn Files.open(paths: Paths) -> Files needs { std.sys.Fs } {
+    let seen = contents(paths.config)
+    let (state, state_problem): (rex.config.State, Option<str>) = match contents(paths.state) {
+        .Missing => (rex.config.State {}, .None),
+        .Text(text) => (rex.config.read_state(text).state, .None),
+        .Unreadable { why } => (rex.config.State {}, .Some(why)),
+    }
+    Files { parsed: read_config(rex.config.Parsed {}, seen), paths: paths.clone(), seen, state, state_problem }
+}
+
+/// Reads the config file again and hands a new one to the app. `asked` answers even when nothing changed.
+fn Files.check(mut f: Files, mut app: App, asked: bool, now: u64) needs { std.sys.Fs, rex.link.Rex, rex.desktop.Desktop } {
+    let found = contents(f.paths.config)
+    if found == f.seen {
+        if asked { app.say("The config file hasn't changed.", .Info, now) }
+        return
+    }
+    f.parsed = read_config(f.parsed, found)
+    f.seen = found
+    app.set_config(f.parsed.clone(), now)
+    if asked && f.parsed.problems.is_empty() { app.say("The config file was read again.", .Success, now) }
+}
+
+/// Writes the state file, or says why it couldn't.
+fn Files.save(mut f: Files, state: rex.config.State) -> Option<str> needs { std.sys.Fs } {
+    f.state = state.clone()
+    try {
+        make_dirs(std.path.parent(f.paths.state) ?? "/")?
+        std.sys.Fs.write_atomic(f.paths.state, std.bytes.of_str(rex.config.write_state(state)))?
+        .None
+    } catch { std.sys.IoError { .. } => .Some("${f.paths.state} can't be written, so this change is lost when the window closes.") }
+}
+
+priv fn make_dirs(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(path)? { return }
+    make_dirs(std.path.parent(path) ?? "/")?
+    std.sys.Fs.create_dir(path)?
+}
+
+/// Remembers what the window looked like and showed when it closes.
+fn Files.keep(mut f: Files, app: App) needs { std.sys.Fs } {
+    let state = app.state.clone()
+    state.window = .Some(rex.config.WindowSize { width: app.width.to_u32(), height: app.height.to_u32() })
+    state.recent = [rex.config.Visit { host: visit.0.clone(), session_id: visit.1.clone() } for visit in app.client.history()]
+    let _ = f.save(state)
+}
+
+fn Files.label(f: Files) -> str { f.parsed.config.client.label.clone() ?? "window" }
+
+fn Files.info(f: Files) -> Info needs { std.sys.Fs } {
+    Info { config_path: f.paths.config.clone(), config_writable: is_writable(f.paths.config), state_path: f.paths.state.clone(), version: VERSION }
+}
+
+/// False for a link into the Nix store. A file that isn't there yet can be written.
+priv fn is_writable(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.close_quiet(std.sys.Fs.open_os(std.path.OsPath.from_str(path), .WriteOnly)?)
+        true
+    } catch { std.sys.IoError { kind, .. } => kind is .NotFound }
 }

@@ -15,6 +15,11 @@ pub struct Peer {
     unreadable: bool,
     attached: Vec<str>,
     requests: Vec<str>,
+    /// What reached a program as typed.
+    typed: Vec<str>,
+    /// Answers wait in `answers` until `let_go`, by socket.
+    holding: bool,
+    answers: Vec<(u64, str)>,
 }
 
 pub struct PeerSocket {
@@ -26,6 +31,8 @@ pub struct PeerSocket {
     /// On a terminal's socket: which stream it carries, and how much of that went out.
     stream: Option<u64>,
     streamed: u64,
+    /// The network loses everything both ways, and nobody is told.
+    deaf: bool,
 }
 
 pub struct PeerBlock { session: str, id: str, text: str }
@@ -34,7 +41,7 @@ pub struct PeerStream { token: u8, nonce: u64, block: str, bytes: Vec<u8>, kept:
 pub fn peer(blocks: [str]) -> Peer {
     let p = Peer {
         sockets: Vec.new(), blocks: Vec.new(), streams: Vec.new(), tickets: Vec.new(), next_secret: 1, seq: 0,
-        remembers: false, unreadable: false, attached: Vec.new(), requests: Vec.new(),
+        remembers: false, unreadable: false, attached: Vec.new(), requests: Vec.new(), typed: Vec.new(), holding: false, answers: Vec.new(),
     }
     for id in blocks { p.blocks.push(PeerBlock { session: "session:one", id: id.clone(), text: "" }) }
     p
@@ -134,6 +141,8 @@ pub fn Peer.on_text(mut p: Peer, i: u64, text: str) {
     let .Some(payload) = message.get_view("payload") else { assert false; return }
     let session = text_at(payload, "session_id")
     let block = text_at(payload, "block_id")
+    let waits_for_person = method == "client.action" && !text_at(payload, "action").contains(".")
+    if method == "client.action" && payload.get_view("args") is .Some(args) { p.typed.push(text_at(args, "data")) }
     let answer = match method {
         "session.bootstrap" => {
             p.attached.push("session:one")
@@ -170,7 +179,29 @@ pub fn Peer.on_text(mut p: Peer, i: u64, text: str) {
         }
         _ => "\"payload\":{\"echo\":\"$method\"}",
     }
-    p.frame(i, 1, std.bytes.of_str("{\"type\":\"response\",\"id\":\"$id\",\"seq\":${p.seq},$answer}"))
+    let response = "{\"type\":\"response\",\"id\":\"$id\",\"seq\":${p.seq},$answer}"
+    if waits_for_person || p.holding && method != "session.bootstrap" { p.answers.push((p.sockets[i].id, response)) } else { p.frame(i, 1, std.bytes.of_str(response)) }
+}
+
+/// Sends answer `k` of those that wait.
+pub fn Peer.let_go(mut p: Peer, k: u64) {
+    let .Some((socket, text)) = p.answers.try_remove(k) else { return }
+    if p.at(socket) is .Some(i) { p.frame(i, 1, std.bytes.of_str(text)) }
+}
+
+/// Someone closes the session and gets it back: its terminals run on, but nobody is attached to it.
+pub fn Peer.destroy_and_restore(mut p: Peer, session: str) {
+    p.attached.retain({ s => s != session })
+    p.event("{\"type\":\"session_destroyed\",\"payload\":{\"session_id\":\"$session\"}}")
+    for i in 0u64..p.sockets.len() {
+        let .Some(s) = p.sockets[i].stream else { continue }
+        let block = p.streams[s].block.clone()
+        if p.blocks.any({ b => b.id == block && b.session == session }) {
+            p.streams[s].kept = false
+            p.sockets[i].stream = .None
+            p.close_with(i, 4000, "block closed")
+        }
+    }
 }
 
 priv const EMPTY_VIEW: str = "{\"session_id\":\"session:one\",\"revision\":1,\"label\":\"one\",\"windows\":[]}"
@@ -237,6 +268,7 @@ pub fn Peer.reject(mut p: Peer, i: u64, reason: u8) {
 pub fn Peer.stream_on(mut p: Peer, most: u64) {
     for i in 0u64..p.sockets.len() {
         let .Some(s) = p.sockets[i].stream else { continue }
+        if p.sockets[i].deaf { continue }
         let from = p.sockets[i].streamed
         let to = std.num.min(p.streams[s].bytes.len(), from + most)
         if from == to { continue }
@@ -246,44 +278,125 @@ pub fn Peer.stream_on(mut p: Peer, most: u64) {
     }
 }
 
-/// What a window would show of one pane.
-pub struct Shown { id: PaneId, block: str, text: Vec<u8>, state: str, restores: u64 }
+/// What a window shows of one pane, and how much of what it was told it hasn't read.
+pub struct Shown { id: PaneId, block: str, text: Vec<u8>, state: str, restores: u64, unread: u64 }
 
-pub struct World { machine: Machine, peer: Peer, now: u64, shown: Vec<Shown>, log: Vec<Event> }
+pub struct World {
+    machine: Machine,
+    peer: Peer,
+    now: u64,
+    online: bool,
+    shown: Vec<Shown>,
+    log: Vec<Event>,
+    /// Snapshots wait in `undecoded` until `decode`.
+    busy: bool,
+    undecoded: Vec<Undecoded>,
+    /// The window reads nothing, and each byte counts as this many.
+    byte_weight: Option<u64>,
+    next_call: u64,
+}
 
 pub fn world(move peer: Peer) -> World {
     let identity = Identity { name: "rex-blood", version: "test", label: "" }
-    World { machine: Machine.new(HostId { raw: 1 }, "localhost", identity, .None, 7), peer: move peer, now: SECOND, shown: Vec.new(), log: Vec.new() }
+    World {
+        machine: Machine.new(HostId { raw: 1 }, "localhost", identity, .None, 7), peer: move peer, now: SECOND, online: false
+        shown: Vec.new(), log: Vec.new(), busy: false, undecoded: Vec.new(), byte_weight: .None, next_call: 1
+    }
 }
 
 pub fn World.attach(mut w: World, id: u64, session: str, block: str) {
-    w.shown.push(Shown { id: PaneId { raw: id }, block: block.clone(), text: Vec.new(), state: "", restores: 0 })
-    w.machine.command(.Attach { pane: PaneId { raw: id }, session: session.clone(), block: block.clone() }, w.now)
+    w.shown.push(Shown { id: PaneId { raw: id }, block: block.clone(), text: Vec.new(), state: "asked", restores: 0, unread: 0 })
+    w.command(.Attach { pane: PaneId { raw: id }, session: session.clone(), block: block.clone() })
+}
+
+/// Attaches pane `i` once more, which only does something after its end or a `Detach`.
+pub fn World.attach_again(mut w: World, i: u64) {
+    let (id, block) = (w.shown[i].id, w.shown[i].block.clone())
+    let session = "session:one"
+    for b in w.peer.blocks { if b.id == block { session = b.session.clone() } }
+    w.shown[i].state = "asked"
+    w.command(.Attach { pane: id, session, block })
+}
+
+pub fn World.command(mut w: World, move command: Command) {
+    w.machine.command(move command, w.now)
+    w.listen()
+}
+
+/// Sends a request that isn't about a pane. Returns its number.
+pub fn World.call(mut w: World, request: rex.wire.Request) -> u64 {
+    let id = w.next_call
+    w.next_call += 1
+    w.command(.Call { id, request: request.clone() })
+    id
+}
+
+/// Types the number of the request, which it returns.
+pub fn World.type_in(mut w: World, i: u64) -> u64 {
+    let id = w.next_call
+    w.next_call += 1
+    let args = "{\"data\":\"$id\"}"
+    let (pane, block) = (w.shown[i].id, w.shown[i].block.clone())
+    let request = try { rex.wire.ask.client_action("com.superlogical.terminal.write", args, .Key, "session:one", .Some(block), [], .None)? } catch {
+        std.json.Bad { .. } => {
+            assert false
+            return id
+        }
+    }
+    w.command(.Input { pane, id, request })
+    id
+}
+
+/// What became of request `id`, for as often as it was answered.
+pub fn World.answers(w: World, id: u64) -> Vec<str> {
+    let answers: Vec<str> = Vec.new()
+    for event in w.log {
+        let .Answered { id: other, result, .. } = event else { continue }
+        if other == id { answers.push(match result { .Ok(_) => "ok", .Err(.NotSent) => "not sent", .Err(.Lost) => "lost", .Err(_) => "refused" }) }
+    }
+    answers
 }
 
 pub fn World.drop_socket(mut w: World, i: u64) {
     let id = w.peer.sockets[i].id
     let _ = w.peer.sockets.try_remove(i)
     w.machine.on_closed(id, "", w.now)
+    w.listen()
+}
+
+pub fn World.decode(mut w: World, k: u64) needs { rex.native.Snapshots } {
+    let .Some(Undecoded { pane, attempt, snapshot }) = w.undecoded.try_remove(k) else { return }
+    w.machine.on_decoded(pane, attempt, try rex.native.Snapshots.decode(snapshot), w.now)
+    w.listen()
 }
 
 /// Lets time pass and moves bytes both ways, at most `most` at a time.
 pub fn World.advance(mut w: World, elapsed: u64, most: u64) needs { rex.native.Snapshots } {
     w.now += elapsed
+    if w.byte_weight is .None { for s in mut w.shown { s.unread = 0 } }
+    let unread: Vec<(PaneId, u64)> = Vec.new()
+    for s in w.shown { unread.push((s.id, s.unread * (w.byte_weight ?? 1))) }
+    w.machine.on_unread(unread, w.now)
     w.machine.on_tick(w.now)
+    w.machine.overdue.clear()
     for id in std.mem.replace(mut w.machine.dials, Vec.new()) {
-        w.peer.sockets.push(PeerSocket { id, from_client: Vec.new(), to_client: Vec.new(), upgraded: false, is_control: false, stream: .None, streamed: 0 })
+        w.peer.sockets.push(PeerSocket { id, from_client: Vec.new(), to_client: Vec.new(), upgraded: false, is_control: false, stream: .None, streamed: 0, deaf: false })
         w.machine.on_open(id, w.now)
     }
     w.peer.stream_on(most)
     let ids: Vec<u64> = Vec.new()
     for s in w.peer.sockets { ids.push(s.id) }
     for id in ids {
+        if w.peer.sockets.any({ s => s.id == id && s.deaf }) {
+            w.machine.sent(id, w.machine.unsent(id).len())
+            continue
+        }
         let unsent = w.machine.unsent(id)
         let up = unsent[..std.num.min(unsent.len(), most)].to_vec()
         w.machine.sent(id, up.len())
         w.peer.receive(id, up)
         let .Some(i) = w.peer.at(id) else { continue }
+        if !w.machine.reads(id) { continue }
         let count = std.num.min(w.peer.sockets[i].to_client.len(), most)
         let down = w.peer.sockets[i].to_client[..count].to_vec()
         w.peer.sockets[i].to_client.consume(count)
@@ -292,28 +405,60 @@ pub fn World.advance(mut w: World, elapsed: u64, most: u64) needs { rex.native.S
     for id in std.mem.replace(mut w.machine.closes, Vec.new()) {
         if w.peer.at(id) is .Some(i) { let _ = w.peer.sockets.try_remove(i) }
     }
+    let fresh = std.mem.replace(mut w.machine.undecoded, Vec.new())
+    for snapshot in move fresh { w.undecoded.push(move snapshot) }
+    w.listen()
+    while !w.busy && w.undecoded.len() > 0 { w.decode(0) }
+    assert w.owns_its_sockets()
+}
+
+pub fn World.listen(mut w: World) {
     let events = std.mem.replace(mut w.machine.events, Vec.new())
     for event in move events {
-        if event is .Pane { pane, event: pane_event } { w.show(pane, pane_event) }
+        match event {
+            .Pane { pane, event: pane_event } => w.show(pane, pane_event),
+            .Host { state, .. } => w.online = state is .Online(_),
+            _ => {}
+        }
         w.log.push(move event)
     }
 }
 
+/// Takes in what the window is told, in the only order that makes sense to it.
 pub fn World.show(mut w: World, id: PaneId, event: PaneEvent) {
     for i in 0u64..w.shown.len() {
         if w.shown[i].id != id { continue }
+        let before = w.shown[i].state.clone()
         match event {
             .Restored { vt, .. } => {
+                assert before == "attaching"
                 w.shown[i].text = vt.clone()
                 w.shown[i].state = "live"
                 w.shown[i].restores += 1
+                w.shown[i].unread += vt.len()
             }
-            .Output(bytes) => w.shown[i].text.push_bytes(bytes),
-            .Attaching => w.shown[i].state = "attaching",
-            .Interrupted => w.shown[i].state = "interrupted",
-            .Resumed => w.shown[i].state = "live",
-            .Ended { why } => w.shown[i].state = "ended $why",
-            .Resized(_) | .Exited { .. } => {}
+            .Output(bytes) => {
+                assert before == "live"
+                w.shown[i].text.push_bytes(bytes)
+                w.shown[i].unread += bytes.len()
+            }
+            .Resized(_) | .Exited { .. } => assert before == "live",
+            .Attaching => {
+                assert !before.starts_with("ended")
+                w.shown[i].state = "attaching"
+            }
+            .Interrupted => {
+                assert before == "live"
+                w.shown[i].state = "interrupted"
+            }
+            .Resumed => {
+                assert before == "interrupted"
+                w.shown[i].state = "live"
+            }
+            .Ended { why } => {
+                assert !before.starts_with("ended")
+                w.shown[i].state = "ended $why"
+            }
         }
     }
 }
@@ -337,4 +482,19 @@ pub fn World.is_complete(w: World) -> bool {
 pub fn World.is_right(w: World) -> bool {
     for s in w.shown { if s.state != "live" || str.from_utf8_lossy(s.text) != w.peer.text_of(s.block) { return false } }
     true
+}
+
+/// Whether each open socket still belongs to something.
+pub fn World.owns_its_sockets(w: World) -> bool {
+    let m = w.machine
+    w.peer.sockets.all({ s =>
+        s.id == m.control.socket || m.pane_on(s.id) is .Some(_) || m.closes.contains(s.id) || m.leaving.any({ l => l.socket == s.id })
+    })
+}
+
+/// Says goodbye, and whether nothing was left open.
+pub fn World.leaves_nothing(mut w: World) -> bool needs { rex.native.Snapshots } {
+    w.machine.leave(w.now)
+    w.run(15)
+    w.machine.has_left() && w.peer.sockets.is_empty() && w.machine.deadline() is .None
 }

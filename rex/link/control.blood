@@ -33,8 +33,8 @@ fn Machine.drop_control(mut m: Machine, now: u64) {
     m.early.clear()
     m.fail_calls()
     for i in 0u64..m.panes.len() {
-        if m.panes[i].phase is .AwaitingTicket { m.panes[i].phase = .Idle }
-        if m.panes[i].rebuild is .Some(_) { m.restart(i, "", now) }
+        if m.panes[i].phase is .AwaitingSession | .AwaitingTicket { m.panes[i].phase = .Idle }
+        if m.panes[i].contents is .Fetching { .. } { m.restart(i, "", now) }
     }
 }
 
@@ -48,28 +48,68 @@ fn Machine.answer(mut m: Machine, id: u64, move result: Result<std.json.Value, C
     m.events.push(.Answered { host: m.host, id, result: move result })
 }
 
-fn Machine.call(mut m: Machine, id: u64, request: rex.wire.Request) {
-    if !(m.control.phase is .Online) || m.control.ws.tx_view().len() > MAX_UNSENT {
+fn Machine.call(mut m: Machine, id: u64, request: rex.wire.Request, now: u64) {
+    if !(m.control.phase is .Online { .. }) || m.control.ws.tx_view().len() > MAX_UNSENT || m.calls.len() >= MAX_CALLS {
         m.answer(id, .Err(.NotSent))
     } else if request.payload.len() + request.method.len() + 128 > m.control.max_message {
         m.answer(id, .Err(.TooLong))
     } else {
-        m.ask(.Caller { id }, request)
+        m.ask(.Caller { id }, request, now)
     }
 }
 
 /// Only while the control socket is open.
-fn Machine.ask(mut m: Machine, move purpose: Purpose, request: rex.wire.Request) {
+fn Machine.ask(mut m: Machine, move purpose: Purpose, request: rex.wire.Request, now: u64) {
     let id = m.next_request
     m.next_request += 1
-    m.calls.push(InFlight { id, purpose: move purpose })
+    m.calls.push(InFlight { id, purpose: move purpose, sent_at: now, waits_for_person: waits_for_person(request) })
     m.say(rex.wire.frame_request(id, request))
+}
+
+/// Only an action from the server's configuration file can put a question to a person, who takes as
+/// long as it takes. There is no dot in the name of one.
+priv fn waits_for_person(request: rex.wire.Request) -> bool {
+    if request.method != "client.action" { return false }
+    let start = "{\"action\":\""
+    if !request.payload.starts_with(start) { return true }
+    let name = request.payload[start.len()..]
+    !name[..name.find("\"") ?? 0].contains(".")
 }
 
 fn Machine.say(mut m: Machine, text: str) {
     let sent: Result<(), http.WsError> = try { .Ok(m.control.ws.send_text(text, m.mask())?) } catch { e => .Err(e) }
-    // It fails only while the socket is closing. The end of the socket then settles every request.
+    // It fails only between the server's goodbye and the end of the `on_bytes` that brought it, which
+    // settles every request.
     let _ = sent
+}
+
+/// The request that is next to have waited too long for its answer, and when.
+fn Machine.next_lapse(m: Machine) -> Option<(u64, u64)> {
+    let next: Option<(u64, u64)> = .None
+    let person_first = false
+    for i in 0u64..m.calls.len() {
+        let call = m.calls[i]
+        if call.waits_for_person {
+            person_first = true
+            continue
+        }
+        // The server does what a person asks for in order, so the rest waits behind the question.
+        let since = if !(call.purpose is .Caller { .. }) { call.sent_at }
+            else if person_first { continue }
+            else { std.num.max(call.sent_at, m.person_at) }
+        if next is .Some((_, at)) && at <= since + ANSWER_TIMEOUT { continue }
+        next = .Some((i, since + ANSWER_TIMEOUT))
+    }
+    next
+}
+
+/// Forgets call `i`, which the server may still answer.
+fn Machine.lapse(mut m: Machine, i: u64, now: u64) {
+    let .Some(call) = m.calls.try_remove(i) else { return }
+    if call.purpose is .Caller { id } { m.answer(id, .Err(.Lost)) } else {
+        let silence = rex.wire.ServerError { code: "timeout", message: "The Rex server didn't answer.", status: 504 }
+        m.on_answer(call.purpose, 0, .Err(move silence), now)
+    }
 }
 
 fn Machine.on_control(mut m: Machine, move event: http.WsEvent, now: u64) {
@@ -114,16 +154,17 @@ fn Machine.on_frame(mut m: Machine, move frame: rex.wire.Frame, now: u64) {
             m.control.max_message = welcome.max_message_bytes
             m.control.phase = .Bootstrapping { until: now + REPLY_TIMEOUT }
             m.attached.clear()
-            m.ask(.Bootstrap, rex.wire.ask.bootstrap(m.preferred))
+            m.ask(.Bootstrap, rex.wire.ask.bootstrap(m.preferred), now)
         }
         .Event { seq, event } => match m.control.phase {
-            .Online => m.events.push(.Server { host: m.host, event: move event }),
+            .Online { .. } => m.on_event(move event),
             _ => m.early.push((seq, move event)),
         },
         .Answer { id, seq, result } => {
             for i in 0u64..m.calls.len() {
                 if m.calls[i].id != id { continue }
                 let .Some(call) = m.calls.try_remove(i) else { return }
+                if call.waits_for_person { m.person_at = now }
                 m.on_answer(call.purpose, seq, move result, now)
                 return
             }
@@ -146,17 +187,24 @@ fn Machine.on_answer(
         }),
         .Bootstrap => m.on_bootstrap(seq, move result, now),
         .AttachSession { session } => {
-            let refusal: Option<str> = if result is .Err(e) { .Some(e.message.clone()) } else { .None }
-            if refusal is .None { m.attached.push(session.clone()) }
+            if result is .Ok(_) { m.attached.push(session.clone()) }
             for i in 0u64..m.panes.len() {
-                if m.panes[i].session != session || !(m.panes[i].phase is .AwaitingTicket) { continue }
-                if refusal is .Some(why) { m.end(i, why) } else { m.ask_ticket(i) }
+                if m.panes[i].session != session || !(m.panes[i].phase is .AwaitingSession) { continue }
+                if result is .Err(e) { m.refuse(i, e, now) } else { m.ask_ticket(i, now) }
             }
         }
-        .Ticket { pane } => if m.pane_at(pane) is .Some(i) { m.on_ticket(i, result, now) },
-        .Contents { pane } => if m.pane_at(pane) is .Some(i) { m.on_contents(i, result, now) },
+        .Ticket { pane, attempt } => if m.pane_at(pane, attempt) is .Some(i) { m.on_ticket(i, result, now) },
+        .Contents { pane, attempt } => if m.pane_at(pane, attempt) is .Some(i) { m.on_contents(i, result, now) },
     }
 }
+
+fn Machine.on_event(mut m: Machine, move event: rex.wire.Event) {
+    if event is .SessionDestroyed { session_id } { m.left_session(session_id) }
+    m.events.push(.Server { host: m.host, event: move event })
+}
+
+/// The server no longer counts this client as attached to `session`, even if it still exists.
+fn Machine.left_session(mut m: Machine, session: str) { m.attached.retain({ s => s != session }) }
 
 fn Machine.on_bootstrap(mut m: Machine, seq: u64, move result: Result<std.json.Value, rex.wire.ServerError>, now: u64) {
     let start = match move result {
@@ -173,13 +221,14 @@ fn Machine.on_bootstrap(mut m: Machine, seq: u64, move result: Result<std.json.V
     }
     if start.selected is .Some(view) { m.attached.push(view.session_id.clone()) }
     for view in start.attached { m.attached.push(view.session_id.clone()) }
-    m.control.phase = .Online
+    m.control.phase = .Online { pulse: Pulse.new(now) }
     m.control.failures = 0
     m.emit(.Online(move start))
-    for (at, event) in std.mem.replace(mut m.early, Vec.new()) {
-        if at > seq { m.events.push(.Server { host: m.host, event: move event }) }
+    let early = std.mem.replace(mut m.early, Vec.new())
+    for (at, event) in move early {
+        if at > seq { m.on_event(move event) }
     }
     for i in 0u64..m.panes.len() {
-        if m.panes[i].phase is .Idle { m.ask_ticket(i) }
+        if m.panes[i].phase is .Idle { m.ask_ticket(i, now) }
     }
 }
