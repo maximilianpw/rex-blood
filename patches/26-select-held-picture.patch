@@ -1,0 +1,68 @@
+Terminal: PaneState.held_text and held_top_row, for a selection made while a program holds output back (mode
+2026): it covers what is on show, not what was written since.
+
+diff -ru a/pkg/ui/terminal/session.blood b/pkg/ui/terminal/session.blood
+--- a/pkg/ui/terminal/session.blood
++++ b/pkg/ui/terminal/session.blood
+@@ -873,6 +873,36 @@
+     }
+ }
+ 
++/// How many rows the history has lost since the picture on show, while a program holds back a newer one.
++priv fn se_held_shift(state: PaneState) -> Option<u64> {
++    if (state.sync_hold_since_ns is .None) || state.term.modes.screen != state.snap.screen || state.term.cols() != state.snap.size.cols { return .None }
++    .Some(se_screen_evicted_rows(state.term).saturating_sub(state.snap_evicted_rows))
++}
++
++/// The number that the first row on show has in the terminal now, while a program holds back a newer picture.
++pub fn PaneState.held_top_row(state: PaneState) -> Option<u64> {
++    let .Some(shift) = se_held_shift(state) else { return .None }
++    .Some(rn_viewport_abs_row(state.snap, 0u64).saturating_sub(shift))
++}
++
++/// What a selection covers in the picture on show, while a program holds back a newer one. `.None` when it holds
++/// nothing back, and when part of the selection isn't on the screen.
++pub fn PaneState.held_text(state: PaneState, sel: vt.Selection) -> Option<str> {
++    let .Some(shift) = se_held_shift(state) else { return .None }
++    let top: u64 = rn_viewport_abs_row(state.snap, 0u64)
++    let (start, end) = sel.ordered()
++    let (first, last) = (start.abs_row + shift, end.abs_row + shift)
++    if first < top || last >= top + state.snap.rows.len() { return .None }
++    if sel.kind is vt.SelectionKind.Line {
++        let (from, to) = rn_line_sel_bounds(state.snap, state.snap_top_continued, first, last)
++        let whole: vt.Selection = vt.Selection { anchor: vt.AbsPoint.new(from, 0u64), focus: vt.AbsPoint.new(to, state.snap.size.cols - 1u64), kind: .Char }
++        return .Some(se_extract_snapshot_selection(state, whole))
++    }
++    let anchor: vt.AbsPoint = vt.AbsPoint.new(sel.anchor.abs_row + shift, sel.anchor.col)
++    let focus: vt.AbsPoint = vt.AbsPoint.new(sel.focus.abs_row + shift, sel.focus.col)
++    .Some(se_extract_snapshot_selection(state, vt.Selection { anchor, focus, kind: sel.kind }))
++}
++
+ priv fn se_is_prefillable_find_query(text: str) -> bool {
+     let n: u64 = text.len()
+     n >= 1u64
+diff -ru a/pkg/ui/terminal/session_tests.blood b/pkg/ui/terminal/session_tests.blood
+--- a/pkg/ui/terminal/session_tests.blood
++++ b/pkg/ui/terminal/session_tests.blood
+@@ -2355,3 +2355,21 @@
+         assert found == (if wanted { .Some(LinkTarget.Url("https://good.example")) } else { .None })
+     }
+ }
++
++test "While output is held back, a selection reads the picture on show" {
++    let s: PaneState = PaneState.new(2u64, 10u64, .Dark)
++    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
++    set_feed_str(mut s, "one\r\ntwo\r\nSAFE TEXT", 1u64, mut actions)
++    let word: vt.Selection = vt.Selection { anchor: vt.AbsPoint.new(2u64, 0u64), focus: vt.AbsPoint.new(2u64, 3u64), kind: .Char }
++    assert s.held_text(word) == .None && s.held_top_row() == .None
++    set_feed_str(mut s, "\x1b[?2026h\rDIFFERENT\r\nmore", 2u64, mut actions)
++    assert s.held_top_row() == .Some(1)
++    assert s.held_text(word) == .Some("SAFE")
++    assert s.held_text(vt.Selection { kind: .Line, ..word }) == .Some("SAFE TEXT")
++    assert s.held_text(vt.Selection { anchor: vt.AbsPoint.new(0u64, 0u64), ..word }) == .None
++    set_feed_str(mut s, "\x1b[3J", 3u64, mut actions)
++    assert s.held_top_row() == .Some(0)
++    assert s.held_text(vt.Selection { anchor: vt.AbsPoint.new(0u64, 0u64), focus: vt.AbsPoint.new(0u64, 3u64), kind: .Char }) == .Some("SAFE")
++    set_feed_str(mut s, "\x1b[?2026l", 4u64, mut actions)
++    assert s.held_text(word) == .None
++}

@@ -130,6 +130,19 @@ programs.
 The server's terminal has already answered every query a program made, so whatever Blood's `vt` wants to
 reply is dropped.
 
+Copy mode, Find and a drag know rows by number. `Screen.lost_rows` tells how far the numbers moved up because rows
+left the history. `vt.Terminal.renumbered` counts what gives every number another row: the other screen, a reset,
+another width. The first two end copy mode and a drag, also when a program is back within one piece of output. After
+all three Find hides its marks until it has searched again.
+
+History out of sight is compressed while nothing happens, and reading one cell of a compressed page unpacks all of
+it. What reads more than a few cells there has to unpack the history first, as `Screen.steered` and
+`Screen.unpack_line` do.
+
+An address is shown to a person through `rex.screen.shown_address`, in the line below a terminal and in the question
+before an unusual link. The host that will be asked is always in it, and what stands before an `@` is left out unless
+it is a plain user name.
+
 ## What is on show
 
 `rex.client.Client` is the application without its window. The window tells it what a person did and what
@@ -264,8 +277,8 @@ all of them have said what they have.
 
 ## Files
 
-A pasted image, and files that are pasted, dropped or chosen, go to the host of the pane, which types their paths
-there. `rex.app` (`transfers.blood`) asks for a ticket when the worker is ready for the next file, since one lasts
+A terminal on this computer gets the paths of files that are pasted, dropped or chosen. A pasted image, and files for a
+terminal on another host, go to that host, which types their paths there. `rex.app` (`transfers.blood`) asks for a ticket when the worker is ready for the next file, since one lasts
 60 seconds, and `rex.transfer` carries the bytes. A transfer remembers its terminal by its `Spot`, because a pane can be
 given up or its tab moved to another session before the last file has gone.
 

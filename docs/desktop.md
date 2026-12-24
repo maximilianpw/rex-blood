@@ -9,7 +9,8 @@ to the compositor. Hyprland does it with `misc.focus_on_activate = true`, Sway w
 ## A drop-down terminal
 
 The official client's quick terminal is a job for the compositor on Wayland. Give a window an app ID of its own with
-`rex-blood --app-id NAME`, and let the compositor show and hide it. In Hyprland's `hyprland.lua`:
+`rex-blood --app-id NAME`, and let the compositor show and hide it. Such a window doesn't change the size and the
+session that the next ordinary one starts with. In Hyprland's `hyprland.lua`:
 
 ```lua
 hl.window_rule({
