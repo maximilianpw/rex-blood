@@ -1,0 +1,117 @@
+namespace rex.client
+
+fn a_prompt(id: str) -> rex.wire.Prompt {
+    rex.wire.Prompt { call_id: id.clone(), title: "Which \u{202e}branch?", placeholder: "", confirm: "", kind: .Pick { items: [rex.wire.PromptItem { id: "1", title: "main", subtitle: "", detail: "", selected: false }], multiple: false, allow_other: false } }
+}
+
+test "a question is asked once and answered once" {
+    provide { rex.link.Rex.Memory } {
+        let w = world(two_panes())
+        w.effects = []
+        w.happen(0, .PromptRequested(a_prompt("q1")))
+        assert w.effects.any({ effect => effect is .Ask { prompt, .. } && prompt.call_id == "q1" && prompt.title == "Which branch?" })
+        w.log = []
+        w.client.answer("q1", .Chosen(["1"]), w.now)
+        w.client.answer("q1", .Chosen(["1"]), w.now)
+        w.run()
+        let sent = w.asked("client.reply")
+        assert sent.len() == 1 && sent[0].contains("\"call_id\":\"q1\"") && sent[0].contains("[\"1\"]")
+        w.happen(0, .PromptRequested(a_prompt("q2")))
+        w.client.answer("q2", .Cancelled, w.now)
+        w.happen(0, .PromptRequested(a_prompt("q3")))
+        w.client.answer("q3", .NotSupported, w.now)
+        w.run()
+        let replies = w.asked("client.reply")
+        assert replies.len() == 2 && replies[0].contains("q2") && replies[1].contains("not_supported")
+    }
+}
+
+test "a question that ends elsewhere, or with its connection, is taken away" {
+    provide { rex.link.Rex.Memory } {
+        let w = world(two_panes())
+        w.happen(0, .PromptRequested(a_prompt("q1")))
+        w.happen(0, .PromptRequested(a_prompt("q2")))
+        w.effects = []
+        w.happen(0, .PromptEnded { call_id: "q1" })
+        assert w.effects.contains(.AskEnded { call_id: "q1" })
+        w.log = []
+        w.client.answer("q1", .Chosen(["1"]), w.now)
+        w.run()
+        assert w.asked("client.reply").is_empty()
+        w.disconnect(0)
+        assert w.effects.contains(.AskEnded { call_id: "q2" })
+    }
+}
+
+test "a question of a kind nobody knows is refused, not left open" {
+    provide { rex.link.Rex.Memory } {
+        let w = world(two_panes())
+        w.log = []
+        w.happen(0, .PromptUnknown { call_id: "q9" })
+        let sent = w.asked("client.reply")
+        assert sent.len() == 1 && sent[0].contains("not_supported") && sent[0].contains("q9")
+    }
+}
+
+fn perform(action: str, args: str, session: Option<str>) -> rex.wire.Event {
+    .PerformRequested(rex.wire.Perform { call_id: "p1", action: action.clone(), args: args.clone(), session_id: session.clone(), block_id: .None, requester: "client:other" })
+}
+
+test "other programs run actions here only when the config lets them" {
+    provide { rex.link.Rex.Memory } {
+        let w = world(three_tabs())
+        w.log = []
+        w.happen(0, perform("client.tab.next", "{}", .None))
+        assert w.window() == "w1"
+        assert w.asked("client.reply")[0].contains("refused")
+        let open = setup(["desk"])
+        open.hosts[0].remote_control = true
+        w.client.configure(open, w.now, mut w.effects)
+        w.run()
+        w.log = []
+        w.happen(0, perform("client.tab.next", "{}", .None))
+        assert w.window() == "w2"
+        assert w.asked("client.reply")[0].contains("\"result\":null")
+        w.happen(0, perform("client.fly", "{}", .None))
+        assert w.asked("client.reply")[0].contains("not_supported")
+        w.happen(0, perform("client.go_back", "{}", .None))
+        // An action about a session goes to the session it names.
+        w.happen(0, perform("pane.split.right", "{}", .Some("notes")))
+        assert w.client.shown() is .Session { session: "notes", .. }
+        assert w.client.panes().len() == 2
+    }
+}
+
+test "an action on this computer calls other hosts through the window, and no other host may" {
+    provide { rex.link.Rex.Memory } {
+        let w = two_configs()
+        w.log = []
+        let there = "${w.servers[1].host.raw}"
+        w.servers[1].answers = [("session.view", "{\"fine\":true}")]
+        w.happen(0, .CallRequested(rex.wire.ForeignCall { call_id: "f1", server: there.clone(), method: "session.view", args: "{\"session_id\":\"build\"}" }))
+        let asked = w.asked("")
+        assert asked[0] == "session.view {\"session_id\":\"build\"}"
+        assert asked[1].starts_with("client.reply") && asked[1].contains("{\"fine\":true}")
+        w.servers[1].answers = []
+        w.servers[1].broken = [("session.view", "no")]
+        w.happen(0, .CallRequested(rex.wire.ForeignCall { call_id: "f2", server: there.clone(), method: "session.view", args: "{}" }))
+        assert w.asked("client.reply")[0].contains("\"message\":\"no\"")
+        w.happen(0, .CallRequested(rex.wire.ForeignCall { call_id: "f3", server: "99", method: "session.view", args: "{}" }))
+        assert w.asked("client.reply")[0].contains("That host isn't connected.")
+        let here = "${w.servers[0].host.raw}"
+        w.happen(1, .CallRequested(rex.wire.ForeignCall { call_id: "f4", server: here, method: "session.view", args: "{}" }))
+        let refused = w.asked("")
+        assert refused.len() == 1 && refused[0].contains("refused")
+    }
+}
+
+test "arguments that aren't JSON are said to be wrong" {
+    provide { rex.link.Rex.Memory } {
+        let w = world(two_panes())
+        w.log = []
+        w.client.invoke("tidy", "{oops", w.now, mut w.effects)
+        w.run()
+        assert w.asked("client.action").is_empty()
+        assert w.said() == ["The arguments for tidy can't be read."]
+    }
+}
