@@ -9,8 +9,9 @@ priv const FILE_CHECK: u64 = 1_000_000_000
 /// How long the first frame waits for the desktop to say whether it is light or dark.
 priv const SCHEME_WAIT: u64 = 100_000_000
 
-/// Shows the window until it closes. Every session on every server keeps running.
-pub fn run_window(server: Option<rex.wire.Endpoint>, paths: Paths) -> u8
+/// Shows the window until it closes. Every session on every server keeps running. `options` are what another window of
+/// this program is started with.
+pub fn run_window(server: Option<rex.wire.Endpoint>, paths: Paths, app_id: str, options: Vec<str>) -> u8
     needs {
         rex.native.Snapshots, rex.native.WindowWakeSys, ui.WindowHost, ui.LinuxHost, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Poll, std.sys.Net
         std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Process, std.os.Libc, std.tasks.Tasks
@@ -19,7 +20,7 @@ pub fn run_window(server: Option<rex.wire.Endpoint>, paths: Paths) -> u8
 {
     let files = Files.open(paths)
     let size = files.state.window ?? rex.config.WindowSize { width: 1280, height: 800 }
-    let .Some(window) = Window.open(size.width.to_f32(), size.height.to_f32(), true) else {
+    let .Some(window) = Window.open(size.width.to_f32(), size.height.to_f32(), true, app_id) else {
         std.sys.Stdio.eprintln("rex-blood can't open a window here. It needs Wayland or X11, and Vulkan.")
         return 1
     }
@@ -39,7 +40,7 @@ pub fn run_window(server: Option<rex.wire.Endpoint>, paths: Paths) -> u8
             let second = fork { rex.link.help(links.share(), caller) }
             let third = fork { rex.link.help(links.share(), caller) }
             let desktop = fork { rex.desktop.work(desk.share(), caller) }
-            provide { rex.link.Rex.Live(links), rex.desktop.Desktop.Live(desk) } { live(mut window, mut files, server, name) }
+            provide { rex.link.Rex.Live(links), rex.desktop.Desktop.Live(desk) } { live(mut window, mut files, server, name, options) }
             links.close()
             desk.close()
             let _ = worker.join()
@@ -54,7 +55,7 @@ pub fn run_window(server: Option<rex.wire.Endpoint>, paths: Paths) -> u8
     0
 }
 
-priv fn live(mut window: Window, mut files: Files, server: Option<rex.wire.Endpoint>, client_name: str)
+priv fn live(mut window: Window, mut files: Files, server: Option<rex.wire.Endpoint>, client_name: str, options: Vec<str>)
     needs { ui.WindowHost, ui.LinuxHost, rex.link.Rex, rex.desktop.Desktop, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio }
 {
     let config = rex.config.apply(files.parsed.config, files.parsed.set, files.state)
@@ -63,6 +64,7 @@ priv fn live(mut window: Window, mut files: Files, server: Option<rex.wire.Endpo
     let now = std.sys.Clock.now()
     let app = App.new(Start { config_file: files.parsed.clone(), state: files.state.clone(), dark, width: window.width, height: window.height, server: server.clone(), info: files.info(client_name) }, look, now)
     app.faces = window.faces
+    window.options = options.clone()
     if missing is .Some(why) { app.say(why, .Warning, now) }
     if files.state_problem is .Some(why) { app.say(why, .Warning, now) }
     let next_check = now + FILE_CHECK
@@ -88,7 +90,7 @@ priv fn live(mut window: Window, mut files: Files, server: Option<rex.wire.Endpo
     }
     app.leave()
     for terminal in mut app.terminals { terminal.screen.release(mut window.host) }
-    if files.keep(app) is .Some(why) { std.sys.Stdio.eprintln(why) }
+    if files.keep(app, window.plain) is .Some(why) { std.sys.Stdio.eprintln(why) }
 }
 
 /// The desktop answers within a few milliseconds. A first frame before that could be in the wrong theme.
@@ -122,10 +124,23 @@ fn Window.run_errands(mut w: Window, mut app: App, mut files: Files, now: u64)
                 .SaveState => if files.save(app.state) is .Some(why) { app.say(why, .Warning, now) }
                 .ReadConfig => files.check(mut app, true, now),
                 .Open(address) => w.open_address(address, now),
+                .OpenWindow => {
+                    // The new window reads the state file to show what this one does, at the same size.
+                    if files.keep(app, w.plain) is .Some(why) { app.say(why, .Warning, now) }
+                    rex.desktop.Desktop.new_window(own_program(), w.options)
+                }
                 .ComeForward(token) => { let _ = w.host.activate(token) }
             }
         }
     }
+}
+
+priv const OWN_PROGRAM: str = "/proc/self/exe"
+
+/// The link itself still starts a program whose file has gone since, but under the name "exe".
+priv fn own_program() -> str needs { std.sys.Fs } {
+    let path = std.sys.Fs.read_link(OWN_PROGRAM) catch { std.sys.IoError { .. } => return OWN_PROGRAM.clone() }
+    if std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false } { path } else { OWN_PROGRAM.clone() }
 }
 
 /// How long an address waits for a token.
