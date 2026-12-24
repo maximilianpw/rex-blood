@@ -41,10 +41,10 @@ fn Client.invoke_here(
     }
     if kind == .Block && c.focused_pane() is .Some(pane) && c.pane_at(pane) is .Some(p) && c.takes_input(p) {
         // Its place is among the keys typed before it.
-        c.send_input(p, .Action { action: action.clone() }, move request)
+        c.send_input(p, .Action { action: action.clone(), from: c.here(), moves: c.moves }, move request)
         return
     }
-    let _ = c.ask(at, .Action { action: action.clone() }, move request)
+    let _ = c.ask(at, .Action { action: action.clone(), from: c.here(), moves: c.moves }, move request)
 }
 
 /// This computer's server, when its init.lua has the action and the session is on another host.
@@ -65,8 +65,17 @@ priv fn Client.other_servers(c: Client) -> Vec<rex.wire.ask.OtherServer> {
     servers
 }
 
-/// An action can ask the client to do things afterwards.
-fn Client.on_action(mut c: Client, i: u64, action: str, result: Result<std.json.Value, rex.link.CallError>, now: u64) needs { rex.link.Rex } {
+/// An action can ask the client to do things afterwards. "This pane" is the one it was started in: what
+/// closes, closes that one, and the rest is left out once the person or the pane has gone elsewhere.
+fn Client.on_action(
+    mut c: Client,
+    i: u64,
+    action: str,
+    from: Option<Here>,
+    moves: u64,
+    result: Result<std.json.Value, rex.link.CallError>,
+    now: u64,
+) needs { rex.link.Rex } {
     let answer = match result {
         .Ok(value) => value
         .Err(error) => {
@@ -75,11 +84,40 @@ fn Client.on_action(mut c: Client, i: u64, action: str, result: Result<std.json.
         }
     }
     let queued = try { rex.wire.read_client_actions(answer)? } catch { rex.wire.Malformed { .. } => return }
+    let left_out = false
+    let moved_itself = false
     for next in queued {
-        if rex.keys.Command.parse(next.action, next.args) is .Some(command) { c.perform(move command, now) } else {
+        let .Some(command) = rex.keys.Command.parse(next.action, next.args) else {
             c.say(.Warning, "${c.action_title(i, action)} asked for ${rex.model.clean_text(next.action, 80)}, which rex-blood can't do.")
+            continue
         }
+        let before = c.moves
+        if !is_about_focus(command) { c.perform(command, now) } else if moved_itself {
+            if c.waits(command) { let _ = c.keep_ahead(.Command(command)) } else { c.perform(command, now) }
+        } else if is_closing(command) {
+            if c.closing_from(from, command) is .Some(what) { c.effects.push(.Close(what)) } else { left_out = true }
+        } else if c.is_still_at(from, moves) { c.perform(command, now) } else { left_out = true }
+        moved_itself = moved_itself || c.moves != before
     }
+    if left_out { c.say(.Info, "${c.action_title(i, action)} left something out, because the pane it was started in isn't on show any more.") }
+}
+
+priv fn Client.closing_from(c: Client, from: Option<Here>, command: rex.keys.Command) -> Option<Closing> {
+    let .Some(here) = from else { return .None }
+    let what = here.closing(command)?
+    if c.place_of(what) is .Some(_) { .Some(what) } else { .None }
+}
+
+/// Whether "this pane" still means what it did when the person was at `from`.
+priv fn Client.is_still_at(c: Client, from: Option<Here>, moves: u64) -> bool {
+    if c.here() == from { return true }
+    let .Some(here) = from else { return false }
+    let .Some(i) = c.host_at(here.host) else { return false }
+    let .Some(j) = c.session_at(i, here.session) else { return false }
+    let .Some(view) = c.shown_view(i, j) else { return false }
+    let has_block = match here.block { .Some(block) => find_block(view, block) is .Some(_), .None => true }
+    let has_tab = match here.window { .Some(window) => tab_index(view, window) is .Some(_), .None => true }
+    c.moves == moves && has_block && has_tab
 }
 
 priv fn Client.action_title(c: Client, i: u64, action: str) -> str {
@@ -89,36 +127,105 @@ priv fn Client.action_title(c: Client, i: u64, action: str) -> str {
     rex.model.clean_text(action, 80)
 }
 
-/// Another program asks this window to run one of its actions, as `rex do` does.
+/// Another program asks this window to run one of its actions, as `rex do` does. Everything it names is
+/// looked up before it hears that the action ran.
 fn Client.on_perform(mut c: Client, i: u64, perform: rex.wire.Perform, now: u64) needs { rex.link.Rex } {
-    let refusal = c.refusal(i, perform)
-    if refusal is .Some((code, why)) {
+    let refused = c.refusal(i, perform)
+    if refused is .Some((code, why)) {
         let _ = c.ask(i, .Nothing, rex.wire.ask.reply_error(perform.call_id, code, why))
         return
     }
     let done = try { rex.wire.ask.reply_result(perform.call_id, "null")? } catch { std.json.Bad { .. } => return }
     let _ = c.ask(i, .Nothing, move done)
-    let host = c.hosts[i].id
-    if perform.session_id is .Some(session) && !is_about_window(perform.action) { c.go_to(host, session, .None, perform.block_id, now) }
-    if rex.keys.Command.parse(perform.action, perform.args) is .Some(command) { c.perform(move command, now) }
+    let .Some(command) = rex.keys.Command.parse(perform.action, perform.args) else { return }
+    if !is_about_window(perform.action) && c.target_of(i, perform) is .Ok(.Some(target)) {
+        if is_closing(command) {
+            if target.closing(command) is .Some(what) { c.effects.push(.Close(what)) }
+            return
+        }
+        c.go_to(target.host, target.session, .None, perform.block_id, now)
+    }
+    if c.waits(command) { let _ = c.keep_ahead(.Command(command)) } else { c.perform(command, now) }
 }
 
 /// Such an action means the same wherever it was asked for.
 priv fn is_about_window(action: str) -> bool {
     for known in rex.keys.catalogue() {
-        if known.name == action { return !(known.category == "Pane" || known.category == "Tab" || known.category == "Session") }
+        if known.name == action { return !(known.category == "Pane" || known.category == "Tab" || known.category == "Session") && action != "client.close" }
     }
     true
 }
 
+/// The place that an action names, or `.None` when it names none. Fails with what isn't there.
+priv fn Client.target_of(c: Client, i: u64, perform: rex.wire.Perform) -> Result<Option<Here>, str> {
+    let named = rex.model.clean_text(perform.session_id ?? "", 100)
+    let block = perform.block_id.clone()
+    let at: Option<u64> = if perform.session_id is .Some(session) { c.session_at(i, session) } else if block is .Some(wanted) {
+        c.hosts[i].sessions.find_index { s => s.shown is .Some(view) && find_block(view, wanted) is .Some(_) }
+    } else { return .Ok(.None) }
+    let .Some(j) = at else {
+        return .Err(if named.is_empty() { "There is no pane with the ID ${rex.model.clean_text(block ?? "", 100)}." } else { "There is no session with the ID $named." })
+    }
+    let here = Here { host: c.hosts[i].id, session: c.hosts[i].sessions[j].id.clone() }
+    let .Some(view) = c.shown_view(i, j) else { return .Err("The session ${c.hosts[i].sessions[j].name()} is still being read. Try again in a moment.") }
+    if block is .Some(wanted) {
+        let .Some((t, _, _)) = find_block(view, wanted) else { return .Err("There is no pane with the ID ${rex.model.clean_text(wanted, 100)} in that session.") }
+        here.window = .Some(view.tabs[t].window_id.clone())
+        here.block = .Some(wanted.clone())
+    } else if active_tab(view) is .Some(t) {
+        here.window = .Some(view.tabs[t].window_id.clone())
+        here.block = view.tabs[t].focused_block_id.clone()
+    }
+    .Ok(.Some(here))
+}
+
+/// Why an action can't run, as a code of the protocol and a sentence.
 priv fn Client.refusal(c: Client, i: u64, perform: rex.wire.Perform) -> Option<(str, str)> {
     if !c.hosts[i].remote_control { return .Some(("refused", "This window doesn't let other programs run its actions. Its config can allow it with client.remote_control.")) }
     let .Some(command) = rex.keys.Command.parse(perform.action, perform.args) else {
         return .Some(("not_supported", "rex-blood has no action ${perform.action} that takes these arguments."))
     }
-    let elsewhere = perform.session_id is .Some(session) && c.session_at(i, session) is .Some(_)
-    if !elsewhere && !c.can(command) { return .Some(("refused", "There is nothing for ${perform.action} to act on now.")) }
+    let target = match c.target_of(i, perform) {
+        .Ok(found) => found
+        .Err(why) => return .Some(("refused", why))
+    }
+    let place = if is_about_window(perform.action) || target.is_none() { c.here() } else { target }
+    let nothing = "There is nothing for ${perform.action} to act on now."
+    if !c.able_at(place).allows(command) { return .Some(("refused", nothing)) }
+    if c.missing(command) is .Some(why) { return .Some(("refused", why)) }
+    if command is .SendKey { .. } | .ClearPane && !c.is_live_at(place) { return .Some(("refused", "That terminal isn't open in this window now, so nothing can be sent to it.")) }
     .None
+}
+
+/// What the arguments of a command name that isn't there.
+priv fn Client.missing(c: Client, command: rex.keys.Command) -> Option<str> {
+    match command {
+        .SelectSession { session_id, window_id } => {
+            let .Some((i, j)) = c.find_session(session_id) else { return .Some("There is no session with the ID ${rex.model.clean_text(session_id, 100)}.") }
+            let window = window_id.clone()?
+            let there = c.shown_view(i, j) is .Some(view) && tab_index(view, window) is .Some(_)
+            if there { .None } else { .Some("There is no tab with the ID ${rex.model.clean_text(window, 100)} in that session.") }
+        }
+        .EnterMode { name, .. } => if c.has_mode(name) { .None } else { .Some("There is no key mode called ${rex.model.clean_text(name, 40)}.") }
+        .ReconnectHost { host: .Some(name) } => {
+            if c.hosts.any({ host => host.name == name || host.address() == name }) { .None } else { .Some("There is no host called ${rex.model.clean_text(name, 64)}.") }
+        }
+        _ => .None
+    }
+}
+
+priv fn Client.has_mode(c: Client, name: str) -> bool {
+    let probe = rex.keys.Matcher.new()
+    try {
+        probe.enter(c.table(), name, false)?
+        true
+    } catch { rex.keys.UnknownMode { .. } => false }
+}
+
+priv fn Client.is_live_at(c: Client, place: Option<Here>) -> bool {
+    let .Some(here) = place else { return false }
+    let .Some(block) = here.block else { return false }
+    c.pane_of(here.host, block) is .Some(p) && c.takes_input(p)
 }
 
 /// An action that runs on this computer calls another host through this client. Only this computer's
