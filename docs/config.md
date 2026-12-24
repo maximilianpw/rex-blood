@@ -96,7 +96,7 @@ Every setting can be written under its table or in one line: `[font]` and then `
 | `tabs.position` | `"sidebar"` | "sidebar" or "top" | Tabs in the sidebar or along the top. |
 | `tabs.icon_count` | `1` | a whole number from 0 to 5 | How many program icons a tab shows. |
 | `tabs.icon_color` | `"never"` | "never" or "always" | `never` keeps the icons in one colour. |
-| `tabs.new_tab_directory` | `"inherit"` | "inherit" or "home" | A new tab starts in the focused pane's directory or in your home directory. |
+| `tabs.new_tab_directory` | `"inherit"` | "inherit", "home" or a folder's whole path, such as "~/src" | A new tab or pane starts in the focused pane's directory, in your home directory or in this folder. `~` is your home on the host. Where the folder doesn't exist, it starts at home. |
 | `tabs.prefer_generated_titles` | `true` | true or false | Names a tab after its program and folder instead of the title that the shell set. |
 | `tabs.closing_last` | `"keep_session"` | "keep_session" or "close_session" | What happens to a session when its last tab closes or the last program in it ends. |
 | `tabs.fill_width` | `false` | true or false | Tabs along the top share the whole width. |
@@ -556,7 +556,7 @@ programs.rex-blood.settings.shortcuts.bindings = lib.mkAfter [
 | `sidebar_open`, `sidebar_width` | `sidebar.open`, `sidebar.width` |
 | `vertical_tabs = true` | `tabs.position = "sidebar"` |
 | `interface.tab_icon_count`, `interface.tab_icon_color` | `tabs.icon_count`, `tabs.icon_color` |
-| `terminal.new_tab_cwd` | `tabs.new_tab_directory` |
+| `terminal.new_tab_cwd`, or `terminal.new_tab_cwd_path` if that is `"custom"` | `tabs.new_tab_directory` |
 | `generated_titles` | `tabs.prefer_generated_titles` |
 | `pane_density`, `pane_header`, `pane_padding` | `panes.density`, `panes.headers`, `panes.padding` |
 | `interface.pane_padding_vertical` | `panes.padding_vertical` |
