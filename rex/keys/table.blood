@@ -1,7 +1,14 @@
 namespace rex.keys
 
+/// The name of a client's layer whose shortcuts work only while Find is open. A server keeps no such
+/// condition, but it says which layer a shortcut came from, and that is how `Table.build` knows.
+pub const SEARCH_LAYER: str = "config.toml, while Find is open"
+
+/// The layer that `rex.client` marks with `"when": "searching"` instead.
+priv const OWN_LAYER: str = "config.toml"
+
 priv enum Effect {
-    Perform { command: Command, while_searching: bool }
+    Perform { command: Command }
     Forward
     Invoke { kind: rex.wire.ActionKind }
 }
@@ -14,7 +21,11 @@ priv struct Entry {
     mode: Option<str>
     action: str
     args: str
+    /// What it does, as people read it.
+    title: str
     repeats: bool
+    /// Leaves its keys alone unless Find is open.
+    while_searching: bool
     effect: Effect
 }
 
@@ -50,13 +61,15 @@ priv fn starts_with(chords: [Chord], start: [Chord]) -> bool {
     true
 }
 
-/// The arguments of any action may say `"when": "searching"`, which is about the shortcut and not the
-/// action.
+/// Rex Rune's way to say that a shortcut works only while Find is open.
 priv fn wants_search(args_json: str) -> bool {
-    let text = args_text(args_json)
-    let doc = std.json.Doc.parse(text) catch { std.json.Bad { .. } => return false }
+    let doc = std.json.Doc.parse(args_text(args_json)) catch { std.json.Bad { .. } => return false }
     doc.root().get("when") is .Some(when) && when.as_str() is .Some(word) && word == "searching"
 }
+
+/// Whether the arguments of an action can say when its shortcut works. Any other action has `when` for
+/// itself, or not at all.
+pub fn takes_when_as_argument(action: str) -> bool { row_named(action) is .Some(row) && row.does is .StepMatch(_) }
 
 priv fn without_when(args_json: str) -> str {
     let value = std.json.Value.parse(args_json) catch { std.json.Bad { .. } => return args_json.clone() }
@@ -69,24 +82,28 @@ priv fn without_when(args_json: str) -> str {
 }
 
 priv enum Reading {
-    Usable(Effect, bool)
+    Usable { effect: Effect, title: str, repeats: bool }
     BadArguments
     /// Another client's action, or one that nobody has. The server warns about those.
     Unknown
 }
 
-priv fn read_effect(binding: rex.wire.Binding, actions: [rex.wire.ActionInfo]) -> Reading {
-    if row_named(binding.action) is .Some(row) {
-        let while_searching = wants_search(binding.args)
-        return match Command.parse(binding.action, if while_searching { without_when(binding.args) } else { binding.args }) {
-            .Some(.ForwardKey) => .Usable(.Forward, row.repeats),
-            .Some(command) => .Usable(.Perform { command, while_searching }, row.repeats),
-            .None => .BadArguments,
+priv fn read_effect(action: str, args: str, actions: [rex.wire.ActionInfo]) -> Reading {
+    if row_named(action) is .Some(row) {
+        let .Some(command) = Command.parse(action, args) else { return .BadArguments }
+        return .Usable {
+            title: command.title(),
+            repeats: row.repeats,
+            effect: if command is .ForwardKey { .Forward } else { .Perform { command } },
         }
     }
-    for action in actions {
-        if action.name == binding.action && action.kind != .Client {
-            return .Usable(.Invoke { kind: action.kind }, action.repeats)
+    for info in actions {
+        if info.name == action && info.kind != .Client {
+            return .Usable {
+                title: if info.title.is_empty() { info.name.clone() } else { info.title.clone() },
+                repeats: info.repeats,
+                effect: .Invoke { kind: info.kind },
+            }
         }
     }
     .Unknown
@@ -110,14 +127,19 @@ pub fn Table.build(keymap: rex.wire.Keymap) -> Table {
         if binding.mode is .Some(name) && mode_rules(table, name).is_none() {
             table.modes.push(ModeRules { name: name.clone(), exclusive: false, blocked: [] })
         }
-        match read_effect(binding, keymap.actions) {
-            .Usable(effect, repeats) => table.entries.push(Entry {
+        let in_arguments = row_named(binding.action).is_some() && (takes_when_as_argument(binding.action) || binding.source == OWN_LAYER)
+            && wants_search(binding.args)
+        let args = if in_arguments { without_when(binding.args) } else { binding.args.clone() }
+        match read_effect(binding.action, args, keymap.actions) {
+            .Usable { effect, title, repeats } => table.entries.push(Entry {
                 keys: binding.keys.clone(),
                 chords,
                 mode: binding.mode.clone(),
                 action: binding.action.clone(),
-                args: binding.args.clone(),
+                args,
+                title,
                 repeats,
+                while_searching: in_arguments || binding.source == SEARCH_LAYER,
                 effect,
             }),
             .BadArguments => table.warn(
@@ -171,26 +193,23 @@ pub fn Table.is_exclusive(table: Table, mode: str) -> bool {
     mode_rules(table, mode) is .Some(rules) && rules.exclusive
 }
 
-/// The first shortcut outside any mode that begins with these keys.
-priv fn Table.first_from(table: Table, typed: [Chord], searching: bool) -> Option<u64> {
+/// The first shortcut of a mode, or outside any, that begins with these keys.
+fn Table.first_from(table: Table, mode: Option<str>, typed: [Chord], searching: bool) -> Option<u64> {
     for i in 0..table.entries.len() {
         let entry = table.entries[i]
-        if entry.mode.is_some() || !starts_with(entry.chords, typed) { continue }
-        if entry.effect is .Perform { while_searching: true, .. } && !searching { continue }
-        return .Some(i)
+        if entry.mode == mode && starts_with(entry.chords, typed) && (searching || !entry.while_searching) { return .Some(i) }
     }
     .None
 }
 
 /// Whether pressing the shortcut's keys can run it, rather than another one above it.
-priv fn Table.can_fire(table: Table, index: u64) -> bool {
+fn Table.can_fire(table: Table, index: u64) -> bool {
     let entry = table.entries[index]
-    let searching = entry.effect is .Perform { while_searching: true, .. }
     let count = entry.chords.len()
     for pressed in 1..=count {
         // Escape cancels a sequence that has begun.
         if pressed > 1 && entry.chords[pressed - 1].key == .Escape { return false }
-        let .Some(first) = table.first_from(entry.chords.view_of()[0..pressed], searching) else { return false }
+        let .Some(first) = table.first_from(entry.mode, entry.chords.view_of()[0..pressed], entry.while_searching) else { return false }
         if pressed == count { return first == index }
         if table.entries[first].chords.len() == pressed { return false }
     }
@@ -212,7 +231,7 @@ pub fn Table.shortcut_for(table: Table, action: str, args_json: Option<str>) -> 
         let entry = table.entries[i]
         if entry.mode.is_some() { continue }
         let same = match entry.effect {
-            .Perform { command, .. } => match wanted {
+            .Perform { command } => match wanted {
                 .Some(want) => command == want,
                 .None => args_json.is_none() && entry.action == action,
             },
@@ -225,10 +244,11 @@ pub fn Table.shortcut_for(table: Table, action: str, args_json: Option<str>) -> 
 }
 
 /// A resolved keymap as a layer for another server, where it resolves to the same shortcuts. A
-/// layer can't say that a mode is exclusive.
+/// layer can't say that a mode is exclusive, and shortcuts from `SEARCH_LAYER` are left out, because
+/// they would lose their condition. The client puts its own layers above this one again.
 pub fn as_layer(keymap: rex.wire.Keymap, name: str) -> rex.wire.KeyLayer {
+    let bindings = [binding.clone() for binding in keymap.bindings if binding.source != SEARCH_LAYER]
     // A keymap lists the winner first. In a layer the last binding of a key wins.
-    let bindings = keymap.bindings.clone()
     bindings.reverse()
     let removals: Vec<rex.wire.Removal> = []
     for mode in keymap.modes {
