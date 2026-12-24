@@ -10,5 +10,5 @@ pane instead.
 Someone who comes from Rex Rune with compact panes sees headers they didn't have.
 
 **Why.** In the official client the density and the headers are two settings, and compact makes headers lower.
-Without one, nothing says which program or folder a pane belongs to (Neon, from comparing pictures).
+Without one, nothing says which program or folder a pane belongs to.
 `client.pane_headers.toggle` switches them, and `panes.headers = "hidden"` leaves them out for good.

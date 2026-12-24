@@ -6,7 +6,7 @@
 **Alternatives.** Read the number as pixels, as Mac apps in effect do; have a smaller default on Linux.
 
 **Strongest objection.** On a Mac 14.5 points are 14.5 logical pixels, so the same number gives a larger font
-here (Neon).
+here.
 
 **Why.** Ghostty and other terminals on Linux read a size this way, so a size copied from one of them looks
 the same. The setting's description says what a point is, so nobody has to guess.

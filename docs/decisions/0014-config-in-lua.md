@@ -11,8 +11,7 @@ its own.
 file; LuaJIT; a helper process that runs the file; `init.lua` before `config.toml`.
 
 **Strongest objection.** Limits on steps and memory can't stop a call into C that waits or takes long, such as reading a pipe. A
-process of its own could be killed. Astra asked for one, and so did Neon in its second answer. There is no second one from
-Astra, because its quota was used up.
+process of its own could be killed.
 
 **Why.** People who use Rex already write their shortcuts and hosts in Lua, and TOML has no loops, conditions or modules. Rex
 ignores settings that it doesn't know, and its server gives a client the keymap and the actions but no settings. Making TOML

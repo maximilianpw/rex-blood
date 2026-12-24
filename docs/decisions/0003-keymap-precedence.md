@@ -12,10 +12,10 @@ The host resolves its own keymap with our defaults under it. The result goes to 
 a lower layer, and that server puts its real config on top. For sessions on this computer, layers 2 and 3 are
 one. Without a local Rex server, each host uses its own keymap.
 
-**Alternatives.** Leave this computer's `init.lua` out for remote sessions, which both reviewers asked for.
+**Alternatives.** Leave this computer's `init.lua` out for remote sessions.
 Or ask this computer's server for its keymap and send that to the host as overrides, which was our first plan.
 
-**Strongest objection.** Removals and `exclusive` don't survive being sent between servers (Neon, Astra).
+**Strongest objection.** Removals and `exclusive` don't survive being sent between servers.
 
 **Why.** The official app runs shortcuts and actions from this computer's config even in remote sessions, and
 that is what a person expects from their own keyboard. Sending the host's keymap down, instead of ours up,
