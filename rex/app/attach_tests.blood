@@ -1,7 +1,7 @@
 namespace rex.app
 
 priv fn options(move session: Option<str>) -> AttachOptions {
-    AttachOptions { server: .Unix { path: "/run/rex.sock" }, session, theme: .None, inside: .None }
+    AttachOptions { server: .Unix { path: "/run/rex.sock" }, session, theme: .None, behind: .None, mark: "rex-blood-7" }
 }
 
 priv fn bytes(text: str) -> Vec<u8> {
@@ -48,11 +48,45 @@ test "attach takes the selected session, one by its label, or looks up a view it
 
 test "attach doesn't show the terminal that it runs in" {
     provide { rex.link.Rex.Memory() } {
-        for (inside, is_shown) in [("block:web", false), ("block:other", true)] {
-            let a = Attach.new(AttachOptions { inside: .Some(inside.clone()), ..options(.None) }, SMALL)
+        for (behind, is_shown) in [("block:web", false), ("block:other", true)] {
+            let a = Attach.new(AttachOptions { behind: .Some(behind.clone()), ..options(.None) }, SMALL)
             hear(mut a, .Host { host: HOST, state: .Online(known()) })
             assert a.outcome is .None == is_shown
             assert methods().contains("attach") == is_shown
+        }
+    }
+}
+
+test "REX_BLOCK counts only in programs that keep the mark from the terminal" {
+    let cases = [
+        ("TMUX", true), ("STY", true), ("ZELLIJ", true), ("NVIM", true), ("VIM_TERMINAL", true), ("INSIDE_EMACS", true)
+        ("SSH_TTY", false), ("SUDO_USER", false), ("TERM_PROGRAM", false)
+    ]
+    for (name, counts) in cases {
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set(name, "1")
+            assert block_beyond_mark() is .None
+            std.sys.Env.Test.set("REX_BLOCK", "block:web")
+            assert block_beyond_mark() == if counts { .Some("block:web") } else { .None }
+        }
+    }
+}
+
+test "attach knows its own picture in whatever pieces the terminal prints it" {
+    provide { rex.link.Rex.Memory() } {
+        for size in 1u64..40 {
+            let a = attached()
+            let other = attached()
+            other.options.mark = "rex-blood-8"
+            for (picture, is_own) in [(other.draw(), false), (a.draw(), true)] {
+                let at = 0u64
+                while at < picture.len() && a.outcome is .None {
+                    let end = std.num.min(at + size, picture.len())
+                    pane(mut a, .Output(bytes(picture[at..end])))
+                    at = end
+                }
+                assert a.outcome == if is_own { .Some(.Failed { why: ITSELF }) } else { .None }
+            }
         }
     }
 }
@@ -98,8 +132,8 @@ priv fn owned_by(mut a: Attach, id: u64, owner: str) needs { rex.link.Rex, rex.l
 priv fn attached(owner: str = "client:me", cols: u16 = 80, rows: u16 = 24, contents: str = "hello") -> Attach needs { rex.link.Rex, rex.link.RexControl } {
     let a = Attach.new(options(.None), SMALL)
     hear(mut a, .Host { host: HOST, state: .Online(known()) })
-    owned_by(mut a, 1, owner)
     pane(mut a, .Restored { cols, rows, vt: bytes(contents), exact: true })
+    owned_by(mut a, 1, owner)
     let _ = rex.link.RexControl.asked()
     a
 }
@@ -139,9 +173,10 @@ test "attach claims the terminal before it asks for a size, and gives it back at
         let a = Attach.new(options(.None), SMALL)
         assert methods() == ["open"]
         hear(mut a, .Host { host: HOST, state: .Online(known()) })
-        assert methods() == ["attach", "session.own_block"]
         a.on_size(ScreenSize { cols: 90, ..SMALL })
-        assert methods().is_empty()
+        assert methods() == ["attach"]
+        pane(mut a, .Restored { cols: 80, rows: 24, vt: bytes("hello"), exact: true })
+        assert methods() == ["session.own_block"]
         owned_by(mut a, 1, "client:me")
         assert methods() == ["com.superlogical.terminal.resize"]
         a.on_size(ScreenSize { cols: 90, ..SMALL })
@@ -150,6 +185,29 @@ test "attach claims the terminal before it asks for a size, and gives it back at
         assert methods() == ["session.disown_block"] && !a.has_left()
         answered(mut a, 3)
         assert a.has_left()
+    }
+}
+
+test "attach claims the terminal once both of its connections are there, whichever comes back last" {
+    provide { rex.link.Rex.Memory() } {
+        let a = attached()
+        let lost: rex.link.HostState = .Waiting { retry_at: 1, why: "The connection dropped." }
+        for stream_drops in [false, true] {
+            hear(mut a, .Host { host: HOST, state: lost.clone() })
+            if stream_drops {
+                pane(mut a, .Interrupted)
+                pane(mut a, .Resumed)
+            }
+            assert methods().is_empty()
+            hear(mut a, .Host { host: HOST, state: .Online(known()) })
+            assert methods() == ["session.own_block"]
+        }
+        hear(mut a, .Host { host: HOST, state: lost.clone() })
+        pane(mut a, .Attaching)
+        hear(mut a, .Host { host: HOST, state: .Online(known()) })
+        assert methods().is_empty()
+        pane(mut a, .Restored { cols: 80, rows: 24, vt: bytes("hello"), exact: true })
+        assert methods() == ["session.own_block"]
     }
 }
 
@@ -176,6 +234,7 @@ test "looking at a terminal that another client has doesn't take it, and doing s
     provide { rex.link.Rex.Memory() } {
         let a = Attach.new(options(.None), SMALL)
         hear(mut a, .Host { host: HOST, state: .Online(known()) })
+        pane(mut a, .Restored { cols: 80, rows: 24, vt: bytes("\x1b[?1004h\x1b[?1003h\x1b[?1006h"), exact: true })
         let asked = rex.link.RexControl.asked()
         let .Command { command: .Call { request, .. }, .. } = asked[asked.len() - 1] else {
             assert false
@@ -183,11 +242,12 @@ test "looking at a terminal that another client has doesn't take it, and doing s
         }
         assert request.method == "session.own_block" && request.payload.contains("\"request\"")
         owned_by(mut a, 1, "client:other")
-        pane(mut a, .Restored { cols: 80, rows: 24, vt: bytes("\x1b[?1004h\x1b[?1003h\x1b[?1006h"), exact: true })
         a.on_size(ScreenSize { cols: 100, ..SMALL })
         assert methods().is_empty()
         // Moving, letting go, the wheel and a late answer go through or not, but take nothing.
-        for text in ["\x1b[<35;10;5M", "\x1b[<0;10;5m", "\x1b[<64;10;5M", "\x1b[M\x23!!"] { assert typed(mut a, text) == text }
+        for text in ["\x1b[<35;10;5M", "\x1b[<0;10;5m", "\x1b[<64;10;5M"] { assert typed(mut a, text) == text }
+        a.on_input(std.bytes.of_str("\x1b[M\x23!!"), SECOND)
+        assert methods() == ["input block.event"]
         for text in ["\x1b[I", "\x1b[O", "\x1b[24;1R", "\x1b[?62;22c"] { assert typed(mut a, text) == "" }
         assert !a.awaits(.Take)
         a.on_input(std.bytes.of_str("\x1b[<0;10;5M"), SECOND)
@@ -235,17 +295,49 @@ test "input for a terminal that is away is dropped, and the person is told" {
     }
 }
 
-test "half a character is forgotten with the connection" {
+test "a connection that drops and comes back in the middle of a key, an answer or a click changes nothing about it" {
+    let long = "\x1b]52;c;${"A".repeat(5000)}"
+    let cases: Vec<(str, str, bool)> = [
+        ("", "€", true), ("", "\x1b[1;5A", true), ("", "\x1b[<0;10;5M", true), ("", "\x1b[?62;22c", false), ("", "\x1b]11;rgb:1/2/3\x1b\\", false)
+        (long.clone(), "\x1b\\", false)
+    ]
+    for (before, text, arrives) in cases {
+        let whole = std.bytes.of_str(text)
+        for cut in 1u64..whole.len() {
+            for is_away in [false, true] {
+                provide { rex.link.Rex.Memory() } {
+                    let a = attached("client:me", 80, 24, "\x1b[?1000h\x1b[?1006h")
+                    a.on_input(std.bytes.of_str(before), SECOND)
+                    a.on_input(whole[0..cut], SECOND)
+                    pane(mut a, .Interrupted)
+                    if !is_away { pane(mut a, .Resumed) }
+                    a.on_input(whole[cut..], SECOND)
+                    if is_away { pane(mut a, .Resumed) }
+                    assert together(written()) == if arrives && !is_away { text } else { "" }
+                    assert typed(mut a, "x") == "x"
+                }
+            }
+        }
+    }
+}
+
+test "wherever the connection cuts a paste, none of it runs as commands" {
+    let whole = "\x1b[200~one\rtwo\r\x1b[201~"
+    let end = whole.len() - PASTE_END.len()
     provide { rex.link.Rex.Memory() } {
-        let a = attached()
-        let euro = std.bytes.of_str("€")
-        a.on_input(euro[0..2], SECOND)
-        a.on_input(euro[2..], 2 * SECOND)
-        assert written() == ["€"]
-        a.on_input(euro[0..2], 3 * SECOND)
-        pane(mut a, .Interrupted)
-        pane(mut a, .Resumed)
-        assert typed(mut a, "a") == "a"
+        for cut in 1u64..whole.len() {
+            for back in cut..whole.len() + 1 {
+                let a = attached()
+                let sent = typed(mut a, whole[..cut])
+                pane(mut a, .Interrupted)
+                assert typed(mut a, whole[cut..back]) == ""
+                pane(mut a, .Resumed)
+                sent.push(typed(mut a, whole[back..]))
+                sent.push(typed(mut a, "x"))
+                let begun = if back < 6 { whole[..end] } else if cut < 6 { "" } else { whole[..std.num.min(cut, end)] }
+                assert sent == if begun.is_empty() { "x" } else { "$begun${PASTE_END}x" }
+            }
+        }
     }
 }
 
@@ -273,7 +365,7 @@ test "the key that leaves is only a character in a paste, wherever the reads cut
             a.on_input(whole[0..cut], SECOND)
             a.on_input(whole[cut..], SECOND)
             assert together(written()) == paste
-            assert a.outcome is .None && !a.pasting
+            assert a.outcome is .None && a.within == .Nothing
             assert typed(mut a, "\x1d") == "" && a.outcome == .Some(.Detached)
         }
     }
@@ -348,13 +440,49 @@ test "the pointer and the focus say nothing to a program that waits for the end 
     }
 }
 
-test "a click that can't be told to the program types nothing into it" {
+/// The input requests since the last look, as method and payload.
+priv fn inputs() -> Vec<str> needs { rex.link.RexControl } {
+    let texts: Vec<str> = []
+    for asked in rex.link.RexControl.asked() {
+        if asked is .Command { command: .Input { request, .. }, .. } { texts.push("${request.method} ${str.from_utf8_lossy(request.payload)}") }
+    }
+    texts
+}
+
+priv fn told(event: str) -> str { "block.event {\"session_id\":\"session:1\",\"block_id\":\"block:web\",\"event\":$event}" }
+
+test "a program that reads the mouse in another form than SGR gets it through the server, in any column" {
+    let left = "\"button\":\"left\",\"x\":199,\"y\":8"
+    for modes in ["\x1b[?1000h", "\x1b[?1000h\x1b[?1005h", "\x1b[?1000h\x1b[?1015h", "\x1b[?1003h\x1b[?1016h", "\x1b[?9h"] {
+        provide { rex.link.Rex.Memory() } {
+            let a = attached("client:me", 240, 24, modes)
+            assert a.draw().contains("\x1b[?1006h")
+            a.on_input(std.bytes.of_str("a\x1b[<0;200;9Mb\x1b[<0;200;9m\x1b[<65;200;9M\x1b[<56;200;9M\x1b[<128;200;9M"), SECOND)
+            let sent = inputs()
+            assert sent.len() == 6
+            assert sent[0].contains("\"data\":\"a\"") && sent[2].contains("\"data\":\"b\"")
+            assert sent[1] == told("{\"type\":\"mouse\",\"payload\":{\"action\":\"press\",$left,\"mods\":\"\"}}")
+            assert sent[3] == told("{\"type\":\"mouse\",\"payload\":{\"action\":\"release\",$left,\"mods\":\"\"}}")
+            assert sent[4] == told("{\"type\":\"wheel\",\"payload\":{\"x\":199,\"y\":8,\"delta_x\":0,\"delta_y\":1}}")
+            assert sent[5] == told("{\"type\":\"mouse\",\"payload\":{\"action\":\"motion\",$left,\"mods\":\"ctrl+alt\"}}")
+        }
+    }
+}
+
+test "a terminal that knows only the old mouse reports is understood past column 95" {
     provide { rex.link.Rex.Memory() } {
-        let a = attached("client:me", 120, 24, "\x1b[?1000h")
-        assert typed(mut a, "\x1b[M !9") == "\x1b[M !9"
-        let report: [u8; 6] = [0x1B, 0x5B, 0x4D, 0x20, 0x84, 0x39]
-        a.on_input(report, SECOND)
-        assert together(written()) == ""
+        let a = attached("client:me", 240, 24, "\x1b[?1000h\x1b[?1006h")
+        // The byte of row 77 is an `m`, which ends a release in the SGR form.
+        for y in [8u8, 76] {
+            let press: [u8; 6] = [0x1B, 0x5B, 0x4D, 0x20, 0xE8, y + 33]
+            a.on_input(press, SECOND)
+            let release: [u8; 6] = [0x1B, 0x5B, 0x4D, 0x23, 0xE8, y + 33]
+            a.on_input(release, SECOND)
+            let place = "\"button\":\"left\",\"x\":199,\"y\":$y,"
+            let sent = inputs()
+            assert sent.len() == 2
+            assert sent[0].contains("\"press\",$place") && sent[1].contains("\"release\",$place")
+        }
     }
 }
 
@@ -453,6 +581,74 @@ test "a key's sequence that two reads cut arrives in one piece, and Escape alone
     }
 }
 
+test "what a slow network cuts in two is still an answer, a click or a paste and never typing" {
+    let whole = ["\x1b]11;rgb:1/2/3\x1b\\", "\x1bP1+r524742=38\x1b\\", "\x1b_Gi=1;OK\x1b\\", "\x1b[?62;22c", "\x1b[?997;1n", "\x1b[<0;10;5M", "\x1b[200~ls\r\x1b[201~"]
+    for text in whole {
+        for cut in 3u64..text.len() {
+            provide { rex.link.Rex.Memory() } {
+                let a = attached("client:me", 80, 24, "\x1b[?2004h\x1b[?1000h\x1b[?1006h")
+                let first = typed(mut a, text[..cut])
+                for pause in 1u64..10 { a.on_tick(SECOND + pause * 100_000_000) }
+                let sent = together([first, together(written()), typed(mut a, text[cut..], SECOND + 950_000_000)])
+                assert sent == if text.starts_with("\x1b[<") || text.starts_with("\x1b[200~") { text } else { "" }
+                assert typed(mut a, "x") == "x"
+            }
+        }
+    }
+}
+
+test "keys after an Escape that look like the beginning of an answer are typed after a second, and an answer isn't" {
+    provide { rex.link.Rex.Memory() } {
+        let a = attached()
+        for keys in ["\x1bP>>", "\x1bP5j", "\x1bP1", "\x1b]12", "\x1b]1x;", "\x1b_GGo", "\x1b[24;1", "\x1b[20"] {
+            assert typed(mut a, keys) == ""
+            a.on_tick(SECOND + LONG_HOLD - 1)
+            assert written().is_empty()
+            a.on_tick(SECOND + LONG_HOLD)
+            assert together(written()) == keys
+        }
+        for answer in ["\x1b]12;", "\x1bP>|t", "\x1bP!|0", "\x1bP1+r", "\x1bP0$$r", "\x1b_Gi=1;O", "\x1b[?62;", "\x1b[>1", "\x1b[=", "\x1b[<0;10"] {
+            assert typed(mut a, answer) == ""
+            a.on_tick(SECOND + LONG_HOLD)
+            assert written().is_empty() && a.deadline() is .None
+        }
+    }
+}
+
+test "an answer of any length stays out of the program and isn't kept" {
+    provide { rex.link.Rex.Memory() } {
+        for end in ["\x07", "\x1b\\"] {
+            let a = attached()
+            let answer = std.bytes.of_str("\x1b]52;c;${"QUJD".repeat(50_000)}$end")
+            let at = 0u64
+            while at < answer.len() {
+                let next = std.num.min(at + 4095, answer.len())
+                a.on_input(answer[at..next], SECOND)
+                assert written().is_empty() && a.held.len() <= 4096
+                at = next
+            }
+            assert a.within == .Nothing && typed(mut a, "x") == "x"
+        }
+    }
+}
+
+test "an answer that never ends is over with a control character or after a second" {
+    provide { rex.link.Rex.Memory() } {
+        let a = attached()
+        for answer in ["\x1b]52;c;${"A".repeat(5000)}", "\x1b]11;rgb:1", "\x1bP>|t", "\x1b_Gi=1;O", "\x1b[?62;", "\x1b[<0;1"] {
+            for next in ["\r", "\x1b[A"] {
+                assert typed(mut a, answer) == ""
+                assert typed(mut a, next) == next
+            }
+        }
+        assert typed(mut a, "\x1b]52;c;${"A".repeat(5000)}") == ""
+        a.on_tick(SECOND + LONG_HOLD)
+        assert typed(mut a, "x") == "x"
+        assert typed(mut a, "\x1b]52;c;${"A".repeat(5000)}") == "" && typed(mut a, "\x1d") == ""
+        assert a.outcome == .Some(.Detached)
+    }
+}
+
 test "wherever reads cut what the terminal sends, the program gets the same" {
     let pieces = [
         "a", "é", "日", "\x1b", "[", "]", "O", "P", "_", "1", ";", "R", "M", "<", "~", "\\", "\x07", "\r", "\x1d", "\x1b[200~", "\x1b[201~", "\x1b[<0;3;4M"
@@ -473,7 +669,7 @@ test "wherever reads cut what the terminal sends, the program gets the same" {
                 if cut.outcome is .None { cut.on_input(all[at..end], SECOND) }
                 at = end
             }
-            together(written()) == expected && cut.outcome == whole.outcome && cut.pasting == whole.pasting && cut.held.len() == whole.held.len()
+            together(written()) == expected && cut.outcome == whole.outcome && cut.within == whole.within && cut.held.len() == whole.held.len()
         }
     }
 }
@@ -581,17 +777,6 @@ test "a terminal that is larger than the one around it is cut to it, around the 
     }
 }
 
-test "a character cut in half waits for its other half" {
-    let whole = std.bytes.of_str("aé日🎉")
-    for cut in 0u64..whole.len() + 1 {
-        let kept = complete_len(whole[0..cut])
-        assert kept <= cut && cut - kept < 4
-        assert !str.from_utf8_lossy(whole[0..kept]).contains("\u{FFFD}")
-    }
-    assert complete_len([0xFF, 0x80, 0x80, 0x80]) == 4
-    assert complete_len([]) == 0
-}
-
 test "attach knows the hosts that were added in the window, and names what is wrong in both kinds of file" {
     provide { std.sys.MemFs(), std.sys.Env.Test } {
         write_file("/c/config.toml", "font.size = 99\n")?
@@ -614,22 +799,41 @@ priv layer PaperTty: std.sys.Tty needs { std.sys.Stdio } {
     fn restore(fd: std.os.Fd, mode: std.sys.TtyMode) fails { std.sys.IoError } { std.sys.Stdio.write_out(std.bytes.of_str("<restored>"))? }
 }
 
-/// Takes only the first half of what turns the alternate screen on.
-priv layer ShortStdio: std.sys.Stdio needs { std.sys.Stdio } {
-    fn read_in(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { std.sys.Stdio.read_in(mut into)? }
-    fn write_out(bytes: [u8]) fails { std.sys.IoError } {
-        if !std.bytes.starts_with(bytes, std.bytes.of_str(ENTER)) { return std.sys.Stdio.write_out(bytes)? }
-        std.sys.Stdio.write_out(bytes[0..12])?
-        fail std.sys.io(.Denied, "")
+/// Takes everything and writes it down.
+priv layer Sheet: Paper needs { std.sys.Stdio } {
+    fn write(bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        std.sys.Stdio.write_out(bytes)?
+        bytes.len
     }
-    fn write_err_bytes(bytes: [u8]) fails { std.sys.IoError } { std.sys.Stdio.write_err_bytes(bytes)? }
-    fn eprintln(text: str) { std.sys.Stdio.eprintln(text) }
-    fn is_tty(fd: i32) -> bool { std.sys.Stdio.is_tty(fd) }
+    fn forget() { let _ = (try std.sys.Stdio.write_out(std.bytes.of_str("<forgotten>"))).is_ok() }
+    fn fd() -> i32 { 98 }
+}
+
+/// Takes only the first half of what turns the alternate screen on, and has room for `LEAVE` only once that is
+/// forgotten.
+priv layer HalfSheet(breaks: bool): Paper needs { std.sys.Stdio } {
+    fn write(bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        let taken = if std.bytes.starts_with(bytes, std.bytes.of_str(ENTER)) { 12u64 } else if std.bytes.starts_with(bytes, std.bytes.of_str(LEAVE)) { bytes.len } else { 0 }
+        std.sys.Stdio.write_out(bytes[0..taken])?
+        if breaks && taken == 12 { fail std.sys.io(.Denied, "") }
+        taken
+    }
+    fn forget() { let _ = (try std.sys.Stdio.write_out(std.bytes.of_str("<forgotten>"))).is_ok() }
+    fn fd() -> i32 { 98 }
+}
+
+/// Writes down that a wait would end once either sheet has room.
+priv layer WatchedPoll: std.sys.Poll needs { std.sys.Poll, std.sys.Stdio } {
+    fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
+        if std.sys.test_poll_interest(p, 98) == .Some(std.sys.Interest.of(.Writable)) { std.sys.Stdio.write_out(std.bytes.of_str("<watched>"))? }
+        std.sys.Poll.wait(mut p, mut out, timeout_ns)?
+    }
+    ..
 }
 
 test "a signal ends attach as its key does, and the terminal is itself again" {
-    provide { std.sys.Stdio.Capture, std.sys.Poll.Test, std.sys.Clock.Test, rex.link.Rex.Memory() } {
-        provide { PaperTty } {
+    provide { std.sys.Stdio.Capture, std.sys.Poll.Test, WatchedPoll, std.sys.Clock.Test, rex.link.Rex.Memory() } {
+        provide { PaperTty, Sheet } {
             let poller = std.sys.Poll.open()?
             std.sys.Poll.register(mut poller, 99, SIGNALS, std.sys.Interest.of(.Readable))?
             std.sys.test_poll_ready(mut poller, 99, std.sys.ReadySet.of(.Readable))?
@@ -637,21 +841,122 @@ test "a signal ends attach as its key does, and the terminal is itself again" {
             assert on_terminal(mut a, mut poller)? == .Detached
             let told = std.sys.Stdio.Capture.stdout_text()?
             assert told.starts_with("<raw>$ENTER") && told.contains("hello") && told.ends_with("$LEAVE<restored>")
+            assert !told.contains("<watched>")
             std.sys.Poll.close(mut poller)?
         }
     }
 }
 
 test "a terminal that takes only half of the first bytes is itself again too" {
-    provide { std.sys.Stdio.Capture, std.sys.Poll.Test, std.sys.Clock.Test, rex.link.Rex.Memory() } {
-        provide { ShortStdio } {
-            provide { PaperTty } {
+    for breaks in [true, false] {
+        provide { std.sys.Stdio.Capture, std.sys.Poll.Test, WatchedPoll, std.sys.Clock.Test, rex.link.Rex.Memory() } {
+            provide { PaperTty, HalfSheet(breaks) } {
                 let poller = std.sys.Poll.open()?
+                std.sys.Poll.register(mut poller, 99, SIGNALS, std.sys.Interest.of(.Readable))?
+                std.sys.test_poll_ready(mut poller, 99, std.sys.ReadySet.of(.Readable))?
                 let a = attached()
-                assert (try on_terminal(mut a, mut poller)) is .Err(_)
-                assert std.sys.Stdio.Capture.stdout_text()?.ends_with("$LEAVE<restored>")
+                assert (try on_terminal(mut a, mut poller)).is_ok() == !breaks
+                let watched = if breaks { "" } else { "<watched>" }
+                assert std.sys.Stdio.Capture.stdout_text()? == "<raw>${ENTER[..12]}$watched<forgotten>$LEAVE<restored>"
                 std.sys.Poll.close(mut poller)?
             }
         }
+    }
+}
+
+/// Takes a hundred bytes at a time. The program prints "news" while its first picture is on the way.
+priv layer NarrowSheet: Paper needs { std.sys.Stdio, rex.link.RexControl } {
+    fn write(bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        let text = str.from_utf8_lossy(bytes)
+        if text.contains("hello") && !text.contains("news") { rex.link.RexControl.happen(.Pane { pane: PANE, event: .Output(rex.app.bytes("news")) }) }
+        let taken = std.num.min(bytes.len, 100)
+        std.sys.Stdio.write_out(bytes[0..taken])?
+        taken
+    }
+    fn forget() {}
+    fn fd() -> i32 { 98 }
+}
+
+/// Has the signal come once nothing is on its way any more.
+priv layer LastPoll: std.sys.Poll needs { std.sys.Poll } {
+    fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
+        if !std.sys.test_poll_registered(p, 98) { std.sys.test_poll_ready(mut p, 99, std.sys.ReadySet.of(.Readable))? }
+        std.sys.Poll.wait(mut p, mut out, timeout_ns)?
+    }
+    ..
+}
+
+test "a picture that needed several writes is followed by the next at once" {
+    provide { std.sys.Stdio.Capture, std.sys.Poll.Test, LastPoll, std.sys.Clock.Test, rex.link.Rex.Memory() } {
+        provide { PaperTty, NarrowSheet } {
+            let poller = std.sys.Poll.open()?
+            std.sys.Poll.register(mut poller, 99, SIGNALS, std.sys.Interest.of(.Readable))?
+            let a = attached()
+            assert on_terminal(mut a, mut poller)? == .Detached
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("hellonews")
+            std.sys.Poll.close(mut poller)?
+        }
+    }
+}
+
+/// A new terminal: the end of the program that shows it, and the path of the other one.
+priv fn new_terminal() -> (i32, str) needs { std.os.Libc } fails { std.os.Errno } {
+    let front = std.os.Libc.open("/dev/ptmx", std.os.O_RDWR | std.os.O_CLOEXEC, 0)?
+    let value = std.os.SockValue { bytes: [0; 128] }
+    // TIOCSPTLCK with 0 unlocks the other end, and TIOCGPTN says its number.
+    let _ = std.os.Libc.ioctl(front, 0x40045431, mut value)?
+    let _ = std.os.Libc.ioctl(front, 0x80045430, mut value)?
+    (front, "/dev/pts/${std.os.SockValue.load_u32_le(value, 0)}")
+}
+
+/// Everything that the terminal is told up to `end`, or until nothing comes for a while.
+priv fn read_until(front: i32, end: str) -> str needs { std.os.Libc } fails { std.os.Errno } {
+    let seen: Vec<u8> = []
+    let part: [u8; 4096] = [0; 4096]
+    while !std.bytes.ends_with(seen, std.bytes.of_str(end)) {
+        let ready = std.os.poll_batch(front, std.os.POLLIN)
+        if std.os.Libc.poll(mut ready, std.ffi.CNfds.from_u64(1), 5000)? == 0 { break }
+        let count = std.os.Libc.read(front, mut part)?.to_u64()
+        seen.push_bytes(part[0..count])
+    }
+    str.from_utf8_lossy(seen)
+}
+
+test "a terminal that reads nothing never makes attach wait, and LEAVE is the last that it gets" {
+    provide { std.os.Libc, rex.native.TtySys } {
+        let (front, path) = new_terminal()?
+        defer { let _ = (try std.os.close(std.os.from_raw(front))).is_ok() }
+        let shells = std.os.from_raw(std.os.Libc.open(path, std.os.O_RDWR | std.os.O_CLOEXEC | O_NOCTTY, 0)?)
+        defer { let _ = (try std.os.close(move shells)).is_ok() }
+        let paper = open_paper([path], shells.borrow().raw_fd())?
+        defer { let _ = (try std.os.close(move paper)).is_ok() }
+        assert std.os.Libc.fcntl(paper.borrow().raw_fd(), std.os.F_GETFL, 0)? & std.os.O_NONBLOCK != 0
+        assert std.os.Libc.fcntl(shells.borrow().raw_fd(), std.os.F_GETFL, 0)? & std.os.O_NONBLOCK == 0
+        provide { TtyPaper(paper.borrow().raw_fd()) } {
+            let page = Page { text: "x".repeat(1_000_000) }
+            let sent = 1u64
+            while page.sent != sent {
+                sent = page.sent
+                page.send()?
+            }
+            assert !page.is_out()
+            page.leave()
+            let seen = read_until(front, LEAVE)?
+            assert seen.ends_with(LEAVE) && seen.len() < sent
+        }
+    }
+}
+
+test "a terminal that can't be opened again is written to all the same, and stays as the shell has it" {
+    provide { std.os.Libc, rex.native.TtySys } {
+        let (front, path) = new_terminal()?
+        defer { let _ = (try std.os.close(std.os.from_raw(front))).is_ok() }
+        let shells = std.os.from_raw(std.os.Libc.open(path, std.os.O_RDWR | std.os.O_CLOEXEC | O_NOCTTY, 0)?)
+        defer { let _ = (try std.os.close(move shells)).is_ok() }
+        let paper = open_paper(["/nowhere/1", "/nowhere/2"], shells.borrow().raw_fd())?
+        defer { let _ = (try std.os.close(move paper)).is_ok() }
+        provide { TtyPaper(paper.borrow().raw_fd()) } { assert Paper.write(std.bytes.of_str("hello"))? == 5 }
+        assert std.os.Libc.fcntl(shells.borrow().raw_fd(), std.os.F_GETFL, 0)? & std.os.O_NONBLOCK == 0
+        assert read_until(front, "hello")? == "hello"
     }
 }

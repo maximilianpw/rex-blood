@@ -2,6 +2,7 @@
 // REX_NAME of every `priv const NAME: i32` there.
 #include <ghostty/vt.h>
 #include <stddef.h>
+#include <termios.h>
 #include "ui_host_abi_gen.h"
 
 #define SAME(ours, theirs) _Static_assert((ours) == (int)(theirs), #ours " isn't " #theirs)
@@ -47,6 +48,7 @@ SAME(REX_ROW_WRAPS, GHOSTTY_ROW_DATA_WRAP);
 SAME(REX_ROW_CONTINUES, GHOSTTY_ROW_DATA_WRAP_CONTINUATION);
 SAME(REX_RENDER_CURSOR_STYLE, GHOSTTY_RENDER_STATE_DATA_CURSOR_VISUAL_STYLE);
 SAME(REX_RENDER_CURSOR_BLINKING, GHOSTTY_RENDER_STATE_DATA_CURSOR_BLINKING);
+SAME(REX_TCOFLUSH, TCOFLUSH);
 
 _Static_assert(sizeof(GhosttyPoint) == 24 && offsetof(GhosttyPoint, value) == 8, "GridPoint");
 _Static_assert(sizeof(GhosttyGridRef) == 16 && offsetof(GhosttyGridRef, x) == 8 && offsetof(GhosttyGridRef, y) == 10, "GridRef");

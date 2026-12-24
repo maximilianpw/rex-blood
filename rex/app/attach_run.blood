@@ -8,6 +8,7 @@ pub layer Bell(waker: std.sys.Waker): rex.link.Doorbell {
 priv const BELL: std.sys.Token = std.sys.Token { raw: 0 }
 priv const KEYS: std.sys.Token = std.sys.Token { raw: 1 }
 priv const SIGNALS: std.sys.Token = std.sys.Token { raw: 2 }
+priv const PAPER: std.sys.Token = std.sys.Token { raw: 3 }
 /// How often to look whether the terminal's size changed. Blood can't watch SIGWINCH.
 priv const SIZE_CHECK: u64 = 200_000_000
 /// How long the end waits until the terminal is given back.
@@ -19,11 +20,13 @@ priv const USUAL_SIZE: ScreenSize = ScreenSize { cols: 80, rows: 24, cell_width:
 /// stopped after. When one of them is still looking up a name by then, this ends the program itself.
 pub fn attach(move options: AttachOptions, identity: rex.link.Identity) -> Outcome
     needs {
-        rex.native.Snapshots, std.sys.Poll, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Tty,
-        std.sys.Stdio, std.sys.Signals, std.os.Libc, std.tasks.Tasks
+        rex.native.Snapshots, rex.native.TtySys, std.sys.Poll, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random
+        std.sys.Tty, std.sys.Stdio, std.sys.Signals, std.os.Libc, std.tasks.Tasks
     }
     fails { std.sys.IoError }
 {
+    let paper = open_paper(["/proc/self/fd/1", "/dev/tty"], 1)?
+    defer { let _ = (try std.os.close(move paper)).is_ok() }
     // The threads that start later leave these signals to this one.
     let signals = std.sys.Signals.open([.Int, .Term, .Hup, .Quit])?
     defer { let _ = (try std.sys.Signals.close(move signals)).is_ok() }
@@ -47,7 +50,7 @@ pub fn attach(move options: AttachOptions, identity: rex.link.Identity) -> Outco
             ]
             provide { rex.link.Rex.Live(bridge) } {
                 let a = Attach.new(move options, USUAL_SIZE)
-                outcome = try on_terminal(mut a, mut poller)
+                outcome = provide { TtyPaper(paper.borrow().raw_fd()) } { try on_terminal(mut a, mut poller) }
                 // A signal would end every wait from here on.
                 if std.sys.Signals.poll_fd(signals) is .Some(fd) { let _ = (try std.sys.Poll.deregister_fd(mut poller, fd)).is_ok() }
                 give_back(mut a, mut poller)
@@ -62,7 +65,7 @@ pub fn attach(move options: AttachOptions, identity: rex.link.Identity) -> Outco
 }
 
 /// Says how it ended and returns the program's exit status.
-priv fn report(outcome: Result<Outcome, std.sys.IoError>) -> u8 needs { std.sys.Stdio } {
+fn report(outcome: Result<Outcome, std.sys.IoError>) -> u8 needs { std.sys.Stdio } {
     match outcome {
         .Ok(.Detached) => 0,
         .Ok(.Ended { why }) => {
@@ -82,23 +85,44 @@ priv fn report(outcome: Result<Outcome, std.sys.IoError>) -> u8 needs { std.sys.
 
 /// Has the terminal in raw mode and on its alternate screen for as long as it runs.
 fn on_terminal(mut a: Attach, mut poller: std.sys.Poller) -> Outcome
-    needs { rex.link.Rex, std.sys.Poll, std.sys.Clock, std.sys.Tty, std.sys.Stdio }
+    needs { rex.link.Rex, std.sys.Poll, std.sys.Clock, std.sys.Tty, std.sys.Stdio, Paper }
     fails { std.sys.IoError }
 {
     let keyboard = std.os.from_raw(0)
     defer { let _ = std.os.into_raw(move keyboard) }
     let mode = std.sys.Tty.raw_mode(keyboard)?
     defer { let _ = (try std.sys.Tty.restore(keyboard, mode)).is_ok() }
-    // Before anything is written, because a write can fail half way.
-    defer { let _ = (try std.sys.Stdio.write_out(std.bytes.of_str(LEAVE))).is_ok() }
-    std.sys.Stdio.write_out(std.bytes.of_str(ENTER))?
+    let page = Page { text: ENTER }
+    let outcome = try show(mut a, mut poller, keyboard, mut page)
+    page.leave()
+    outcome?
+}
+
+priv fn show(mut a: Attach, mut poller: std.sys.Poller, keyboard: std.os.Fd, mut page: Page) -> Outcome
+    needs { rex.link.Rex, std.sys.Poll, std.sys.Clock, std.sys.Tty, std.sys.Stdio, Paper }
+    fails { std.sys.IoError }
+{
+    page.send()?
     std.sys.Poll.register_fd(mut poller, keyboard.borrow(), KEYS, std.sys.Interest.of(.Readable))?
     defer { let _ = (try std.sys.Poll.deregister_fd(mut poller, keyboard.borrow())).is_ok() }
+    let is_watched = false
+    defer { let _ = (try std.sys.Poll.deregister(mut poller, Paper.fd())).is_ok() }
 
     let ready: Vec<std.sys.PollEvent> = Vec.new()
     let typed = std.bytes.Bytes.new()
     a.on_size(measure(keyboard)?)
     while a.outcome is .None {
+        page.send()?
+        // A terminal that is behind gets the newest picture next and none of those in between.
+        if page.is_out() && std.mem.replace(mut a.dirty, false) {
+            page = Page { text: a.draw() }
+            page.send()?
+        }
+        if is_watched == page.is_out() {
+            is_watched = !is_watched
+            if is_watched { std.sys.Poll.register(mut poller, Paper.fd(), PAPER, std.sys.Interest.of(.Writable))? }
+            else { std.sys.Poll.deregister(mut poller, Paper.fd())? }
+        }
         let now = std.sys.Clock.now()
         let until = std.num.min(a.deadline() ?? std.u64.MAX, now + SIZE_CHECK)
         let _ = std.sys.Poll.wait(mut poller, mut ready, .Some(until - std.num.min(now, until)))?
@@ -114,7 +138,6 @@ fn on_terminal(mut a: Attach, mut poller: std.sys.Poller) -> Outcome
         }
         a.on_tick(now)
         a.on_size(measure(keyboard)?)
-        if std.mem.replace(mut a.dirty, false) { std.sys.Stdio.write_out(std.bytes.of_str(a.draw()))? }
     }
     a.outcome.clone() ?? .Detached
 }

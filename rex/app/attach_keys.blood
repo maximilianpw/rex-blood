@@ -11,13 +11,19 @@ enum Sent {
     Pointer
     /// The terminal got the keyboard or lost it.
     Focus
-    /// The answer to a question that nobody here asked.
+    /// The answer to a question that nobody here asked, or the rest of one.
     Answer
+    /// So much of an answer that it is no key, and more to come.
+    AnswerPart
     PasteStart
     Pasted
     PasteEnd
     Leave
 }
+
+/// What the terminal has begun and not ended.
+@derive(Copy, Eq, Show)
+enum Within { Nothing, Paste, Answer }
 
 const PASTE_END: str = "\x1b[201~"
 /// Ctrl+], as in telnet.
@@ -25,11 +31,14 @@ const LEAVE_KEY: u8 = 0x1D
 priv const ESCAPE: u8 = 0x1B
 /// No key or mouse report is longer.
 priv const MAX_SEQUENCE: u64 = 64
+/// What is kept of an answer while it can still turn out to be keys.
 priv const MAX_ANSWER: u64 = 4096
 
 /// The first part of `bytes` that is one thing, and its length. `.None` when only what comes next can tell.
-fn first_part(bytes: [u8], pasting: bool) -> Option<(Sent, u64)> {
+fn first_part(bytes: [u8], within: Within) -> Option<(Sent, u64)> {
     if bytes.len == 0 { return .None }
+    if within == .Answer { return answer_rest(bytes) }
+    let pasting = within == .Paste
     if bytes[0] == ESCAPE {
         if !pasting { return escape_part(bytes) }
         let end = std.bytes.of_str(PASTE_END)
@@ -40,7 +49,7 @@ fn first_part(bytes: [u8], pasting: bool) -> Option<(Sent, u64)> {
     let end = std.bytes.find_byte(bytes, 0, bytes.len, ESCAPE)
     if !pasting { end = std.bytes.find_byte(bytes, 0, end, LEAVE_KEY) }
     // A character that an escape sequence breaks off stays broken.
-    let whole = if end == bytes.len { complete_len(bytes) } else { end }
+    let whole = if end == bytes.len { std.bytes.utf8_safe_prefix_len(bytes, end) } else { end }
     if whole == 0 { .None } else { .Some((if pasting { .Pasted } else { .Typed }, whole)) }
 }
 
@@ -64,13 +73,41 @@ priv fn answer_part(bytes: [u8], starts: str) -> Option<(Sent, u64)> {
     if std.bytes.find_byte(known, 0, known.len(), bytes[2]) == known.len() { return .Some((.Typed, 2)) }
     for i in 3u64..bytes.len {
         if bytes[i] == 0x07 { return .Some((.Answer, i + 1)) }
-        if bytes[i] == ESCAPE {
-            if i + 1 == bytes.len { return .None }
-            return if bytes[i + 1] == '\\' { .Some((.Answer, i + 2)) } else { .Some((.Typed, 2)) }
-        }
-        if bytes[i] < 0x20 || i > MAX_ANSWER { return .Some((.Typed, 2)) }
+        if bytes[i] == ESCAPE && i + 1 == bytes.len { return .None }
+        if bytes[i] == ESCAPE && bytes[i + 1] == '\\' { return .Some((.Answer, i + 2)) }
+        if bytes[i] < 0x20 { return .Some(if is_cut_answer(bytes[..i]) { (.Answer, i) } else { (.Typed, 2) }) }
+        if i >= MAX_ANSWER { return .Some((.AnswerPart, i)) }
     }
     .None
+}
+
+/// The rest of an answer whose beginning is gone. A control character that can't be in one ends it too.
+priv fn answer_rest(bytes: [u8]) -> Option<(Sent, u64)> {
+    for i in 0u64..bytes.len {
+        if bytes[i] >= 0x20 { continue }
+        if bytes[i] == 0x07 { return .Some((.Answer, i + 1)) }
+        if bytes[i] != ESCAPE { return .Some((.Answer, i)) }
+        if i + 1 < bytes.len { return .Some((.Answer, if bytes[i + 1] == '\\' { i + 2 } else { i })) }
+        return if i == 0 { .None } else { .Some((.AnswerPart, i)) }
+    }
+    .Some((.AnswerPart, bytes.len))
+}
+
+/// Whether these bytes, whose rest didn't come, are the beginning of an answer or a click. Escape and a few more keys can
+/// look like `ESC ] 1 1`, `ESC P 1` or `ESC _ G`, but hardly like what comes next in one.
+fn is_cut_answer(bytes: [u8]) -> bool {
+    if bytes.len < 3 || bytes[0] != ESCAPE { return false }
+    match bytes[1] {
+        '[' => bytes[2] is '<' | '=' | '>' | '?',
+        ']' => {
+            let at = 2u64
+            while at < bytes.len && bytes[at] >= '0' && bytes[at] <= '9' { at += 1 }
+            at < bytes.len && bytes[at] == ';'
+        }
+        'P' => bytes.len > 3 && bytes[3] is '|' | '+' | '$',
+        '_' => bytes.len > 4 && bytes[4] == '=',
+        _ => false,
+    }
 }
 
 /// `ESC [`, parameters and a last byte that says what it is.
@@ -80,7 +117,7 @@ priv fn control_part(bytes: [u8]) -> Option<(Sent, u64)> {
     if at > MAX_SEQUENCE { return .Some((.Typed, at)) }
     if at == bytes.len { return .None }
     let last = bytes[at]
-    if last < 0x40 || last > 0x7E { return .Some((.Typed, at)) }
+    if last < 0x40 || last > 0x7E { return .Some((if is_cut_answer(bytes[..at]) { .Answer } else { .Typed }, at)) }
     let len = at + 1
     let parameters = str.from_utf8_lossy(bytes[2..at])
     if last == 'M' && parameters.is_empty() {
@@ -121,13 +158,40 @@ priv fn is_place(parameters: str) -> bool {
     !is_modifier
 }
 
-/// How much of `bytes` ends on a whole UTF-8 character. Bytes that can't become one count as whole.
-fn complete_len(bytes: [u8]) -> u64 {
-    for back in 1u64..std.num.min(bytes.len, 3) + 1 {
-        let byte = bytes[bytes.len - back]
-        if byte & 0xC0 == 0x80 { continue }
-        let needed: u64 = if byte >= 0xF0 { 4 } else if byte >= 0xE0 { 3 } else if byte >= 0xC0 { 2 } else { 1 }
-        return if needed > back { bytes.len - back } else { bytes.len }
+/// What the mouse did, at a cell counted from 0. `mods` is spelled as the server wants it.
+@derive(Eq, Show)
+enum MouseReport {
+    Button { action: rex.wire.ask.MouseAction, x: u16, y: u16, mods: str }
+    Wheel { delta_x: i32, delta_y: i32, x: u16, y: u16 }
+}
+
+/// Reads a report in the SGR form, or in the old one, which a terminal that doesn't know the other still sends.
+/// `.None` for buttons beyond the first three.
+fn mouse_report(part: [u8]) -> Option<MouseReport> {
+    let numbers: Vec<u64> = []
+    let is_release = false
+    if part[2] == 'M' {
+        for byte in part[3..] { numbers.push(byte.to_u64() - std.num.min(byte.to_u64(), 32)) }
+        // It doesn't say which button.
+        if numbers[0] & 0x63 == 3 {
+            numbers[0] -= 3
+            is_release = true
+        }
+    } else {
+        is_release = part[part.len - 1] == 'm'
+        for field in str.from_utf8_lossy(part[3..part.len - 1]).split(";") { numbers.push(std.num.parse_u64(field) ?? 0) }
     }
-    bytes.len
+    if numbers.len() != 3 || numbers[0] >= 0x80 { return .None }
+    let code = numbers[0]
+    let x = (std.num.clamp(numbers[1], 1, 65535) - 1).to_u16()
+    let y = (std.num.clamp(numbers[2], 1, 65535) - 1).to_u16()
+    if code & 0x40 != 0 {
+        let (delta_x, delta_y): (i32, i32) = match code & 3 { 0 => (0, -1), 1 => (0, 1), 2 => (-1, 0), _ => (1, 0) }
+        return .Some(.Wheel { delta_x, delta_y, x, y })
+    }
+    let button: Option<rex.wire.ask.MouseButton> = match code & 3 { 0 => .Some(.Left), 1 => .Some(.Middle), 2 => .Some(.Right), _ => .None }
+    let mods = match code & 0x18 { 0 => "", 0x08 => "alt", 0x10 => "ctrl", _ => "ctrl+alt" }
+    if code & 0x20 != 0 { return .Some(.Button { action: .Motion(button), x, y, mods }) }
+    let .Some(pressed) = button else { return .None }
+    .Some(.Button { action: if is_release { .Release(pressed) } else { .Press(pressed) }, x, y, mods })
 }

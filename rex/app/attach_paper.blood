@@ -1,0 +1,58 @@
+namespace rex.app
+
+/// The terminal around `attach` as something to write on that never makes it wait.
+service Paper {
+    /// Writes as much of `bytes` as the terminal takes now and says how much that was.
+    fn write(bytes: [u8]) -> u64 fails { std.sys.IoError }
+    /// Drops what the terminal hasn't read yet.
+    fn forget()
+    /// What to watch for room to write.
+    fn fd() -> i32
+}
+
+/// `raw` is from `open_paper`, or a write could wait.
+layer TtyPaper(raw: i32): Paper needs { std.os.Libc, rex.native.TtySys } {
+    fn write(bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        loop {
+            try { return std.os.Libc.write(raw, bytes)?.to_u64() } catch {
+                std.os.Errno { code } => {
+                    if code == std.os.EAGAIN { return 0 }
+                    if code != std.os.EINTR { fail std.sys.io_of(code, "<stdout>") }
+                }
+            }
+        }
+    }
+    fn forget() { rex.native.forget_output(raw) }
+    fn fd() -> i32 { raw }
+}
+
+/// Std has no public names for these.
+const O_NOCTTY: i32 = 0x100
+priv const F_DUPFD_CLOEXEC: i32 = 1030
+
+/// Opens the terminal of `raw` once more, at the first of `paths` that lets it. `O_NONBLOCK` belongs to the opened file,
+/// and that of `raw` is the shell's too. `su` closes `/proc/self/fd/1`, and `su -c` takes `/dev/tty` away as well. Then it
+/// is a copy of `raw`, the one case in which a terminal that reads nothing makes `attach` wait.
+fn open_paper(paths: [str], raw: i32) -> std.os.Fd needs { std.os.Libc } fails { std.sys.IoError } {
+    let flags = std.os.O_WRONLY | std.os.O_NONBLOCK | std.os.O_CLOEXEC | O_NOCTTY
+    for path in paths { if (try std.os.Libc.open(path, flags, 0)) is .Ok(opened) { return std.os.from_raw(opened) } }
+    try { std.os.from_raw(std.os.Libc.fcntl(raw, F_DUPFD_CLOEXEC, 3)?) } catch { std.os.Errno { code } => fail std.sys.io_of(code, "<stdout>") }
+}
+
+/// What is on its way to the terminal.
+struct Page { text: str, sent: u64 = 0 }
+
+fn Page.is_out(p: Page) -> bool { p.sent == p.text.len() }
+
+fn Page.send(mut p: Page) needs { Paper } fails { std.sys.IoError } {
+    if !p.is_out() { p.sent += Paper.write(std.bytes.of_str(p.text)[p.sent..])? }
+}
+
+/// Puts the terminal back, also when it has read nothing for a while: what it still has to read makes room, and a
+/// frame that breaks off is what `LEAVE` is made for.
+fn Page.leave(p: Page) needs { Paper } {
+    let leave = std.bytes.of_str(LEAVE)
+    if p.is_out() && (try Paper.write(leave)) == .Ok(leave.len()) { return }
+    Paper.forget()
+    let _ = (try Paper.write(leave)).is_ok()
+}

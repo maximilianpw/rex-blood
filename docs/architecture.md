@@ -17,7 +17,7 @@ and kept out of Git.
 | `rex.keys` | Chords, commands, the keymap table and its matcher | nothing |
 | `rex.model` | Pane rectangles, focus and divider geometry, agent status roll-up, titles | nothing |
 | `rex.look` | Themes, the palette derived from one, sizes | nothing |
-| `rex.native` | libghostty-vt behind the `Snapshots` service, and the call that wakes a window. The only package that calls C | libghostty-vt |
+| `rex.native` | libghostty-vt behind the `Snapshots` service, the call that wakes a window, and the one that drops what a terminal hasn't read yet. The only package that calls C | libghostty-vt, the terminal around `attach` |
 | `rex.screen` | One terminal as a person sees it: contents, scrolling, selection, links, Find, copy mode, pictures | nothing |
 | `rex.chrome` | Everything around the terminals: a `Scene` in, a picture and `Intent`s out | nothing |
 | `rex.panels` | Everything that opens over the window: palette, choosers, menus, settings, questions | nothing |
@@ -176,16 +176,32 @@ One terminal of a session in the terminal that the person is in. `Attach` is a s
   terminal around it. What `draw` can turn on, `LEAVE` turns off. Leaving, a signal, an error and the end of the
   program all go the same way back.
 - What the person types goes to the program as it is, because the terminal around it was told the program's modes.
+  For the mouse it is always asked for SGR reports, the only form with room for any column. A program that reads
+  another form gets clicks through `block.event`, as from the window, and the server writes them in that form.
   `first_part` tells keys, clicks, pastes, focus reports and answers apart, and only by as much as that takes. An
   answer that looks like a key, such as the one for the cursor in the first row, goes to the program.
-- Looking at a terminal takes it only when nobody has it (`own_block` with `request`). A key, a paste or a press
-  takes it from another client. Until then a larger one is cut to the rows around its cursor, and clicks aren't
-  sent while these aren't the first ones.
-- It refuses to show the terminal that it runs in, by `REX_BLOCK`. Each picture would change what there is to draw.
+- An Escape alone waits 20 ms for the rest of a key. Three bytes or more wait a second, because over a network an
+  answer, a click or the start of a paste can come in parts. When the rest doesn't come, or a control key comes in its
+  place, what there is of it is typed after all, unless it can hardly be anything but the beginning of an answer or a
+  click (`is_cut_answer`). That is dropped without a word. Of an answer over 4 KB only its end is looked for. All this
+  goes on while the connection to the server drops and comes back, of which the terminal around it knows nothing.
+- Looking at a terminal takes it only when nobody has it (`own_block` with `request`). The server refuses that before
+  it has answered `session.attach`, so `attach` asks once input can reach the program, at the start and whenever a
+  dropped connection is back. A key, a paste or a press takes the terminal from another client. Until then a larger one
+  is cut to the rows around its cursor, and clicks aren't sent while these aren't the first ones.
+- It refuses to show the terminal that it runs in, because each picture would change what there is to draw. Every
+  picture carries a mark that shows nothing, and the terminal that prints it, in one piece or several, is that one, also
+  when it prints a log of this `attach`. `REX_BLOCK` can't tell, because a window opened from there inherits it, and
+  `ssh` and `sudo` drop it. It only counts inside tmux, screen, zellij and the terminals of Neovim, Vim and Emacs, which
+  draw anew what is printed in them and don't hand the mark on.
 - Ctrl+] in a paste belongs to it. After a second of silence it leaves all the same. A paste that the connection cut
   isn't gone on with, or its lines could run as commands. The program gets the end of it instead. It gets a second
   end when the first may have been lost, because a shell takes every key for a part of the paste until then.
 - Input that didn't reach the program is dropped, and the last row says so until the next key.
+- Output never waits, or a terminal that reads nothing would hold up signals and the key that leaves too. `open_paper`
+  opens the terminal once more for that, because `O_NONBLOCK` on descriptor 1 would hold for the shell as well. After
+  `su other -c` it can't be opened, and a terminal that reads nothing does hold `attach` up then. A terminal that is
+  behind gets the newest picture next. When it ends, what wasn't read yet is dropped.
 - The end waits for the answer to `disown_block`, for a second at most. The next client in line gets the terminal and
   sets its size.
 
