@@ -1,0 +1,163 @@
+namespace rex.transfer
+
+/// One `rex.data.bytes.v1` stream, which carries a file one way, as a state machine that never touches a socket.
+///
+/// The caller opens the socket, passes in what happens to it and writes out what `unsent` holds. The bytes of a file to
+/// send go in with `put` whenever `wants` is true, and `finish` comes after the last of them.
+struct ByteStream {
+    priv address: str
+    priv ticket: rex.wire.Ticket
+    priv sends: bool
+    priv ws: http.WsClient
+    priv rng: std.rand.Rng
+    priv phase: BytePhase
+    /// When bytes of the file last got on.
+    priv moved_at: u64
+    /// Bytes of the file that `put` took, or that came in.
+    count: u64 = 0
+}
+
+@derive(Eq, Show)
+enum BytePhase {
+    /// Until `on_open`.
+    Dialing
+    Greeting { until: u64 }
+    Open
+    /// Everything has gone out, and the server hasn't said yet that it has it.
+    Ending { until: u64 }
+    /// Everything came in, and the server is about to close.
+    Ended { until: u64 }
+    Done
+    /// `why` is a sentence.
+    Failed { why: str }
+}
+
+/// The server closes a socket that brings a longer message.
+const PIECE_MOST: u64 = 65536
+/// How much waits for the socket before `wants` is false.
+priv const BYTES_AHEAD: u64 = 131_072
+priv const GREETING_TIME: u64 = 10 * SECOND
+priv const BYTES_STALL: u64 = 30 * SECOND
+/// What the kernel took may need this long to get over a slow line.
+priv const BYTES_END: u64 = 120 * SECOND
+priv const BYTES_FRAME: u64 = 1_048_576
+
+/// `address` is what goes into the HTTP `Host` header.
+fn ByteStream.new(address: str, ticket: rex.wire.Ticket, sends: bool, seed: u64) -> ByteStream {
+    ByteStream { address: address.clone(), ticket, sends, ws: http.WsClient.closed(), rng: std.rand.seeded(seed), phase: .Dialing, moved_at: 0 }
+}
+
+fn ByteStream.phase(s: ByteStream) -> BytePhase { s.phase.clone() }
+
+fn ByteStream.is_over(s: ByteStream) -> bool { s.phase is .Done | .Failed { .. } }
+
+fn ByteStream.on_open(mut s: ByteStream, now: u64) {
+    let nonce: [u8; 16] = [0u8; 16]
+    for i in 0u64..16 { nonce[i] = (s.rng.next() & 0xFF).to_u8() }
+    let config = http.WsClientConfig { max_frame_bytes: BYTES_FRAME, max_message_bytes: BYTES_FRAME }
+    let ws: Result<http.WsClient, http.WsError> = try {
+        .Ok(http.WsClient.connect(s.address, "/api/data", nonce, [], .Some(rex.wire.BYTES_PROTOCOL), config)?)
+    } catch { e => .Err(e) }
+    match move ws {
+        .Ok(ws) => {
+            s.ws = move ws
+            s.phase = .Greeting { until: now + GREETING_TIME }
+        }
+        .Err(_) => s.fail_with("The address of the host can't be used.")
+    }
+}
+
+fn ByteStream.unsent(s: ByteStream) -> [u8] from { s } { s.ws.tx_view() }
+
+fn ByteStream.sent(mut s: ByteStream, count: u64, now: u64) {
+    s.ws.consume_tx(count)
+    if s.sends && count > 0 { s.moved_at = now }
+}
+
+/// Whether there is room for the next piece of the file.
+fn ByteStream.wants(s: ByteStream) -> bool { s.sends && s.phase == .Open && s.ws.tx_view().len() < BYTES_AHEAD }
+
+/// The next bytes of the file, `PIECE_MOST` of them at most, while `wants` is true.
+fn ByteStream.put(mut s: ByteStream, piece: [u8]) {
+    if piece.is_empty() || !(s.phase is .Open) { return }
+    s.say(piece)
+    s.count += piece.len()
+}
+
+/// The file is complete. An empty message says so.
+fn ByteStream.finish(mut s: ByteStream, now: u64) {
+    if !(s.phase is .Open) { return }
+    s.say([])
+    if s.phase is .Open { s.phase = .Ending { until: now + BYTES_END } }
+}
+
+/// Adds the bytes of the file that `bytes` has to `file`.
+fn ByteStream.on_bytes(mut s: ByteStream, bytes: [u8], now: u64, mut file: Vec<u8>) {
+    if s.is_over() { return }
+    let seen: Vec<http.WsEvent> = []
+    let broken = (try s.ws.receive(bytes, mut seen)).is_err()
+    while s.ws.has_pending_reply() { let _ = s.ws.encode_next_reply(s.mask()) }
+    for event in move seen { if !s.is_over() { s.on_event(move event, now, mut file) } }
+    if broken && !s.is_over() { s.fail_with("The Rex server sent something rex-blood can't read.") }
+}
+
+/// The socket broke or never opened. `why` is a sentence, or empty.
+fn ByteStream.on_closed(mut s: ByteStream, why: str) {
+    if !s.is_over() { s.fail_with(if why.is_empty() { "The connection was lost." } else { why }) }
+}
+
+/// When `on_tick` next has something to do.
+fn ByteStream.deadline(s: ByteStream) -> Option<u64> {
+    match s.phase {
+        .Greeting { until } | .Ending { until } | .Ended { until } => .Some(until)
+        .Open => .Some(s.moved_at + BYTES_STALL)
+        .Dialing | .Done | .Failed { .. } => .None
+    }
+}
+
+fn ByteStream.on_tick(mut s: ByteStream, now: u64) {
+    if s.deadline() is .Some(at) && now >= at {
+        s.fail_with(if s.phase is .Greeting { .. } { "The Rex server didn't answer." } else { "The host stopped answering." })
+    }
+}
+
+priv fn ByteStream.fail_with(mut s: ByteStream, why: str) { s.phase = .Failed { why: why.clone() } }
+
+priv fn ByteStream.mask(mut s: ByteStream) -> [u8; 4] {
+    let n = s.rng.next()
+    [(n & 0xFF).to_u8(), ((n >> 8) & 0xFF).to_u8(), ((n >> 16) & 0xFF).to_u8(), ((n >> 24) & 0xFF).to_u8()]
+}
+
+priv fn ByteStream.say(mut s: ByteStream, message: [u8]) {
+    let sent: Result<(), http.WsError> = try { .Ok(s.ws.send_binary(message, s.mask())?) } catch { e => .Err(e) }
+    if sent is .Err(_) { s.fail_with("The connection was lost.") }
+}
+
+priv fn ByteStream.on_event(mut s: ByteStream, move event: http.WsEvent, now: u64, mut file: Vec<u8>) {
+    match move event {
+        .Opened { protocol } => if protocol == .Some(rex.wire.BYTES_PROTOCOL) { s.say(s.ticket.hello()) } else {
+            s.fail_with("The Rex server sent something rex-blood can't read.")
+        }
+        .Message(.Binary(bytes)) => match s.phase {
+            .Greeting { .. } => s.on_byte_greeting(bytes, now)
+            .Open if !s.sends => if bytes.is_empty() { s.phase = .Ended { until: now + GREETING_TIME } } else {
+                s.count += bytes.len()
+                s.moved_at = now
+                file.push_bytes(bytes)
+            }
+            _ => {}
+        }
+        .Message(.Text(_)) | .Ping(_) | .Pong(_) => {}
+        .Closed(.Clean(.Status { code: 1000, .. })) if s.phase is .Ending { .. } | .Ended { .. } => s.phase = .Done
+        .Closed(.Clean(.Status { code: 4000, .. })) => s.fail_with("The terminal was closed.")
+        .Closed(_) => s.fail_with("The Rex server ended the transfer.")
+    }
+}
+
+priv fn ByteStream.on_byte_greeting(mut s: ByteStream, message: Vec<u8>, now: u64) {
+    let welcome = try { rex.wire.Greeting.read(message)? is .Welcome(_) } catch { rex.wire.Malformed { .. } => false }
+    if welcome {
+        s.phase = .Open
+        s.moved_at = now
+    } else { s.fail_with("The Rex server turned the transfer away.") }
+}

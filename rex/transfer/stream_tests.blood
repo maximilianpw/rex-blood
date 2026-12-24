@@ -1,0 +1,139 @@
+namespace rex.transfer
+
+priv const A_TICKET: rex.wire.Ticket = rex.wire.Ticket { bytes: [9u8; 16] }
+
+/// Lets `most` bytes through each way, cut where `most` says. False when nothing could move.
+priv fn pass(mut s: ByteStream, mut d: Depot, most: u64, now: u64, mut file: Vec<u8>) -> bool {
+    let up = s.unsent()[..std.num.min(s.unsent().len(), most)].to_vec()
+    s.sent(up.len(), now)
+    if !up.is_empty() { d.hear(up) }
+    d.give(most)
+    let down = d.to_client[..std.num.min(d.to_client.len(), most)].to_vec()
+    d.to_client.consume(down.len())
+    if !down.is_empty() { s.on_bytes(down, now, mut file) }
+    !up.is_empty() || !down.is_empty()
+}
+
+/// Sends `whole` in pieces until the stream is over or has carried `stop` bytes.
+priv fn carry(mut s: ByteStream, mut d: Depot, whole: [u8], stop: u64, mut t: std.Tape) {
+    let nothing: Vec<u8> = []
+    s.on_open(0)
+    for _ in 0u64..100_000 {
+        if s.is_over() || s.count > stop { return }
+        if s.wants() {
+            let piece = std.num.min(whole.len() - s.count, t.uint_span(1, PIECE_MOST))
+            if piece == 0 { s.finish(0) } else { s.put(whole[s.count..s.count + piece]) }
+        }
+        if !pass(mut s, mut d, t.uint_span(1, if t.draw<bool>() { 90 } else { 200_000 }), 0, mut nothing) && !s.wants() { return }
+    }
+}
+
+test "a file arrives whole however the network cuts it" {
+    verify.property(seed: 1801, trials: 200) { mut t =>
+        let whole = some_bytes([0u64, 1, 125, 65_535, 65_536, 65_537, 300_000][t.pick(7)])
+        let depot = Depot.wants(whole.len())
+        let s = ByteStream.new("localhost", A_TICKET, true, t.draw<u64>())
+        carry(mut s, mut depot, whole, std.u64.MAX, mut t)
+        s.phase() == .Done && depot.complete && depot.received == whole && depot.longest <= PIECE_MOST && s.count == whole.len()
+    }
+}
+
+test "a file that is given up part of the way is never complete for the server" {
+    verify.property(seed: 1802, trials: 200) { mut t =>
+        let whole = some_bytes(t.uint_span(1, 300_000))
+        let depot = Depot.wants(whole.len())
+        let s = ByteStream.new("localhost", A_TICKET, true, t.draw<u64>())
+        carry(mut s, mut depot, whole, t.pick(whole.len()), mut t)
+        let nothing: Vec<u8> = []
+        s.on_closed("Cancelled.")
+        // What is still on its way arrives.
+        while pass(mut s, mut depot, 100_000, 0, mut nothing) {}
+        !depot.complete && s.phase() == .Failed { why: "Cancelled." }
+    }
+}
+
+test "a file that comes in is whole however the network cuts it" {
+    verify.property(seed: 1803, trials: 200) { mut t =>
+        let whole = some_bytes([0u64, 1, 32_768, 200_000][t.pick(4)])
+        let depot = Depot.offers(whole)
+        let s = ByteStream.new("localhost", A_TICKET, false, t.draw<u64>())
+        let file: Vec<u8> = []
+        s.on_open(0)
+        while !s.is_over() && pass(mut s, mut depot, t.uint_span(1, if t.draw<bool>() { 300 } else { 40_000 }), 0, mut file) {}
+        s.phase() == .Done && file == whole && s.count == whole.len()
+    }
+}
+
+test "every way a server can end a transfer early is a sentence" {
+    for (mood, why) in [
+        (Mood.Rejects, "The Rex server turned the transfer away."), (Mood.SpeaksOther, "The Rex server sent something rex-blood can't read.")
+        (Mood.Babbles, "The Rex server sent something rex-blood can't read."), (Mood.LosesTerminal, "The terminal was closed.")
+    ] {
+        for sends in [true, false] {
+            let depot = if sends { Depot.wants(100_000) } else { Depot.offers(some_bytes(100_000)) }
+            depot.mood = mood
+            let s = ByteStream.new("localhost", A_TICKET, sends, 1)
+            let file: Vec<u8> = []
+            s.on_open(0)
+            for _ in 0u64..20 {
+                if s.wants() { s.put(some_bytes(1000)) }
+                let _ = pass(mut s, mut depot, 100_000, 0, mut file)
+            }
+            assert s.phase() == .Failed { why: why.clone() }
+        }
+    }
+}
+
+test "a server that takes fewer bytes than were sent is believed" {
+    let depot = Depot.wants(10)
+    let s = ByteStream.new("localhost", A_TICKET, true, 1)
+    let file: Vec<u8> = []
+    s.on_open(0)
+    while !s.wants() { let _ = pass(mut s, mut depot, 100_000, 0, mut file) }
+    s.put(some_bytes(9))
+    s.finish(0)
+    while pass(mut s, mut depot, 100_000, 0, mut file) {}
+    assert s.phase() == .Failed { why: "The Rex server ended the transfer." }
+}
+
+test "a server that stops answering isn't waited for without end" {
+    let silent = Depot.wants(10)
+    silent.mood = .IsSilent
+    let s = ByteStream.new("localhost", A_TICKET, true, 1)
+    let file: Vec<u8> = []
+    s.on_open(5)
+    let _ = pass(mut s, mut silent, 100_000, 5, mut file)
+    assert s.deadline() == .Some(5 + 10 * SECOND)
+    s.on_tick(4 + 10 * SECOND)
+    assert !s.is_over()
+    s.on_tick(5 + 10 * SECOND)
+    assert s.phase() == .Failed { why: "The Rex server didn't answer." }
+
+    // As long as bytes get on, it may take any time.
+    let slow = Depot.wants(1_000_000)
+    s = ByteStream.new("localhost", A_TICKET, true, 1)
+    s.on_open(0)
+    while !s.wants() { let _ = pass(mut s, mut slow, 100_000, 0, mut file) }
+    while s.wants() { s.put(some_bytes(PIECE_MOST)) }
+    for n in 1u64..10 {
+        let _ = pass(mut s, mut slow, 1, n * 29 * SECOND, mut file)
+        s.on_tick(n * 29 * SECOND)
+        assert !s.is_over()
+    }
+    s.on_tick((9 * 29 + 30) * SECOND)
+    assert s.phase() == .Failed { why: "The host stopped answering." }
+
+    // Everything has gone, and the server never says that it has it.
+    let forgets = Depot.wants(9)
+    forgets.mood = .Forgets
+    s = ByteStream.new("localhost", A_TICKET, true, 1)
+    s.on_open(0)
+    while !s.wants() { let _ = pass(mut s, mut forgets, 100_000, 0, mut file) }
+    s.put(some_bytes(9))
+    s.finish(0)
+    while pass(mut s, mut forgets, 100_000, 0, mut file) {}
+    s.on_tick(119 * SECOND)
+    assert !s.is_over()
+    s.on_tick(120 * SECOND)
+    assert s.phase() == .Failed { why: "The host stopped answering." }
+}

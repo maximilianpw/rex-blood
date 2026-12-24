@@ -1,0 +1,88 @@
+namespace rex.transfer
+
+/// Moves files over connections of its own. Nothing here waits: what comes of an order comes with `drain`.
+pub service Carrier {
+    fn ask(move order: Order);
+    /// What happened since the last call, in order, added to `events`.
+    fn drain(mut events: Vec<Event>);
+}
+
+/// Tells the thread that calls `Carrier.drain` that there is something to drain.
+pub shareable service Bell { fn ring(); }
+
+/// The caller chooses the `id` of a transfer. After `Event.Received`, `Event.Failed` or `Cancel` nothing more is known of it.
+@derive(Eq, Show)
+pub enum Order {
+    /// Opens the files to send, for `Event.Ready`.
+    Open { id: u64, files: Vec<Source> }
+    /// Sends file number `at` of those. One at a time.
+    Send { id: u64, at: u64, endpoint: rex.wire.Endpoint, ticket: str }
+    /// Receives a file into `folder`, under a name like `name` that nothing there has.
+    Receive { id: u64, endpoint: rex.wire.Endpoint, ticket: str, folder: str, name: str }
+    /// Stops at once, removes what came in, and lets the server have no more of what went out. Every transfer that sends
+    /// ends with this.
+    Cancel { id: u64 }
+}
+
+@derive(Eq, Show)
+pub enum Source {
+    Path(str)
+    /// The reading end, in non-blocking mode, of a pipe that another program fills. The carrier closes it.
+    Pipe { fd: i32, name: str }
+}
+
+@derive(Eq, Show)
+pub struct Named {
+    pub name: str
+    pub size: u64
+}
+
+@derive(Eq, Show)
+pub enum Event {
+    /// What `Order.Open` opened, in the same order.
+    Ready { id: u64, files: Vec<Named> }
+    /// How much of the file on its way has gone, a few times a second.
+    Moved { id: u64, bytes: u64 }
+    /// The server has the whole file.
+    Sent { id: u64, at: u64 }
+    /// The whole file is at `path`.
+    Received { id: u64, path: str }
+    /// `why` is a sentence that names the file when it is to blame.
+    Failed { id: u64, why: str }
+}
+
+/// More doesn't come out of a pipe.
+pub const MOST_PIPED: u64 = 67_108_864
+pub const MOST_RECEIVED: u64 = 2_147_483_648
+
+namespace rex.transfer
+
+/// What a test says and hears in place of the worker.
+pub service CarrierControl {
+    /// Everything asked since the last call, in order.
+    fn asked() -> Vec<Order>;
+    fn happen(move event: Event);
+}
+
+priv struct Memory {
+    asked: Vec<Order> = []
+    events: Vec<Event> = []
+}
+
+/// Moves nothing: records what it is asked and gives back what the test makes happen.
+pub layer Carrier.Memory(): Carrier, CarrierControl {
+    let memory: std.sync.Shared<std.sync.Mutex<Memory>> = new_memory()
+    defer forget(move memory)
+
+    fn ask(move order: Order) { std.sync.Shared.with_mutex(memory) { mut m => m.asked.push(move order) } }
+    fn drain(mut events: Vec<Event>) {
+        let fresh = std.sync.Shared.with_mutex(memory) { mut m => std.mem.replace(mut m.events, Vec.new()) }
+        for event in move fresh { events.push(move event) }
+    }
+    fn asked() -> Vec<Order> { std.sync.Shared.with_mutex(memory) { mut m => std.mem.replace(mut m.asked, Vec.new()) } }
+    fn happen(move event: Event) { std.sync.Shared.with_mutex(memory) { mut m => m.events.push(move event) } }
+}
+
+priv fn new_memory() -> std.sync.Shared<std.sync.Mutex<Memory>> { std.sync.Shared.new_mutex(Memory {}) }
+
+priv fn forget(move memory: std.sync.Shared<std.sync.Mutex<Memory>>) { std.sync.Shared.release_mutex(move memory) }
