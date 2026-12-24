@@ -1,37 +1,29 @@
 namespace rex.desktop
 
-/// The connection to the session's message bus, and what is asked over it, as a state machine that
-/// never touches a socket.
-///
-/// The caller opens the socket that `socket` names and closes any other, passes in what happens to it
-/// and writes out what `unsent` holds.
+/// Never touches a socket: the caller opens the one that `wanted_socket` names, passes in what happens to it and
+/// writes out what `unsent` holds.
 struct BusConnection {
     uid: u32,
     phase: Phase,
     socket_number: u64 = 0,
     failures: u32 = 0,
-    /// What came before the end of the bus's first line.
     greeting: Vec<u8> = [],
     frames: Frames = Frames {},
     out: Vec<u8> = [],
     next_serial: u32 = 1,
     calls: Vec<InFlight> = [],
     notifications: Vec<Notification> = [],
-    /// The serials of what was asked in vain. A notification that comes of it after all is taken back.
+    /// Serials. A notification that comes of such a call after all is taken back.
     given_up: Vec<u32> = [],
     clicks: Vec<Click> = [],
-    /// The bus's own name for the program that shows notifications, once that program has answered.
     notifier: Option<str> = .None,
     abilities: Option<Abilities> = .None,
-    /// The same for the program that knows the colour scheme.
     portal: Option<str> = .None,
-    /// The person knows that notifications don't work.
     complained: bool = false,
     leave_by: Option<u64> = .None,
     scheme: Option<Scheme> = .None,
     reduced_motion: bool = false,
     dialog: Option<FileDialog> = .None,
-    /// The bus passes on what the portal's dialogs say.
     watches_dialogs: bool = false,
     events: Vec<Event> = [],
 }
@@ -41,17 +33,14 @@ enum Phase {
     Waiting { retry_at: u64 },
     Dialing,
     Greeting { until: u64 },
-    /// Until the bus has given this connection a name.
     Naming { until: u64 },
     Online,
-    /// There is no bus, or nothing more is wanted from it.
     Stopped,
 }
 
 priv struct InFlight {
     serial: u32,
     purpose: Purpose,
-    /// When it is given up, for a call that something waits for.
     until: Option<u64>,
 }
 
@@ -66,7 +55,6 @@ priv enum Purpose {
     Choose,
 }
 
-/// An object to call, and who has it.
 struct Target { name: str, path: str, interface: str }
 
 priv const BUS: Target = Target { name: "org.freedesktop.DBus", path: "/org/freedesktop/DBus", interface: "org.freedesktop.DBus" }
@@ -79,12 +67,10 @@ priv const MAX_GREETING: u64 = 4096
 /// A bus that doesn't read gets nothing more to read.
 priv const MAX_UNSENT: u64 = 262_144
 
-/// `has_bus` is false in a session without one, where nothing is ever dialed.
 fn BusConnection.new(uid: u32, has_bus: bool) -> BusConnection {
     BusConnection { uid, phase: if has_bus { .Waiting { retry_at: 0 } } else { .Stopped } }
 }
 
-/// The number of the socket that should be open. Every connection has its own.
 fn BusConnection.wanted_socket(bus: BusConnection) -> Option<u64> {
     match bus.phase {
         .Waiting { .. } | .Stopped => .None,
@@ -103,7 +89,6 @@ fn BusConnection.on_open(mut bus: BusConnection, now: u64) {
     bus.phase = .Greeting { until: now + GREETING_TIMEOUT }
 }
 
-/// The socket is gone, or never opened.
 fn BusConnection.on_closed(mut bus: BusConnection, now: u64) {
     let wait = match bus.failures {
         0 => SECOND,
@@ -146,7 +131,6 @@ fn BusConnection.on_bytes(mut bus: BusConnection, bytes: [u8], now: u64) {
     bus.receive(rest, now)
 }
 
-/// When `on_tick` next has something to do.
 fn BusConnection.deadline(bus: BusConnection) -> Option<u64> {
     let next = match bus.phase {
         .Waiting { retry_at } => retry_at,
@@ -177,8 +161,6 @@ fn BusConnection.on_tick(mut bus: BusConnection, now: u64) {
     if bus.leave_by is .Some(until) && now >= until { bus.phase = .Stopped }
 }
 
-/// Takes back every notification, because nobody is left to answer a click. The machine is of no use after this
-/// but for what is still unsent.
 fn BusConnection.leave(mut bus: BusConnection, now: u64) {
     bus.leave_by = .Some(now + LEAVE_TIMEOUT)
     if !(bus.phase is .Online) { bus.phase = .Stopped }
@@ -186,7 +168,6 @@ fn BusConnection.leave(mut bus: BusConnection, now: u64) {
     bus.send_notifications(now)
 }
 
-/// Whether the notifications are gone, or it took too long.
 fn BusConnection.has_left(bus: BusConnection) -> bool {
     let is_busy = bus.calls.any({ call => call.purpose is .Show { .. } | .Withdraw })
     bus.leave_by is .Some(_) && (!(bus.phase is .Online) || !is_busy)
@@ -236,7 +217,6 @@ fn BusConnection.on_named(mut bus: BusConnection) {
     bus.ask_motion()
 }
 
-/// Asks the bus to pass on what `source` signals.
 fn BusConnection.watch(mut bus: BusConnection, source: Target, more: str) {
     bus.call_without_answer(BUS, "AddMatch", [.Text("type='signal',sender='${source.name}',interface='${source.interface}'$more")])
 }
@@ -253,7 +233,6 @@ fn BusConnection.on_signal(mut bus: BusConnection, message: Message, now: u64) {
     if message.sender == bus.portal && member == "SettingChanged" { bus.on_setting(message) }
 }
 
-/// A program took a name on the bus, gave it up or lost it to another.
 priv fn BusConnection.on_owner(mut bus: BusConnection, message: Message) {
     let .Some(.Text(name)) = message.body.get_view(0) else { return }
     let .Some(.Text(before)) = message.body.get_view(1) else { return }
@@ -277,7 +256,6 @@ priv fn BusConnection.on_owner(mut bus: BusConnection, message: Message) {
     }
 }
 
-/// A program calls this one, which has nothing to call.
 priv fn BusConnection.refuse(mut bus: BusConnection, call: Message) {
     if call.quiet || bus.out.len() > MAX_UNSENT { return }
     let serial = bus.serial()
@@ -298,7 +276,6 @@ fn BusConnection.call(
     bus.calls.push(InFlight { serial, purpose: move purpose, until })
 }
 
-/// A call whose answer doesn't matter.
 fn BusConnection.call_without_answer(mut bus: BusConnection, target: Target, member: str, move body: Vec<Value>) {
     let _ = bus.send(target, member, move body, true)
 }
