@@ -1,0 +1,441 @@
+namespace rex.chrome
+
+/// A window without a screen, and what the pointer did in it.
+priv struct Rig { app: App, memory: Memory, view: ui.Scene<Intent>, window: ui.Window, now: u64 }
+
+priv struct App { scene: Scene, heard: Vec<Intent> }
+
+priv fn Rig.new(move scene: Scene) -> Rig needs { ui.WindowHost } {
+    let view = ui.Scene.open<Intent>(4096, scene.width, scene.height)
+    view.prefer(.Instant)
+    let rig = Rig { app: App { scene, heard: [] }, memory: Memory.new(), view, window: ui.Window.headless(.Dark), now: 1_000_000_000 }
+    rig.show()
+    rig
+}
+
+priv fn draw_rig(app: App, mut v: ui.View<Intent>) {
+    draw(app.scene, mut v) { mut v, id => v.rect("terminal${id}", ui.Box.fill()) }
+}
+
+priv fn hear(mut app: App, move intent: Intent, move cmds: ui.Cmds<Intent>) -> ui.Cmds<Intent> {
+    app.heard.push(intent)
+    cmds
+}
+
+priv fn Rig.show(mut rig: Rig) needs { ui.WindowHost } {
+    rig.view.invalidate()
+    for _ in 0u32..2 {
+        settle(mut rig.memory, mut rig.app.scene, mut rig.view)
+        let _kind = rig.view.step_with(rig.app, mut rig.window, ui.OutlineText {}, draw_rig)
+    }
+}
+
+/// Where something is, or an empty rectangle when it isn't drawn.
+priv fn Rig.place(rig: Rig, id: ui.Id) -> ui.Rect { rig.view.rect_of(id) ?? ui.Rect.zero() }
+
+priv fn Rig.send(mut rig: Rig, kind: u32, button: ui.Button, x: f32, y: f32) needs { ui.WindowHost } {
+    let code = match button { .Left => 0u32, .Right => 1, .Middle => 2 }
+    rig.now += 10_000_000
+    let ev = ui.engine.HostEvent { kind, mods: code << ui.engine.BUTTON_SHIFT, a: (x * 16.0).to_i32(), b: (y * 16.0).to_i32(), t_ns: rig.now }
+    let _alive = rig.window.route_event_with(ev, mut rig.view, mut rig.app, draw_rig, hear)
+    settle(mut rig.memory, mut rig.app.scene, mut rig.view)
+    let _kind = rig.view.step_with(rig.app, mut rig.window, ui.OutlineText {}, draw_rig)
+}
+
+priv fn Rig.move_to(mut rig: Rig, x: f32, y: f32) needs { ui.WindowHost } { rig.send(ui.engine.EV_MOVE, .Left, x, y) }
+priv fn Rig.press(mut rig: Rig, button: ui.Button, x: f32, y: f32) needs { ui.WindowHost } { rig.send(ui.engine.EV_DOWN, button, x, y) }
+priv fn Rig.release(mut rig: Rig, button: ui.Button, x: f32, y: f32) needs { ui.WindowHost } { rig.send(ui.engine.EV_UP, button, x, y) }
+
+/// Clicks in the middle of something that is drawn and returns everything heard since.
+priv fn Rig.click(mut rig: Rig, id: ui.Id, button: ui.Button = .Left) -> Vec<Intent> needs { ui.WindowHost } {
+    let area = rig.place(id)
+    if area.w <= 0.0 { return [] }
+    let x = area.x + area.w / 2.0
+    let y = area.y + area.h / 2.0
+    rig.now += 1_000_000_000
+    rig.move_to(x, y)
+    rig.app.heard = []
+    rig.press(button, x, y)
+    rig.release(button, x, y)
+    rig.heard()
+}
+
+/// What was heard since the last time.
+priv fn Rig.heard(mut rig: Rig) -> Vec<Intent> { std.mem.replace(mut rig.app.heard, []) }
+
+priv fn bar_id(name: str) -> ui.Id { root_id().child("bar").child("row").child(name).child("hit") }
+priv fn side_id(name: str) -> ui.Id { root_id().child("sidebar").child(name).child("hit") }
+priv fn row_id(id: u64) -> ui.Id { side_list_id().index(id) }
+priv fn header_id(pane: u64) -> ui.Id { root_id().child("pane").index(pane).child("card").child("header").child("strip") }
+priv fn header_button_id(pane: u64, i: u64) -> ui.Id { header_id(pane).child("act$i").child("hit") }
+priv fn notice_id(id: u64) -> ui.Id { root_id().child("notice").index(id).child("card") }
+priv fn list_row_id(id: u64) -> ui.Id { popup_id().child("list").child("place").child("rows").index(id) }
+priv fn menu_row_id(id: u64) -> ui.Id { popup_id().child("menu").child("rows").index(id) }
+priv fn overlay_id() -> ui.Id { root_id().child("overlay") }
+priv fn setting_id(section: u64, id: u64) -> ui.Id {
+    overlay_id().child("place").child("settings").child("content").child("page").child("section").index(section).child("card").index(id)
+}
+
+test "every button of the bar says what it is for" {
+    provide { ui.WindowHost } {
+        let rig = Rig.new(full_scene())
+        assert rig.click(bar_id("session")) == [.Act(.OpenSwitcher)]
+        assert rig.click(bar_id("reconnect")) == [.Act(.Reconnect)]
+        assert rig.click(bar_id("needy")) == [.Act(.NextNeedy)]
+        assert rig.click(bar_id("palette")) == [.Act(.OpenPalette)]
+        assert rig.click(bar_id("new")) == [.Act(.NewTab)]
+        assert rig.click(bar_id("settings")) == [.Act(.OpenSettings)]
+        assert rig.click(bar_id("sidebar")).is_empty()
+        rig.app.scene.sidebar = .None
+        rig.app.scene.bar = .Some(Bar { session: "atlas", host: "", link: .Online, tabs: .None, title: "", needs_you: 0, sidebar_open: false })
+        rig.show()
+        assert rig.click(bar_id("sidebar")) == [.Act(.ToggleSidebar)]
+        assert rig.click(bar_id("needy")).is_empty() && rig.click(bar_id("reconnect")).is_empty()
+    }
+}
+
+test "every row and button of the sidebar says what it is for" {
+    provide { ui.WindowHost } {
+        let rig = Rig.new(full_scene())
+        assert rig.click(side_id("hide")) == [.Act(.ToggleSidebar)]
+        assert rig.click(side_id("filter")) == [.Act(.Filter)]
+        assert rig.click(side_id("new")) == [.Act(.NewSession)]
+        assert rig.click(root_id().child("sidebar").child("footer").child("row").child("add").child("hit")) == [.Act(.AddHost)]
+        for id in [1u64, 10, 11, 100, 102] {
+            assert rig.click(row_id(id)) == [.Pick { id }]
+            let place = rig.place(row_id(id))
+            let menu = rig.click(row_id(id), .Right)
+            assert menu == [.OpenMenu { id, x: place.x + place.w / 2.0, y: place.y + place.h / 2.0 }]
+        }
+        assert rig.click(row_id(101), .Middle) == [.Close { id: 101 }]
+    }
+}
+
+test "a second click renames, and the close button shows under the pointer" {
+    provide { ui.WindowHost } {
+        let rig = Rig.new(full_scene())
+        for id in [100u64, 10] {
+            let place = rig.place(row_id(id))
+            let _once = rig.click(row_id(id))
+            rig.press(.Left, place.x + place.w / 2.0, place.y + place.h / 2.0)
+            assert rig.heard() == [.Rename { id }]
+            rig.release(.Left, place.x + place.w / 2.0, place.y + place.h / 2.0)
+        }
+        let close = row_id(102).child("pill").child("content").child("close").child("hit")
+        assert rig.place(close).w == 0.0
+        let row = rig.place(row_id(102))
+        rig.move_to(row.x + 40.0, row.y + 5.0)
+        assert rig.place(close).w > 0.0
+        assert rig.click(close) == [.Close { id: 102 }]
+    }
+}
+
+test "tabs on top do what tabs in the sidebar do" {
+    provide { ui.WindowHost } {
+        let scene = scene_with_tabs(4)
+        let rig = Rig.new(scene)
+        let tab = strip_id().index(601).child("tab")
+        assert rig.click(tab) == [.Pick { id: 601 }]
+        assert rig.click(tab, .Middle) == [.Close { id: 601 }]
+        assert rig.click(tab, .Right).len() == 1
+        assert rig.click(tab.child("close").child("hit")) == [.Close { id: 601 }]
+        assert rig.click(bar_id("earlier")).is_empty()
+        rig.app.scene = scene_with_tabs(30)
+        rig.show()
+        assert rig.click(bar_id("earlier")) != rig.click(bar_id("later"))
+    }
+}
+
+test "a dragged tab lands in front of the one it is dropped on" {
+    provide { ui.WindowHost } {
+        for across in [false, true] {
+            let rig = Rig.new(if across { scene_with_tabs(4) } else { full_scene() })
+            let first: u64 = if across { 600 } else { 100 }
+            let from = rig.place(if across { strip_id().index(first).child("tab") } else { row_id(first) })
+            let third = rig.place(if across { strip_id().index(first + 2).child("tab") } else { row_id(first + 2) })
+            rig.move_to(from.x + 30.0, from.y + 8.0)
+            rig.press(.Left, from.x + 30.0, from.y + 8.0)
+            assert rig.app.scene.dragged is .None
+            rig.move_to(third.x + 3.0, third.y + 3.0)
+            assert rig.app.scene.dragged == .Some(Dragged { id: first, before: first + 2 })
+            rig.release(.Left, third.x + 3.0, third.y + 3.0)
+            assert rig.heard() == [.Reorder { id: first, before: first + 2 }]
+            assert rig.app.scene.dragged is .None
+        }
+    }
+}
+
+test "a tab dropped at the end, or where it was" {
+    provide { ui.WindowHost } {
+        let rig = Rig.new(full_scene())
+        let second = rig.place(row_id(101))
+        let last = rig.place(row_id(103))
+        rig.move_to(second.x + 40.0, second.y + 8.0)
+        rig.press(.Left, second.x + 40.0, second.y + 8.0)
+        rig.move_to(last.x + 40.0, last.bottom() - 2.0)
+        assert rig.app.scene.dragged == .Some(Dragged { id: 101, before: 0 })
+        rig.move_to(second.x + 40.0, second.bottom() - 4.0)
+        assert rig.app.scene.dragged == .Some(Dragged { id: 101, before: 101 })
+        rig.release(.Left, second.x + 40.0, second.bottom() - 4.0)
+        assert rig.heard().is_empty()
+    }
+}
+
+test "a hand that shakes still clicks" {
+    provide { ui.WindowHost } {
+        let rig = Rig.new(full_scene())
+        let row = rig.place(row_id(101))
+        rig.move_to(row.x + 40.0, row.y + 8.0)
+        rig.press(.Left, row.x + 40.0, row.y + 8.0)
+        rig.move_to(row.x + 42.0, row.y + 9.0)
+        rig.release(.Left, row.x + 42.0, row.y + 9.0)
+        assert rig.heard() == [.Pick { id: 101 }]
+    }
+}
+
+test "the sidebar's edge makes it wider, puts it back and closes it" {
+    provide { ui.WindowHost } {
+        let rig = Rig.new(full_scene())
+        rig.move_to(236.0, 500.0)
+        assert pointer(rig.app.scene, rig.view, 236.0, 500.0) == .ResizeEW
+        assert pointer(rig.app.scene, rig.view, 600.0, 500.0) == .Default
+        rig.press(.Left, 236.0, 500.0)
+        rig.move_to(300.0, 500.0)
+        assert rig.heard() == [.SidebarWidth { width: 300.0 }]
+        assert pointer(rig.app.scene, rig.view, 700.0, 500.0) == .ResizeEW
+        rig.move_to(900.0, 500.0)
+        assert rig.heard() == [.SidebarWidth { width: 360.0 }]
+        rig.move_to(100.0, 500.0)
+        rig.release(.Left, 100.0, 500.0)
+        assert rig.heard() == [.SidebarWidth { width: 200.0 }, .Act(.ToggleSidebar)]
+        rig.now += 1_000_000_000
+        for _ in 0u32..2 {
+            rig.press(.Left, 236.0, 500.0)
+            rig.release(.Left, 236.0, 500.0)
+        }
+        assert rig.heard() == [.SidebarWidth { width: 236.0 }]
+    }
+}
+
+test "a pane's header has the buttons that fit it" {
+    provide { ui.WindowHost } {
+        let rig = Rig.new(full_scene())
+        let tiled: [PaneAct; 5] = [.SplitRight, .SplitDown, .Float, .Zoom, .Close]
+        for i in 0..5 { assert rig.click(header_button_id(200, i)) == [.PaneAct { id: 200, act: tiled[i] }] }
+        let floating: [PaneAct; 4] = [.Minimize, .Float, .Zoom, .Close]
+        for i in 0..4 { assert rig.click(header_button_id(202, i)) == [.PaneAct { id: 202, act: floating[i] }] }
+        let strip = rig.place(header_id(200))
+        rig.press(.Right, strip.x + 20.0, strip.y + 10.0)
+        assert rig.heard() == [.OpenMenu { id: 200, x: strip.x + 20.0, y: strip.y + 10.0 }]
+        rig.release(.Right, strip.x + 20.0, strip.y + 10.0)
+        rig.press(.Left, strip.x + 20.0, strip.y + 10.0)
+        rig.release(.Left, strip.x + 20.0, strip.y + 10.0)
+        assert rig.heard() == [.Pick { id: 200 }]
+        assert header_acts(a_pane(1, 0.0, 0.0, 150.0, 100.0), Header { name: "", icon: .None, faded: false, zoomed: true }, 2).len() == 2
+    }
+}
+
+test "minimized panes, notices and the empty stage can be clicked" {
+    provide { ui.WindowHost } {
+        let rig = Rig.new(full_scene())
+        assert rig.click(root_id().child("capsule").index(301).child("hit")) == [.Restore { id: 301 }]
+        assert rig.click(notice_id(404).child("close").child("hit")) == [.CloseNotice { id: 404 }]
+        assert rig.click(notice_id(403).child("action").child("hit")) == [.NoticeAction { id: 403 }]
+        assert rig.place(notice_id(400)).w == 0.0
+        rig.app.scene.panes = []
+        rig.app.scene.empty = .Some(Empty { title: "No tabs", detail: "Open one.", action: .Some(("New tab", .NewTab)) })
+        rig.show()
+        assert rig.click(root_id().child("empty").child("middle").child("act")) == [.Act(.NewTab)]
+    }
+}
+
+test "a row is picked by a click, and selected by the pointer" {
+    provide { ui.WindowHost } {
+        let scene = full_scene()
+        let list = a_list(8, 0)
+        list.rows[3].kind = .Disabled
+        scene.overlay = .List(list)
+        let rig = Rig.new(scene)
+        let row = rig.place(list_row_id(5002))
+        rig.move_to(row.x + 50.0, row.y + 10.0)
+        assert rig.heard() == [.Hover { id: 5002 }]
+        assert rig.click(list_row_id(5002)) == [.Row { id: 5002 }]
+        assert rig.click(list_row_id(5003)).is_empty()
+        let first = rig.place(list_row_id(5000))
+        let _before = rig.heard()
+        rig.move_to(first.x + 50.0, first.y + 10.0)
+        assert rig.heard().is_empty()
+    }
+}
+
+test "a click beside a popup dismisses it, and one inside it doesn't" {
+    provide { ui.WindowHost } {
+        let scene = full_scene()
+        scene.overlay = .List(a_list(8, 0))
+        let rig = Rig.new(scene)
+        rig.press(.Left, 40.0, 700.0)
+        rig.release(.Left, 40.0, 700.0)
+        assert rig.heard() == [.Dismiss]
+        let popup = rig.place(popup_id().child("list"))
+        rig.press(.Left, popup.x + 100.0, popup.y + 20.0)
+        rig.release(.Left, popup.x + 100.0, popup.y + 20.0)
+        assert rig.heard().is_empty()
+        rig.app.scene.overlay = .Menu(Menu { x: 400.0, y: 300.0, rows: [plain_row(9001, "Rename"), plain_row(9002, "Close")], selected: .None })
+        rig.show()
+        assert rig.click(menu_row_id(9002)) == [.Row { id: 9002 }]
+    }
+}
+
+test "a dialog is answered by its buttons" {
+    provide { ui.WindowHost } {
+        let scene = full_scene()
+        scene.overlay = .Confirm(Confirm { title: "Close the tab?", body: "Two programs stop.", accept: "Close", destructive: true })
+        let rig = Rig.new(scene)
+        let buttons = overlay_id().child("center").child("confirm").child("buttons")
+        assert rig.click(buttons.child("accept")) == [.Accept]
+        assert rig.click(buttons.child("cancel")) == [.Dismiss]
+        rig.app.scene.overlay = .Entry(Entry { title: "Rename", label: "Name", field: Field.new("tests"), placeholder: "", accept: "Rename", problem: "Taken." })
+        rig.show()
+        assert rig.click(overlay_id().child("center").child("entry").child("buttons").child("accept")) == [.Accept]
+    }
+}
+
+test "every kind of setting changes what it says it changes" {
+    provide { ui.WindowHost } {
+        let scene = full_scene()
+        scene.overlay = .Settings(some_settings())
+        scene.notices = []
+        let rig = Rig.new(scene)
+        assert rig.click(setting_id(0, 7000).child("switch")) == [.Change { id: 7000, to: .Toggle }]
+        assert rig.click(setting_id(0, 7001).child("choice").child("option").index(1).child("hit")) == [.Change { id: 7001, to: .Choose { index: 1 } }]
+        assert rig.click(setting_id(0, 7001).child("choice").child("option").index(0).child("hit")).is_empty()
+        assert rig.click(setting_id(0, 7002).child("stepper").child("less").child("hit")) == [.Change { id: 7002, to: .Less }]
+        assert rig.click(setting_id(0, 7002).child("stepper").child("more").child("hit")).is_empty()
+        assert rig.click(setting_id(0, 7003).child("press")) == [.Change { id: 7003, to: .Press }]
+        assert rig.click(setting_id(0, 7004).child("keys")) == [.Change { id: 7004, to: .Press }]
+        assert rig.click(setting_id(0, 7005).child("switch")).is_empty()
+        assert rig.click(setting_id(0, 7006).child("stepper").child("less").child("hit")) == [.Change { id: 7006, to: .Choose { index: 0 } }]
+        assert rig.click(setting_id(0, 7006).child("stepper").child("more").child("hit")) == [.Change { id: 7006, to: .Choose { index: 2 } }]
+        let gallery = overlay_id().child("place").child("settings").child("content").child("page").child("section").index(1).child("gallery")
+        assert rig.click(gallery.child("shelf").index(0).index(7100).child("theme")) == [.Change { id: 7100, to: .Press }]
+        let pages = overlay_id().child("place").child("settings").child("nav").child("pages")
+        assert rig.click(pages.index(1)) == [.Page { index: 1 }]
+        assert rig.click(overlay_id().child("place").child("settings").child("close").child("hit")) == [.Dismiss]
+    }
+}
+
+test "the arrow keys never lose the selected row, and the pointer never moves the list" {
+    provide { ui.WindowHost } {
+        let scene = full_scene()
+        scene.overlay = .List(a_list(60, 40))
+        let rig = Rig.new(scene)
+        let frame = rig.place(popup_id().child("list").child("place").child("rows"))
+        for selected in [40u64, 41, 20, 0, 59, 58] {
+            rig.app.scene.overlay = .List(a_list(60, selected))
+            rig.show()
+            let row = rig.place(list_row_id(5000 + selected))
+            assert row.y >= frame.y && row.bottom() <= frame.bottom()
+        }
+        let rows = popup_id().child("list").child("place").child("rows")
+        let offset = rig.view.scroll_of(rows)
+        let half_hidden = rig.place(list_row_id(5046))
+        assert half_hidden.y < frame.y + 40.0
+        rig.move_to(half_hidden.x + 60.0, std.num.max(half_hidden.y, frame.y) + 2.0)
+        rig.app.scene.overlay = .List(a_list(60, 46))
+        rig.show()
+        assert rig.view.scroll_of(rows) == offset
+        rig.app.scene.overlay = .List(a_list(60, 0))
+        rig.show()
+        assert rig.view.scroll_of(rows) == 0.0
+    }
+}
+
+test "the sidebar shows the row it is asked to show, once" {
+    provide { ui.WindowHost } {
+        let scene = full_scene()
+        if scene.sidebar is .Some(bar) {
+            let hosts = bar.hosts.clone()
+            hosts[0].sessions.append_move([a_session(800 + i, "session $i") for i in 0u64..60])
+            scene.sidebar = .Some(Sidebar { width: 236.0, hosts, filter: .None, reveal: .Some(850) })
+        }
+        let rig = Rig.new(scene)
+        let frame = rig.place(side_list_id())
+        let row = rig.place(row_id(850))
+        assert row.y >= frame.y && row.bottom() <= frame.bottom()
+        let offset = rig.view.scroll_of(side_list_id())
+        assert offset > 0.0
+        assert rig.view.eph.scroll_by(side_list_id(), -offset, 10000.0, rig.view.now_ns)
+        rig.show()
+        assert rig.view.scroll_of(side_list_id()) == 0.0
+    }
+}
+
+test "rows are where the scrolling thinks they are" {
+    provide { ui.WindowHost } {
+        let scene = full_scene()
+        if scene.sidebar is .Some(bar) {
+            let hosts = bar.hosts.clone()
+            let away = hosts[0].clone()
+            away.id = 2
+            away.link = .Offline
+            away.note = "Trying again in 4 s"
+            away.sessions = [a_session(20, "nightly")]
+            hosts.push(away)
+            scene.sidebar = .Some(Sidebar { width: 236.0, hosts, filter: .Some(Field.empty()), reveal: .None })
+        }
+        let rig = Rig.new(scene)
+        let Some(bar) = rig.app.scene.sidebar else { assert false; return }
+        let y = rig.place(side_list_id()).y + SIDE_TOP
+        let found: u32 = 0
+        let astray: Vec<u64> = []
+        for row in side_rows(bar) {
+            let h = side_height(row, rig.app.scene.metrics.sidebar)
+            if side_row_id(bar, row) is .Some(id) {
+                let place = rig.place(row_id(id))
+                if place.y != y || place.h != h { astray.push(id) }
+                found += 1
+            }
+            y += h + rig.app.scene.metrics.sidebar.row_gap
+        }
+        assert found == 9 && astray.is_empty()
+    }
+}
+
+test "terminals fill their bodies, and a dialog leaves them drawn" {
+    provide { ui.WindowHost } {
+        let scene = full_scene()
+        scene.overlay = .Settings(some_settings())
+        let rig = Rig.new(scene)
+        for pane in rig.app.scene.panes {
+            let body = root_id().child("pane").index(pane.id).child("card").child("place").child("body").child("terminal${pane.id}")
+            assert rig.place(body) == rect(pane.body.x, pane.body.y, pane.body.w, pane.body.h)
+        }
+    }
+}
+
+test "everything that can be clicked has a name" {
+    provide { ui.WindowHost } {
+        let scenes: Vec<Scene> = [full_scene(), scene_with_tabs(30)]
+        for overlay in 0u32..4 {
+            let scene = full_scene()
+            scene.overlay = match overlay {
+                0 => .List(a_list(5, 1)),
+                1 => .Menu(Menu { x: 10.0, y: 10.0, rows: [plain_row(1, "Rename")], selected: .None }),
+                2 => .Settings(some_settings()),
+                _ => .Entry(Entry { title: "Rename", label: "", field: Field.new("a"), placeholder: "", accept: "Rename", problem: "" }),
+            }
+            scenes.push(scene)
+        }
+        for scene in scenes {
+            let rig = Rig.new(scene.clone())
+            let nodes: Vec<ui.engine.A11yNode> = []
+            let removed: Vec<u64> = []
+            let bytes: Vec<u8> = []
+            let _focus = rig.view.a11y.pack_full(mut nodes, mut removed, mut bytes)
+            assert nodes.len() > 5
+            for node in nodes {
+                if node.role == ui.engine.Role.Button.raw() { assert node.label_len + node.value_len > 0 }
+            }
+        }
+    }
+}
