@@ -118,6 +118,9 @@ See [decision 3](decisions/0003-keymap-precedence.md). Every host has its own ke
 connects and whenever a server says its config changed. Until it is there, and when a server says nothing for
 8 seconds, rex-blood's own shortcuts work alone.
 
+A server knows no shortcuts that work only while Find is open, but it says which layer each one came from. So
+those from `config.toml` are in a layer of their own, `rex.keys.SEARCH_LAYER`.
+
 ## Actions, status and notifications
 
 - An action of `init.lua` runs on this computer's server when its config has it, wherever the session is, and
@@ -133,3 +136,8 @@ connects and whenever a server says its config changed. Until it is there, and w
 
 `$XDG_CONFIG_HOME/rex-blood/config.toml` belongs to the person and is only read, so it can be a link into
 the Nix store. `$XDG_STATE_HOME/rex-blood/state.toml` is the app's own. See [config.md](config.md).
+
+Every window has its own process, and all of them write the same `state.toml`. To save, a window locks
+`state.toml.lock`, reads the file again, puts in what it changed since it last read or saved, and replaces the
+file whole. The system lets go of the lock when a process dies. A window waits at most 200 ms for it. After
+that it says that the change isn't saved yet and tries again with the next one.

@@ -15,23 +15,39 @@ Both files are optional. [`examples/config.toml`](examples/config.toml) has ever
 
 ## When something is wrong
 
-A setting with a mistake keeps the value it had before, and everything else in the file applies. When
-rex-blood starts, that is the default. When you change the file while it runs, it is the value in use.
-rex-blood says where the mistake is:
+A setting with a mistake keeps the value it had before, and everything else in the file applies. When you
+change the file while rex-blood runs, that is the value in use, also when you chose it in the app. When
+rex-blood starts, it is what you chose in the app, or else the default. Either way the setting still counts as
+one of the file's, so the app doesn't change it. rex-blood says where the mistake is:
 
 ```
-2:8 font.size: Use a number from 8 to 48.
-5:1 pane_density: There is no such setting. Did you mean panes.density?
+config.toml:2:8: font.size: Use a number from 8 to 48.
+config.toml:5:1: pane_density: There is no such setting. Did you mean panes.density?
+config.toml:9:24: shortcuts.bindings[0].args.index: Use a whole number from 1, or -1 for the last tab.
 ```
 
 - A host or a shortcut with a mistake is left out whole. If you made the mistake while rex-blood runs, the
-  hosts or shortcuts from before stay until you fix it, so a typo doesn't take one away.
+  hosts or shortcuts from before stay until you fix it, so a typo doesn't take one away. A misspelt name
+  counts too, such as `[[shortcuts.binding]]`.
 - `shortcuts.replace_defaults` is ignored while a shortcut has a mistake, so a typo can't leave you without
   keys.
 - If the file isn't valid TOML, nothing in it applies. You get one message with its place, and everything
   stays as it was.
 
 `rex-blood check-config` lists the mistakes and does nothing else.
+
+## state.toml
+
+You don't need to touch this file, and rex-blood keeps it safe:
+
+- Several windows can use it at once. Each one puts in only what you changed there, so none takes back what
+  you did in another. When you change the same setting in two windows, the later change is kept. A window that
+  is open already doesn't take over changes from another one.
+- `state.toml.lock` beside it is how the windows take turns. It is always empty and does no harm.
+- If the file is damaged, rex-blood uses what it can still read, says so, and keeps the file as it was in
+  `state.toml.broken` before it writes a new one. Only the newest damaged file is kept.
+- `version` says which rex-blood can write the file. One from a later rex-blood is read as far as this one
+  understands it and never written, so what you change in the app is then lost when the window closes.
 
 ## Settings
 
@@ -192,25 +208,107 @@ action = "session.switch"
 - `keys` is one shortcut, or several with `>` between them to press one after the other. It can also be a
   list, `["ctrl+b", "d"]`, which you need when one of the keys is `>` itself.
 - `action` is the name of an action of rex-blood, of Rex or of your own Rex config.
-- `args` is a table of the action's arguments.
-- `when = "searching"` makes a shortcut work only while Find is open. The same keys can do something else
-  the rest of the time. `when = "always"` is the same as leaving it out.
+- `args` is a table of the action's arguments. Those of rex-blood's own actions are checked with the rest of
+  the file. Only the server knows the others, and it says so when they don't fit.
+- `when = "searching"` makes a shortcut work only while Find is open, whatever its action is. The same keys
+  can do something else the rest of the time. `when = "always"` is the same as leaving it out.
 - `mode` puts a shortcut in one of Rex's key modes, such as `resize`.
 - A removal frees the keys from rex-blood's own shortcuts and from those of the Rex config. With an
   `action` it frees them from that action only. It never touches your own `bindings`, so to replace a
   shortcut, remove the keys and bind them again.
 - `replace_defaults = true` starts without any of rex-blood's own shortcuts.
 
-When two bindings have the same keys, the later one is tried first. When keys are bound in several places, the
-first of these wins:
+### Which shortcut wins
 
-1. `config.toml`
-2. `init.lua` on this computer
-3. `init.lua` on the host that has the session
-4. rex-blood's own shortcuts
+When keys are bound in several places, the first of these wins:
 
-For a session on this computer, 2 and 3 are the same file. `client.local_rex_config = false` leaves out 2 for
-sessions on other hosts.
+| Order | Bound in | For example |
+|---|---|---|
+| 1 | `config.toml` | It binds `alt+t` to `pane.zoom`. `Alt+T` zooms the pane everywhere, whatever the other three say. |
+| 2 | `init.lua` on this computer | It binds `alt+u` to `client.tab.new`, and the host's `init.lua` to `pane.zoom`. `Alt+U` opens a tab. |
+| 3 | `init.lua` on the host that has the session | It binds `alt+d` to `pane.split.down`. In that host's sessions `Alt+D` splits downwards, not to the right as rex-blood has it. |
+| 4 | rex-blood's own shortcuts | Nobody else binds `alt+n`. `Alt+N` makes a session. |
+
+- For a session on this computer, 2 and 3 are the same file. `client.local_rex_config = false` leaves out 2 for
+  sessions on other hosts, and so does having no Rex server on this computer.
+- Until a server has answered, only 1 and 4 count.
+- Within `config.toml` the later of two bindings with the same keys wins. While Find is open, those with
+  `when = "searching"` come before all others.
+- A removal in `config.toml` takes the keys from 2, 3 and 4.
+
+### rex-blood's own shortcuts
+
+You can write the keys in `config.toml` as they are here, or in lower case. Only the plus key is different:
+`Alt+Plus` is `alt++`.
+
+| Keys | What it does | Action |
+|---|---|---|
+| `Ctrl+Shift+P`, `Alt+Shift+P`, `Alt+P` | Command Palette… | `client.palette.toggle` |
+| `Ctrl+,`, `Alt+,` | Settings… | `client.settings` |
+| `Ctrl+Alt+F` | Toggle Full Screen | `client.window.fullscreen.toggle` |
+| `Ctrl+Shift+W`, `Alt+W` | Close | `client.close` |
+| `Ctrl+Shift+B`, `Alt+/` | Toggle Sidebar | `client.sidebar.toggle` |
+| `Alt+.` | Toggle Activity | `client.sidebar.activity.toggle` |
+| `Ctrl+Alt+T` | Toggle Toolbar | `client.toolbar.toggle` |
+| `Ctrl+Alt+Shift+T` | Toggle Pane Headers | `client.pane_headers.toggle` |
+| `Ctrl+Shift+N`, `Alt+N` | New Session | `session.new` |
+| `Ctrl+Shift+K`, `Alt+K` | Change Session… | `session.switch` |
+| `Alt+R` | Refresh Sessions | `session.refresh` |
+| `Alt+Shift+T` | Undo Close | `session.undo_close` |
+| `Ctrl+Shift+T`, `Alt+T` | New Tab | `client.tab.new` |
+| `Ctrl+Alt+W` | Close Tab | `client.tab.close` |
+| `Ctrl+PageDown`, `Alt+Shift+]`, `Ctrl+Tab` | Next Tab | `client.tab.next` |
+| `Ctrl+PageUp`, `Alt+Shift+[`, `Ctrl+Shift+Tab` | Previous Tab | `client.tab.previous` |
+| `Ctrl+Shift+Up` | Move Tab Backward | `client.tab.move.backward` |
+| `Ctrl+Shift+Down` | Move Tab Forward | `client.tab.move.forward` |
+| `Ctrl+Alt+[` | Go Back | `client.navigate.back` |
+| `Ctrl+Alt+]` | Go Forward | `client.navigate.forward` |
+| `Alt+Shift+Left` | Split Pane Left | `pane.split.left` |
+| `Alt+Shift+Right`, `Alt+D` | Split Pane Right | `pane.split.right` |
+| `Alt+Shift+Up` | Split Pane Up | `pane.split.up` |
+| `Alt+Shift+Down`, `Alt+Shift+D` | Split Pane Down | `pane.split.down` |
+| `Alt+Enter` | Split Pane Best Fit | `pane.split.auto` |
+| `Ctrl+Alt+Left` | Focus Pane Left | `pane.focus.left` |
+| `Ctrl+Alt+Right` | Focus Pane Right | `pane.focus.right` |
+| `Ctrl+Alt+Up` | Focus Pane Up | `pane.focus.up` |
+| `Ctrl+Alt+Down` | Focus Pane Down | `pane.focus.down` |
+| `Alt+]` | Focus Next Pane | `pane.focus_next` |
+| `Alt+[` | Focus Previous Pane | `pane.focus_previous` |
+| `Ctrl+Alt+Shift+Left` | Move Pane Left | `pane.move.left` |
+| `Ctrl+Alt+Shift+Right` | Move Pane Right | `pane.move.right` |
+| `Ctrl+Alt+Shift+Up` | Move Pane Up | `pane.move.up` |
+| `Ctrl+Alt+Shift+Down` | Move Pane Down | `pane.move.down` |
+| `Ctrl+Alt+Enter` | Float Pane | `pane.float` |
+| `Ctrl+Alt+M` | Minimise Floating Pane | `pane.minimize_floating` |
+| `Alt+Shift+Enter` | Zoom Pane | `pane.zoom` |
+| `Alt+A` | Select All | `pane.select_all` |
+| `Alt+C`, `Ctrl+Shift+C` | Copy | `pane.copy` |
+| `Alt+V`, `Ctrl+Shift+V` | Paste | `pane.paste` |
+| `Alt+Shift+C` | Enter Copy Mode | `pane.copy_mode.enter` |
+| `Ctrl+Shift+F`, `Alt+F` | Find… | `client.find.open` |
+| `Alt+Up` | Jump to Previous Prompt | `client.prompt.previous` |
+| `Alt+Down` | Jump to Next Prompt | `client.prompt.next` |
+| `Shift+PageUp`, `Alt+PageUp` | Scroll Page Up | `client.scroll.page_up` |
+| `Shift+PageDown`, `Alt+PageDown` | Scroll Page Down | `client.scroll.page_down` |
+| `Alt+Home` | Scroll to Top | `client.scroll.top` |
+| `Alt+End` | Scroll to Bottom | `client.scroll.bottom` |
+| `Alt+Plus`, `Alt+Shift+=`, `Alt+=` | Increase Font Size | `client.font.increase` |
+| `Alt+-` | Decrease Font Size | `client.font.decrease` |
+| `Ctrl+0`, `Alt+0` | Reset Font Size | `client.font.reset` |
+| `Alt+1` | Go to Tab 1 | `client.tab.goto` with `args = { index = 1 }` |
+| `Alt+2` | Go to Tab 2 | `client.tab.goto` with `args = { index = 2 }` |
+| `Alt+3` | Go to Tab 3 | `client.tab.goto` with `args = { index = 3 }` |
+| `Alt+4` | Go to Tab 4 | `client.tab.goto` with `args = { index = 4 }` |
+| `Alt+5` | Go to Tab 5 | `client.tab.goto` with `args = { index = 5 }` |
+| `Alt+6` | Go to Tab 6 | `client.tab.goto` with `args = { index = 6 }` |
+| `Alt+7` | Go to Tab 7 | `client.tab.goto` with `args = { index = 7 }` |
+| `Alt+8` | Go to Tab 8 | `client.tab.goto` with `args = { index = 8 }` |
+| `Alt+9` | Go to Last Tab | `client.tab.goto` with `args = { index = -1 }` |
+| `Alt+Backspace` | Send Ctrl+U | `pane.send_key` with `args = { key = "ctrl+u" }` |
+| `Alt+Left` | Send Ctrl+A | `pane.send_key` with `args = { key = "ctrl+a" }` |
+| `Alt+Right` | Send Ctrl+E | `pane.send_key` with `args = { key = "ctrl+e" }` |
+| `Alt+G` | Find Next, while Find is open | `client.find.next` |
+| `Alt+Shift+G` | Find Previous, while Find is open | `client.find.previous` |
 
 ## With Home Manager
 
@@ -225,6 +323,9 @@ Building your configuration runs `rex-blood check-config` on the file, so a mist
 rex-blood can't use all of programs.rex-blood.settings. Lines and columns are those of the file made from it:
 /nix/store/...-rex-blood-config.toml:2:1: font.siz: There is no such setting. Did you mean font.size?
 ```
+
+Write every path as a string, in double quotes. Nix copies a path of its own kind, such as `./notes`, into its
+store, and rex-blood would then use the copy. The module refuses one and says which setting it is.
 
 The module installs the flake's own package. Set `package` to use another one. With `package = null` it
 installs nothing and doesn't check the file.
