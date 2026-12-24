@@ -14,6 +14,7 @@ test "events that nobody drains don't pile up" {
 }
 
 priv layer Bell.Waking(waker: std.sys.Waker): Bell { fn ring() { waker.wake() } }
+priv layer Silent: Bell { fn ring() {} }
 
 /// Plays the bus on `listener` for one connection, until the client leaves.
 priv fn serve(listener: std.os.Fd, scheme: u32) -> Bus needs { std.sys.Net, std.os.Libc } fails { std.sys.IoError } {
@@ -45,7 +46,7 @@ priv fn next_events(mut poller: std.sys.Poller) -> Vec<Event> needs { Desktop, s
 /// Learns the scheme, shows a note and hears that it was clicked.
 priv fn visit(mut poller: std.sys.Poller) -> Vec<Event> needs { Desktop, std.sys.Poll } fails { std.sys.IoError } {
     let events = next_events(mut poller)?
-    assert Desktop.scheme() == .Some(.Light)
+    assert Desktop.scheme() == .Said(.Light)
     Desktop.notify(Note { key: "a", summary: "Build", body: "", urgent: false })
     events.append_move(next_events(mut poller)?)
     events
@@ -74,13 +75,43 @@ test "the worker speaks to a bus over a real socket" {
                 let bus = fork { serve(listener, 2)? }
                 let worker = fork { work(bridge.share(), caller) }
                 provide { Desktop.Live(bridge) } { events = try visit(mut poller) }
-                assert !bridge.has_left()
                 bridge.close()
                 assert worker.join() is .Ok(true)
-                assert bridge.has_left()
                 assert bus.join() is .Ok(played) && played.shown.is_empty()
             }
             assert events == .Ok([.SchemeChanged(.Some(.Light)), .Clicked { key: "a", token: .Some("token") }])
         }
+    }
+}
+
+test "without a bus the worker says at once that nobody will tell light from dark" {
+    provide {
+        std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.os.Libc, Silent
+        std.tasks.Tasks = std.tasks.PoolTasks
+    } {
+        let bridge = Bridge.to([], [])?
+        defer bridge.release()
+        let caller = std.perf.thread_id()
+        let preference: Preference = .Awaited
+        scope {
+            let worker = fork { work(bridge.share(), caller) }
+            let until = std.sys.Clock.now() + 5 * SECOND
+            while preference is .Awaited && std.sys.Clock.now() < until {
+                std.sys.Clock.sleep(std.time.millis(1))
+                provide { Desktop.Live(bridge) } { preference = Desktop.scheme() }
+            }
+            bridge.close()
+            assert worker.join() is .Ok(true)
+        }
+        assert preference is .Unsaid
+    }
+}
+
+test "a worker that can only have the caller's thread leaves at once, and the scheme isn't awaited then" {
+    provide { std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.os.Libc, Silent } {
+        let bridge = Bridge.to([.File("/nonexistent/bus")], [])?
+        defer bridge.release()
+        assert !work(bridge.share(), std.perf.thread_id())
+        provide { Desktop.Live(bridge) } { assert Desktop.scheme() is .Unsaid }
     }
 }

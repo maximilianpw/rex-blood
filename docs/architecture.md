@@ -47,6 +47,12 @@ program.
   decoded, isn't read until that is used up. Only that pane waits.
 - `fork` can run its work on the calling thread when no other can be had. `work` and `help` notice that and
   return at once.
+- SIGINT, SIGTERM and SIGHUP save the state and end the window, unless they were ignored from the start, as with
+  `nohup`. A thread of its own waits for them (`heed_signals`), because the UI thread can be stuck on a compositor that
+  doesn't answer. That thread ends the program itself while there is no window yet, and when the window is still there
+  5 seconds after the signal. The exit status is then 128 and the signal's number. Nothing else gets these signals, so
+  the window opens only once that thread waits for them. When no thread can be had, `rex-blood` says so and ends. Its
+  window would never be connected then either.
 
 ## Connections
 
@@ -412,6 +418,9 @@ puts on the clipboard as an image comes through a pipe. The worker reads it to i
 `rex.desktop.Machine` speaks D-Bus without touching a socket, as `rex.link.Machine` speaks to a server. A
 second worker thread runs it. A call that isn't answered within 5 seconds is given up, and its late answer
 isn't taken for another's. A notification that isn't shown within 10 seconds never is.
+
+`Desktop.scheme` says light, dark, that the desktop doesn't say, or that its answer can still come. Only in the
+last case the window holds its first frame back, for 100 ms at most.
 
 ## Config and state
 

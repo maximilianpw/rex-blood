@@ -15,10 +15,44 @@ priv const FILE_CHECK: u64 = 1_000_000_000
 priv const SCHEME_WAIT: u64 = 100_000_000
 /// How long the end waits for files that were on their way to be put away.
 priv const CARRIER_WAIT: u64 = 1_000_000_000
+/// How long a window may take to end after a signal.
+priv const END_WAIT: u64 = 5_000_000_000
 
 /// Shows the window until it closes. Every session on every server keeps running. `options` are what another window of
 /// this program is started with.
 pub fn run_window(server: Option<rex.wire.Endpoint>, paths: Paths, app_id: str, options: Vec<str>) -> u8
+    needs {
+        rex.native.Snapshots, rex.native.WindowWakeSys, ui.WindowHost, ui.LinuxHost, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Poll, std.sys.Net
+        std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Signals, std.os.Libc, std.tasks.Tasks
+    }
+    fails { std.sys.IoError }
+{
+    let stand = std.sync.Shared.new_mutex(Stand.Opening)
+    defer std.sync.Shared.release_mutex(move stand)
+    let ending = ending_signals(provide { std.sys.ProcSys } { ignored_signals() })
+    if ending.is_empty() { return show_window(stand, server, paths, app_id, options)? }
+    // The threads that start later, the graphics driver's among them, leave these signals to the watcher.
+    let signals = std.sys.Signals.open(ending)?
+    defer { let _ = (try std.sys.Signals.close(move signals)).is_ok() }
+    let raw = if std.sys.Signals.poll_fd(signals) is .Some(fd) { fd.raw_fd() } else { -1 }
+    let heeded = std.sync.Channel.unbounded<()>()
+    defer std.sync.Channel.release(move heeded)
+    let caller = std.perf.thread_id()
+    scope {
+        let heeding = fork { if (try heed_signals(raw, heeded, caller, stand, END_WAIT)) is .Ok(.Some(status)) { std.os.exit(status) } }
+        // Nothing else would get a thread either, and the window would never be connected.
+        if (try heeded.recv()).is_err() {
+            heeding.cancel()
+            std.sys.Stdio.eprintln("rex-blood can't start, because this computer has no threads or file descriptors left for it.")
+            return 1
+        }
+        let status = try show_window(stand, server, paths, app_id, options)
+        heeding.cancel()
+        status?
+    }
+}
+
+priv fn show_window(stand: std.sync.Shared<std.sync.Mutex<Stand>>, server: Option<rex.wire.Endpoint>, paths: Paths, app_id: str, options: Vec<str>) -> u8
     needs {
         rex.native.Snapshots, rex.native.WindowWakeSys, ui.WindowHost, ui.LinuxHost, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Poll, std.sys.Net
         std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Process, std.os.Libc, std.tasks.Tasks
@@ -32,6 +66,7 @@ pub fn run_window(server: Option<rex.wire.Endpoint>, paths: Paths, app_id: str, 
         return 1
     }
     defer window.close()
+    std.sync.Shared.with_mutex(stand) { mut s => s = .Open { host: window.host.host_handle() } }
     if std.sys.Env.var_non_empty("XDG_ACTIVATION_TOKEN") is .Some(token) { let _ = window.host.activate(token) }
     let links = rex.link.Bridge.open()?
     defer links.release()
@@ -50,7 +85,7 @@ pub fn run_window(server: Option<rex.wire.Endpoint>, paths: Paths, app_id: str, 
             let third = fork { rex.link.help(links.share(), caller) }
             let desktop = fork { rex.desktop.work(desk.share(), caller) }
             let transfers = fork { rex.transfer.work(carrier.share(), caller) }
-            provide { rex.link.Rex.Live(links), rex.desktop.Desktop.Live(desk), rex.transfer.Carrier.Live(carrier) } { live(mut window, mut files, server, client_name(rex.config.Config {}), options) }
+            provide { rex.link.Rex.Live(links), rex.desktop.Desktop.Live(desk), rex.transfer.Carrier.Live(carrier) } { live(mut window, mut files, stand, server, client_name(rex.config.Config {}), options) }
             links.close()
             desk.close()
             carrier.close()
@@ -70,7 +105,7 @@ pub fn run_window(server: Option<rex.wire.Endpoint>, paths: Paths, app_id: str, 
     0
 }
 
-priv fn live(mut window: Window, mut files: Files, server: Option<rex.wire.Endpoint>, client_name: str, options: Vec<str>)
+priv fn live(mut window: Window, mut files: Files, stand: std.sync.Shared<std.sync.Mutex<Stand>>, server: Option<rex.wire.Endpoint>, client_name: str, options: Vec<str>)
     needs { ui.WindowHost, ui.LinuxHost, rex.link.Rex, rex.desktop.Desktop, rex.transfer.Carrier, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio }
 {
     let config = rex.config.apply(files.parsed.config, files.parsed.set, files.state)
@@ -109,6 +144,7 @@ priv fn live(mut window: Window, mut files: Files, server: Option<rex.wire.Endpo
         }
         window.run_errands(mut app, mut files, now)
         window.present(mut app, now)
+        if std.sync.Shared.with_mutex(stand, { mut s => s is .Asked }) { app.open = false }
     }
     app.leave()
     for terminal in mut app.terminals { terminal.screen.release(mut window.host) }
@@ -125,8 +161,8 @@ fn a_seed() -> u64 needs { std.sys.Random, std.sys.Clock } {
 /// The desktop answers within a few milliseconds. A first frame before that could be in the wrong theme.
 priv fn is_desktop_dark() -> bool needs { rex.desktop.Desktop, std.sys.Clock } {
     let until = std.sys.Clock.now() + SCHEME_WAIT
-    while rex.desktop.Desktop.scheme() is .None && std.sys.Clock.now() < until { std.sys.Clock.sleep(std.time.millis(1)) }
-    rex.desktop.Desktop.scheme() != .Some(.Light)
+    while rex.desktop.Desktop.scheme() is .Awaited && std.sys.Clock.now() < until { std.sys.Clock.sleep(std.time.millis(1)) }
+    rex.desktop.Desktop.scheme() != .Said(.Light)
 }
 
 /// Does what only the window can do, in order.

@@ -4,11 +4,10 @@ namespace rex.desktop
 priv struct Desk {
     orders: Vec<Order>,
     events: Vec<Event>,
-    scheme: Option<Scheme>,
+    scheme: Preference,
     /// The bell rang and nobody drained since.
     rung: bool,
     closing: bool,
-    left: bool,
     addresses: Vec<Address>,
     poller: Option<std.sys.Poller>,
     /// For the programs that it starts. Only the thread that starts everything can read it.
@@ -40,7 +39,7 @@ fn Bridge.to(move addresses: Vec<Address>, move environment: Vec<str>) -> Bridge
     let waker = poller.waker(WAKE)?
     let desks: Vec<Desk> = Vec.with_capacity(1)
     desks.push(Desk {
-        orders: Vec.new(), events: Vec.new(), scheme: .None, rung: false, closing: false, left: false
+        orders: Vec.new(), events: Vec.new(), scheme: .Awaited, rung: false, closing: false
         addresses: move addresses, poller: .Some(move poller), environment: move environment
     })
     Bridge { desk: std.sync.Shared.new_mutex(move desks), waker: move waker }
@@ -60,11 +59,6 @@ pub fn Bridge.close(b: Bridge) {
     b.waker.wake()
 }
 
-/// Whether the notifications are gone, so the program can end. It takes a second at most.
-pub fn Bridge.has_left(b: Bridge) -> bool {
-    std.sync.Shared.with_mutex(b.desk) { mut d => d[0].left }
-}
-
 priv fn Bridge.order(b: Bridge, move order: Order) {
     std.sync.Shared.with_mutex(b.desk) { mut d => d[0].orders.push(move order) }
     b.waker.wake()
@@ -77,7 +71,7 @@ pub layer Desktop.Live(bridge: Bridge): Desktop {
     fn open(target: str, token: Option<str>) { bridge.order(.Open { target: target.clone(), token: token.clone() }) }
     fn new_window(program: str, args: Vec<str>) { bridge.order(.NewWindow { program: program.clone(), args: args.clone() }) }
     fn choose_files(title: str) { bridge.order(.ChooseFiles { title: title.clone() }) }
-    fn scheme() -> Option<Scheme> { std.sync.Shared.with_mutex(bridge.desk) { mut d => d[0].scheme } }
+    fn scheme() -> Preference { std.sync.Shared.with_mutex(bridge.desk) { mut d => d[0].scheme } }
     fn drain(mut events: Vec<Event>) {
         std.sync.Shared.with_mutex(bridge.desk) { mut d =>
             let fresh = std.mem.replace(mut d[0].events, Vec.new())
@@ -109,6 +103,7 @@ pub fn work(move bridge: Bridge, caller: u64) -> bool
     }
     let .Some(poller) = move taken else { return false }
     if std.perf.thread_id() == caller {
+        let _ = hand_over(bridge, .Unsaid, [])
         let _ = (try std.sys.Poll.close(mut poller)).is_ok()
         return false
     }
@@ -145,7 +140,7 @@ pub fn work(move bridge: Bridge, caller: u64) -> bool
         machine.on_tick(now)
         line.follow(mut machine, mut poller, addresses, now)
         for why in reap_openers(mut openers, now) { machine.events.push(.Failed { why: why.clone() }) }
-        if hand_over(bridge, machine.scheme, std.mem.replace(mut machine.events, Vec.new())) { Bell.ring() }
+        if hand_over(bridge, machine.preference(), std.mem.replace(mut machine.events, Vec.new())) { Bell.ring() }
         if is_leaving && machine.has_left() { break }
 
         let next = machine.deadline()
@@ -159,7 +154,6 @@ pub fn work(move bridge: Bridge, caller: u64) -> bool
     let Line { fd, .. } = move line
     if move fd is .Some(open) { std.sys.Net.close_quiet(move open) }
     for opener in move openers { opener.let_go() }
-    std.sync.Shared.with_mutex(bridge.desk) { mut d => d[0].left = true }
     let closed = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false }
     closed
 }
@@ -233,10 +227,10 @@ fn Line.hang_up(mut l: Line, mut poller: std.sys.Poller) needs { std.sys.Poll, s
 }
 
 /// Whether the bell has to ring for `events`.
-priv fn hand_over(bridge: Bridge, scheme: Option<Scheme>, move events: Vec<Event>) -> bool {
-    if events.is_empty() { return false }
+priv fn hand_over(bridge: Bridge, scheme: Preference, move events: Vec<Event>) -> bool {
     std.sync.Shared.with_mutex(bridge.desk) { mut d =>
         d[0].scheme = scheme
+        if events.is_empty() { return false }
         for event in move events { add_event(mut d[0].events, move event) }
         !std.mem.replace(mut d[0].rung, true)
     }
