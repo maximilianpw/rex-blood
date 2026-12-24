@@ -148,3 +148,147 @@ test "the folder for downloads is the desktop's" {
     assert download_dir_in("# x\nXDG_DESKTOP_DIR=\"$$HOME/Desktop\"\nXDG_DOWNLOAD_DIR=\"$$HOME/Got it\"\n") == "$$HOME/Got it"
     assert download_dir_in("XDG_DOWNLOAD_DIR=\"") == "" && download_dir_in("") == ""
 }
+
+/// An event that something dragged causes.
+priv fn dragged(kind: u32, x: f32, y: f32, what: u32) -> ui.engine.HostEvent {
+    ui.engine.HostEvent { kind, mods: what, a: (x * 16.0).to_i32(), b: (y * 16.0).to_i32(), t_ns: 0 }
+}
+
+fn Desk.outlined(d: Desk) -> Option<str> {
+    let about = d.app.picture.about ?? return .None
+    if d.app.ids.item(about) is .Some(.Pane(pane)) && d.app.client.spot_of(pane) is .Some(spot) { .Some(spot.block.clone()) } else { .None }
+}
+
+test "the pane under something dragged is outlined and gets what is let go there" {
+    provide { rex.link.Rex.Memory(), rex.desktop.Desktop.Memory() } {
+        let d = desk("")
+        let (x, y) = d.middle("b2")
+        let (other_x, other_y) = d.middle("b1")
+        let _ = d.hear(dragged(ui.engine.EV_DRAG, other_x, other_y, ui.engine.DRAG_FILES))
+        assert d.outlined() == .Some("b1")
+        let _ = d.hear(dragged(ui.engine.EV_DRAG, x, y, ui.engine.DRAG_FILES))
+        assert d.outlined() == .Some("b2")
+        let _ = d.hear(dragged(ui.engine.EV_DRAG, 0.0, 0.0, 0))
+        assert d.outlined() == .None
+        let _ = d.hear(dragged(ui.engine.EV_DRAG, 2.0, 2.0, ui.engine.DRAG_FILES))
+        assert d.outlined() == .None
+
+        let _ = d.hear(dragged(ui.engine.EV_DROP, x, y, ui.engine.DRAG_FILES))
+        assert d.outlined() == .None
+        let over: Option<rex.link.PaneId> = .None
+        for errand in move std.mem.take(mut d.app.errands) { if move errand is .TakeDrop { pane, files: true } { over = pane } }
+        assert over.is_some()
+        d.app.dropped(over, "file:///a%20b\r\nfile:///c\r\n", true, d.now)
+        d.run()
+        assert d.orders() == [.Open { id: 1, files: [.Path("/a b"), .Path("/c")] }]
+        assert d.app.client.focused_pane() == over
+        d.app.on_transfer(.Ready { id: 1, files: [a_file("a b", 1), a_file("c", 1)] }, d.now)
+        d.run()
+        assert d.asked("upload_begin")[0].contains("\"block_id\":\"b2\"")
+
+        // Text, and the address of a page, are pasted.
+        d.app.dropped(over, "two words", false, d.now)
+        d.app.dropped(over, "https://example.com/\r\n", true, d.now)
+        d.run()
+        let pasted = d.asked("paste")
+        assert pasted.len() == 2 && pasted[0].contains("two words") && pasted[0].contains("\"b2\"") && pasted[1].contains("https://example.com/\"")
+        assert d.orders().is_empty()
+    }
+}
+
+test "nothing is pasted as a file while text would go to a panel" {
+    provide { rex.link.Rex.Memory(), rex.desktop.Desktop.Memory() } {
+        let d = desk("")
+        assert d.app.takes_files() == d.app.client.focused_pane()
+        d.app.intents.push(.Act(.OpenPalette))
+        d.app.on_intents(d.now)
+        assert d.app.takes_files() == .None
+        let (x, y) = d.middle("b2")
+        let _ = d.hear(dragged(ui.engine.EV_DRAG, x, y, ui.engine.DRAG_FILES))
+        assert d.outlined() == .None
+    }
+}
+
+test "the side buttons of the mouse go back and forward, also where a program follows the mouse" {
+    provide { rex.link.Rex.Memory(), rex.desktop.Desktop.Memory() } {
+        let d = desk("")
+        let effects: Vec<rex.client.Effect> = []
+        d.app.client.show(d.host, "s1", .Some("w2"), .None, d.now, mut effects)
+        d.run()
+        for i in 0u64..d.app.terminals.len() { d.app.terminals[i].screen.feed(std.bytes.of_str("\x1b[?1003h\x1b[?1006h"), d.now) }
+        let there = d.app.client.focus()
+        assert there is .Some(spot) && spot.block == "b3"
+        let _ = d.asked("")
+        let _ = d.hear(dragged(ui.engine.EV_NAVIGATE, 500.0, 300.0, 0))
+        assert d.app.client.focus() is .Some(back) && back.block == "b1"
+        assert d.asked("mouse").is_empty()
+        let _ = d.hear(dragged(ui.engine.EV_NAVIGATE, 500.0, 300.0, 1))
+        assert d.app.client.focus() == there
+    }
+}
+
+test "a desktop without a dialog for files asks for a path" {
+    provide { rex.link.Rex.Memory(), rex.desktop.Desktop.Memory() } {
+        let d = desk("")
+        d.app.transfers = Transfers.new(1, "/home/someone/Downloads", "/home/someone")
+        d.command(.InsertFile)
+        assert rex.desktop.DesktopControl.asked().contains(.ChooseFiles)
+        d.app.on_desktop(.NoChooser, d.now)
+        assert d.app.panels.is_open()
+        assert d.app.path_given("rex-blood.insert-file", .Text(" ~/a b.txt "), d.now)
+        assert d.orders() == [.Open { id: 1, files: [.Path("/home/someone/a b.txt")] }]
+        assert !d.app.path_given("call-7", .Text("x"), d.now)
+
+        d.command(.InsertFile)
+        d.app.on_desktop(.Chosen { addresses: ["file:///a%231", "https://example.com/x"] }, d.now)
+        assert d.orders() == [.Open { id: 2, files: [.Path("/a#1")] }]
+        d.command(.InsertFile)
+        d.app.on_desktop(.Chosen { addresses: [] }, d.now)
+        d.app.on_desktop(.NoChooser, d.now)
+        assert d.orders().is_empty()
+    }
+}
+
+/// What the click on a link leads to: addresses that open, and files that are fetched.
+priv fn Desk.follow(mut d: Desk, address: str) -> (Vec<str>, Vec<str>) needs { rex.link.Rex, rex.link.RexControl, rex.desktop.Desktop } {
+    d.app.open_address(address, d.now)
+    if d.app.panels.is_open() { d.tap(named(ui.engine.HOST_KEY_ENTER, 28)) }
+    let opened: Vec<str> = []
+    let fetched: Vec<str> = []
+    for errand in move std.mem.take(mut d.app.errands) {
+        match move errand { .Open(target) => opened.push(target), .Fetch { path, .. } => fetched.push(path), _ => {} }
+    }
+    (opened, fetched)
+}
+
+test "a link to a file means the computer that its terminal runs on" {
+    provide { rex.link.Rex.Memory(), rex.desktop.Desktop.Memory() } {
+        let here = desk("")
+        here.app.open_address("file:///a%20b/c%231.rs:12:3", here.now)
+        assert here.app.panels.is_open()
+        here.app.panels = rex.panels.Panels.new()
+        assert here.follow("file://box.example/a%20b/c%231.rs:12:3") == (["file:///a%20b/c%231.rs"], [])
+        assert here.follow("file:nonsense") == ([], [])
+
+        let there = far_desk("terminal.links_open_files = \"always_open\"")
+        assert there.follow("file:///a%20b/c%231.rs") == ([], ["/a b/c#1.rs"])
+        there.app.transfers = Transfers.new(1, "/d", "/h")
+        let asks = far_desk("")
+        asks.app.transfers = Transfers.new(1, "/d", "/h")
+        assert asks.follow("file:///x") == ([], ["/x"])
+        let never = far_desk("terminal.links_open_files = \"never_open\"")
+        assert never.follow("file:///x") == ([], [])
+        never.run()
+        assert never.notices_told() == ["Links to files are turned off."]
+    }
+}
+
+test "a line and a column behind a path aren't part of it" {
+    assert without_line("/a/x.rs:12") == "/a/x.rs"
+    assert without_line("/a/x.rs:12:3") == "/a/x.rs"
+    assert without_line("/a/x.rs") == "/a/x.rs"
+    assert without_line("/a/12") == "/a/12"
+    assert without_line("/a:b") == "/a:b"
+    assert without_line(":12") == ":12"
+    assert without_line("") == ""
+}
