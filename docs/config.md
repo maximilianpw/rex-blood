@@ -214,9 +214,20 @@ sessions on other hosts.
 
 ## With Home Manager
 
-`nix/home-module.nix` adds `programs.rex-blood`. `settings` becomes `config.toml` as it is, so its names
-are the ones above. TOML has no `null`, so leave a setting out instead of setting it to `null`, and write a
-shortcut without an action as a removal.
+The flake's Home Manager module, `homeModules.default`, adds `programs.rex-blood`. `settings` becomes
+`config.toml` as it is, so its names are the ones above. TOML has no `null`, so leave a setting out instead of
+setting it to `null`, and write a shortcut without an action as a removal.
+
+Building your configuration runs `rex-blood check-config` on the file, so a mistake stops
+`home-manager switch`:
+
+```
+rex-blood can't use all of programs.rex-blood.settings. Lines and columns are those of the file made from it:
+/nix/store/...-rex-blood-config.toml:2:1: font.siz: There is no such setting. Did you mean font.size?
+```
+
+The module installs the flake's own package. Set `package` to use another one. With `package = null` it
+installs nothing and doesn't check the file.
 
 ```nix
 let
