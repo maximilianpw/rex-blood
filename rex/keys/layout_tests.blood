@@ -1,0 +1,119 @@
+namespace rex.keys
+
+/// The places of the letters and `;` with what Colemak-DH has there.
+const COLEMAK_DH: (str, str) = ("qwertyuiopasdfghjkl;zxcvbnm", "qwfpbjluy;arstgmneiozxcdvkh")
+
+const QWERTZ: (str, str) = ("yz", "zy")
+
+const AZERTY: (str, str) = ("aqwzm;12", "qaz,mm&é")
+
+const DVORAK: (str, str) = ("qwertyasdf", "',.pyfaoeu")
+
+priv fn scalars(text: str) -> Vec<u32> {
+    let found: Vec<u32> = []
+    for c in text.chars() {
+        let scalar: u32 = c
+        found.push(scalar)
+    }
+    found
+}
+
+/// The key at a place, as a keyboard with this layout reports it.
+fn key_at(place: str, layout: (str, str), mods: Mods = Mods {}) -> Press {
+    let us = us_character_of(place)
+    let types = us
+    let places = scalars(layout.0)
+    let characters = scalars(layout.1)
+    for i in 0..places.len() { if places[i] == us { types = characters[i] } }
+    let typed = if mods.shift { us_shifted(types) } else { types }
+    Press { key: .Char(typed), mods, physical: .Some(PhysicalKey { name: wire_name(.Char(us)), unshifted: types }) }
+}
+
+priv fn us_character_of(place: str) -> u32 { std.text.decode_char(place, 0).c }
+
+fn ctrl(place: str, layout: (str, str)) -> Press { key_at(place, layout, Mods { ctrl: true }) }
+
+fn run(table: Table, press: Press) -> Outcome {
+    let m = Matcher.new()
+    m.press(table, press, Context {}) { _ => true }
+}
+
+test "a shortcut for a place fires on that key and one for a character on the key that types it, on any layout" {
+    let places = Table.build(keymap_of([bound("ctrl+[KeyT]", "client.tab.new"), bound("ctrl+[Digit1]", "pane.zoom"), bound("ctrl+[KeyQ]>[KeyW]", "client.close")]))
+    let characters = Table.build(keymap_of([bound("ctrl+t", "client.tab.new"), bound("ctrl+a", "pane.zoom")]))
+    for layout in [COLEMAK_DH, QWERTZ, AZERTY, DVORAK, ("", "")] {
+        assert run(places, ctrl("t", layout)) == .Perform { command: .NewTab }
+        assert run(places, ctrl("1", layout)) == .Perform { command: .ZoomPane }
+        assert run(places, key_at("t", layout, Mods { alt: true, ctrl: true })) == .Forward { prefix: [] }
+        let m = Matcher.new()
+        assert m.press(places, ctrl("q", layout), Context {}) { _ => true } == .Pending
+        assert m.press(places, key_at("w", layout), Context {}) { _ => true } == .Perform { command: .Close }
+    }
+    assert run(places, ctrl("f", COLEMAK_DH)) == .Forward { prefix: [] }
+    assert run(characters, ctrl("f", COLEMAK_DH)) == .Perform { command: .NewTab }
+    assert run(characters, ctrl("t", COLEMAK_DH)) == .Forward { prefix: [] }
+    assert run(characters, ctrl("q", AZERTY)) == .Perform { command: .ZoomPane }
+    assert run(characters, ctrl("a", AZERTY)) == .Forward { prefix: [] }
+}
+
+test "a key on the keypad is at another place than the digit in the top row" {
+    let table = Table.build(keymap_of([bound("alt+[Digit7]", "client.tab.new"), bound("alt+8", "pane.zoom")]))
+    let pad = Press { key: .Char('7'), mods: Mods { alt: true }, physical: .Some(PhysicalKey { name: "numpad_7", unshifted: '7' }) }
+    assert run(table, pad) == .Forward { prefix: [] }
+    let eight = Press { key: .Char('8'), mods: Mods { alt: true }, physical: .Some(PhysicalKey { name: "numpad_8", unshifted: '8' }) }
+    assert run(table, eight) == .Perform { command: .ZoomPane }
+}
+
+test "a mode blocks a place" {
+    let map = keymap_of([bound("[KeyT]", "pane.zoom"), bound("t", "client.close")])
+    map.modes = [mode_of("resize", false, ["[KeyT]"])]
+    let table = Table.build(map)
+    let m = Matcher.new()
+    m.enter(table, "resize", false)?
+    assert m.press(table, key_at("t", COLEMAK_DH), Context {}) { _ => true } == .Consumed
+    assert m.press(table, key_at("f", COLEMAK_DH), Context {}) { _ => true } == .Perform { command: .Close }
+}
+
+test "labels name a place by what is on the key, once that is known" {
+    let layout = Layout.new()
+    let table = Table.build(keymap_of([bound("ctrl+[KeyT]", "client.tab.new"), bound("ctrl+b", "pane.zoom"), bound("alt+[Digit1]", "client.close")]))
+    assert table.shortcut_for("client.tab.new", .None) == .Some("Ctrl+T")
+    assert !layout.learn(key_at("q", COLEMAK_DH)) && !table.set_layout(layout)
+    // This keyboard isn't a US one, so nobody knows yet what the key has on it.
+    assert layout.learn(key_at("f", COLEMAK_DH)) && table.set_layout(layout)
+    assert table.shortcut_for("client.tab.new", .None) == .Some("Ctrl+[KeyT]")
+    assert table.shortcut_for("client.close", .None) == .Some("Alt+1")
+    assert table.shortcut_for("pane.zoom", .None) == .Some("Ctrl+B")
+    assert layout.learn(key_at("t", COLEMAK_DH, Mods { shift: true })) && table.set_layout(layout)
+    assert table.shortcut_for("client.tab.new", .None) == .Some("Ctrl+B")
+    // The shortcut above it has the same key.
+    assert table.shortcut_for("pane.zoom", .None) == .None
+    assert !layout.learn(key_at("t", COLEMAK_DH))
+    assert layout.learn(key_at("t", ("", ""))) && table.set_layout(layout)
+    assert table.shortcut_for("client.tab.new", .None) == .Some("Ctrl+T")
+    assert table.shortcut_for("pane.zoom", .None) == .Some("Ctrl+B")
+}
+
+test "a keyboard in another script keeps the names of a US one" {
+    let layout = Layout.new()
+    let dead = Press { key: .Char(']'), physical: .Some(PhysicalKey { name: "bracket_right" }) }
+    assert !layout.learn(dead) && layout == Layout.new()
+    let cyrillic = Press { key: .Char(1077), physical: .Some(PhysicalKey { name: "key_t", unshifted: 1077 }) }
+    assert !layout.learn(cyrillic)
+    assert label_keys([Chord { key: .Place('t') }], layout) == "T"
+}
+
+fn tried(table: Table, layout: Layout, keys: str) -> Outcome {
+    let .Some(chord) = chord_of(keys) else { return .Consumed }
+    run(table, layout.press_of(chord))
+}
+
+test "the press that stands for a chord fires its shortcut and no other's" {
+    let layout = Layout.new()
+    for place in ["t", "f", "b", "1"] { let _ = layout.learn(key_at(place, COLEMAK_DH)) }
+    let table = Table.build(keymap_of([bound("ctrl+[KeyT]", "client.tab.new"), bound("ctrl+t", "pane.zoom"), bound("ctrl+b", "client.close"), bound("ctrl+left", "client.tab.next")]), layout)
+    assert tried(table, layout, "ctrl+[KeyT]") == .Perform { command: .NewTab }
+    assert tried(table, layout, "ctrl+t") == .Perform { command: .ZoomPane }
+    assert tried(table, layout, "ctrl+b") == .Perform { command: .NewTab }
+    assert tried(table, layout, "ctrl+left") == .Perform { command: .NextTab }
+}
