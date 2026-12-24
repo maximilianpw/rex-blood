@@ -84,10 +84,43 @@ priv fn Client.type_change(mut c: Client, pane: rex.link.PaneId, path: str, answ
         return
     }
     let spot = c.panes[p].spot.clone()
+    let command = "cd ${quoted(path)}"
+    // A shell that another program started may be running a script, which Ctrl+C would stop.
+    let at_first_shell = try { rex.wire.is_first_program(answer)? } catch { rex.wire.Malformed { .. } => false }
+    if !at_first_shell {
+        c.type_command(p, command)
+        c.say(.Info, "Press Enter to change the folder. rex-blood left that to you, because this shell may be busy.")
+        return
+    }
     // Enter would run whatever is typed at the prompt already with the path at its end, so Ctrl+C clears that first.
     c.tap_key(p, spot, rex.keys.Chord { key: .Char('c'), mods: rex.keys.Mods { ctrl: true } })
-    c.send_input(p, .Typed { failed: "The folder couldn't be changed" }, rex.wire.ask.paste(spot.session, spot.block, "cd ${quoted(path)}"))
-    c.tap_key(p, spot, rex.keys.Chord { key: .Enter })
+    c.folder_changes.push(FolderChange { pane, command, at: now + CLEARING_TIME })
+}
+
+/// How long a shell gets to clear its line. Until zsh has, it takes what is pasted for a part of that line.
+priv const CLEARING_TIME: u64 = 150_000_000
+
+/// What to type into a shell once it has cleared its line.
+struct FolderChange { pane: rex.link.PaneId, command: str, at: u64 }
+
+fn Client.type_folder_changes(mut c: Client, now: u64) needs { rex.link.Rex } {
+    while c.folder_changes.find_index({ change => now >= change.at }) is .Some(at) && c.folder_changes.try_remove(at) is .Some(change) {
+        if c.ready_pane(change.pane, true, now) is .Some(p) {
+            c.type_command(p, change.command)
+            c.tap_key(p, c.panes[p].spot.clone(), rex.keys.Chord { key: .Enter })
+        } else { c.say(.Warning, NOT_TYPED) }
+    }
+}
+
+fn Client.folder_changes_due(c: Client) -> Option<u64> {
+    let next: Option<u64> = .None
+    for change in c.folder_changes { next = sooner(next, change.at) }
+    next
+}
+
+priv fn Client.type_command(mut c: Client, p: u64, command: str) needs { rex.link.Rex } {
+    let spot = c.panes[p].spot.clone()
+    c.send_input(p, .Typed { failed: "The folder couldn't be changed" }, rex.wire.ask.paste(spot.session, spot.block, command))
 }
 
 priv fn Client.tap_key(mut c: Client, p: u64, spot: Spot, chord: rex.keys.Chord) needs { rex.link.Rex } {
