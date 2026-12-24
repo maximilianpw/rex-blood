@@ -1,0 +1,138 @@
+namespace rex.desktop
+
+priv const BASIC: str = "ybnqiuxtdsogh"
+
+/// A complete type, simpler the deeper it is.
+pub fn draw_type(mut t: std.Tape, depth: u64) -> str {
+    let kinds: u64 = if depth >= 4 { 1 } else { 5 }
+    match t.pick(kinds) {
+        1 => "v",
+        2 => "a${draw_type(mut t, depth + 1)}",
+        3 => "a{${draw_basic(mut t)}${draw_type(mut t, depth + 1)}}",
+        4 => {
+            let fields = ""
+            for _ in 0..=t.pick(3) { fields.push(draw_type(mut t, depth + 1)) }
+            "($fields)"
+        }
+        _ => draw_basic(mut t),
+    }
+}
+
+priv fn draw_basic(mut t: std.Tape) -> str {
+    let at = t.pick(BASIC.len())
+    BASIC[at..at + 1].clone()
+}
+
+/// A value of the type `kind`, or of what an array of entries holds.
+pub fn draw_value(mut t: std.Tape, kind: str, depth: u64) -> Value {
+    match kind.byte(0) {
+        'y' => .Byte(t.draw<u8>()),
+        'b' => .Bool(t.draw<bool>()),
+        'n' => .Int16(t.draw<i16>()),
+        'q' => .Uint16(t.draw<u16>()),
+        'i' => .Int32(t.draw<i32>()),
+        'u' => .Uint32(t.draw<u32>()),
+        'x' => .Int64(t.draw<i64>()),
+        't' => .Uint64(t.draw<u64>()),
+        'd' => .Double(t.draw<u64>()),
+        'h' => .Handle(t.draw<u32>()),
+        's' => .Text(t.utf8(12).replace("\0", "")),
+        'o' => .Path(if t.draw<bool>() { "/" } else { "/a/b_${t.pick(100)}" }),
+        'g' => .Signature(draw_type(mut t, 2)),
+        'v' => {
+            let inner = draw_type(mut t, depth + 2)
+            .Variant(draw_value(mut t, inner, depth + 2))
+        }
+        'a' => {
+            let of = kind[1..].clone()
+            let items: Vec<Value> = Vec.new()
+            for _ in 0..t.pick(4) { items.push(draw_value(mut t, of, depth + 1)) }
+            .Array { of, items }
+        }
+        '{' => {
+            let key = draw_value(mut t, kind[1..2], depth + 1)
+            .Entry(key, draw_value(mut t, kind[2..kind.len() - 1], depth + 1))
+        }
+        _ => {
+            let fields: Vec<Value> = Vec.new()
+            let at: u64 = 1
+            while at < kind.len() - 1 {
+                let end = type_end(kind, at, 0, 0) ?? kind.len()
+                fields.push(draw_value(mut t, kind[at..end], depth + 1))
+                at = end
+            }
+            .Struct(fields)
+        }
+    }
+}
+
+priv fn read(bytes: [u8], signature: str) -> Result<Vec<Value>, std.Malformed> {
+    let r = std.bytes.Reader.new(bytes)
+    try { .Ok(take_values(mut r, false, signature)?) } catch { std.Malformed { at } => .Err(std.Malformed { at }) }
+}
+
+test "any value comes back as it went" {
+    verify.property(seed: 3101, trials: 500) { mut t =>
+        let values: Vec<Value> = Vec.new()
+        for _ in 0..t.pick(5) {
+            let kind = draw_type(mut t, 0)
+            values.push(draw_value(mut t, kind, 0))
+        }
+        let bytes: Vec<u8> = Vec.new()
+        for value in values { value.put(mut bytes) }
+        read(bytes, signature_of(values)) == .Ok(values)
+    }
+}
+
+test "a value that is cut short can't be read" {
+    verify.property(seed: 3102, trials: 300) { mut t =>
+        let kind = draw_type(mut t, 0)
+        let value = draw_value(mut t, kind, 0)
+        let bytes: Vec<u8> = Vec.new()
+        value.put(mut bytes)
+        let kept = t.pick(bytes.len())
+        read(bytes[..kept], kind).is_err()
+    }
+}
+
+test "an array says how long it is, without the padding before its first item" {
+    let bytes: Vec<u8> = Vec.new()
+    Value.Array { of: "t", items: [.Uint64(1)] }.put(mut bytes)
+    assert bytes == [8u8, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]
+    let empty: Vec<u8> = Vec.new()
+    Value.Array { of: "t", items: [] }.put(mut empty)
+    assert empty == [0u8; 8]
+}
+
+test "what breaks the rules of the wire can't be read" {
+    assert read([2u8, 0, 0, 0], "b").is_err()
+    assert read(b"\x01\0\0\0a\x01", "s").is_err()
+    assert read(b"\x03\0\0\0a\0b\0", "s").is_err()
+    assert read(b"\x01\0\0\0\xff\0", "s").is_err()
+    assert read(b"\x02\0\0\0/a\0", "o").is_ok()
+    assert read(b"\x02\0\0\0a/\0", "o").is_err()
+    assert read(b"\x03\0\0\0/a/\0", "o").is_err()
+    assert read(b"\x07\x09\0\0\x01\0\0\0", "yu").is_err()
+    assert read(b"\xff\xff\xff\xff", "ay").is_err()
+    assert read(b"\x03\0\0\0\x01\0\0\0", "au").is_err()
+    assert read(b"\x02yy\0\x01\x01", "v").is_err()
+    assert read(b"\0\0", "v").is_err()
+}
+
+test "a signature that isn't one is refused" {
+    let long: str = ""
+    for _ in 0..256 { long.push("y") }
+    let deep: str = ""
+    for _ in 0..40 { deep.push("a") }
+    deep.push("y")
+    for signature in ["a", "()", "(s", "s)", "{sv}", "a{vs}", "a{s}", "a{sss}", "z", "a{sv", "(a)", long, deep] {
+        assert read([0u8; 512], signature).is_err()
+    }
+}
+
+test "variants in variants end somewhere" {
+    let bytes: Vec<u8> = Vec.new()
+    for _ in 0..200 { bytes.push_bytes(b"\x01v\0") }
+    bytes.push_bytes(b"\x01y\0\x07")
+    assert read(bytes, "v").is_err()
+}

@@ -1,0 +1,86 @@
+namespace rex.desktop
+
+test "events that nobody drains don't pile up" {
+    let events: Vec<Event> = Vec.new()
+    for n in 0u64..100 {
+        add_event(mut events, .Clicked { key: "a", token: .Some("$n") })
+        add_event(mut events, .Clicked { key: "b", token: .None })
+        add_event(mut events, .SchemeChanged(if n % 2 == 0 { .Some(.Light) } else { .Some(.Dark) }))
+        add_event(mut events, .Failed { why: "No." })
+    }
+    assert events == [
+        .Clicked { key: "a", token: .Some("99") }, .Clicked { key: "b", token: .None }, .SchemeChanged(.Some(.Dark)), .Failed { why: "No." }
+    ]
+}
+
+priv layer Bell.Waking(waker: std.sys.Waker): Bell { fn ring() { waker.wake() } }
+
+/// Plays the bus on `listener` for one connection, until the client leaves.
+priv fn serve(listener: std.os.Fd, scheme: u32) -> Bus needs { std.sys.Net, std.os.Libc } fails { std.sys.IoError } {
+    let bus = Bus { user: std.os.current_euid() ?? 0 }
+    let client = try { std.os.unix_accept(listener)? } catch { std.os.Errno { code } => fail std.sys.io_of(code, "") }
+    defer std.os.close_quiet(move client)
+    let buffer = std.bytes.Bytes.new()
+    loop {
+        buffer.clear()
+        if std.sys.Net.recv_upto(client, mut buffer, 4096)? == 0 { return bus }
+        bus.receive(buffer.view_of())
+        if bus.is_in && bus.portal is .None { bus.start_portal(.Some(scheme)) }
+        for call in std.mem.replace(mut bus.calls, Vec.new()) { if call == "Notify" { bus.click(10, .Some("token")) } }
+        std.sys.Net.send(client, std.bytes.Bytes.from_vec(std.mem.replace(mut bus.to_client, Vec.new())))?
+    }
+}
+
+/// Waits for the bell until something has happened.
+priv fn next_events(mut poller: std.sys.Poller) -> Vec<Event> needs { Desktop, std.sys.Poll } fails { std.sys.IoError } {
+    let events: Vec<Event> = Vec.new()
+    let ready: Vec<std.sys.PollEvent> = Vec.new()
+    while events.is_empty() {
+        assert std.sys.Poll.wait(mut poller, mut ready, .Some(20 * SECOND))? > 0
+        Desktop.drain(mut events)
+    }
+    events
+}
+
+/// Learns the scheme, shows a note and hears that it was clicked.
+priv fn visit(mut poller: std.sys.Poller) -> Vec<Event> needs { Desktop, std.sys.Poll } fails { std.sys.IoError } {
+    let events = next_events(mut poller)?
+    assert Desktop.scheme() == .Some(.Light)
+    Desktop.notify(Note { key: "a", summary: "Build", body: "", urgent: false })
+    events.append_move(next_events(mut poller)?)
+    events
+}
+
+test "the worker speaks to a bus over a real socket" {
+    provide {
+        std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live
+        std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks
+    } {
+        let folder = std.r#test.TempDir.with_prefix("rex-desktop")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let path = folder.join("bus")?
+        let listener = std.os.unix_listen(path, 1)?
+        defer std.os.close_quiet(move listener)
+        let poller = std.sys.Poll.open()?
+        defer { let _ = (try std.sys.Poll.close(mut poller)).is_ok() }
+        let waker = poller.waker(WAKE)?
+        defer waker.release()
+        let bridge = Bridge.to([.File("$path.not-there"), .File(path.clone())])?
+        defer bridge.release()
+        let caller = std.perf.thread_id()
+        provide { Bell.Waking(waker) } {
+            let events: Result<Vec<Event>, std.sys.IoError> = .Ok(Vec.new())
+            scope {
+                let bus = fork { serve(listener, 2)? }
+                let worker = fork { work(bridge.share(), caller) }
+                provide { Desktop.Live(bridge) } { events = try visit(mut poller) }
+                assert !bridge.has_left()
+                bridge.close()
+                assert worker.join() is .Ok(true)
+                assert bridge.has_left()
+                assert bus.join() is .Ok(played) && played.shown.is_empty()
+            }
+            assert events == .Ok([.SchemeChanged(.Some(.Light)), .Clicked { key: "a", token: .Some("token") }])
+        }
+    }
+}

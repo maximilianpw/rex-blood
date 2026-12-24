@@ -1,0 +1,355 @@
+namespace rex.desktop
+
+test "a note is shown, replaced and withdrawn" {
+    let w = world(Bus {})
+    w.machine.notify(Note { key: "a", summary: "Build", body: "1 < 2", urgent: true }, w.now)
+    w.settle()
+    assert w.bus.shown == [ShownNote { id: 10, summary: "Build", body: "1 &lt; 2", actions: 2, urgency: 2 }]
+    w.notify("b", "Other")
+    w.notify("a", "Tests")
+    w.settle()
+    assert w.bus.shown == [
+        ShownNote { id: 11, summary: "Other", body: "", actions: 2, urgency: 1 }
+        ShownNote { id: 10, summary: "Tests", body: "", actions: 2, urgency: 1 }
+    ]
+    w.machine.withdraw("a", w.now)
+    w.machine.withdraw("nothing", w.now)
+    w.settle()
+    assert w.shows() == ["Other"]
+    assert w.events.is_empty()
+}
+
+test "a server gets plain text and no button when it can do no more" {
+    let w = world(Bus { words: ["body"] })
+    w.machine.notify(Note { key: "a", summary: "Build", body: "1 < 2 & 3", urgent: false }, w.now)
+    w.settle()
+    assert w.bus.shown == [ShownNote { id: 10, summary: "Build", body: "1 < 2 & 3", actions: 0, urgency: 1 }]
+}
+
+test "a click comes back with its key and the token that came before it" {
+    let w = world(Bus {})
+    w.notify("a", "Build")
+    w.notify("b", "Tests")
+    w.settle()
+    w.bus.click(11, .Some("token-1"))
+    w.bus.click(10, .None)
+    w.bus.click(11, .None)
+    w.bus.click(99, .Some("token-2"))
+    w.settle()
+    assert w.take_events() == [
+        .Clicked { key: "b", token: .Some("token-1") }, .Clicked { key: "a", token: .None }, .Clicked { key: "b", token: .None }
+    ]
+}
+
+test "a note that timed out can still be clicked, one that was put away can't" {
+    let w = world(Bus {})
+    w.notify("a", "Build")
+    w.notify("b", "Tests")
+    w.settle()
+    w.bus.close(10, 1)
+    w.bus.close(11, 2)
+    w.bus.click(10, .None)
+    w.bus.click(11, .None)
+    w.settle()
+    assert w.take_events() == [.Clicked { key: "a", token: .None }]
+}
+
+test "only the program that shows notifications can say that one was clicked" {
+    let w = world(Bus {})
+    w.notify("a", "Build")
+    w.settle()
+    w.bus.signal(":1.99", NOTIFICATIONS.interface, "ActionInvoked", [.Uint32(10), .Text("default")])
+    w.bus.signal(BUS.name, NOTIFICATIONS.interface, "ActionInvoked", [.Uint32(10), .Text("default")])
+    w.bus.signal(w.bus.server ?? "", NOTIFICATIONS.interface, "ActionInvoked", [.Text("10"), .Text("default")])
+    w.bus.signal(w.bus.server ?? "", NOTIFICATIONS.interface, "ActionInvoked", [.Uint32(10)])
+    w.bus.signal(w.bus.server ?? "", NOTIFICATIONS.interface, "ActionInvoked", [.Uint32(10), .Text("other")])
+    w.settle()
+    assert w.events.is_empty()
+}
+
+test "a slow server ends up with the last note for each key, once" {
+    let w = world(Bus {})
+    w.notify("a", "one")
+    w.settle()
+    w.bus.is_slow = true
+    w.notify("a", "two")
+    w.notify("a", "three")
+    w.notify("b", "gone")
+    w.advance(SECOND, 100_000)
+    w.notify("a", "four")
+    w.machine.withdraw("b", w.now)
+    w.settle()
+    assert w.shows() == ["two", "gone"]
+    w.bus.catch_up()
+    w.settle()
+    assert w.shows() == ["four"]
+    assert w.events.is_empty()
+}
+
+test "an answer that comes after the person was told still counts" {
+    let w = world(Bus { is_slow: true })
+    w.notify("a", "one")
+    for _ in 0u64..5 { w.settle() }
+    assert w.take_events() == [
+        .Failed { why: "Notifications can't be shown at the moment, because the desktop doesn't answer." }
+    ]
+    w.bus.catch_up()
+    w.notify("a", "two")
+    w.settle()
+    w.bus.is_slow = true
+    w.notify("a", "three")
+    w.notify("b", "four")
+    for _ in 0u64..5 { w.settle() }
+    assert w.take_events() == [
+        .Failed { why: "Notifications don't work at the moment: the program that shows them doesn't answer." }
+    ]
+    w.bus.catch_up()
+    w.notify("a", "five")
+    w.settle()
+    assert w.shows() == ["four", "five"]
+    assert w.events.is_empty()
+}
+
+test "a new server gets new numbers, and what the old one showed is forgotten" {
+    let w = world(Bus {})
+    w.notify("a", "one")
+    w.settle()
+    w.bus.start_server()
+    w.settle()
+    w.bus.click(10, .None)
+    w.notify("a", "two")
+    w.settle()
+    assert w.shows() == ["two"]
+    assert w.events.is_empty()
+    w.bus.stop_server()
+    w.settle()
+    w.notify("a", "three")
+    w.settle()
+    assert w.shows() == ["three"]
+    assert w.events.is_empty()
+}
+
+test "a note that the server took with it when it went is shown by the next one" {
+    let w = world(Bus {})
+    w.notify("a", "one")
+    w.settle()
+    w.bus.is_slow = true
+    w.notify("a", "two")
+    w.notify("b", "three")
+    w.advance(1, 100_000)
+    w.bus.is_slow = false
+    w.bus.stop_server()
+    w.bus.starts_servers = false
+    w.machine.withdraw("b", w.now)
+    w.bus.start_server()
+    w.settle()
+    assert w.shows() == ["two"]
+    assert w.events.is_empty()
+}
+
+test "a desktop without notifications says so once" {
+    let w = world(Bus { starts_servers: false })
+    w.notify("a", "one")
+    w.settle()
+    w.notify("a", "two")
+    w.notify("b", "three")
+    w.settle()
+    assert w.take_events() == [
+        .Failed { why: "Notifications can't be shown, because no program on this desktop shows them." }
+    ]
+    w.bus.start_server()
+    w.notify("a", "four")
+    w.settle()
+    assert w.shows() == ["four"]
+    w.bus.stop_server()
+    w.notify("a", "five")
+    w.settle()
+    assert w.take_events().len() == 1
+}
+
+test "a server that refuses is asked again for the next note" {
+    let w = world(Bus { refuses: true })
+    w.notify("a", "one")
+    w.settle()
+    w.notify("a", "two")
+    w.settle()
+    assert w.take_events() == [.Failed { why: "The desktop refused to show a notification." }]
+    w.bus.refuses = false
+    w.notify("a", "three")
+    w.settle()
+    assert w.shows() == ["three"]
+}
+
+test "a session without a bus says so once and is never dialed" {
+    let machine = Machine.new(1000, false)
+    machine.on_tick(5)
+    assert machine.socket() is .None
+    assert machine.deadline() is .None
+    for _ in 0u64..3 { machine.notify(Note { key: "a", summary: "one", body: "", urgent: false }, 5) }
+    assert machine.events == [.Failed { why: "Notifications can't be shown, because this session has no D-Bus." }]
+    machine.leave(6)
+    assert machine.has_left()
+}
+
+test "a bus that comes back is found, and a note waits for it" {
+    let w = world(Bus {})
+    w.notify("a", "one")
+    w.settle()
+    w.drop_connection()
+    w.is_there = false
+    for _ in 0u64..4 { w.settle() }
+    w.notify("a", "two")
+    w.settle()
+    w.is_there = true
+    w.settle()
+    assert w.shows() == ["one", "two"]
+    w.bus.click(11, .None)
+    w.settle()
+    assert w.take_events() == [.Clicked { key: "a", token: .None }]
+}
+
+test "a note that no bus wants is dropped, and the person is told once" {
+    let w = world(Bus {})
+    w.is_there = false
+    w.notify("a", "one")
+    for _ in 0u64..4 { w.settle() }
+    w.notify("a", "two")
+    for _ in 0u64..4 { w.settle() }
+    w.is_there = true
+    w.settle()
+    assert w.shows() == []
+    assert w.take_events() == [
+        .Failed { why: "Notifications can't be shown at the moment, because the desktop doesn't answer." }
+    ]
+}
+
+test "a bus that doesn't let us in, or isn't one, is left alone for a while" {
+    let w = world(Bus { lets_in: false })
+    w.advance(0, 100_000)
+    assert w.machine.socket() is .None
+    w.machine.on_tick(w.now + 20 * SECOND)
+    w.machine.on_open(w.now)
+    for _ in 0u64..100 { w.machine.on_bytes(std.bytes.of_str("HTTP/1.1 400 Bad Request, and no end of the line"), w.now) }
+    assert w.machine.socket() is .None
+}
+
+test "the colour scheme is known from the start and followed" {
+    let w = world(Bus {})
+    w.bus.start_portal(.Some(1))
+    w.settle()
+    assert w.machine.scheme == .Some(.Dark)
+    w.bus.change_scheme(1)
+    w.bus.change_scheme(2)
+    w.bus.change_scheme(0)
+    w.settle()
+    assert w.take_events() == [.SchemeChanged(.Some(.Dark)), .SchemeChanged(.Some(.Light)), .SchemeChanged(.None)]
+    w.bus.start_portal(.Some(2))
+    w.settle()
+    assert w.machine.scheme == .Some(.Light)
+}
+
+test "an old portal is asked in the old way" {
+    let w = world(Bus { has_read_one: false })
+    w.bus.start_portal(.Some(2))
+    w.settle()
+    assert w.machine.scheme == .Some(.Light)
+}
+
+test "a portal that starts later is asked then, and losing it changes nothing" {
+    let w = world(Bus {})
+    w.settle()
+    assert w.machine.scheme is .None
+    w.bus.start_portal(.Some(2))
+    w.settle()
+    assert w.machine.scheme == .Some(.Light)
+    w.bus.owner(SETTINGS.name, w.bus.portal, .None)
+    w.bus.portal = .None
+    w.settle()
+    assert w.machine.scheme == .Some(.Light)
+    assert w.events == [.SchemeChanged(.Some(.Light))]
+}
+
+test "a program that calls rex-blood hears that there is nothing to call" {
+    let w = world(Bus {})
+    w.settle()
+    let call = Message { kind: .Call, serial: 1, path: .Some("/"), member: .Some("Ping"), sender: .Some(":1.5") }
+    w.bus.post(call)
+    let serial = w.bus.serial - 1
+    w.settle()
+    let answer = w.bus.answers[0]
+    assert w.bus.answers.len() == 1
+    assert answer.kind is .Error
+    assert answer.answers == .Some(serial)
+    assert answer.destination == .Some(":1.5")
+}
+
+test "leaving takes every note back" {
+    let w = world(Bus {})
+    w.notify("a", "one")
+    w.settle()
+    w.notify("b", "two")
+    w.machine.leave(w.now)
+    assert !w.machine.has_left()
+    w.advance(1, 100_000)
+    assert w.machine.has_left()
+    assert w.bus.shown.is_empty()
+}
+
+test "leaving doesn't wait long for a server that hangs" {
+    let w = world(Bus { is_slow: true })
+    w.settle()
+    w.bus.catch_up()
+    w.notify("a", "one")
+    w.settle()
+    w.bus.is_slow = true
+    w.machine.leave(w.now)
+    w.advance(SECOND / 2, 100_000)
+    assert !w.machine.has_left()
+    w.advance(SECOND / 2, 100_000)
+    assert w.machine.has_left()
+    assert w.machine.socket() is .None
+}
+
+test "whatever happens on the bus, the last note for each key is what is shown" {
+    verify.property(seed: 3401, trials: 250) { mut t =>
+        let w = world(Bus {})
+        w.settle()
+        // What each key should show, for those that nothing happened to since they were last asked for.
+        let wanted: Map<str, str> = Map.new()
+        for n in 0u64..t.uint_span(0, 40) {
+            let key = ["a", "b", "c"][t.pick(3)]
+            match t.pick(9) {
+                0 | 1 | 2 => {
+                    w.notify(key, "$key$n")
+                    wanted.insert(key.clone(), "$key$n")
+                }
+                3 => {
+                    w.machine.withdraw(key, w.now)
+                    if wanted.contains(key) { wanted.insert(key.clone(), "") }
+                }
+                4 => {
+                    w.bus.start_server()
+                    wanted = Map.new()
+                }
+                5 => {
+                    w.drop_connection()
+                    w.bus.shown.clear()
+                    wanted = Map.new()
+                }
+                6 => w.bus.is_slow = true,
+                7 => w.bus.catch_up(),
+                _ => {}
+            }
+            w.advance(t.uint_span(0, SECOND / 2), t.uint_span(1, 300))
+        }
+        w.bus.catch_up()
+        w.settle()
+        let is_right = true
+        wanted.for_each { key, summary =>
+            let shown = [text.clone() for text in w.shows() if text.starts_with(key)]
+            let expected: Vec<str> = if summary.is_empty() { [] } else { [summary.clone()] }
+            if shown != expected { is_right = false }
+        }
+        is_right && w.events.is_empty()
+    }
+}

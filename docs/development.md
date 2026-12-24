@@ -1,0 +1,56 @@
+# Development
+
+You need Nix with flakes on x86-64 Linux, and a CPU with AVX2. The flake pins everything else: Blood 0.0.19,
+libghostty-vt and the window libraries.
+
+## Build and run
+
+```sh
+nix build                 # ./result/bin/rex-blood
+nix run . -- --help
+nix run . -- attach       # one terminal of a session, in this terminal
+```
+
+`nix build` sees only the files Git knows. Run `git add` on a new file first.
+
+## Work on the code
+
+```sh
+nix run .#vendor          # once, and after Blood's version changes
+nix develop
+```
+
+`vendor` copies Blood's own packages into `std/` and `pkg/`. Git ignores both. Don't edit them: the next
+`vendor` replaces them, and `nix build` never looks at them.
+
+In the shell of `nix develop`:
+
+```sh
+blood check rex           # types and ownership
+blood lint rex            # has to end with 0 findings
+blood test rex            # or one package, such as rex/wire
+blood test rex -k snapshot
+blood run --dev rex.app.main -- check-config docs/examples/config.toml
+blood build rex.app.main -o .blood/rex-blood
+```
+
+Name `rex` every time. Without it Blood checks and tests its own packages too.
+
+The shell sets `BLOOD_CC` to a C compiler that knows where the libraries are (`nix/blood-cc.nix`). Outside
+the shell, Blood builds its window toolkit without windows and says nothing.
+
+## Before you push
+
+```sh
+nix flake check -L
+```
+
+It builds the package, runs `blood check`, `blood lint` and `blood test` on `rex`, and tries the Home Manager
+module with `docs/examples/config.toml`. The tests have no display, no network and an empty home directory there, but
+they have fonts and a software GPU, so a window that is never shown can be drawn. Tangled runs the same command
+for pushes to `main` and for pull requests.
+
+## Change Blood's version
+
+Point `blood-recipe` in `flake.nix` to a nixpkgs commit that has it, change `toolchain` in
+`workspace.blood`, and run `nix flake lock` and `nix run .#vendor`.
