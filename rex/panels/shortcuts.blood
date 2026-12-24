@@ -26,73 +26,127 @@ fn split_shortcut(shortcut: str) -> Vec<str> {
     if shortcut.is_empty() { [] } else { shortcut.split(" then ") }
 }
 
-/// A shortcut as the settings show it. `place` is that of its command in the catalogue.
-priv struct ShortcutRow { key: str, title: str, category: str, keys: Vec<str>, source: str, place: u64 }
+/// Keys as a config writes them, as people read them.
+fn key_labels(keys: Vec<str>) -> Vec<str> { [if (try rex.keys.Chord.parse(key)).ok() is .Some(chord) { chord.label() } else { key.clone() } for key in keys] }
 
-fn shortcuts(mut board: Board, facts: Facts, filter: str) {
-    board.section("")
-    board.show("filter", "Search", "", .Text(if filter.is_empty() { "Type a name or a key" } else { filter.clone() }))
+/// What the shortcuts page looks for.
+@derive(Eq, Show)
+struct ShortcutSearch {
+    /// Matches names, keys and places.
+    text: rex.chrome.Field
+    /// While the page listens for the keys of a shortcut, those pressed so far.
+    keys: Option<Vec<rex.keys.Chord>> = .None
+}
+
+/// A shortcut as the settings show it.
+priv struct ShortcutRow { id: str, title: str, section: str, keys: Vec<str>, place: str, order: u64 }
+
+/// Takes a key while the page listens. One that no shortcut goes on with begins another.
+fn ShortcutSearch.press(mut search: ShortcutSearch, chord: rex.keys.Chord, facts: Facts) {
+    let .Some(before) = search.keys else { return }
+    if chord == (rex.keys.Chord { key: .Escape }) {
+        search.keys = .None
+        return
+    }
+    let longer = before.clone()
+    longer.push(chord)
+    let goes_on = !before.is_empty() && shortcut_rows(facts).any({ row => row.begins_with(longer) })
+    search.keys = .Some(if goes_on { longer } else { [chord] })
+}
+
+fn shortcuts(mut board: Board, facts: Facts, search: ShortcutSearch) {
+    list_problems(mut board, "Problems", shortcut_problems(facts))
     let rows = shortcut_rows(facts)
-    let terms = words(filter)
-    rows.retain { row => terms.all({ term => row.matches(term) }) }
-    let categories: Vec<str> = []
-    for row in rows { if !categories.contains(row.category) { categories.push(row.category.clone()) } }
-    for category in categories {
-        board.section(category)
+    if search.keys is .Some(pressed) {
+        board.section("")
+        let shown: rex.chrome.Control = if pressed.is_empty() { .Button("Waiting for Keys…") } else { .Keys([chord.label() for chord in pressed]) }
+        board.button("press-keys", "Press a shortcut", "Escape goes back to searching by name.", shown, .Listen(false))
+        rows.retain { row => row.begins_with(pressed) }
+        if rows.is_empty() { board.section("", "Nothing uses ${std.text.join([chord.label() for chord in pressed], " then ")}. It goes to the program in the terminal.") }
+    } else {
+        board.section("", "Change them in config.toml, or in Rex's own init.lua. Those without a place are rex-blood's own.")
+        let text = search.text.text
+        board.show("filter", "Search", "", .Text(if text.is_empty() { "Type a name or a key" } else { text.clone() }))
+        board.button("press-keys", "Search by pressing keys", "", .Button("Press Keys…"), .Listen(true))
+        let terms = words(text)
+        rows.retain { row => terms.all({ term => row.matches(term) }) }
+        if rows.is_empty() { board.section("", if text.is_empty() { "There are no shortcuts." } else { "No shortcut matches “$text”." }) }
+    }
+    let sections: Vec<str> = []
+    for row in rows { if !sections.contains(row.section) { sections.push(row.section.clone()) } }
+    for section in sections {
+        board.section(section)
         for row in rows {
-            if row.category == category { board.show("shortcut:${row.key}", row.title, row.source, .Keys(row.keys.clone())) }
+            if row.section == section { board.show("shortcut:${row.id}", row.title, row.place, .Keys(row.keys.clone())) }
         }
     }
-    if rows.is_empty() { board.section("", if filter.is_empty() { "There are no shortcuts." } else { "No shortcut matches “$filter”." }) }
 }
 
 priv fn ShortcutRow.matches(row: ShortcutRow, term: str) -> bool {
-    let text = std.text.join([row.title.clone(), row.category.clone(), std.text.join(row.keys, " "), row.source.clone()], " ")
+    let text = std.text.join([row.title.clone(), row.section.clone(), std.text.join(row.keys, " "), row.place.clone()], " ")
     std.text.lower(text).contains(std.text.lower(term))
+}
+
+priv fn ShortcutRow.begins_with(row: ShortcutRow, pressed: Vec<rex.keys.Chord>) -> bool {
+    if pressed.len() > row.keys.len() { return false }
+    for i in 0..pressed.len() { if row.keys[i] != pressed[i].label() { return false } }
+    true
 }
 
 priv fn shortcut_rows(facts: Facts) -> Vec<ShortcutRow> {
     if facts.bindings.is_empty() {
         return [
-            ShortcutRow {
-                key: "${row.action}:${row.args}",
-                title: row.title.clone(),
-                category: row.category.clone(),
-                keys: split_shortcut(row.shortcut),
-                source: "",
-                place: 0,
-            }
+            ShortcutRow { id: "${row.action}:${row.args}", title: row.title.clone(), section: row.category.clone(), keys: split_shortcut(row.shortcut), place: "", order: 0 }
             for row in facts.commands if !row.shortcut.is_empty()
         ]
     }
     let catalogue = rex.keys.catalogue()
-    let rows = [bound_row(binding, facts, catalogue) for binding in facts.bindings]
-    rows.sort_by { a, b => a.place.cmp(b.place) }
+    let own = rex.keys.linux_defaults()
+    let rows = [bound_row(binding, facts, catalogue, own) for binding in facts.bindings]
+    rows.sort_by { a, b => a.order.cmp(b.order) }
     rows
 }
 
-priv fn bound_row(binding: rex.wire.Binding, facts: Facts, catalogue: Vec<rex.wire.ActionInfo>) -> ShortcutRow {
-    let keys = [if (try rex.keys.Chord.parse(key)).ok() is .Some(chord) { chord.label() } else { key.clone() } for key in binding.keys]
+priv fn bound_row(binding: rex.wire.Binding, facts: Facts, catalogue: Vec<rex.wire.ActionInfo>, own: rex.wire.KeyLayer) -> ShortcutRow {
     let (title, category) = action_words(binding, facts, catalogue)
-    // The layer of our own shortcuts needs no mention.
-    let source = if binding.source == rex.keys.linux_defaults().name { "" } else { binding.source.clone() }
-    let when = if binding.mode is .Some(mode) { "In the mode $mode. " } else if is_for_find(binding) { "While Find is open. " } else { "" }
+    let at = catalogue.find_index({ info => info.name == binding.action }) ?? catalogue.len()
+    // What works everywhere comes before what works in Find, and that before the modes.
+    let (section, order) = if binding.mode is .Some(mode) {
+        (rex.keys.Command.EnterMode { name: mode.clone(), once: false }.title(), at + 2 * AFTER_ALL)
+    } else if is_for_find(binding) {
+        ("While Find Is Open", at + AFTER_ALL)
+    } else {
+        (category, at)
+    }
     ShortcutRow {
-        key: "${binding.mode ?? ""}:${std.text.join(binding.keys, ">")}:${binding.action}:${binding.args}",
+        id: "${binding.mode ?? ""}:${std.text.join(binding.keys, ">")}:${binding.action}:${binding.args}",
         title,
-        category,
-        keys,
-        source: "$when$source".trim(),
-        place: catalogue.find_index({ info => info.name == binding.action }) ?? catalogue.len(),
+        section,
+        keys: key_labels(binding.keys),
+        place: place_of(binding, facts, own),
+        order,
     }
 }
 
+priv const AFTER_ALL: u64 = 100_000
+
+/// Where a shortcut comes from. Nothing for rex-blood's own.
+priv fn place_of(binding: rex.wire.Binding, facts: Facts, own: rex.wire.KeyLayer) -> str {
+    if binding.source == own.name { return "" }
+    if binding.source == rex.keys.SEARCH_LAYER { return rex.keys.OWN_LAYER }
+    // A host's shortcuts come as one layer, with ours under its own.
+    if binding.source != "host" { return short_path(binding.source, "") }
+    if own.bindings.any({ known => known.keys == binding.keys && known.action == binding.action && known.args == binding.args }) { return "" }
+    if shown_host(facts) is .Some(id) && host_row(facts, id) is .Some(row) { "The Rex config of ${row.name}" } else { "" }
+}
+
 priv fn action_words(binding: rex.wire.Binding, facts: Facts, catalogue: Vec<rex.wire.ActionInfo>) -> (str, str) {
-    let named = catalogue.find { info => info.name == binding.action }
-    for row in facts.commands {
-        // The title of a plain command changes with what it would ask now.
-        if row.action == binding.action && row.args == binding.args && (named.is_none() || row.args != "{}") { return (row.title.clone(), row.category.clone()) }
+    if rex.keys.Command.parse(binding.action, binding.args) is .Some(command) && catalogue.find({ info => info.name == binding.action }) is .Some(info) {
+        let title = command.title()
+        return (if title.is_empty() { info.title.clone() } else { title }, info.category.clone())
     }
-    if named is .Some(info) { return (info.title.clone(), info.category.clone()) }
+    for row in facts.commands {
+        if row.action == binding.action && row.args == binding.args { return (row.title.clone(), row.category.clone()) }
+    }
     (binding.action.clone(), "Other")
 }
