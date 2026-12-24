@@ -8,10 +8,13 @@ priv struct Desk {
     rung: bool
     closing: bool
     left: bool
-    /// The files that are still coming in.
-    unfinished: Vec<str>
+    /// The files that are still coming in and can be seen already.
+    unfinished: Vec<Unfinished>
     poller: Option<std.sys.Poller>
 }
+
+/// `path` leads to the file until somebody moves it.
+priv struct Unfinished { path: str, file: std.sys.FileId }
 
 /// Joins `Carrier.Live` to the thread behind it, `work`.
 // Its parts are linear, so it is too. Saying so would stop it from crossing to another thread (Blood 0.0.19).
@@ -50,8 +53,11 @@ pub fn Bridge.has_left(b: Bridge) -> bool { std.sync.Shared.with_mutex(b.desk) {
 
 /// Removes the files that are still coming in, for a program that ends before `has_left`.
 pub fn Bridge.remove_unfinished(b: Bridge) needs { std.sys.Fs } {
-    let paths = std.sync.Shared.with_mutex(b.desk) { mut d => std.mem.take(mut d[0].unfinished) }
-    for path in paths { let _ = (try std.sys.Fs.remove(path)).is_ok() }
+    let seen = std.sync.Shared.with_mutex(b.desk) { mut d => std.mem.take(mut d[0].unfinished) }
+    for Unfinished { path, file } in seen {
+        let now = try { std.sys.Fs.stat(path)?.file_id() } catch { std.sys.IoError { .. } => .None }
+        if now == .Some(file) { let _ = (try std.sys.Fs.remove(path)).is_ok() }
+    }
 }
 
 /// Takes no more orders, and closes the pipes of those that nobody got to.
@@ -179,9 +185,16 @@ priv fn a_seed() -> u64 needs { std.sys.Random } {
 }
 
 /// Tells what is coming in, and what happened. Whether the bell has to ring for that.
-priv fn hand_over(bridge: Bridge, hauls: Vec<Haul>, move events: Vec<Event>) -> bool {
-    let unfinished: Vec<str> = []
-    for haul in hauls { for line in haul.lines { if line.way is .Down { path, .. } { unfinished.push(path.clone()) } } }
+priv fn hand_over(bridge: Bridge, hauls: Vec<Haul>, move events: Vec<Event>) -> bool needs { std.sys.Fs, std.os.Libc } {
+    let unfinished: Vec<Unfinished> = []
+    for haul in hauls {
+        for line in haul.lines {
+            let .Down { file, seen: .At { path }, .. } = line.way else { continue }
+            let .Some(now) = place_of(file.borrow(), path) else { continue }
+            let id = try { std.sys.Fs.stat_fd(file)?.file_id() } catch { std.sys.IoError { .. } => .None }
+            if id is .Some(known) { unfinished.push(Unfinished { path: now, file: known }) }
+        }
+    }
     std.sync.Shared.with_mutex(bridge.desk) { mut d =>
         d[0].unfinished = unfinished
         if events.is_empty() { return false }

@@ -38,7 +38,16 @@ struct Line {
 
 enum Way {
     Up { at: u64 }
-    Down { file: std.os.Fd, path: str }
+    Down { file: std.os.Fd, folder: str, name: str, seen: Seen }
+}
+
+/// Whether a file is seen while it comes in.
+enum Seen {
+    /// It began at `path`.
+    At { path: str }
+    /// Most file systems can keep a file without a name, which the kernel drops with the program that has it open. Once it
+    /// is whole it gets its name in `dir`.
+    NotYet { dir: std.os.DirFd }
 }
 
 const SECOND: u64 = 1_000_000_000
@@ -75,10 +84,16 @@ fn Line.release(move l: Line) needs { std.sys.Fs, std.sys.Net, std.os.Libc } {
         if !done { rex.link.discard_unsent(open) }
         std.sys.Net.close_quiet(move open)
     }
-    if move way is .Down { file, path } {
-        std.sys.Fs.close_quiet(move file)
-        if !done { let _ = (try std.sys.Fs.remove(path)).is_ok() }
+    way.release(done)
+}
+
+fn Way.release(move w: Way, done: bool) needs { std.sys.Fs, std.os.Libc } {
+    let .Down { file, seen, .. } = move w else { return }
+    match move seen {
+        .At { path } => if !done && place_of(file.borrow(), path) is .Some(now) { let _ = (try std.sys.Fs.remove(now)).is_ok() }
+        .NotYet { dir } => std.os.DirFd.close_quiet(move dir)
     }
+    std.sys.Fs.close_quiet(move file)
 }
 
 fn Haul.fail_with(mut h: Haul, why: str, mut events: Vec<Event>) {
@@ -149,29 +164,147 @@ fn Haul.send(mut h: Haul, at: u64, endpoint: rex.wire.Endpoint, ticket: str, see
 fn Haul.receive(mut h: Haul, folder: str, name: str, endpoint: rex.wire.Endpoint, ticket: str, seed: u64, now: u64, mut events: Vec<Event>)
     needs { Addresses, std.sys.Fs, std.sys.Net, std.os.Libc }
 {
-    match create_file(folder, safe_name(name)) {
-        .Ok((file, path)) => h.connect(endpoint, ticket, .Down { file: move file, path }, seed, now, mut events)
+    let safe = safe_name(name)
+    match create_file(folder, safe) {
+        .Ok((file, seen)) => h.connect(endpoint, ticket, .Down { file: move file, folder: folder.clone(), name: safe, seen: move seen }, seed, now, mut events)
         .Err(why) => h.fail_with(why, mut events)
     }
 }
 
-/// How many files of one name a folder may have.
-priv const MOST_ALIKE: u64 = 1000
-
-/// Makes a new file. It never touches one that is there.
-priv fn create_file(folder: str, name: str) -> Result<(std.os.Fd, str), str> needs { std.sys.Fs } {
+priv fn create_file(folder: str, name: str) -> Result<(std.os.Fd, Seen), str> needs { std.sys.Fs, std.os.Libc } {
     let made = try { std.sys.Fs.make_dir_all(folder)?; true } catch { std.sys.IoError { .. } => false }
     if !made { return .Err("The folder $folder can't be made.") }
-    for n in 0..MOST_ALIKE {
+    if create_nameless(folder) is .Some((file, dir)) { return .Ok((move file, .NotYet { dir: move dir })) }
+    match create_named(folder, name) {
+        .Ok((file, path)) => .Ok((move file, .At { path }))
+        .Err(why) => .Err(why)
+    }
+}
+
+/// Linux's own, without `O_DIRECTORY`, which has to go with it.
+priv const O_TMPFILE: i32 = 0o20000000
+priv const AT_SYMLINK_FOLLOW: i32 = 0x400
+
+/// A file without a name and the folder it is in. `.None` when the file system has no such files, as NFS and FAT, or when it
+/// couldn't get a name later because there is no /proc.
+priv fn create_nameless(folder: str) -> Option<(std.os.Fd, std.os.DirFd)> needs { std.sys.Fs, std.os.Libc } {
+    let opened: Option<std.os.DirFd> = try { .Some(std.os.DirFd.open_dir(folder)?) } catch { std.os.Errno { .. } => .None }
+    let .Some(dir) = move opened else { return .None }
+    let created: Option<std.os.Fd> = try { .Some(dir.open_at_bytes(b".", std.os.O_RDWR | O_TMPFILE | std.os.o_directory(), 0o644)?) } catch { std.os.Errno { .. } => .None }
+    if move created is .Some(file) {
+        if (try std.sys.Fs.exists(own_path(file.borrow()))) == .Ok(true) { return .Some((move file, move dir)) }
+        std.sys.Fs.close_quiet(move file)
+    }
+    std.os.DirFd.close_quiet(move dir)
+    .None
+}
+
+/// Where this program finds what it has open.
+priv fn own_path(fd: std.os.BorrowedFd) -> str { "/proc/self/fd/${fd.raw_fd()}" }
+
+/// Where a file or folder is that began at `path`. Since then it can have been moved, and something else be there.
+priv fn place_of(fd: std.os.BorrowedFd, path: str) -> Option<str> needs { std.sys.Fs, std.os.Libc } {
+    if leads_to(path, fd) { return .Some(path.clone()) }
+    let now = std.sys.Fs.read_link(own_path(fd)) catch { std.sys.IoError { .. } => return .None }
+    if leads_to(now, fd) { .Some(now) } else { .None }
+}
+
+priv fn leads_to(path: str, fd: std.os.BorrowedFd) -> bool needs { std.os.Libc } {
+    try {
+        let (there, here) = (std.os.stat_bytes(std.bytes.of_str(path))?, fd.fstat()?)
+        std.sys.stat_dev(there) == std.sys.stat_dev(here) && std.sys.stat_ino(there) == std.sys.stat_ino(here)
+    } catch { std.os.Errno { .. } => false }
+}
+
+/// It never touches a file that is there.
+priv fn create_named(folder: str, name: str) -> Result<(std.os.Fd, str), str> needs { std.sys.Fs } {
+    for n in 0u64..std.u64.MAX {
         let path = std.path.join(folder, numbered(name, n))
         let created: Result<std.os.Fd, std.sys.IoKind> = try { .Ok(std.sys.Fs.open(path, .CreateNew)?) } catch { std.sys.IoError { kind, .. } => .Err(kind) }
         match move created {
             .Ok(fd) => return .Ok((move fd, path))
             .Err(.Exists) => {}
-            .Err(_) => return .Err("Nothing can be saved in $folder.")
+            .Err(_) => break
         }
     }
-    .Err("$folder has too many files called $name.")
+    .Err("Nothing can be saved in $folder.")
+}
+
+/// Says where a whole file is, which has a name then.
+priv fn save(file: std.os.Fd, seen: Seen, folder: str, name: str) -> Result<str, str> needs { std.sys.Fs, std.os.Libc } {
+    match seen {
+        .At { path } => place_of(file.borrow(), path).ok_or("$name was moved or removed while it came in.")
+        .NotYet { dir } => give_name(file, dir, folder, name)
+    }
+}
+
+/// Gives a file a name that nothing beside it has. `folder` led to `dir` when it began.
+priv fn give_name(file: std.os.Fd, dir: std.os.DirFd, folder: str, name: str) -> Result<str, str> needs { std.sys.Fs, std.os.Libc } {
+    if link_into(dir, file, folder, name) is .Some(path) { return .Ok(path) }
+    // The folder was removed, most likely.
+    let opened: Option<std.os.DirFd> = try {
+        std.sys.Fs.make_dir_all(folder)?
+        .Some(std.os.DirFd.open_dir(folder)?)
+    } catch { std.sys.IoError { .. } | std.os.Errno { .. } => .None }
+    if move opened is .Some(anew) {
+        let linked = link_into(anew, file, folder, name)
+        std.os.DirFd.close_quiet(move anew)
+        if linked is .Some(path) { return .Ok(path) }
+    }
+    copy_named(file, folder, name)
+}
+
+/// `.None` when `dir` takes no link to the file, or when no path leads to `dir` any more.
+priv fn link_into(dir: std.os.DirFd, file: std.os.Fd, folder: str, name: str) -> Option<str> needs { std.sys.Fs, std.os.Libc } {
+    for n in 0u64..std.u64.MAX {
+        let last = numbered(name, n)
+        let code = try {
+            dir.link_at_bytes(std.bytes.of_str(own_path(file.borrow())), dir, std.bytes.of_str(last), AT_SYMLINK_FOLLOW)?
+            0
+        } catch { std.os.Errno { code } => code }
+        if code == 0 {
+            if place_of(dir.borrow(), folder) is .Some(now) { return .Some(std.path.join(now, last)) }
+            let _ = (try dir.unlink_at_bytes(std.bytes.of_str(last), 0)).is_ok()
+            break
+        }
+        if code != std.os.EEXIST { break }
+    }
+    .None
+}
+
+/// For a file that can't be linked: `folder` is on another file system now, or on one that has files without a name but no
+/// links, as a share of a FAT disk can. Until the copy is whole it has another name, so that a program that is killed
+/// leaves nothing that looks complete.
+priv fn copy_named(file: std.os.Fd, folder: str, name: str) -> Result<str, str> needs { std.sys.Fs } {
+    match create_named(folder, ".$name.part") {
+        .Err(why) => .Err(why)
+        .Ok((copy, part)) => {
+            let copied = (try copy_all(file, copy)).is_ok()
+            std.sys.Fs.close_quiet(move copy)
+            if copied && rename_new(part, folder, name) is .Some(path) { return .Ok(path) }
+            let _ = (try std.sys.Fs.remove(part)).is_ok()
+            .Err("$name can't be saved. The disk may be full.")
+        }
+    }
+}
+
+/// Renames a file to a name that nothing in `folder` has. An empty file holds that name for a moment.
+priv fn rename_new(from: str, folder: str, name: str) -> Option<str> needs { std.sys.Fs } {
+    let .Ok((held, path)) = create_named(folder, name) else { return .None }
+    std.sys.Fs.close_quiet(move held)
+    if (try std.sys.Fs.rename(from, path)).is_ok() { return .Some(path) }
+    let _ = (try std.sys.Fs.remove(path)).is_ok()
+    .None
+}
+
+priv fn copy_all(from: std.os.Fd, to: std.os.Fd) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let piece = std.bytes.Bytes.new()
+    let at = 0u64
+    while std.sys.Fs.read_at(from, at, TURN, mut piece)? > 0 {
+        std.sys.Fs.write_all(to, piece.view_of())?
+        at += piece.len()
+        piece.clear()
+    }
 }
 
 priv fn Haul.connect(mut h: Haul, endpoint: rex.wire.Endpoint, ticket: str, move way: Way, seed: u64, now: u64, mut events: Vec<Event>)
@@ -311,13 +444,13 @@ priv fn Line.read(mut l: Line, mut buffer: std.bytes.Bytes, now: u64) needs { st
 
 priv fn Line.save(mut l: Line, bytes: [u8]) needs { std.sys.Fs } {
     if bytes.is_empty() { return }
-    let .Down { file, path } = l.way else { return }
+    let .Down { file, name, .. } = l.way else { return }
     if l.stream.count > MOST_RECEIVED {
-        l.stream.spoil("${leaf(path)} is bigger than 2 GiB.")
+        l.stream.spoil("$name is bigger than 2 GiB.")
         return
     }
     let saved = try { std.sys.Fs.write_all(file, bytes)?; true } catch { std.sys.IoError { .. } => false }
-    if !saved { l.stream.spoil("${leaf(path)} can't be saved. The disk may be full.") }
+    if !saved { l.stream.spoil("$name can't be saved. The disk may be full.") }
 }
 
 /// Moves what can be moved without waiting, and tells how it stands.
@@ -336,9 +469,14 @@ fn Haul.look_after(mut h: Haul, now: u64, mut events: Vec<Event>) needs { Addres
         .Done => {
             match h.lines[0].way {
                 .Up { at } => events.push(.Sent { id, at })
-                .Down { path, .. } => {
-                    h.over = true
-                    events.push(.Received { id, path: path.clone() })
+                .Down { file, folder, name, seen } => {
+                    match save(file, seen, folder, name) {
+                        .Ok(path) => {
+                            h.over = true
+                            events.push(.Received { id, path })
+                        }
+                        .Err(why) => h.fail_with(why, mut events)
+                    }
                 }
             }
             if h.lines.try_pop() is .Some(line) { line.release() }

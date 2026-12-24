@@ -383,8 +383,18 @@ are those of a terminal's stream. After that:
 
 `download_begin` takes a path as it is, resolves `~` and folders on its own host, and knows no line numbers or
 `file://`: `without_line` and `rex.transfer.path_of` take those off first. The name in its answer is only a wish.
-`safe_name` makes a plain name out of it, and the worker creates the file under one that isn't taken. A download that
-can't be written, or that is longer than 2 GiB, has failed for good and is removed, whatever the server still says.
+`safe_name` makes a plain name out of it. While it comes in, the file has no name (`O_TMPFILE`), so it goes with the
+program, however that ends. Once it is whole it gets a name that isn't taken, by a link in the same folder even if that
+was moved, or in one made anew if it was removed. `.Received` tells where the file really is, and that is what the
+notice names and what is opened. It is copied only where it can't be linked: the folder made anew is on another file
+system, the file system has no links, as a share of a FAT disk may not, or a sandbox forbids them. The copy is called
+`.NAME.part` until it is whole.
+
+On file systems without such files, such as NFS and FAT, and where there is no `/proc`, a download has its name from the
+start and is removed when it fails or the window closes. If its folder was moved meanwhile, `/proc` tells where it is.
+The old path is used only while it still leads to the same file.
+
+A download that can't be written, or that is longer than 2 GiB, has failed for good, whatever the server still says.
 
 A file goes to the address that the host's own connection is on (`rex.transfer.Addresses`, which `rex.link` answers), so
 the worker looks up no names. While that connection is away it asks again for 8 seconds, and then says that the host can't

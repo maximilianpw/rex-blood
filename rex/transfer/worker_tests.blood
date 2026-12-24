@@ -23,13 +23,13 @@ priv fn next_event(mut poller: std.sys.Poller) -> Event needs { Carrier, std.sys
     }
 }
 
-/// Takes one file of `whole`'s size, gives `whole`, and then doesn't answer.
+/// Takes one file of `whole`'s size, gives `whole`, and then gives it again but never says that it was all.
 priv fn play(folder: str, whole: Vec<u8>, over: std.sync.Shared<std.sync.Atomic<bool>>) -> Vec<Depot>
     needs { std.sys.Net, std.sys.Clock, std.os.Libc }
 {
-    let silent = Depot.offers(whole)
-    silent.mood = .IsSilent
-    let place = try { Place.open(folder, [Depot.wants(whole.len()), Depot.offers(whole), silent.clone(), silent])? } catch { _ => { assert false; return [] } }
+    let forgets = Depot.offers(whole)
+    forgets.mood = .Forgets
+    let place = try { Place.open(folder, [Depot.wants(whole.len()), Depot.offers(whole), move forgets])? } catch { _ => { assert false; return [] } }
     while !over.with({ o => o.load(.Acquire) }) {
         place.serve()
         std.sys.Clock.sleep(std.time.millis(1))
@@ -74,17 +74,11 @@ test "the worker carries files over real sockets, tells how far it is and leaves
                     Carrier.ask(.Receive { id: 2, endpoint: endpoint.clone(), ticket: "AQIDBAUGBwgJCgsMDQ4PEA", folder: into.clone(), name: "b" })
                     assert (try next_event(mut poller)) == .Ok(.Received { id: 2, path: "$into/b" })
                     Carrier.ask(.Receive { id: 3, endpoint: endpoint.clone(), ticket: "AQIDBAUGBwgJCgsMDQ4PEA", folder: into.clone(), name: "c" })
-                    while !is_there("$into/c") { std.sys.Clock.sleep(std.time.millis(1)) }
-                    // As at an end that can't wait for the worker.
-                    let tries = 0u64
-                    while is_there("$into/c") && tries < 2000 {
-                        bridge.remove_unfinished()
+                    let heard: Vec<Event> = []
+                    while !heard.any({ event => event is .Moved { id: 3, .. } }) {
                         std.sys.Clock.sleep(std.time.millis(1))
-                        tries += 1
+                        Carrier.drain(mut heard)
                     }
-                    assert !is_there("$into/c") && is_there("$into/b")
-                    Carrier.ask(.Receive { id: 4, endpoint, ticket: "AQIDBAUGBwgJCgsMDQ4PEA", folder: into.clone(), name: "d" })
-                    while !is_there("$into/d") { std.sys.Clock.sleep(std.time.millis(1)) }
                 }
                 bridge.close()
                 assert worker.join() is .Ok(true)
@@ -95,6 +89,32 @@ test "the worker carries files over real sockets, tells how far it is and leaves
         }
         assert std.sys.Fs.read("$into/b")? == whole
         assert std.sys.Fs.list(into)?.len() == 1
+    }
+}
+
+test "an end that can't wait for the worker removes a file that is seen before it is whole, and no other" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.os.Libc, NoAddress } {
+        let folder = std.r#test.TempDir.with_prefix("rex-transfer")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let place = Place.open(folder.path(), [])?
+        defer place.close()
+        for was_told_first in [false, true] {
+            let bridge = Bridge.open()?
+            defer bridge.release()
+            let (into, elsewhere) = (folder.join("$was_told_first/Downloads")?, folder.join("$was_told_first/Elsewhere")?)
+            let hauls: Vec<Haul> = [Haul.new(1, 1)]
+            hauls[0].receive(into, "b", place.endpoint(), TICKET_TEXT, 7, place.now, mut place.events)
+            hauls[0].save_as_on_nfs(into)
+            if was_told_first { let _ = hand_over(bridge, hauls, []) }
+            let changed = try replace_folder(into, elsewhere)
+            if !was_told_first { let _ = hand_over(bridge, hauls, []) }
+            let before = is_there("$elsewhere/b")
+            bridge.remove_unfinished()
+            let after = is_there("$elsewhere/b")
+            for haul in move hauls { haul.release() }
+            assert changed.is_ok() && before && after == was_told_first
+            assert is_there("$into/b")
+        }
     }
 }
 
