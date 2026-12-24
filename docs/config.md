@@ -113,7 +113,7 @@ Every setting can be written under its table or in one line: `[font]` and then `
 | `panes.padding_vertical` | none | a number from 0 to 32 | Space above and below, when it differs from `panes.padding`. |
 | `panes.fill_padding` | `true` | true or false | Gives the padding the background that a program gave the cells next to it. |
 | `panes.fade_inactive` | `true` | true or false | Dims the terminals that don't have the keyboard. |
-| `panes.inactive_opacity` | none | a number from 0.2 to 1 | How much of those terminals stays. Left out, it is 0.6 in the dark and 0.92 in the light. |
+| `panes.inactive_opacity` | none | a number from 0.2 to 1 | How much of those terminals stays. Left out, it is 0.6 on a dark ground and 0.92 on a light one. |
 | `panes.fade_inactive_headers` | `true` | true or false | Dims their headers. |
 | `panes.fade_headers_in_inactive_window` | `true` | true or false | Dims every header while another window is in front. |
 | `panes.highlight_active` | `false` | true or false | Outlines the pane that has the keyboard. |
@@ -464,6 +464,10 @@ You can write the keys in `config.toml` as they are here, or in lower case. Only
 | `Alt+Right` | Send Ctrl+E | `pane.send_key` with `args = { key = "ctrl+e" }` |
 | `Alt+G` | Find Next, while Find is open | `client.find.next` |
 | `Alt+Shift+G` | Find Previous, while Find is open | `client.find.previous` |
+
+Two of the official actions have no shortcut of their own here. `client.toolbar.reveal` hides the toolbar, and
+`client.pane_header.reveal` the headers of the panes. While those are hidden, they show the toolbar, or the header of
+the focused pane, over the panes for three seconds, and longer while the pointer is on it.
 
 ## With Home Manager
 
