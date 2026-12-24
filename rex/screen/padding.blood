@@ -1,0 +1,86 @@
+namespace rex.screen
+
+/// Cells of one row whose background isn't the terminal's own, up to but without `to`.
+@derive(Copy, Eq, Show)
+priv struct Patch { from: u64, to: u64, color: ui.terminal.Srgb }
+
+/// Background around the cells, relative to the terminal's top left corner.
+@derive(Copy)
+struct Fill { at: ui.Rect, color: ui.terminal.Srgb }
+
+/// Carries the backgrounds of the outermost cells on into the padding, by the rules of Ghostty's
+/// `window-padding-color = extend`. Whatever is left over beside or below the cells and is smaller than
+/// a cell counts as padding.
+fn Screen.padding_fills(s: Screen) -> Vec<Fill> {
+    let fills: Vec<Fill> = []
+    let snap = s.pane.snap
+    let rows = snap.rows.len()
+    if !s.look.fill_padding || rows == 0 { return fills }
+    let m = s.pane.metrics
+    let right = m.pad_x + snap.size.cols.to_f32() * m.cell_w
+    for row in 0..rows {
+        let y = m.pad_y + row.to_f32() * m.cell_h
+        let patches = s.patches(row)
+        let cols = vt.line_size_effective_cols(snap.size.cols, snap.rows[row].line_size)
+        for patch in patches {
+            if patch.from == 0 { fills.push(Fill { at: ui.Rect.new(0.0, y, m.pad_x, m.cell_h), color: patch.color }) }
+            if patch.to == cols { fills.push(Fill { at: ui.Rect.new(right, y, m.pad_x + m.cell_w, m.cell_h), color: patch.color }) }
+        }
+        if (row != 0 && row + 1 != rows) || !s.goes_on(row, patches, cols) { continue }
+        let cell_w = if cols < snap.size.cols { 2.0 * m.cell_w } else { m.cell_w }
+        for patch in patches {
+            let from = if patch.from == 0 { 0.0 } else { m.pad_x + patch.from.to_f32() * cell_w }
+            let to = if patch.to == cols { right + m.pad_x + m.cell_w } else { m.pad_x + patch.to.to_f32() * cell_w }
+            if row == 0 { fills.push(Fill { at: ui.Rect.new(from, 0.0, to - from, m.pad_y), color: patch.color }) }
+            if row + 1 == rows { fills.push(Fill { at: ui.Rect.new(from, y + m.cell_h, to - from, m.pad_y + m.cell_h), color: patch.color }) }
+        }
+    }
+    fills
+}
+
+/// Whether the padding above or below a row takes its colours. Outside full-screen programs a row that
+/// is partly plain, a prompt and shapes that fit their cell exactly look worse carried on.
+priv fn Screen.goes_on(s: Screen, row: u64, patches: Vec<Patch>, cols: u64) -> bool {
+    if s.pane.term.is_alt_screen() { return true }
+    let covered: u64 = 0
+    for patch in patches { covered += patch.to - patch.from }
+    if covered < cols || s.is_prompt(s.top_row() + row) { return false }
+    for run in s.pane.snap.rows[row].runs {
+        for c in run.text.chars() { if is_exact_shape(c) { return false } }
+    }
+    true
+}
+
+priv fn is_exact_shape(c: std.text.Char) -> bool {
+    c >= 0xe0b0 && c <= 0xe0c8 || c == 0xe0ca || c >= 0xe0cc && c <= 0xe0d2 || c == 0xe0d4
+}
+
+/// By the marks that a shell sets with OSC 133.
+priv fn Screen.is_prompt(s: Screen, row: u64) -> bool {
+    let i = s.pane.term.prompt_marks_len()
+    while i > 0 {
+        i -= 1
+        let .Some(mark) = s.pane.term.prompt_mark_at(i) else { continue }
+        if mark.abs_row <= row { return !(mark.phase is .Output { .. }) }
+    }
+    false
+}
+
+priv fn Screen.patches(s: Screen, row: u64) -> Vec<Patch> {
+    let palette = s.pane.snap_palette
+    let (fg, bg) = (palette.get(.Foreground), palette.get(.Background))
+    let (ink, ground) = if s.pane.snap_reverse_video { (bg, fg) } else { (fg, bg) }
+    let shown = s.pane.snap.rows[row]
+    let patches: Vec<Patch> = []
+    for span in shown.bg_spans {
+        let color: vt.Rgb = match span.color { .Default => ground, .Indexed(at) => palette.get(.Palette(at)), .Rgb { r, g, b } => vt.Rgb { r, g, b } }
+        if color != ground { patches.push(Patch { from: span.start_col, to: span.end_col, color: plain(color) }) }
+    }
+    // The snapshot leaves out the background of a reversed cell when it is the terminal's text colour.
+    for run in shown.runs {
+        if run.style.has_attr(vt.ATTR_REVERSE) && run.style.fg() is .Default { patches.push(Patch { from: run.start_col, to: run.end_col, color: plain(ink) }) }
+    }
+    patches
+}
+
+priv fn plain(c: vt.Rgb) -> ui.terminal.Srgb { ui.terminal.Srgb { r: c.r, g: c.g, b: c.b } }

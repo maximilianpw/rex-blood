@@ -77,6 +77,7 @@ Every setting can be written under its table or in one line: `[font]` and then `
 | `appearance.light_theme` | `"merino-light"` | text in quotes that isn't empty | The theme in light mode. |
 | `appearance.terminal_theme` | `"follow_window"` | "follow_window", "follow_server" or a theme's name | Terminals look like the window, keep the server's colours, or have a theme of their own. |
 | `appearance.background_opacity` | `1.0` | a number from 0 to 1 | 1 is opaque. |
+| `appearance.improve_contrast` | `true` | true or false | Moves text that can hardly be read away from its background. |
 
 ### Sidebar
 
@@ -102,6 +103,7 @@ Every setting can be written under its table or in one line: `[font]` and then `
 | `panes.headers` | `"auto"` | "auto", "always" or "hidden" | `auto` shows a header on every pane of a split and on floating ones, and none on a pane alone. |
 | `panes.padding` | `8.0` | a number from 0 to 32 | Space around the terminal, in pixels. |
 | `panes.padding_vertical` | none | a number from 0 to 32 | Space above and below, when it differs from `panes.padding`. |
+| `panes.fill_padding` | `true` | true or false | Gives the padding the background that a program gave the cells next to it. |
 | `panes.fade_inactive` | `true` | true or false | Dims the terminals that don't have the keyboard. |
 | `panes.fade_inactive_headers` | `true` | true or false | Dims their headers. |
 | `panes.fade_headers_in_inactive_window` | `true` | true or false | Dims every header while another window is in front. |
