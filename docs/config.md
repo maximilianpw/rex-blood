@@ -114,6 +114,7 @@ Every setting can be written under its table or in one line: `[font]` and then `
 | `panes.fade_inactive_headers` | `true` | true or false | Dims their headers. |
 | `panes.fade_headers_in_inactive_window` | `true` | true or false | Dims every header while another window is in front. |
 | `panes.highlight_active` | `false` | true or false | Outlines the pane that has the keyboard. |
+| `panes.highlight_color` | `"accent"` | "accent", "red", "blue", "green", "yellow", "cyan", "magenta" or "text" | The colour of that outline: the window theme's accent, or one of the terminal theme's. |
 | `panes.focus_follows_mouse` | `false` | true or false | Moving the pointer into a pane focuses it. |
 | `panes.autobalance` | `true` | true or false | Evens out a tab's panes when one opens or closes. Dividers that you dragged stay. |
 
@@ -352,6 +353,7 @@ args = { increase = 2 }
 | `interface.pane_padding.vertical` | `panes.padding_vertical` | 0 to 32, in steps of 1 |
 | `interface.pane_padding.color` | `panes.fill_padding` | `off`, `automatic` |
 | `interface.active_panes.active_border` | `panes.highlight_active` | true or false |
+| `interface.active_panes.active_border_color` | `panes.highlight_color` | `accent`, `red`, `blue`, `green`, `yellow`, `cyan`, `magenta`, `text` |
 | `interface.splits_focus.autobalance` | `panes.autobalance` | true or false |
 | `interface.splits_focus.focus_follows_mouse` | `panes.focus_follows_mouse` | true or false |
 | `themes.light.palette` | `appearance.light_theme` | text |
