@@ -1,7 +1,8 @@
 namespace rex.native
 
-priv extern service EncoderSys {
+extern service EncoderSys {
     fn terminal_new(allocator: u64, mut out: u64, cols: u16, rows: u16) -> i32 = "ghostty_terminal_new";
+    fn terminal_resize(terminal: u64, cols: u16, rows: u16, cell_width: u32, cell_height: u32) -> i32 = "ghostty_terminal_resize";
     fn terminal_set_u64(terminal: u64, option: i32, mut value: u64) -> i32 = "ghostty_terminal_set";
     fn encode(terminal: u64, mut into: [u8], mut written: u64) -> i32 = "ghostty_snapshot_encode_buf";
     fn decoder_get_bool(decoder: u64, data: i32, mut out: u8) -> i32 = "ghostty_snapshot_decoder_get";
@@ -11,11 +12,12 @@ priv extern service EncoderSys {
 priv const SCROLLBACK_MAX_BYTES: i32 = 28
 priv const CONTINUATION_MAX_BYTES: i32 = 32
 
-/// A snapshot of an 40x6 terminal that was sent `parts`.
-priv fn snapshot_of(parts: [Vec<u8>]) -> Vec<u8> needs { GhosttySys, EncoderSys } {
+/// A snapshot of a 40x6 terminal with cells of 10 by 20 pixels that was sent `parts`.
+fn snapshot_of(parts: [Vec<u8>]) -> Vec<u8> needs { GhosttySys, EncoderSys } {
     let terminal = 0u64
     assert EncoderSys.terminal_new(0, mut terminal, 40, 6) == 0
     defer GhosttySys.terminal_free(terminal)
+    assert EncoderSys.terminal_resize(terminal, 40, 6, 10, 20) == 0
     let limit = 1_000_000u64
     assert EncoderSys.terminal_set_u64(terminal, SCROLLBACK_MAX_BYTES, mut limit) == 0
     assert EncoderSys.terminal_set_u64(terminal, CONTINUATION_MAX_BYTES, mut limit) == 0
@@ -28,12 +30,12 @@ priv fn snapshot_of(parts: [Vec<u8>]) -> Vec<u8> needs { GhosttySys, EncoderSys 
     out
 }
 
-priv fn restored(input: str) -> Restored needs { GhosttySys, EncoderSys, Snapshots } fails { Rejected } {
+fn restored(input: str) -> Restored needs { GhosttySys, EncoderSys, Snapshots } fails { Rejected } {
     Snapshots.decode(snapshot_of([std.bytes.of_str(input)]))?
 }
 
 /// Ghostty tells an explicit ASCII charset from its initial one, though both draw alike.
-priv fn without_ascii(vt: Vec<u8>) -> str {
+fn without_ascii(vt: Vec<u8>) -> str {
     str.from_utf8_lossy(vt).replace("\x1b(B", "").replace("\x1b)B", "")
 }
 
@@ -96,6 +98,35 @@ test "the alternate screen keeps the primary one underneath" {
         assert shell < switch
         assert switch < editor
     }
+}
+
+test "rows stay in place when only half of a wrapped line is left" {
+    provide { GhosttySys, EncoderSys, Snapshots.Ghostty } {
+        let wrapped = "a line that wraps around the forty columns "
+        for input in [
+            "$wrapped${"\r\n".repeat(5)}\x1b[2J\x1b[H\r\nafter"
+            "$wrapped\r\n$wrapped\x1b[2;1H\x1b[Kafter"
+            "\x1b[2;5r\x1b[6;40Hxafter"
+        ] { assert rows_come_back(input)? }
+    }
+}
+
+test "lines that wrapped stay whole when wrapping is off" {
+    provide { GhosttySys, EncoderSys, Snapshots.Ghostty } {
+        assert rows_come_back("a line that wraps around the forty columns \x1b[?7l\r\nprompt")?
+        let back = client_terminal(40, 6)
+        back.feed(restored("\x1b[?7l")?.vt)
+        assert !back.modes().autowrap
+    }
+}
+
+/// Whether the rows on a restored screen are those of a terminal that was there all along.
+priv fn rows_come_back(input: str) -> bool needs { GhosttySys, EncoderSys, Snapshots } fails { Rejected } {
+    let (live, back) = (client_terminal(40, 6), client_terminal(40, 6))
+    live.feed_str(input)
+    back.feed(restored(input)?.vt)
+    let rows: Vec<u64> = [0, 1, 2, 3, 4, 5]
+    rows.all({ row => back.row_text(row) == live.row_text(row) })
 }
 
 test "a sequence cut in half is kept for the live stream to finish" {

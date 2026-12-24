@@ -1,0 +1,100 @@
+namespace rex.native
+
+// The text of a session is placed by Rex and drawn by `vt`, so the two have to agree on the room that a
+// picture takes.
+
+priv const COLS: u16 = 20
+priv const ROWS: u16 = 8
+
+priv const TERMINAL_CURSOR_X: i32 = 3
+priv const TERMINAL_CURSOR_Y: i32 = 4
+
+@derive(Copy, Eq, Show)
+priv struct Position {
+    col: u64
+    row: u64
+    total_rows: u64
+}
+
+priv fn on_server(bytes: [u8]) -> Position needs { GhosttySys, EncoderSys } {
+    let terminal = 0u64
+    assert EncoderSys.terminal_new(0, mut terminal, COLS, ROWS) == 0
+    defer GhosttySys.terminal_free(terminal)
+    assert EncoderSys.terminal_resize(terminal, COLS, ROWS, 10, 20) == 0
+    GhosttySys.terminal_vt_write(terminal, bytes)
+    let (col, row, total_rows) = (0u16, 0u16, 0u64)
+    assert GhosttySys.terminal_get_u16(terminal, TERMINAL_CURSOR_X, mut col) == 0
+    assert GhosttySys.terminal_get_u16(terminal, TERMINAL_CURSOR_Y, mut row) == 0
+    assert GhosttySys.terminal_get_u64(terminal, TERMINAL_TOTAL_ROWS, mut total_rows) == 0
+    Position { col: col.to_u64(), row: row.to_u64(), total_rows }
+}
+
+priv fn on_client(bytes: [u8]) -> Position {
+    let term = client_terminal(COLS, ROWS)
+    term.feed(bytes)
+    let cursor = term.cursor()
+    Position { col: cursor.col, row: cursor.row, total_rows: term.total_rows() }
+}
+
+/// A `vt` terminal with cells of 10 by 20 pixels, like the ones that the tests give Ghostty.
+fn client_terminal(cols: u16, rows: u16) -> vt.Terminal {
+    let term = vt.Terminal.new(rows.to_u64(), cols.to_u64())
+    term.pixel_size = .Some(vt.PixelSize { width: cols.to_u32() * 10, height: rows.to_u32() * 20 })
+    term
+}
+
+/// A picture of `width` by `height` RGB pixels, which differ with `keys`.
+fn picture(keys: str, width: u64, height: u64) -> str {
+    let seed = std.hash.fnv1a(keys) % 199
+    let pixels = Vec.from_fn<u8>(width * height * 3, { i => ((i * 7 + seed) % 251).to_u8() })
+    "\x1b_Gf=24,s=$width,v=$height,$keys;${std.enc.base64_str(pixels, std.enc.Base64.Standard)}\x1b\\"
+}
+
+/// One random thing that a program sends, most often about pictures.
+priv fn piece(mut t: std.Tape) -> str {
+    match t.pick(12) {
+        0 => "text "
+        1 => "\r\n"
+        2 => "\x1b[${t.uint_span(1, 8)};${t.uint_span(1, 20)}H"
+        3 => "\x1b[${t.uint_span(1, 3)};${t.uint_span(5, 8)}r"
+        4 => "\x1b[r"
+        5 => "a line of more than twenty letters"
+        6 => sixel(mut t)
+        7 => "\x1b[2J"
+        8 => "\x1b_Ga=d,d=A,q=2\x1b\\"
+        9 => "\x1b_Ga=p,q=2,i=${t.uint_span(1, 4)}${placement(mut t)}\x1b\\"
+        _ => picture("a=T,q=2,i=${t.uint_span(1, 4)}${placement(mut t)}", t.uint_span(1, 70), t.uint_span(1, 90))
+    }
+}
+
+/// Random keys that change where a picture is drawn or how large it is.
+fn placement(mut t: std.Tape) -> str {
+    let keys = ""
+    for (key, most) in [("c", 24u64), ("r", 12), ("X", 14), ("Y", 25), ("w", 60), ("h", 60), ("C", 1), ("p", 3)] {
+        if t.pick(4) == 0 { keys.push(",$key=${t.uint_span(1, most)}") }
+    }
+    keys
+}
+
+priv fn sixel(mut t: std.Tape) -> str {
+    let out = "\x1bP${["", "0;1", "7;1;0", "0;0;0;0"][t.pick(4)]}q"
+    for _ in 0u64..t.uint_span(0, 12) {
+        out.push(["\"1;1;40;60", "#1;2;100;0;0", "!80~", "-", "$", "@@", "\n", "?", "\"9;9;99999999;99999999"][t.pick(9)])
+    }
+    out.push(["\x1b\\", "\x18"][t.pick(2)])
+    out
+}
+
+test "pictures and sixel data leave the cursor and the text where the server has them" {
+    provide { GhosttySys, EncoderSys } {
+        verify.property(seed: 5, trials: 1500) { mut t =>
+            let input = ""
+            for _ in 0u64..t.uint_span(1, 10) { input.push(piece(mut t)) }
+            let server = on_server(std.bytes.of_str(input))
+            let client = on_client(std.bytes.of_str(input))
+            let same = server == client
+            if !same { let _ = dbg((server, client)) }
+            same
+        }
+    }
+}
