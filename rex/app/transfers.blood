@@ -7,7 +7,9 @@ priv struct Transfer {
     /// What the pane's host is called in a sentence.
     host: str
     sends: bool
+    /// Without their sizes until they are `opened`.
     files: Vec<rex.transfer.Named>
+    opened: bool = false
     /// Which of the files is on its way.
     at: u64 = 0
     batch: str
@@ -95,25 +97,46 @@ fn App.host_name(a: App, pane: rex.link.PaneId) -> Option<str> {
 
 /// Sends files to the pane's host, which types their paths once all of them are there.
 pub fn App.send_files(mut a: App, pane: rex.link.PaneId, move files: Vec<rex.transfer.Source>, now: u64) {
+    if files.is_empty() { return }
     let host = a.host_name(pane)
     if host is .None || files.len() > MOST_FILES {
-        // A pipe is still open.
-        a.errands.push(.Carry(.Open { id: 0, files }))
-        a.errands.push(.Carry(.Cancel { id: 0 }))
-        if host is .Some(_) { a.say("Nothing was sent. $MOST_FILES files can be sent at once, and no more.", .Warning, now) }
+        // The carrier closes them. The others aren't open, and there can be thousands.
+        let pipes = files.filter({ file => file is .Pipe { .. } })
+        if !pipes.is_empty() {
+            a.errands.push(.Carry(.Open { id: 0, files: pipes }))
+            a.errands.push(.Carry(.Cancel { id: 0 }))
+        }
+        a.say(if host is .None { "Nothing was sent, because the terminal is closed." } else { "Nothing was sent. $MOST_FILES files can be sent at once, and no more." }, .Warning, now)
         return
     }
-    if files.is_empty() { return }
+    let named: Vec<rex.transfer.Named> = []
+    for file in files {
+        named.push(rex.transfer.Named { name: match file { .Path(path) => rex.transfer.leaf(path), .Pipe { name, .. } => name.clone() }, size: 0 })
+    }
     let id = a.transfers.next
     a.transfers.next += 1
     let batch = a.transfers.uuid()
-    a.transfers.under_way.push(Transfer { id, pane, host: host ?? "", sends: true, files: [], batch, started_at: now })
+    a.transfers.under_way.push(Transfer { id, pane, host: host ?? "", sends: true, files: named, batch, started_at: now })
     a.errands.push(.Carry(.Open { id, files }))
+}
+
+/// Sends the files in a `text/uri-list`, all or none of them. False when there are none in it.
+fn App.send_listed(mut a: App, pane: rex.link.PaneId, list: str, now: u64) -> bool {
+    if rex.transfer.unreadable_in(list) is .Some(name) {
+        a.say("Nothing was sent. The name of the file ${rex.model.clean_text(name, 80)} can't be read.", .Warning, now)
+        return true
+    }
+    let paths = rex.transfer.listed_files(list)
+    a.send_files(pane, [.Path(path.clone()) for path in paths], now)
+    !paths.is_empty()
 }
 
 /// Gets the file at `path` from the pane's host and opens it.
 fn App.fetch_file(mut a: App, pane: rex.link.PaneId, path: str, now: u64) needs { rex.link.Rex, rex.desktop.Desktop } {
-    let .Some(host) = a.host_name(pane) else { return }
+    let .Some(host) = a.host_name(pane) else {
+        a.say("The file wasn't fetched, because the terminal is closed.", .Warning, now)
+        return
+    }
     if a.transfers.folder.is_empty() {
         a.say("There is no folder for downloads, because HOME isn't set.", .Warning, now)
         return
@@ -134,6 +157,7 @@ pub fn App.on_transfer(mut a: App, move event: rex.transfer.Event, now: u64) nee
     match move event {
         .Ready { id, files } => if a.transfers.at(id) is .Some(i) {
             a.transfers.under_way[i].files = files
+            a.transfers.under_way[i].opened = true
             a.send_next(i, now)
         }
         .Moved { id, bytes } => if a.transfers.at(id) is .Some(i) { a.transfers.under_way[i].moved = bytes }
@@ -142,13 +166,16 @@ pub fn App.on_transfer(mut a: App, move event: rex.transfer.Event, now: u64) nee
             a.transfers.under_way[i].moved = 0
             if at + 1 < a.transfers.under_way[i].files.len() { a.send_next(i, now) } else { let _ = a.end_transfer(id) }
         }
-        .Received { id, path } => if a.end_transfer(id) is .Some(_) {
-            a.say("${rex.model.clean_text(rex.transfer.leaf(path), 80)} is in ${a.transfers.folder} now.", .Success, now)
-            a.errands.push(.Open(rex.transfer.address_of(path)))
+        .Received { id, path } => {
+            let name = rex.model.clean_text(rex.transfer.leaf(path), 80)
+            if a.end_transfer(id) is .Some(_) {
+                a.say("$name is in ${a.transfers.folder} now.", .Success, now)
+                a.errands.push(.Open(rex.transfer.address_of(path)))
+            } else { a.say("$name had arrived before it was cancelled. It is in ${a.transfers.folder}.", .Info, now) }
         }
         .Failed { id, why } => if a.end_transfer(id) is .Some(ended) {
-            // Nothing is known of the files when one of them couldn't be opened.
-            a.say(if ended.files.is_empty() { "Nothing was sent. $why" } else { "${ended.failure()}. $why" }, .Error, now)
+            // The reason names the file that couldn't be opened.
+            a.say(if ended.sends && !ended.opened { "Nothing was sent. $why" } else { "${ended.failure()}. $why" }, .Error, now)
         }
     }
 }
@@ -230,9 +257,9 @@ fn App.choose_files(mut a: App) needs { rex.desktop.Desktop } {
 /// `addresses` is what the person chose. Nobody chose any when it is empty.
 fn App.chosen(mut a: App, addresses: Vec<str>, now: u64) {
     let .Some(pane) = std.mem.take(mut a.transfers.choosing) else { return }
-    let files: Vec<rex.transfer.Source> = []
-    for address in addresses { if rex.transfer.path_of(address) is .Some(path) { files.push(.Path(path)) } }
-    a.send_files(pane, move files, now)
+    let list = ""
+    for address in addresses { list.push("$address\n") }
+    let _ = a.send_listed(pane, list, now)
 }
 
 /// A question of ours, where a server's custom action has its own number.
@@ -286,9 +313,8 @@ pub fn App.dropped(mut a: App, over: Option<rex.link.PaneId>, data: str, files: 
         return
     }
     a.focus(pane, now)
-    let paths: Vec<str> = if files { rex.transfer.listed_files(data) } else { [] }
-    if !paths.is_empty() { a.send_files(pane, [.Path(path.clone()) for path in paths], now) }
-    else if a.client.focused_pane() == .Some(pane) { a.pasted(if files { data.trim().clone() } else { data }, now) }
+    if files && a.send_listed(pane, data, now) { return }
+    if a.client.focused_pane() == .Some(pane) { a.pasted(if files { data.trim().clone() } else { data }, now) }
 }
 
 /// Where the desktop keeps downloads, or empty when nobody can say.

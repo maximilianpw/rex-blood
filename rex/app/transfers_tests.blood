@@ -117,8 +117,41 @@ test "what can't be sent is said with its reason" {
         let _ = d.orders()
         d.app.send_files(pane, [.Path("/a/$n") for n in 0u64..17], d.now)
         d.run()
-        assert !d.orders().any({ order => order is .Send { .. } }) && d.app.transfers.under_way.is_empty()
+        // Thousands could be dropped at once, so not one of them is opened. A pipe has to be closed.
+        assert d.orders().is_empty() && d.app.transfers.under_way.is_empty()
         assert d.notices_told()[2] == "Nothing was sent. 16 files can be sent at once, and no more."
+    }
+}
+
+test "a transfer says what it sends before that is open" {
+    provide { rex.link.Rex.Memory(), rex.desktop.Desktop.Memory() } {
+        let d = desk("")
+        let .Some(pane) = d.app.client.focused_pane() else { assert false; return }
+        d.app.send_files(pane, [.Pipe { fd: 9, name: "pasted-image.png" }], d.now)
+        d.app.send_files(pane, [.Path("/a/x"), .Path("/a/y")], d.now)
+        d.now += SECOND
+        d.run()
+        let told = d.notices_told()
+        assert told.len() == 2 && told[0].starts_with("Sending pasted-image.png to ") && told[1].starts_with("Sending 2 files to ") && told[1].ends_with(": 0 %")
+        let _ = d.orders()
+        assert d.app.cancel_transfer(d.app.picture.notices[0].id, d.now)
+        d.run()
+        assert d.notices_told().contains("pasted-image.png: cancelled. Nothing was typed.")
+    }
+}
+
+test "files for a terminal that is closed by now are refused aloud, and a pipe is given back" {
+    provide { rex.link.Rex.Memory(), rex.desktop.Desktop.Memory() } {
+        let d = desk("")
+        let gone = rex.link.PaneId { raw: 999 }
+        d.app.send_files(gone, [], d.now)
+        d.run()
+        assert d.notices_told().is_empty()
+        d.app.send_files(gone, [.Path("/a/x"), .Pipe { fd: 9, name: "pasted-image.png" }], d.now)
+        d.app.fetch_file(gone, "/a/y", d.now)
+        d.run()
+        assert d.orders() == [.Open { id: 0, files: [.Pipe { fd: 9, name: "pasted-image.png" }] }, .Cancel { id: 0 }]
+        assert d.notices_told() == ["Nothing was sent, because the terminal is closed.", "The file wasn't fetched, because the terminal is closed."]
     }
 }
 
@@ -136,12 +169,19 @@ test "a file from another computer is fetched into the folder for downloads and 
         d.app.on_transfer(.Received { id: 1, path: "/home/someone/Downloads/a#1 (1).pdf" }, d.now)
         assert d.app.errands.any({ e => e is .Open(address) && address == "file:///home/someone/Downloads/a%231%20%281%29.pdf" })
 
+        // It was complete when the person cancelled it, so it isn't true that nothing was saved.
+        d.app.errands.clear()
+        d.app.on_transfer(.Received { id: 1, path: "/home/someone/Downloads/late.pdf" }, d.now)
+        assert d.app.errands.is_empty()
+        d.run()
+        assert d.notices_told().contains("late.pdf had arrived before it was cancelled. It is in /home/someone/Downloads.")
+
         d.app.fetch_file(pane, "/big", d.now)
         d.run()
         let _ = d.orders()
         d.answer(.Ok(std.json.Value.parse("{\"ticket\":\"AQIDBAUGBwgJCgsMDQ4PEA\",\"name\":\"big\",\"size\":2147483649}")?))
         assert d.orders() == [.Cancel { id: 2 }]
-        assert d.notices_told()[1].ends_with(". It is bigger than 2 GiB.")
+        assert d.notices_told()[2].ends_with(". It is bigger than 2 GiB.")
     }
 }
 
@@ -186,6 +226,14 @@ test "the pane under something dragged is outlined and gets what is let go there
         d.app.on_transfer(.Ready { id: 1, files: [a_file("a b", 1), a_file("c", 1)] }, d.now)
         d.run()
         assert d.asked("upload_begin")[0].contains("\"block_id\":\"b2\"")
+
+        // One that can't be read isn't left out of the others in silence, and isn't pasted as text.
+        for list in ["file:///caf%E9.txt\r\n", "file:///c\r\nfile:///caf%E9.txt\r\n"] {
+            d.app.dropped(over, list, true, d.now)
+            d.run()
+            assert d.orders().is_empty() && d.asked("paste").is_empty()
+            assert d.notices_told() == ["Nothing was sent. The name of the file caf%E9.txt can't be read."]
+        }
 
         // Text, and the address of a page, are pasted.
         d.app.dropped(over, "two words", false, d.now)
