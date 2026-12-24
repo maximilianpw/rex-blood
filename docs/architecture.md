@@ -94,13 +94,16 @@ What Rex does, as tried with 1.0.1:
   followed at once by the end of the connection isn't carried out. So the goodbye waits for the answer, for a
   second at most. What a killed rex-blood left is closed with the next forward in that session. That may be
   the block of one that is only away, but it makes a new one anyway.
+- The same `idempotency_key` gives the same block again for a short time. A client that comes back with its
+  reconnect token still owns it. Another one can't use it, so the client's ID is part of the key.
 
 What we make of it:
 
 - A forward listens on 127.0.0.1 only. When the port is taken there or on `::1`, where browsers look first, it
   listens on any free one.
 - `Relay` is one connection as a state machine without a socket. It holds at most 256 KiB for either side and
-  what one read brought. A side that has that much waiting isn't read, so a slow reader slows the sender.
+  what one read brought. A side that has that much waiting isn't read, so a slow reader slows the sender. What
+  waits for a program that reads nothing is dropped with its forward, and the program sees a reset.
 - All forwards of all hosts together carry 256 connections. The next ones wait in the listeners' queues.
   After 1 MiB in one turn of the worker, the terminals come first.
 - When the host's connection is lost, the connections are reset. The listener stays, and who connects waits
