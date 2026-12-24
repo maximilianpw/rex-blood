@@ -1,0 +1,168 @@
+namespace rex.app
+
+test "a setting changed in the app is saved, unless the config file has it" {
+    provide { rex.link.Rex.Memory(), rex.desktop.Desktop.Memory() } {
+        let rig = app_rig("sidebar.open = true")
+        rig.app.change_setting("appearance.dark_theme", rig.now) { mut s => s.dark_theme = .Some("dracula") }
+        assert rig.app.theme.id == "dracula"
+        assert rig.app.state.dark_theme == .Some("dracula")
+        assert rig.saves()
+
+        rig.app.change_setting("sidebar.open", rig.now) { mut s => s.sidebar_open = .Some(false) }
+        assert !rig.app.config.sidebar.open
+        assert rig.app.state.sidebar_open is .None
+        assert !rig.saves()
+
+        rig.app.set_config(a_config("sidebar.open = true\nfont.size = 10"), rig.now)
+        assert rig.app.config.sidebar.open
+        assert rig.app.config.font.size == 10.0
+        assert rig.app.theme.id == "dracula"
+    }
+}
+
+test "the names of panes hear how much space the config puts beside their text" {
+    provide { rex.link.Rex.Memory(), rex.desktop.Desktop.Memory() } {
+        let rig = app_rig("panes.padding = 20")
+        assert rig.app.picture.metrics.panes.padding == 20.0
+        rig.app.set_config(a_config("panes.padding = 4"), rig.now)
+        rig.app.update_picture(rig.now)
+        assert rig.app.picture.metrics.panes.padding == 4.0
+    }
+}
+
+test "a shortcut changed in the app is saved, and the servers are asked for the shortcuts anew" {
+    provide { rex.link.Rex.Memory(), rex.desktop.Desktop.Memory() } {
+        let rig = app_rig("")
+        rig.app.run_command(.EditShortcuts, rig.now)
+        assert rig.app.panels.is_open()
+        let state = rig.app.state.clone()
+        state.change_shortcut(rex.config.ShortcutChange { action: "client.tab.new", from: ["alt+t"], to: ["f6"] })
+        rig.app.perform([.Save(state)], rig.now)
+        assert rig.saves()
+        rig.run()
+        let asked = rig.asked("client.keymap")
+        assert asked.len() == 1 && asked[0].contains("{\"keys\":[\"f6\"],\"action\":\"client.tab.new\"")
+    }
+}
+
+priv fn AppRig.do_setting(mut rig: AppRig, action: str, args: str) -> str needs { rex.link.Rex, rex.desktop.Desktop } {
+    rig.app.notices = Notices.new()
+    if rex.keys.Command.parse("client.setting.$action", args) is .Some(command) { rig.app.run_command(command, rig.now) }
+    std.text.join([notice.text.clone() for notice in rig.app.notices.rows()], " ")
+}
+
+test "an action changes a setting for good, unless the config file has it" {
+    provide { rex.link.Rex.Memory(), rex.desktop.Desktop.Memory() } {
+        let rig = app_rig("panes.autobalance = true")
+        assert rig.do_setting("interface.tabs.count", "{\"value\":4}") == "Tab Icon Count: 4"
+        assert rig.app.config.tabs.icon_count == 4 && rig.app.state.tab_icon_count == .Some(4) && rig.saves()
+        assert rig.do_setting("interface.splits_focus.autobalance", "{}").starts_with("“Autobalance Splits” is managed: panes.autobalance is set in ")
+        assert rig.app.config.panes.autobalance && !rig.saves()
+        assert rig.do_setting("themes.dark.palette", "{\"value\":\"nothing\"}") == "There is no theme called nothing."
+        assert rig.do_setting("themes.dark.palette", "{\"value\":\"dracula\"}") == "Dark Theme: dracula"
+        assert rig.app.theme.id == "dracula"
+        let both = rig.do_setting("notifications.activity.status_working", "{\"notifications\":true,\"tabs\":false}")
+        assert both.contains("Working Status Activity: On") && both.contains("Working Status Activity in Tabs: Off")
+        assert rig.do_setting("terminal.advanced_fonts.fallback_fonts", "{\"value\":\"One, Two Sans\"}") == "Fallback Fonts: One, Two Sans"
+        assert rig.do_setting("terminal.advanced_fonts.fallback_fonts", "{\"value\":\",\"}") == "Fallback Fonts: None"
+        assert rig.do_setting("interface.inactive_panes.content_opacity", "{\"decrease\":2}") == "Inactive Pane Content Opacity: 0.5"
+        assert rig.do_setting("interface.inactive_panes.content_opacity", "{\"reset\":true}") == "Inactive Pane Content Opacity: Automatic"
+    }
+}
+
+test "a program that asks for a setting that stays as it is hears why" {
+    provide { rex.link.Rex.Memory(), rex.desktop.Desktop.Memory() } {
+        let rig = app_rig("panes.autobalance = true")
+        for (action, args) in [("interface.splits_focus.autobalance", "{}"), ("themes.dark.palette", "{\"value\":\"nothing\"}"), ("interface.tabs.count", "{\"value\":4}")] {
+            rex.link.RexControl.happen(.Server { host: rig.host, event: .PerformRequested(rex.wire.Perform {
+                call_id: "call:$action", action: "client.setting.$action", args: args.clone(), session_id: .None, block_id: .None, requester: "rex do"
+            }) })
+            rig.run()
+            rig.run()
+        }
+        let answers = rig.asked("client.reply")
+        assert answers.len() == 3
+        assert answers[0].contains("is managed: panes.autobalance is set in") && answers[1].contains("There is no theme called nothing.") && !answers[2].contains("error")
+    }
+}
+
+test "a config file with a mistake says where and keeps the last good value" {
+    provide { rex.link.Rex.Memory(), rex.desktop.Desktop.Memory() } {
+        let rig = app_rig("font.size = 12")
+        rig.app.set_config(read_toml(rig.app.config_file, .Text("font.size = \"big\"")), rig.now)
+        rig.app.update_picture(rig.now)
+        assert rig.app.config.font.size == 12.0
+        assert rig.app.picture.notices.any({ n => n.text.starts_with("config.toml:1:13: font.size") })
+        rig.app.set_config(read_toml(rig.app.config_file, .Text("font.size = 13")), rig.now)
+        rig.app.update_picture(rig.now)
+        assert rig.app.picture.notices.is_empty()
+    }
+}
+
+test "the window follows the desktop between light and dark, unless the config picks one" {
+    provide { rex.link.Rex.Memory(), rex.desktop.Desktop.Memory() } {
+        let rig = app_rig("")
+        assert rig.app.theme.dark
+        rig.app.on_desktop(.SchemeChanged(.Some(.Light)), rig.now)
+        assert !rig.app.theme.dark
+        assert rig.app.terminals.len() == 2
+        rig.app.set_config(a_config("appearance.mode = \"dark\""), rig.now)
+        assert rig.app.theme.dark
+    }
+}
+
+test "programs hear of the colours when the terminals stop following the server, without another theme" {
+    provide { rex.link.Rex.Memory(), rex.desktop.Desktop.Memory() } {
+        let rig = app_rig("appearance.terminal_theme = \"follow_server\"")
+        rig.session_tells(.OwnerChanged { block_id: "b1", owner: .Some("client:me") })
+        assert rig.asked("set_theme").is_empty()
+        rig.app.set_config(a_config(""), rig.now)
+        rig.run()
+        let told = rig.asked("set_theme")
+        assert told.len() == 1 && told[0].contains(rex.look.hex(rig.app.theme.terminal.bg))
+        rig.app.set_config(a_config("font.size = 13"), rig.now)
+        rig.run()
+        assert rig.asked("set_theme").is_empty()
+    }
+}
+
+test "a part of a theme's name is enough, and one that several have asks which" {
+    provide { rex.link.Rex.Memory(), rex.desktop.Desktop.Memory() } {
+        let rig = app_rig("")
+        rig.app.run_command(.ChooseTheme { name: .Some("tundra") }, rig.now)
+        assert rig.app.theme.name == "Midnight Tundra" && !rig.app.panels.is_open()
+        rig.command(.ChooseTheme { name: .Some("catppuccin") })
+        assert rig.app.picture.overlay is .List(list) && list.query.text == "catppuccin"
+        assert rig.app.theme.name.starts_with("Catppuccin") && rig.app.state.dark_theme == .Some("midnight-tundra")
+    }
+}
+
+test "a program that asks for a theme that isn't there, or a link that can't be opened, hears that" {
+    provide { rex.link.Rex.Memory(), rex.desktop.Desktop.Memory() } {
+        let rig = app_rig("client.remote_control = true\nterminal.links_open_files = \"never_open\"")
+        for (action, args, why) in [
+            ("client.theme.change", "{\"name\":\"mauve\"}", "There is no theme called mauve."), ("client.url.open", "{\"url\":\"nonsense\"}", "That link can't be opened.")
+            ("client.url.open", "{\"url\":\"file:///srv/notes\"}", "Links to files are turned off."), ("client.url.open", "{\"url\":\"file:notes\"}", "That link can't be opened.")
+        ] {
+            rig.log = []
+            let request = rex.wire.Perform { call_id: "p1", action: action.clone(), args: args.clone(), session_id: .None, block_id: .None, requester: "client:other" }
+            rex.link.RexControl.happen(.Server { host: rig.host, event: .PerformRequested(request) })
+            rig.run()
+            rig.run()
+            let replies = rig.asked("client.reply")
+            assert replies.len() == 1 && replies[0].contains(why)
+        }
+    }
+}
+
+test "light and dark are switched for good" {
+    provide { rex.link.Rex.Memory, rex.desktop.Desktop.Memory } {
+        let rig = app_rig("")
+        rig.command(.SwitchAppearance { to: .Dark })
+        assert rig.app.theme.dark && rig.app.state.mode == .Some(.Dark)
+        rig.command(.SwitchAppearance { to: .Toggle })
+        assert !rig.app.theme.dark && rig.app.state.mode == .Some(.Light) && rig.saves()
+        rig.command(.SwitchAppearance { to: .Light })
+        assert !rig.app.theme.dark
+    }
+}

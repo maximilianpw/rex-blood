@@ -1,160 +1,6 @@
 namespace rex.app
 
-priv const PLACE: str = "/c/init.lua"
-
-priv fn run_of(text: str) -> rex.config.LuaRun needs { rex.native.LuaSys } {
-    let file = rex.native.LuaFile { path: PLACE, text: .Ok(text.clone()) }
-    let report = match rex.native.run_lua_config([file]) { .Ok(report) => report, .Err(why) => why }
-    let read = rex.config.read_report(PLACE, report)
-    assert read is .Some(.Ran(_))
-    if move read is .Some(.Ran(run)) { return run }
-    run_of("")
-}
-
-fn in_lua(text: str) -> rex.config.Parsed needs { rex.native.LuaSys } { rex.config.reload_calls(rex.config.Parsed {}, rex.config.Config {}, run_of(text)) }
-
-priv fn mistakes_in(parsed: rex.config.Parsed) -> Vec<str> {
-    [
-        "${problem.file}:${problem.line} ${if problem.severity == .Warning { "warning " } else { "" }}${problem.path}: ${problem.message}"
-        for problem in parsed.problems
-    ]
-}
-
-test "a table sets each setting in it, and of two calls the later that can be used counts" {
-    provide { rex.native.LuaSys } {
-        let parsed = in_lua(r#"
-rex.set("font.size", 12)
-rex.set("font", { size = 13, fallbacks = {} })
-rex.set { font = { family = "Invented Mono" }, appearance = { dark_theme = "nord" } }
-rex.set("font.size", 99)
-rex.set("appearance.dark_theme", "slate")
-"#)
-        assert parsed.config == rex.config.Config { font: rex.config.Font { size: 13.0, family: "Invented Mono" }, appearance: rex.config.Appearance { dark_theme: "slate" } }
-        assert parsed.set == ["font.size", "font.fallbacks", "font.family", "appearance.dark_theme"]
-        assert parsed.theme_places == rex.config.ThemePlaces { dark: .Some(rex.config.Place { file: "init.lua", line: 6 }) }
-        assert mistakes_in(parsed) == ["init.lua:5 font.size: Use a number from 8 to 48."]
-    }
-}
-
-test "keys, modes, arguments and Find in rex.bind" {
-    provide { rex.native.LuaSys } {
-        let parsed = in_lua(r#"
-rex.bind("ctrl+b>c", "client.tab.new")
-rex.bind("resize/shift+left", "pane.resize", { direction = "left", amount = 15 })
-rex.bind("ctrl+/", "pane.zoom")
-rex.bind("alt+g", "client.find.next", nil, { when = "searching" })
-rex.bind("find//", "pane.zoom")
-"#)
-        assert parsed.problems == []
-        assert parsed.config.shortcuts.bindings == [
-            rex.config.Shortcut { binding: rex.wire.Binding { keys: ["ctrl+b", "c"], action: "client.tab.new", args: "{}", source: "rex-blood/init.lua:2" } }
-            rex.config.Shortcut { binding: rex.wire.Binding { keys: ["shift+left"], action: "pane.resize", args: "{\"amount\":15,\"direction\":\"left\"}", mode: .Some("resize"), source: "rex-blood/init.lua:3" } }
-            rex.config.Shortcut { binding: rex.wire.Binding { keys: ["ctrl+/"], action: "pane.zoom", args: "{}", source: "rex-blood/init.lua:4" } }
-            rex.config.Shortcut { binding: rex.wire.Binding { keys: ["alt+g"], action: "client.find.next", args: "{}", source: "rex-blood/init.lua:5" }, when: .Searching }
-            rex.config.Shortcut { binding: rex.wire.Binding { keys: ["/"], action: "pane.zoom", args: "{}", mode: .Some("find"), source: "rex-blood/init.lua:6" } }
-        ]
-    }
-}
-
-test "rex.unbind takes away what the file bound before it and what lies below the file, not what comes after" {
-    provide { rex.native.LuaSys } {
-        let shortcuts = in_lua(r#"
-rex.bind("alt+a", "pane.zoom")
-rex.bind("alt+b", "pane.zoom")
-rex.bind("alt+b", "pane.close")
-rex.bind("resize/left", "pane.resize", { direction = "left" })
-rex.mode("resize", { exclusive = true })
-rex.bind("move/h", "pane.zoom")
-rex.unbind("Alt+A")
-rex.unbind("alt+b", "pane.zoom")
-rex.unbind { mode = "resize" }
-rex.bind("alt+a", "client.tab.new")
-rex.mode("move", { exclusive = true })
-rex.mode("move")
-"#).config.shortcuts
-        assert [shortcut.binding.action.clone() for shortcut in shortcuts.bindings] == ["pane.close", "pane.zoom", "client.tab.new"]
-        assert shortcuts.removals == [
-            rex.wire.Removal { keys: ["Alt+A"] }
-            rex.wire.Removal { keys: ["alt+b"], action: .Some("pane.zoom") }
-            rex.wire.Removal { keys: [], mode: .Some("resize") }
-        ]
-        assert shortcuts.modes == [rex.config.KeyMode { name: "move" }]
-    }
-}
-
-test "a call with a mistake is skipped and named in the words of the file" {
-    provide { rex.native.LuaSys } {
-        let parsed = in_lua(r#"rex.set("font.siz", 12)
-rex.set("font", 12)
-rex.set("hosts", {})
-rex.set("font.fallbacks", { "a", 5 })
-rex.bind("hyper+x", "pane.zoom")
-rex.bind("alt+1", "client.tab.goto", { index = 0 })
-rex.bind("alt+2", "pane.zoom", nil, { wen = "searching" })
-rex.mode("Resize")
-rex.host { endpoint = "http://a.example:1" }
-rex.host { label = "Garden" }
-rex.host { label = "Garden", endpoint = "ssh://garden.example" }
-rex.host { label = "Garden", endpoints = { "https://garden.example", "http://garden.example:7297" }, icon = "leaf" }
-rex.host { label = "Again", endpoint = "http://garden.example:7297" }
-rex.host { label = "Shed", endpiont = "http://a.example:1" }
-rex.set("resume.trust.codex", false)
-rex.action { name = "scratch" }
-rex.set("tabs", { position = "left", icon_count = 2 })
-rex.bind({}, "pane.zoom")
-rex.mode("resize", { "exclusive" })
-"#)
-        assert parsed.config == rex.config.Config {
-            tabs: rex.config.Tabs { icon_count: 2 }
-            hosts: [rex.config.Host { name: "Garden", address: "http://garden.example:7297" }]
-        }
-        assert mistakes_in(parsed) == [
-            "init.lua:1 font.siz: There is no such setting. Did you mean font.size?"
-            "init.lua:2 font: Use a table with its settings."
-            "init.lua:3 hosts: Use rex.host for each of them."
-            "init.lua:4 font.fallbacks[2]: Use text in quotes that isn't empty."
-            "init.lua:5 rex.bind key: \"hyper+x\" can't be used, because \"hyper\" isn't a modifier."
-            "init.lua:6 rex.bind args.index: Use a whole number from 1, or -1 for the last tab."
-            "init.lua:7 rex.bind wen: There is no such setting. Did you mean when?"
-            "init.lua:8 rex.mode name: Use lower-case letters, digits, _ and -."
-            "init.lua:9 rex.host: Add a label."
-            "init.lua:10 rex.host: Add an endpoint, such as \"http://desk:7297\"."
-            "init.lua:11 rex.host endpoint: rex-blood doesn't support SSH addresses. Forward the server's socket yourself and use its path."
-            "init.lua:13 rex.host endpoint: Another host has this address already."
-            "init.lua:14 rex.host: A host has no endpiont. Did you mean endpoint?"
-            "init.lua:15 warning resume.trust.codex: This is a setting of the Rex server. It belongs in Rex's own init.lua."
-            "init.lua:16 warning rex.action: rex-blood can't run an action. Define “scratch” in Rex's own init.lua, and it works here too."
-            "init.lua:17 tabs.position: Use \"sidebar\" or \"top\"."
-            "init.lua:18 rex.bind: Use a key in quotes, such as \"alt+t\", not a table."
-            "init.lua:19 rex.mode: Give each option its name, as in { exclusive = true }."
-        ]
-    }
-}
-
-test "what a mistake is about stays as it was, as it does in TOML" {
-    provide { rex.native.LuaSys } {
-        let whole = in_lua("rex.set{ font = { size = 13, weight = 600 }, panes = { padding = 4 } }")
-        for (now, about) in [("fallbacks = { 'a', nil, 'b' }", "font.fallbacks: This table can't have a list with gaps in it."), ("family = print", "font.family: A setting can't be a function.")] {
-            let after = rex.config.reload_calls(whole, whole.config, run_of("rex.set{ font = { size = 14, weight = 600, $now }, panes = { padding = 4 } }"))
-            assert after.config.font == rex.config.Font { size: 14.0, weight: 600 } && after.config.panes == whole.config.panes
-            assert mistakes_in(after) == ["init.lua:1 $about"]
-        }
-        let mode = in_lua("rex.mode(' resize ', { exclusive = true })")
-        assert mode.problems == [] && mode.config.shortcuts.modes == [rex.config.KeyMode { name: "resize", exclusive: true }]
-
-        let last = in_lua("rex.set('font.size', 13)\nrex.bind('alt+a', 'pane.zoom')\nrex.set('shortcuts.replace_defaults', false)")
-        let after = rex.config.reload_calls(last, last.config, run_of("rex.set('font.size', 'big')\nrex.bind('alt+', 'pane.zoom')\nrex.bind('alt+b', 'pane.zoom')\nrex.set('shortcuts.replace_defaults', true)"))
-        assert after.config.font.size == 13.0 && rex.config.is_managed(after.set, "font.size")
-        assert [shortcut.binding.source.clone() for shortcut in after.config.shortcuts.bindings] == ["rex-blood/init.lua", "rex-blood/init.lua:3"]
-        assert !after.config.shortcuts.replace_defaults
-        assert mistakes_in(after).len() == 3 && mistakes_in(after)[2].starts_with("init.lua:4 shortcuts.replace_defaults: This is ignored while")
-
-        let broken = rex.config.reload_calls(last, last.config, run_of("rex.set('font.size', 20)\nlocal x = nil + 1"))
-        assert broken.config == last.config && broken.set == last.set
-        assert mistakes_in(broken) == ["init.lua:2 : attempt to perform arithmetic on a nil value"]
-    }
-}
-
+const PLACE: str = "/c/init.lua"
 
 test "a problem in a config in Lua is shown with its own file and without a column, and a warning says so" {
     provide { rex.native.LuaSys } {
@@ -173,28 +19,30 @@ test "a problem in a config in Lua is shown with its own file and without a colu
     }
 }
 
-priv const NAMED_FIRST: str = "rex-blood's init.lua isn't read as long as config.toml is there too. Keep only one of them."
+const NAMED_FIRST: str = "rex-blood's init.lua isn't read as long as config.toml is there too. Keep only one of them."
 
-priv fn both_paths() -> Paths { Paths { config: "/c/config.toml", lua: .Some(PLACE), state: "/s/state.toml", home: "/home/sam" } }
+fn both_paths() -> Paths { Paths { config: "/c/config.toml", lua: .Some(PLACE), state: "/s/state.toml", home: "/home/sam" } }
 
-priv fn window_over(files: Files) -> AppRig needs { std.sys.Fs, std.sys.Env, rex.link.Rex, rex.link.RexControl, rex.desktop.Desktop } {
-    let d = app_rig("")
-    d.app.info = files.info()
-    d.app.set_themes(files.theme_files, d.now)
-    d.app.set_config(files.parsed.clone(), d.now)
-    d
+priv fn window_over(files: Files) -> AppRig
+    needs { std.sys.Fs, std.sys.Env, rex.link.Rex, rex.link.RexControl, rex.desktop.Desktop }
+{
+    let rig = app_rig("")
+    rig.app.info = files.info()
+    rig.app.set_themes(files.theme_files, rig.now)
+    rig.app.set_config(files.parsed.clone(), rig.now)
+    rig
 }
 
-priv fn AppRig.look_again(mut d: AppRig, mut files: Files, asked: bool = false)
+priv fn AppRig.look_again(mut rig: AppRig, mut files: Files, asked: bool = false)
     needs { std.sys.Fs, rex.native.LuaSys, LuaRunner, LuaScript, rex.link.Rex, rex.desktop.Desktop }
 {
-    d.now += SECOND
-    files.check_for_changes(mut d.app, asked, d.now)
+    rig.now += SECOND
+    files.check_for_changes(mut rig.app, asked, rig.now)
     let _ = run_wanted_config()
-    files.finish_run(mut d.app, d.now)
+    files.finish_run(mut rig.app, rig.now)
 }
 
-priv fn AppRig.noted(d: AppRig) -> Vec<str> { [notice.text.clone() for notice in d.app.notices.rows()] }
+priv fn AppRig.noted(rig: AppRig) -> Vec<str> { [notice.text.clone() for notice in rig.app.notices.rows()] }
 
 priv fn problems_in(files: Files) -> Vec<str> { problem_lines(files.source.path(files.paths), files.parsed.problems) }
 
@@ -275,27 +123,27 @@ test "a window reads the config in Lua again when one of its files changes, come
         write_file(PLACE, "pcall(require, 'mine')\nrequire('keys')\nrex.set('font.size', 13)")?
         write_file("/c/keys.lua", "rex.bind('alt+a', 'pane.zoom')\nrex.log('read')")?
         let files = Files.open(both_paths())
-        let d = window_over(files)
-        d.look_again(mut files)
+        let rig = window_over(files)
+        rig.look_again(mut files)
         assert LuaScript.runs() == 0
 
         write_file("/c/keys.lua", "rex.bind('alt+b', 'pane.zoom')\nrex.log('again')")?
-        d.look_again(mut files)
+        rig.look_again(mut files)
         assert files.source.notes() == ["keys.lua:2: again"]
-        assert d.app.config.shortcuts.bindings[0].binding.keys == ["alt+b"] && LuaScript.runs() == 1
+        assert rig.app.config.shortcuts.bindings[0].binding.keys == ["alt+b"] && LuaScript.runs() == 1
 
         write_file("/c/mine.lua", "rex.set('terminal.images', false)")?
-        d.look_again(mut files)
-        assert !d.app.config.terminal.images
+        rig.look_again(mut files)
+        assert !rig.app.config.terminal.images
 
         std.sys.Fs.remove("/c/mine.lua")?
-        d.look_again(mut files)
-        assert d.app.config.terminal.images && d.app.config.font.size == 13.0 && LuaScript.runs() == 3
-        assert d.noted().is_empty()
+        rig.look_again(mut files)
+        assert rig.app.config.terminal.images && rig.app.config.font.size == 13.0 && LuaScript.runs() == 3
+        assert rig.noted().is_empty()
 
         std.sys.Fs.remove(PLACE)?
-        d.look_again(mut files)
-        assert d.app.config == rex.config.Config {} && d.app.info.config_path == "/c/config.toml"
+        rig.look_again(mut files)
+        assert rig.app.config == rex.config.Config {} && rig.app.info.config_path == "/c/config.toml"
     }
 }
 
@@ -303,20 +151,20 @@ test "a config in Lua that breaks keeps the last one in force and is named once,
     provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Env.Test, rex.native.LuaSys, rex.link.Rex.Memory, rex.desktop.Desktop.Memory, LuaRunner.Script() } {
         write_file(PLACE, "rex.set('font.size', 13)")?
         let files = Files.open(both_paths())
-        let d = window_over(files)
+        let rig = window_over(files)
         for (broken, why) in [("rex.set('font.size', 15", "init.lua:1: ')' expected near '<eof>'"), ("rex.set('font.size', 15)\nlocal x = nil + 1", "init.lua:2: attempt to perform arithmetic on a nil value")] {
             write_file(PLACE, broken)?
-            d.look_again(mut files)
-            assert d.app.config.font.size == 13.0 && d.noted() == [why.clone()]
-            assert d.app.facts_now().problems[0].place.starts_with("init.lua:")
+            rig.look_again(mut files)
+            assert rig.app.config.font.size == 13.0 && rig.noted() == [why.clone()]
+            assert rig.app.facts_now().problems[0].place.starts_with("init.lua:")
             let runs = LuaScript.runs()
-            d.app.notices = Notices.new()
-            for _ in 0..3 { d.look_again(mut files) }
-            assert LuaScript.runs() == runs && d.noted().is_empty()
+            rig.app.notices = Notices.new()
+            for _ in 0..3 { rig.look_again(mut files) }
+            assert LuaScript.runs() == runs && rig.noted().is_empty()
         }
         write_file(PLACE, "rex.set('font.size', 15)")?
-        d.look_again(mut files)
-        assert d.app.config.font.size == 15.0 && files.parsed.problems.is_empty() && d.noted().is_empty()
+        rig.look_again(mut files)
+        assert rig.app.config.font.size == 15.0 && files.parsed.problems.is_empty() && rig.noted().is_empty()
     }
 }
 
@@ -333,27 +181,27 @@ test "the config goes from TOML to Lua and back while the window is open" {
     provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Env.Test, rex.native.LuaSys, rex.link.Rex.Memory, rex.desktop.Desktop.Memory, LuaRunner.Script() } {
         write_file("/c/config.toml", "font.size = 12")?
         let files = Files.open(both_paths())
-        let d = window_over(files)
+        let rig = window_over(files)
 
         write_file(PLACE, "")?
-        d.look_again(mut files)
-        assert d.app.config.font.size == 12.0 && d.noted() == [NAMED_FIRST] && LuaScript.runs() == 0
-        assert d.app.facts_now().problems[0].place == "config.toml"
+        rig.look_again(mut files)
+        assert rig.app.config.font.size == 12.0 && rig.noted() == [NAMED_FIRST] && LuaScript.runs() == 0
+        assert rig.app.facts_now().problems[0].place == "config.toml"
         write_file(PLACE, "rex.set('font.size', 13)")?
-        d.app.notices = Notices.new()
-        d.look_again(mut files)
-        assert d.noted().is_empty()
+        rig.app.notices = Notices.new()
+        rig.look_again(mut files)
+        assert rig.noted().is_empty()
 
         std.sys.Fs.remove("/c/config.toml")?
-        d.look_again(mut files)
-        assert d.app.config.font.size == 13.0 && files.parsed.problems.is_empty()
-        assert d.app.info.config_path == PLACE && d.app.facts_now().config_path == PLACE
-        d.app.change_settings([rex.keys.SettingChange { path: "font.size", to: .Put("20") }], d.now)
-        assert d.noted().any({ text => text.ends_with("font.size is set in /c/init.lua. Change it there.") })
+        rig.look_again(mut files)
+        assert rig.app.config.font.size == 13.0 && files.parsed.problems.is_empty()
+        assert rig.app.info.config_path == PLACE && rig.app.facts_now().config_path == PLACE
+        rig.app.change_settings([rex.keys.SettingChange { path: "font.size", to: .Put("20") }], rig.now)
+        assert rig.noted().any({ text => text.ends_with("font.size is set in /c/init.lua. Change it there.") })
 
         write_file("/c/config.toml", "font.size = 14")?
-        d.look_again(mut files)
-        assert d.app.config.font.size == 14.0 && d.app.info.config_path == "/c/config.toml"
+        rig.look_again(mut files)
+        assert rig.app.config.font.size == 14.0 && rig.app.info.config_path == "/c/config.toml"
     }
 }
 
@@ -361,32 +209,32 @@ test "asking for the config in Lua runs it again, and the answer comes when that
     provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Env.Test, rex.native.LuaSys, rex.link.Rex.Memory, rex.desktop.Desktop.Memory, LuaRunner.Script() } {
         write_file(PLACE, "rex.set('font.size', 13)")?
         let files = Files.open(both_paths())
-        let d = window_over(files)
-        files.check_for_changes(mut d.app, true, d.now)
-        assert d.noted().is_empty() && files.is_running()
+        let rig = window_over(files)
+        files.check_for_changes(mut rig.app, true, rig.now)
+        assert rig.noted().is_empty() && files.is_running()
         assert run_wanted_config()
-        files.finish_run(mut d.app, d.now)
-        assert d.noted() == ["rex-blood's init.lua hasn't changed."]
+        files.finish_run(mut rig.app, rig.now)
+        assert rig.noted() == ["rex-blood's init.lua hasn't changed."]
 
         // The run that is under way may have read what isn't true any more.
         write_file(PLACE, "rex.set('font.size', 14)")?
-        files.check_for_changes(mut d.app, false, d.now)
+        files.check_for_changes(mut rig.app, false, rig.now)
         assert run_wanted_config()
-        files.check_for_changes(mut d.app, true, d.now)
-        files.finish_run(mut d.app, d.now)
-        assert d.noted().len() == 1 && files.is_running() && LuaScript.runs() == 3
+        files.check_for_changes(mut rig.app, true, rig.now)
+        files.finish_run(mut rig.app, rig.now)
+        assert rig.noted().len() == 1 && files.is_running() && LuaScript.runs() == 3
         assert run_wanted_config()
-        files.finish_run(mut d.app, d.now)
-        assert d.noted()[1] == "rex-blood's init.lua was read again." && !files.is_running()
+        files.finish_run(mut rig.app, rig.now)
+        assert rig.noted()[1] == "rex-blood's init.lua was read again." && !files.is_running()
 
         write_file(PLACE, "rex.set('font.size', 99)")?
-        d.look_again(mut files, true)
-        assert d.noted()[2] == "init.lua:1: font.size: Use a number from 8 to 48." && d.noted().len() == 3
+        rig.look_again(mut files, true)
+        assert rig.noted()[2] == "init.lua:1: font.size: Use a number from 8 to 48." && rig.noted().len() == 3
 
         write_file("/c/config.toml", "font.size = 12")?
         std.sys.Fs.remove(PLACE)?
-        d.look_again(mut files, true)
-        assert d.noted().contains("config.toml was read again.")
+        rig.look_again(mut files, true)
+        assert rig.noted().contains("config.toml was read again.")
     }
 }
 
@@ -394,31 +242,31 @@ test "a config in Lua that never ends holds nothing up, and the person hears of 
     provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Env.Test, rex.native.LuaSys, rex.link.Rex.Memory, rex.desktop.Desktop.Memory, LuaRunner.Script() } {
         write_file(PLACE, "rex.set('font.size', 13)")?
         let files = Files.open(both_paths())
-        let d = window_over(files)
+        let rig = window_over(files)
         write_file(PLACE, "rex.set('font.size', 14)")?
         for second in 0..14 {
-            files.check_for_changes(mut d.app, false, d.now)
-            files.finish_run(mut d.app, d.now)
-            assert d.app.config.font.size == 13.0
-            assert d.noted().is_empty() == (second < 5 || second > 11)
-            let _ = d.app.notices.expire(d.now)
-            d.now += SECOND
+            files.check_for_changes(mut rig.app, false, rig.now)
+            files.finish_run(mut rig.app, rig.now)
+            assert rig.app.config.font.size == 13.0
+            assert rig.noted().is_empty() == (second < 5 || second > 11)
+            let _ = rig.app.notices.expire(rig.now)
+            rig.now += SECOND
         }
         assert LuaScript.runs() == 1 && files.is_running()
-        files.check_for_changes(mut d.app, true, d.now)
-        assert d.noted().len() == 1 && d.noted()[0].starts_with("rex-blood's init.lua is still running, ")
+        files.check_for_changes(mut rig.app, true, rig.now)
+        assert rig.noted().len() == 1 && rig.noted()[0].starts_with("rex-blood's init.lua is still running, ")
 
         write_file("/c/config.toml", "font.size = 12")?
-        files.check_for_changes(mut d.app, false, d.now)
-        assert d.app.config.font.size == 12.0 && files.is_running()
+        files.check_for_changes(mut rig.app, false, rig.now)
+        assert rig.app.config.font.size == 12.0 && files.is_running()
         assert run_wanted_config()
-        files.finish_run(mut d.app, d.now)
+        files.finish_run(mut rig.app, rig.now)
         assert !files.is_running()
-        assert d.app.config.font.size == 12.0 && d.app.info.config_path == "/c/config.toml"
+        assert rig.app.config.font.size == 12.0 && rig.app.info.config_path == "/c/config.toml"
 
         std.sys.Fs.remove("/c/config.toml")?
-        d.look_again(mut files)
-        assert d.app.config.font.size == 14.0 && LuaScript.runs() == 2
+        rig.look_again(mut files)
+        assert rig.app.config.font.size == 14.0 && LuaScript.runs() == 2
     }
 }
 
@@ -426,17 +274,17 @@ test "a file that changes while the config runs is read by the next run" {
     provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Env.Test, rex.native.LuaSys, rex.link.Rex.Memory, rex.desktop.Desktop.Memory, LuaRunner.Script() } {
         write_file(PLACE, "rex.set('font.size', 13)")?
         let files = Files.open(both_paths())
-        let d = window_over(files)
+        let rig = window_over(files)
         write_file(PLACE, "rex.set('font.size', 14)")?
-        files.check_for_changes(mut d.app, false, d.now)
+        files.check_for_changes(mut rig.app, false, rig.now)
         assert run_wanted_config()
         write_file(PLACE, "rex.set('font.size', 15)")?
-        files.check_for_changes(mut d.app, false, d.now)
+        files.check_for_changes(mut rig.app, false, rig.now)
         assert LuaScript.runs() == 1
-        files.finish_run(mut d.app, d.now)
-        assert d.app.config.font.size == 14.0
-        d.look_again(mut files)
-        assert d.app.config.font.size == 15.0 && LuaScript.runs() == 2
+        files.finish_run(mut rig.app, rig.now)
+        assert rig.app.config.font.size == 14.0
+        rig.look_again(mut files)
+        assert rig.app.config.font.size == 15.0 && LuaScript.runs() == 2
     }
 }
 
@@ -444,19 +292,19 @@ test "without a thread for it the config in Lua stays as it is, and the person h
     provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Env.Test, rex.native.LuaSys, rex.link.Rex.Memory, rex.desktop.Desktop.Memory, LuaRunner.Script() } {
         write_file(PLACE, "rex.set('font.size', 13)")?
         let files = Files.open(both_paths())
-        let d = window_over(files)
+        let rig = window_over(files)
         LuaScript.lose_thread()
         write_file(PLACE, "rex.set('font.size', 14)")?
         let why = "rex-blood's init.lua can't be read again, because this computer has no thread left for it. Open a new window to use it."
         for _ in 0..3 {
-            d.look_again(mut files)
-            assert d.noted() == [why.clone()] && d.app.config.font.size == 13.0
+            rig.look_again(mut files)
+            assert rig.noted() == [why.clone()] && rig.app.config.font.size == 13.0
         }
-        d.app.notices = Notices.new()
-        d.look_again(mut files)
-        assert d.noted().is_empty()
-        d.look_again(mut files, true)
-        assert d.noted() == [why]
+        rig.app.notices = Notices.new()
+        rig.look_again(mut files)
+        assert rig.noted().is_empty()
+        rig.look_again(mut files, true)
+        assert rig.noted() == [why]
     }
 }
 
@@ -482,11 +330,11 @@ test "a theme that a config in Lua names is found when its file comes later, wit
         write_file(PLACE, "require('look')\nrex.set('appearance.mode', 'dark')")?
         write_file("/c/look.lua", "\nrex.set('appearance.dark_theme', 'Night')")?
         let files = Files.open(both_paths())
-        let d = window_over(files)
+        let rig = window_over(files)
         assert problems_in(files) == ["/c/look.lua:2: appearance.dark_theme: There is no theme called Night."]
         write_file("/c/themes/Night", "background = #101018\nforeground = #e0e0f0\n")?
-        d.look_again(mut files)
-        assert d.app.theme.id == "Night" && files.parsed.problems.is_empty() && LuaScript.runs() == 0
+        rig.look_again(mut files)
+        assert rig.app.theme.id == "Night" && files.parsed.problems.is_empty() && LuaScript.runs() == 0
     }
 }
 
@@ -505,61 +353,25 @@ test "what the app changed stays out of the way of a config in Lua" {
 
 test "a mistake is named before what only has no effect, and that alone is no mistake" {
     provide { rex.native.LuaSys, rex.link.Rex.Memory, rex.desktop.Desktop.Memory } {
-        let d = app_rig("")
-        d.app.info.config_path = PLACE
-        d.app.set_config(in_lua("rex.on('x', print)\nrex.set('font.size', 99)"), d.now)
-        let shown = d.app.notices.rows()
+        let rig = app_rig("")
+        rig.app.info.config_path = PLACE
+        rig.app.set_config(in_lua("rex.on('x', print)\nrex.set('font.size', 99)"), rig.now)
+        let shown = rig.app.notices.rows()
         assert shown.len() == 1 && shown[0].tone == .Warning
         assert shown[0].text == "init.lua:2: font.size: Use a number from 8 to 48. There are 2 problems; Settings lists them all."
-        assert [problem.place.clone() for problem in d.app.facts_now().problems] == ["init.lua:1 rex.on", "init.lua:2 font.size"]
-        d.app.set_config(in_lua("rex.on('x', print)"), d.now)
-        let shown = d.app.notices.rows()
+        assert [problem.place.clone() for problem in rig.app.facts_now().problems] == ["init.lua:1 rex.on", "init.lua:2 font.size"]
+        rig.app.set_config(in_lua("rex.on('x', print)"), rig.now)
+        let shown = rig.app.notices.rows()
         assert shown.len() == 1 && shown[0].tone == .Info && shown[0].text.starts_with("init.lua:1: warning: rex.on: ")
     }
 }
 
-priv fn checked(paths: Paths) -> (u8, Vec<str>) needs { std.sys.Fs, rex.native.LuaSys } {
-    provide { std.sys.Stdio.Capture } {
-        let status = check_config(paths)
-        let printed = std.text.from_utf8_lossy(std.sys.Stdio.Capture.stderr_bytes()).lines()
-        (status, printed)
+priv fn config_by(until: u64) -> Option<LuaConfig> needs { LuaRunner, std.sys.Clock } {
+    while std.sys.Clock.now() < until {
+        std.sys.Clock.sleep(std.time.millis(1))
+        if LuaRunner.finished() is .Some(config) { return .Some(config) }
     }
-}
-
-test "check-config prints what the config printed and what is wrong in it, and only a mistake makes it fail" {
-    provide { std.sys.MemFs(), rex.native.LuaSys } {
-        assert checked(both_paths()) == (0, ["/c/config.toml doesn't exist, so every setting has its default."])
-        assert checked(both_paths().with_config(PLACE)) == (0, ["/c/init.lua doesn't exist, so every setting has its default."])
-        write_file(PLACE, "print('hello')\nrex.on('x', print)")?
-        let warned = "/c/init.lua:2: warning: rex.on: Events work in scripts for `rex do` only."
-        assert checked(both_paths()) == (0, ["init.lua:1: hello", warned])
-        write_file("/c/config.toml", "font.size = 99")?
-        assert checked(both_paths()) == (1, ["/c/config.toml:1:13: font.size: Use a number from 8 to 48.", NAMED_FIRST])
-        assert checked(both_paths().with_config(PLACE)).0 == 0
-        write_file("/c/config.toml", "font.size = 12")?
-        assert checked(both_paths()) == (1, [NAMED_FIRST])
-        std.sys.Fs.remove("/c/config.toml")?
-        write_file(PLACE, "local function size(s) return rex.set('font.size', s) end\nreturn rex.set('font.size', 99)")?
-        assert checked(both_paths()) == (1, ["/c/init.lua: font.size: Use a number from 8 to 48."])
-        write_file(PLACE, "print('hello')\nrex.on('x', print)")?
-        write_file("/c/themes/dusk", "background = blue-ish\n")?
-        let (status, printed) = checked(both_paths())
-        assert status == 1 && printed.len() == 3 && printed[2].starts_with("/c/themes/dusk:1: ")
-    }
-}
-
-test "importing from Rex Rune doesn't take the place of an init.lua" {
-    provide { std.sys.MemFs() } {
-        write_file("/rune/workspace.json", "{\"font_size\": 15}")?
-        write_file("/home/sam/.config/rex-blood/init.lua", "")?
-        let to = Paths.in_directory("/home/sam/.config/rex-blood")
-        assert import_rune_files("/rune", to).lines == [
-            "/home/sam/.config/rex-blood/init.lua is there, and a new config.toml would take its place. Choose another directory with --to, or move it away."
-            "Nothing was written."
-        ]
-        assert read_file(to.config) is .Missing && read_file(to.state) is .Missing
-        assert import_rune_files("/rune", Paths.in_directory("/home/sam/new")).done
-    }
+    .None
 }
 
 test "a config runs on a thread of its own, and nothing is run where there is none" {
@@ -580,11 +392,7 @@ test "a config runs on a thread of its own, and nothing is run where there is no
                     while !has_thread && !wanted.is_closed() { std.sys.Clock.sleep(std.time.millis(1)) }
                     assert LuaRunner.run(path) == has_thread
                     let until = std.sys.Clock.now() + 60 * SECOND
-                    let config: Option<LuaConfig> = .None
-                    while has_thread && config is .None && std.sys.Clock.now() < until {
-                        std.sys.Clock.sleep(std.time.millis(1))
-                        config = LuaRunner.finished()
-                    }
+                    let config: Option<LuaConfig> = if has_thread { config_by(until) } else { .None }
                     assert config.is_some() == has_thread
                     if config is .Some(ran) { assert ran.path() == path && ran.outcome is .Ran(_) }
                 }
@@ -608,7 +416,9 @@ priv layer PausedTerminal(gate: std.sync.Channel<()>, shown: std.sync.Channel<st
     fn is_tty(_fd: i32) -> bool { true }
 }
 
-priv fn shown_after_pause(printed: Vec<str>) -> Option<Vec<str>> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, rex.native.LuaSys, rex.native.WindowWakeSys, std.tasks.Tasks } fails { std.sys.IoError } {
+priv fn shown_after_pause(printed: Vec<str>) -> Option<Vec<str>>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, rex.native.LuaSys, rex.native.WindowWakeSys, std.tasks.Tasks } fails { std.sys.IoError }
+{
     let gate = std.sync.Channel.unbounded<()>()
     defer std.sync.Channel.release(move gate)
     let shown = std.sync.Channel.unbounded<str>()
@@ -631,12 +441,7 @@ priv fn shown_after_pause(printed: Vec<str>) -> Option<Vec<str>> needs { std.sys
                 for text in printed {
                     let is_written = (try std.sys.Fs.write_atomic(path, std.bytes.of_str(if text.is_empty() { "" } else { "print('$text')" }))).is_ok()
                     if !is_written || !LuaRunner.run(path) { break }
-                    let config: Option<LuaConfig> = .None
-                    while config is .None && std.sys.Clock.now() < until {
-                        std.sys.Clock.sleep(std.time.millis(1))
-                        config = LuaRunner.finished()
-                    }
-                    if config is .Some(_) { ran += 1 }
+                    if config_by(until) is .Some(_) { ran += 1 }
                 }
                 wanted.close()
                 std.sys.Clock.sleep(std.time.millis(20))

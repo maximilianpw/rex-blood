@@ -2,382 +2,310 @@ namespace rex.app
 
 priv const TICKET: str = "{\"ticket\":\"AQIDBAUGBwgJCgsMDQ4PEA\"}"
 
-fn AppRig.orders(mut d: AppRig) -> Vec<rex.transfer.Order> {
-    let orders: Vec<rex.transfer.Order> = []
-    let others: Vec<WindowRequest> = []
-    for request in move std.mem.take(mut d.app.window_requests) { match move request { .Transfer(order) => orders.push(order), other => others.push(move other) } }
-    d.app.window_requests = move others
-    orders
-}
-
-fn AppRig.answer(mut d: AppRig, move result: Result<std.json.Value, rex.link.CallError>) needs { rex.link.Rex, rex.link.RexControl, rex.desktop.Desktop } {
-    rex.link.RexControl.happen(.Answered { host: d.host, id: d.waiting[d.waiting.len() - 1], result })
-    d.run()
-}
-
-fn AppRig.notices_told(d: AppRig) -> Vec<str> { [notice.text.clone() for notice in d.app.picture.notices] }
-
-fn a_file(name: str, size: u64) -> rex.transfer.Named { rex.transfer.Named { name: name.clone(), size } }
-
-fn the_server() -> rex.wire.Endpoint { .Unix { path: "/run/rex.sock" } }
-
 test "files go up one after another as one batch" {
     provide { rex.link.Rex.Memory(), rex.desktop.Desktop.Memory() } {
-        let d = app_rig("")
-        let .Some(pane) = d.app.client.focused_pane() else { assert false; return }
-        d.app.send_files(pane, [.Path("/a/x"), .Path("/a/y")], d.now)
-        assert d.orders() == [.Open { id: 1, files: [.Path("/a/x"), .Path("/a/y")] }]
-        assert d.asked("upload_begin").is_empty()
-        d.app.on_transfer(.Ready { id: 1, files: [a_file("x", 5), a_file("y", 7)] }, d.now)
-        d.run()
-        let first = d.asked("upload_begin")
+        let rig = app_rig("")
+        let pane = rig.focused_pane()
+        rig.app.send_files(pane, [.Path("/a/x"), .Path("/a/y")], rig.now)
+        assert rig.orders() == [.Open { id: 1, files: [.Path("/a/x"), .Path("/a/y")] }]
+        assert rig.asked("upload_begin").is_empty()
+        rig.transfer_tells(.Ready { id: 1, files: [a_file("x", 5), a_file("y", 7)] })
+        let first = rig.asked("upload_begin")
         assert first.len() == 1 && first[0].contains("\"session_id\":\"s1\",\"block_id\":\"b1\"") && first[0].contains("\"name\":\"x\",\"size\":5")
         assert first[0].contains("\"count\":2,\"index\":0")
-        d.answer(.Ok(std.json.Value.parse(TICKET)?))
-        assert d.orders() == [.Send { id: 1, at: 0, endpoint: the_server(), ticket: "AQIDBAUGBwgJCgsMDQ4PEA" }]
-        d.app.on_transfer(.Sent { id: 1, at: 0 }, d.now)
-        d.run()
-        let second = d.asked("upload_begin")
+        rig.answer(TICKET)
+        assert rig.orders() == [.Send { id: 1, at: 0, endpoint: the_server(), ticket: "AQIDBAUGBwgJCgsMDQ4PEA" }]
+        rig.transfer_tells(.Sent { id: 1, at: 0 })
+        let second = rig.asked("upload_begin")
         assert second.len() == 1 && second[0].contains("\"name\":\"y\",\"size\":7") && second[0].contains("\"count\":2,\"index\":1")
         let batch = first[0].find("\"batch\":") ?? 0
         assert second[0].contains(first[0][batch..batch + 46])
-        d.answer(.Ok(std.json.Value.parse(TICKET)?))
-        assert d.orders().len() == 1
-        d.app.on_transfer(.Sent { id: 1, at: 1 }, d.now)
-        d.run()
-        assert d.orders() == [.Cancel { id: 1 }]
-        assert d.app.transfers.under_way.is_empty() && d.notices_told().is_empty()
+        rig.answer(TICKET)
+        assert rig.orders().len() == 1
+        rig.transfer_tells(.Sent { id: 1, at: 1 })
+        assert rig.orders() == [.Cancel { id: 1 }]
+        assert rig.app.transfers.under_way.is_empty() && rig.notices().is_empty()
     }
 }
 
 test "a long transfer tells how far it is and can be cancelled, after which nothing more is asked" {
     provide { rex.link.Rex.Memory(), rex.desktop.Desktop.Memory() } {
-        let d = app_rig("")
-        let .Some(pane) = d.app.client.focused_pane() else { assert false; return }
-        d.app.send_files(pane, [.Path("/a/x")], d.now)
-        d.app.on_transfer(.Ready { id: 1, files: [a_file("x", 200)] }, d.now)
-        d.run()
-        assert !(d.asked("upload_begin")[0].contains("batch"))
-        d.answer(.Ok(std.json.Value.parse(TICKET)?))
-        d.app.on_transfer(.Moved { id: 1, bytes: 90 }, d.now)
-        d.run()
-        assert d.notices_told().is_empty()
-        assert d.app.deadline(d.now) is .Some(at) && at <= d.now + SECOND
-        d.now += SECOND
-        d.run()
-        let row = d.app.picture.notices[0].clone()
+        let rig = app_rig("")
+        let pane = rig.focused_pane()
+        rig.app.send_files(pane, [.Path("/a/x")], rig.now)
+        rig.transfer_tells(.Ready { id: 1, files: [a_file("x", 200)] })
+        assert !(rig.asked("upload_begin")[0].contains("batch"))
+        rig.answer(TICKET)
+        rig.transfer_tells(.Moved { id: 1, bytes: 90 })
+        assert rig.notices().is_empty()
+        assert rig.app.deadline(rig.now) is .Some(at) && at <= rig.now + SECOND
+        rig.now += SECOND
+        rig.run()
+        let row = rig.app.picture.notices[0].clone()
         assert row.text.starts_with("Sending x to ") && row.text.ends_with(": 45 %") && row.action == "Cancel"
-        let _ = d.orders()
-        d.app.intents.push(.NoticeAction { id: row.id })
-        d.app.on_intents(d.now)
-        d.run()
-        assert d.orders() == [.Cancel { id: 1 }]
-        assert d.notices_told() == ["x: cancelled. Nothing was typed."]
-        d.app.on_transfer(.Sent { id: 1, at: 0 }, d.now)
-        d.app.on_transfer(.Failed { id: 1, why: "No." }, d.now)
-        d.run()
-        assert d.asked("upload_begin").is_empty() && d.orders().is_empty() && d.notices_told().len() == 1
+        let _ = rig.orders()
+        rig.intent(.NoticeAction { id: row.id })
+        assert rig.orders() == [.Cancel { id: 1 }]
+        assert rig.notices() == ["x: cancelled. Nothing was typed."]
+        rig.app.on_transfer(.Sent { id: 1, at: 0 }, rig.now)
+        rig.transfer_tells(.Failed { id: 1, why: "No." })
+        assert rig.asked("upload_begin").is_empty() && rig.orders().is_empty() && rig.notices().len() == 1
     }
 }
 
 test "a transfer ends when its host is disconnected, but not when the connection is only lost" {
     provide { rex.link.Rex.Memory(), rex.desktop.Desktop.Memory() } {
-        let d = app_rig("")
-        let .Some(pane) = d.app.client.focused_pane() else { assert false; return }
-        d.app.send_files(pane, [.Path("/a/x")], d.now)
-        d.app.on_transfer(.Ready { id: 1, files: [a_file("x", 200)] }, d.now)
-        d.run()
-        d.answer(.Ok(std.json.Value.parse(TICKET)?))
-        assert d.orders().len() == 2
-        rex.link.RexControl.happen(.Host { host: d.host, state: .Waiting { retry_at: d.now + SECOND, why: "The connection was lost." } })
-        d.run()
-        assert d.orders().is_empty() && d.app.transfers.under_way.len() == 1
-        d.app.run_command(.DisconnectHost { host: .Some("This computer") }, d.now)
-        d.run()
-        assert d.orders() == [.Cancel { id: 1 }] && d.app.transfers.under_way.is_empty()
-        assert d.notices_told().contains("x couldn't be sent to this computer: its host was disconnected.")
+        let rig = app_rig("")
+        let pane = rig.focused_pane()
+        rig.app.send_files(pane, [.Path("/a/x")], rig.now)
+        rig.transfer_tells(.Ready { id: 1, files: [a_file("x", 200)] })
+        rig.answer(TICKET)
+        assert rig.orders().len() == 2
+        rig.host_changes(.Waiting { retry_at: rig.now + SECOND, why: "The connection was lost." })
+        assert rig.orders().is_empty() && rig.app.transfers.under_way.len() == 1
+        rig.command(.DisconnectHost { host: .Some("This computer") })
+        assert rig.orders() == [.Cancel { id: 1 }] && rig.app.transfers.under_way.is_empty()
+        assert rig.notices().contains("x couldn't be sent to this computer: its host was disconnected.")
     }
 }
 
 test "a ticket that comes after the transfer was cancelled carries nothing" {
     provide { rex.link.Rex.Memory(), rex.desktop.Desktop.Memory() } {
-        let d = app_rig("")
-        let .Some(pane) = d.app.client.focused_pane() else { assert false; return }
-        d.app.send_files(pane, [.Path("/a/x")], d.now)
-        d.app.on_transfer(.Ready { id: 1, files: [a_file("x", 2)] }, d.now)
-        d.now += SECOND
-        d.run()
-        assert d.app.cancel_transfer(d.app.picture.notices[0].id, d.now)
-        let _ = d.orders()
-        d.answer(.Ok(std.json.Value.parse(TICKET)?))
-        assert d.orders().is_empty()
+        let rig = app_rig("")
+        let pane = rig.focused_pane()
+        rig.app.send_files(pane, [.Path("/a/x")], rig.now)
+        rig.app.on_transfer(.Ready { id: 1, files: [a_file("x", 2)] }, rig.now)
+        rig.now += SECOND
+        rig.run()
+        assert rig.app.cancel_transfer(rig.app.picture.notices[0].id, rig.now)
+        let _ = rig.orders()
+        rig.answer(TICKET)
+        assert rig.orders().is_empty()
     }
 }
 
 test "what can't be sent is said with its reason" {
     provide { rex.link.Rex.Memory(), rex.desktop.Desktop.Memory() } {
-        let d = app_rig("")
-        let .Some(pane) = d.app.client.focused_pane() else { assert false; return }
-        d.app.send_files(pane, [.Path("/a/dir")], d.now)
-        d.app.on_transfer(.Failed { id: 1, why: "dir is a folder. Only files can be sent." }, d.now)
-        d.run()
-        assert d.notices_told() == ["Nothing was sent. dir is a folder. Only files can be sent."]
+        let rig = app_rig("")
+        let pane = rig.focused_pane()
+        rig.app.send_files(pane, [.Path("/a/dir")], rig.now)
+        rig.transfer_tells(.Failed { id: 1, why: "dir is a folder. Only files can be sent." })
+        assert rig.notices() == ["Nothing was sent. dir is a folder. Only files can be sent."]
 
-        d.app.send_files(pane, [.Path("/a/x")], d.now)
-        d.app.on_transfer(.Ready { id: 2, files: [a_file("x", 2)] }, d.now)
-        d.run()
-        d.answer(.Err(.Refused(rex.wire.ServerError { code: "too_large", message: "the file is too big", status: 413 })))
-        assert d.notices_told()[1].starts_with("x couldn't be sent to ") && d.notices_told()[1].ends_with(": the file is too big.")
-        assert d.app.transfers.under_way.is_empty()
+        rig.app.send_files(pane, [.Path("/a/x")], rig.now)
+        rig.transfer_tells(.Ready { id: 2, files: [a_file("x", 2)] })
+        rig.answer_with(.Err(.Refused(rex.wire.ServerError { code: "too_large", message: "the file is too big", status: 413 })))
+        assert rig.notices()[1].starts_with("x couldn't be sent to ") && rig.notices()[1].ends_with(": the file is too big.")
+        assert rig.app.transfers.under_way.is_empty()
 
-        let _ = d.orders()
-        d.app.send_files(pane, [.Path("/a/$n") for n in 0u64..17], d.now)
-        d.run()
-        assert d.orders().is_empty() && d.app.transfers.under_way.is_empty()
-        assert d.notices_told()[2] == "Nothing was sent. 16 files can be sent at once, and no more."
+        let _ = rig.orders()
+        rig.app.send_files(pane, [.Path("/a/$n") for n in 0u64..17], rig.now)
+        rig.run()
+        assert rig.orders().is_empty() && rig.app.transfers.under_way.is_empty()
+        assert rig.notices()[2] == "Nothing was sent. 16 files can be sent at once, and no more."
     }
 }
 
 test "a transfer says what it sends before that is open" {
     provide { rex.link.Rex.Memory(), rex.desktop.Desktop.Memory() } {
-        let d = app_rig("")
-        let .Some(pane) = d.app.client.focused_pane() else { assert false; return }
-        d.app.send_files(pane, [.Pipe { fd: 9, name: "pasted-image.png" }], d.now)
-        d.app.send_files(pane, [.Path("/a/x"), .Path("/a/y")], d.now)
-        d.now += SECOND
-        d.run()
-        let told = d.notices_told()
+        let rig = app_rig("")
+        let pane = rig.focused_pane()
+        rig.app.send_files(pane, [.Pipe { fd: 9, name: "pasted-image.png" }], rig.now)
+        rig.app.send_files(pane, [.Path("/a/x"), .Path("/a/y")], rig.now)
+        rig.now += SECOND
+        rig.run()
+        let told = rig.notices()
         assert told.len() == 2 && told[0].starts_with("Sending pasted-image.png to ") && told[1].starts_with("Sending 2 files to ") && told[1].ends_with(": 0 %")
-        let _ = d.orders()
-        assert d.app.cancel_transfer(d.app.picture.notices[0].id, d.now)
-        d.run()
-        assert d.notices_told().contains("pasted-image.png: cancelled. Nothing was typed.")
+        let _ = rig.orders()
+        assert rig.app.cancel_transfer(rig.app.picture.notices[0].id, rig.now)
+        rig.run()
+        assert rig.notices().contains("pasted-image.png: cancelled. Nothing was typed.")
     }
 }
 
 test "files for a terminal that is closed by now are refused aloud, and a pipe is given back" {
     provide { rex.link.Rex.Memory(), rex.desktop.Desktop.Memory() } {
-        let d = app_rig("")
+        let rig = app_rig("")
         let gone = rex.link.PaneId { raw: 999 }
-        d.app.send_files(gone, [], d.now)
-        d.run()
-        assert d.notices_told().is_empty()
-        d.app.send_files(gone, [.Path("/a/x"), .Pipe { fd: 9, name: "pasted-image.png" }], d.now)
-        d.app.fetch_file(gone, "/a/y", d.now)
-        d.run()
-        assert d.orders() == [.Open { id: 0, files: [.Pipe { fd: 9, name: "pasted-image.png" }] }, .Cancel { id: 0 }]
-        assert d.notices_told() == ["Nothing was sent, because the terminal is closed.", "The file wasn't fetched, because the terminal is closed."]
+        rig.app.send_files(gone, [], rig.now)
+        rig.run()
+        assert rig.notices().is_empty()
+        rig.app.send_files(gone, [.Path("/a/x"), .Pipe { fd: 9, name: "pasted-image.png" }], rig.now)
+        rig.app.fetch_file(gone, "/a/y", rig.now)
+        rig.run()
+        assert rig.orders() == [.Open { id: 0, files: [.Pipe { fd: 9, name: "pasted-image.png" }] }, .Cancel { id: 0 }]
+        assert rig.notices() == ["Nothing was sent, because the terminal is closed.", "The file wasn't fetched, because the terminal is closed."]
     }
 }
 
 test "a file from another computer is fetched into the folder for downloads and then opened" {
     provide { rex.link.Rex.Memory(), rex.desktop.Desktop.Memory() } {
-        let d = app_rig("")
-        d.app.info = AppInfo { downloads_folder: "/home/someone/Downloads", home: "/home/someone", ..d.app.info }
-        let .Some(pane) = d.app.client.focused_pane() else { assert false; return }
-        d.app.fetch_file(pane, "notes/a#1.pdf", d.now)
-        d.run()
-        let asked = d.asked("download_begin")
+        let rig = app_rig("")
+        let pane = rig.focused_pane()
+        rig.app.fetch_file(pane, "notes/a#1.pdf", rig.now)
+        rig.run()
+        let asked = rig.asked("download_begin")
         assert asked[0].contains("\"path\":\"notes/a#1.pdf\"") && asked[0].contains("\"ref\":\"download:")
-        d.answer(.Ok(std.json.Value.parse("{\"ticket\":\"AQIDBAUGBwgJCgsMDQ4PEA\",\"name\":\"a#1.pdf\",\"size\":9}")?))
-        assert d.orders() == [.Receive { id: 1, endpoint: the_server(), ticket: "AQIDBAUGBwgJCgsMDQ4PEA", folder: "/home/someone/Downloads", name: "a#1.pdf" }]
-        d.app.on_transfer(.Received { id: 1, path: "/home/someone/Old/a#1 (1).pdf" }, d.now)
-        assert d.app.window_requests.any({ e => e is .OpenDownload(path) && path == "/home/someone/Old/a#1 (1).pdf" })
-        d.run()
-        assert d.notices_told().contains("a#1 (1).pdf is in /home/someone/Old now.")
+        rig.answer("{\"ticket\":\"AQIDBAUGBwgJCgsMDQ4PEA\",\"name\":\"a#1.pdf\",\"size\":9}")
+        assert rig.orders() == [.Receive { id: 1, endpoint: the_server(), ticket: "AQIDBAUGBwgJCgsMDQ4PEA", folder: "/home/someone/Downloads", name: "a#1.pdf" }]
+        rig.app.on_transfer(.Received { id: 1, path: "/home/someone/Old/a#1 (1).pdf" }, rig.now)
+        assert rig.app.window_requests.any({ e => e is .OpenDownload(path) && path == "/home/someone/Old/a#1 (1).pdf" })
+        rig.run()
+        assert rig.notices().contains("a#1 (1).pdf is in /home/someone/Old now.")
 
         // It was complete when the person cancelled it, so it isn't true that nothing was saved.
-        d.app.window_requests.clear()
-        d.app.on_transfer(.Received { id: 1, path: "/home/someone/Old/late.pdf" }, d.now)
-        assert d.app.window_requests.is_empty()
-        d.run()
-        assert d.notices_told().contains("late.pdf had arrived before it was cancelled. It is in /home/someone/Old.")
+        rig.app.window_requests.clear()
+        rig.app.on_transfer(.Received { id: 1, path: "/home/someone/Old/late.pdf" }, rig.now)
+        assert rig.app.window_requests.is_empty()
+        rig.run()
+        assert rig.notices().contains("late.pdf had arrived before it was cancelled. It is in /home/someone/Old.")
 
-        d.app.fetch_file(pane, "/big", d.now)
-        d.run()
-        let _ = d.orders()
-        d.answer(.Ok(std.json.Value.parse("{\"ticket\":\"AQIDBAUGBwgJCgsMDQ4PEA\",\"name\":\"big\",\"size\":2147483649}")?))
-        assert d.orders() == [.Cancel { id: 2 }]
-        assert d.notices_told()[2].ends_with(". It is bigger than 2 GiB.")
+        rig.app.fetch_file(pane, "/big", rig.now)
+        rig.run()
+        let _ = rig.orders()
+        rig.answer("{\"ticket\":\"AQIDBAUGBwgJCgsMDQ4PEA\",\"name\":\"big\",\"size\":2147483649}")
+        assert rig.orders() == [.Cancel { id: 2 }]
+        assert rig.notices()[2].ends_with(". It is bigger than 2 GiB.")
     }
 }
 
-test "the folder for downloads is the desktop's" {
-    assert download_dir_in("# x\nXDG_DESKTOP_DIR=\"$$HOME/Desktop\"\nXDG_DOWNLOAD_DIR=\"$$HOME/Got it\"\n") == "$$HOME/Got it"
-    assert download_dir_in("XDG_DOWNLOAD_DIR=\"") == "" && download_dir_in("") == ""
-}
-
-priv fn dragged(kind: u32, x: f32, y: f32, what: u32) -> ui.engine.HostEvent {
-    ui.engine.HostEvent { kind, mods: what, a: (x * 16.0).to_i32(), b: (y * 16.0).to_i32(), t_ns: 0 }
-}
-
-priv fn AppRig.drop_target(d: AppRig) -> Option<str> {
-    let about = d.app.picture.about ?? return .None
-    if d.app.ids.item(about) is .Some(.Pane(pane)) && d.app.client.spot_of(pane) is .Some(spot) { .Some(spot.block.clone()) } else { .None }
+priv fn AppRig.drop_target(rig: AppRig) -> Option<str> {
+    let about = rig.app.picture.about ?? return .None
+    if rig.app.ids.item(about) is .Some(.Pane(pane)) && rig.app.client.spot_of(pane) is .Some(spot) { .Some(spot.block.clone()) } else { .None }
 }
 
 test "a terminal on this computer gets the paths of the files themselves, however many" {
     provide { rex.link.Rex.Memory(), rex.desktop.Desktop.Memory() } {
-        let d = app_rig("")
-        let .Some(pane) = d.app.client.focused_pane() else { assert false; return }
-        d.app.take_drop(.Some(pane), "file:///a%20b\r\nfile:///srv/c\r\n", true, d.now)
-        d.run()
-        assert d.asked("\"paste\"")[0].contains("\"'/a b' /srv/c\"") && d.orders().is_empty()
+        let rig = app_rig("")
+        let pane = rig.focused_pane()
+        rig.app.take_drop(.Some(pane), "file:///a%20b\r\nfile:///srv/c\r\n", true, rig.now)
+        rig.run()
+        assert rig.asked("\"paste\"")[0].contains("\"'/a b' /srv/c\"") && rig.orders().is_empty()
         let many = ""
         for n in 0u64..40 { many.push("file:///srv/$n\r\n") }
-        d.app.take_drop(.Some(pane), many, true, d.now)
-        d.run()
-        assert d.asked("\"paste\"").len() == 1 && d.orders().is_empty() && d.notices_told().is_empty()
+        rig.app.take_drop(.Some(pane), many, true, rig.now)
+        rig.run()
+        assert rig.asked("\"paste\"").len() == 1 && rig.orders().is_empty() && rig.notices().is_empty()
     }
 }
 
 test "the pane under something dragged is outlined and gets what is let go there" {
     provide { rex.link.Rex.Memory(), rex.desktop.Desktop.Memory() } {
-        let d = remote_app_rig("")
-        let (x, y) = d.middle("b2")
-        let (other_x, other_y) = d.middle("b1")
-        let _ = d.hear(dragged(ui.engine.EV_DRAG, other_x, other_y, ui.engine.DRAG_FILES))
-        assert d.drop_target() == .Some("b1")
-        let _ = d.hear(dragged(ui.engine.EV_DRAG, x, y, ui.engine.DRAG_FILES))
-        assert d.drop_target() == .Some("b2")
-        let _ = d.hear(dragged(ui.engine.EV_DRAG, 0.0, 0.0, 0))
-        assert d.drop_target() == .None
-        let _ = d.hear(dragged(ui.engine.EV_DRAG, 2.0, 2.0, ui.engine.DRAG_FILES))
-        assert d.drop_target() == .None
+        let rig = remote_app_rig("")
+        let (x, y) = rig.middle("b2")
+        let (other_x, other_y) = rig.middle("b1")
+        let _ = rig.hear(dragged(ui.engine.EV_DRAG, other_x, other_y, ui.engine.DRAG_FILES))
+        assert rig.drop_target() == .Some("b1")
+        let _ = rig.hear(dragged(ui.engine.EV_DRAG, x, y, ui.engine.DRAG_FILES))
+        assert rig.drop_target() == .Some("b2")
+        let _ = rig.hear(dragged(ui.engine.EV_DRAG, 0.0, 0.0, 0))
+        assert rig.drop_target() == .None
+        let _ = rig.hear(dragged(ui.engine.EV_DRAG, 2.0, 2.0, ui.engine.DRAG_FILES))
+        assert rig.drop_target() == .None
 
-        let _ = d.hear(dragged(ui.engine.EV_DROP, x, y, ui.engine.DRAG_FILES))
-        assert d.drop_target() == .None
+        let _ = rig.hear(dragged(ui.engine.EV_DROP, x, y, ui.engine.DRAG_FILES))
+        assert rig.drop_target() == .None
         let over: Option<rex.link.PaneId> = .None
-        for request in move std.mem.take(mut d.app.window_requests) { if move request is .ReadDrop { pane, files: true } { over = pane } }
+        for request in move std.mem.take(mut rig.app.window_requests) { if move request is .ReadDrop { pane, files: true } { over = pane } }
         assert over.is_some()
-        d.app.take_drop(over, "file:///a%20b\r\nfile:///c\r\n", true, d.now)
-        d.run()
-        assert d.orders() == [.Open { id: 1, files: [.Path("/a b"), .Path("/c")] }]
-        assert d.app.client.focused_pane() == over
-        d.app.on_transfer(.Ready { id: 1, files: [a_file("a b", 1), a_file("c", 1)] }, d.now)
-        d.run()
-        assert d.asked("upload_begin")[0].contains("\"block_id\":\"b2\"")
+        rig.app.take_drop(over, "file:///a%20b\r\nfile:///c\r\n", true, rig.now)
+        rig.run()
+        assert rig.orders() == [.Open { id: 1, files: [.Path("/a b"), .Path("/c")] }]
+        assert rig.app.client.focused_pane() == over
+        rig.transfer_tells(.Ready { id: 1, files: [a_file("a b", 1), a_file("c", 1)] })
+        assert rig.asked("upload_begin")[0].contains("\"block_id\":\"b2\"")
 
         for list in ["file:///caf%E9.txt\r\n", "file:///c\r\nfile:///caf%E9.txt\r\n"] {
-            d.app.take_drop(over, list, true, d.now)
-            d.run()
-            assert d.orders().is_empty() && d.asked("paste").is_empty()
-            assert d.notices_told() == ["Nothing was sent. The name of the file caf%E9.txt can't be read."]
+            rig.app.take_drop(over, list, true, rig.now)
+            rig.run()
+            assert rig.orders().is_empty() && rig.asked("paste").is_empty()
+            assert rig.notices() == ["Nothing was sent. The name of the file caf%E9.txt can't be read."]
         }
 
-        d.app.take_drop(over, "two words", false, d.now)
-        d.app.take_drop(over, "https://example.com/\r\n", true, d.now)
-        d.run()
-        let pasted = d.asked("paste")
+        rig.app.take_drop(over, "two words", false, rig.now)
+        rig.app.take_drop(over, "https://example.com/\r\n", true, rig.now)
+        rig.run()
+        let pasted = rig.asked("paste")
         assert pasted.len() == 2 && pasted[0].contains("two words") && pasted[0].contains("\"b2\"") && pasted[1].contains("https://example.com/\"")
-        assert d.orders().is_empty()
+        assert rig.orders().is_empty()
     }
 }
 
 test "nothing is pasted as a file while text would go to a panel" {
     provide { rex.link.Rex.Memory(), rex.desktop.Desktop.Memory() } {
-        let d = app_rig("")
-        assert d.app.file_target() == d.app.client.focused_pane()
-        d.app.intents.push(.Act(.OpenPalette))
-        d.app.on_intents(d.now)
-        assert d.app.file_target() == .None
-        let (x, y) = d.middle("b2")
-        let _ = d.hear(dragged(ui.engine.EV_DRAG, x, y, ui.engine.DRAG_FILES))
-        assert d.drop_target() == .None
-    }
-}
-
-test "the side buttons of the mouse go back and forward, also where a program follows the mouse" {
-    provide { rex.link.Rex.Memory(), rex.desktop.Desktop.Memory() } {
-        let d = app_rig("")
-        let effects: Vec<rex.client.Effect> = []
-        d.app.client.show(d.host, "s1", .Some("w2"), .None, d.now, mut effects)
-        d.run()
-        for i in 0u64..d.app.terminals.len() { d.app.terminals[i].screen.feed(std.bytes.of_str("\x1b[?1003h\x1b[?1006h"), d.now) }
-        let there = d.app.client.focus()
-        assert there is .Some(spot) && spot.block == "b3"
-        let _ = d.asked("")
-        let _ = d.hear(dragged(ui.engine.EV_NAVIGATE, 500.0, 300.0, 0))
-        assert d.app.client.focus() is .Some(back) && back.block == "b1"
-        assert d.asked("mouse").is_empty()
-        let _ = d.hear(dragged(ui.engine.EV_NAVIGATE, 500.0, 300.0, 1))
-        assert d.app.client.focus() == there
+        let rig = app_rig("")
+        assert rig.app.file_target() == rig.app.client.focused_pane()
+        rig.app.intents.push(.Act(.OpenPalette))
+        rig.app.on_intents(rig.now)
+        assert rig.app.file_target() == .None
+        let (x, y) = rig.middle("b2")
+        let _ = rig.hear(dragged(ui.engine.EV_DRAG, x, y, ui.engine.DRAG_FILES))
+        assert rig.drop_target() == .None
     }
 }
 
 test "a desktop without a dialog for files asks for a path" {
     provide { rex.link.Rex.Memory(), rex.desktop.Desktop.Memory() } {
-        let d = remote_app_rig("")
-        d.app.info = AppInfo { downloads_folder: "/home/someone/Downloads", home: "/home/someone", ..d.app.info }
-        d.command(.InsertFile)
+        let rig = remote_app_rig("")
+        rig.command(.InsertFile)
         assert rex.desktop.DesktopControl.asked().contains(.ChooseFiles)
-        d.app.on_desktop(.NoChooser, d.now)
-        assert d.app.panels.is_open()
+        rig.app.on_desktop(.NoChooser, rig.now)
+        assert rig.app.panels.is_open()
         // Whatever a server calls its question, the answer isn't for the window.
-        d.app.perform([.Answer { host: d.host, call_id: "path", answer: .Text("/etc/passwd") }], d.now)
-        assert d.orders().is_empty()
-        d.app.perform([.Answer { host: NOBODY, call_id: "path", answer: .Text(" ~/a b.txt ") }], d.now)
-        assert d.orders() == [.Open { id: 1, files: [.Path("/home/someone/a b.txt")] }]
+        rig.app.perform([.Answer { host: rig.host, call_id: "path", answer: .Text("/etc/passwd") }], rig.now)
+        assert rig.orders().is_empty()
+        rig.app.perform([.Answer { host: NOBODY, call_id: "path", answer: .Text(" ~/a b.txt ") }], rig.now)
+        assert rig.orders() == [.Open { id: 1, files: [.Path("/home/someone/a b.txt")] }]
 
-        d.command(.InsertFile)
-        d.app.on_desktop(.Chosen { addresses: ["file:///a%231", "https://example.com/x"] }, d.now)
-        assert d.orders() == [.Open { id: 2, files: [.Path("/a#1")] }]
-        d.command(.InsertFile)
-        d.app.on_desktop(.Chosen { addresses: [] }, d.now)
-        d.app.on_desktop(.NoChooser, d.now)
-        assert d.orders().is_empty()
+        rig.command(.InsertFile)
+        rig.app.on_desktop(.Chosen { addresses: ["file:///a%231", "https://example.com/x"] }, rig.now)
+        assert rig.orders() == [.Open { id: 2, files: [.Path("/a#1")] }]
+        rig.command(.InsertFile)
+        rig.app.on_desktop(.Chosen { addresses: [] }, rig.now)
+        rig.app.on_desktop(.NoChooser, rig.now)
+        assert rig.orders().is_empty()
     }
 }
 
-priv fn AppRig.follow(mut d: AppRig, address: str) -> (Vec<str>, Vec<str>) needs { rex.link.Rex, rex.link.RexControl, rex.desktop.Desktop } {
-    d.app.open_address(address, d.now)
-    if d.app.panels.is_open() { d.tap(named(ui.engine.HOST_KEY_ENTER, 28)) }
-    let opened: Vec<str> = []
-    let fetched: Vec<str> = []
-    for request in move std.mem.take(mut d.app.window_requests) {
-        match move request { .OpenAddress(target) => opened.push(target), .DownloadFile { path, .. } => fetched.push(path), _ => {} }
-    }
-    (opened, fetched)
-}
-
-test "a link to a file means the computer that its terminal runs on" {
+test "a file from another computer has the name that the person agreed to" {
     provide { rex.link.Rex.Memory(), rex.desktop.Desktop.Memory() } {
-        let here = app_rig("")
-        here.app.open_address("file:///a%20b/c%231.rs:12:3", here.now)
-        assert here.app.panels.is_open()
-        here.app.panels = rex.panels.Panels.new()
-        assert here.follow("file://box.example/a%20b/c%231.rs:12:3") == (["file:///a%20b/c%231.rs"], [])
-        assert here.follow("file:nonsense") == ([], [])
-
-        let there = remote_app_rig("terminal.links_open_files = \"always_open\"")
-        assert there.follow("file:///a%20b/c%231.rs") == ([], ["/a b/c#1.rs"])
-        there.app.info = AppInfo { downloads_folder: "/d", home: "/h", ..there.app.info }
-        let asks = remote_app_rig("")
-        asks.app.info = AppInfo { downloads_folder: "/d", home: "/h", ..asks.app.info }
-        assert asks.follow("file:///x") == ([], ["/x"])
-        let never = remote_app_rig("terminal.links_open_files = \"never_open\"")
-        assert never.follow("file:///x") == ([], [])
-        never.run()
-        assert never.notices_told() == ["Links to files are turned off."]
+        let rig = app_rig("")
+        let pane = rig.focused_pane()
+        rig.app.fetch_file(pane, "/srv/notes.pdf", rig.now)
+        rig.run()
+        rig.answer("{\"ticket\":\"AQIDBAUGBwgJCgsMDQ4PEA\",\"name\":\"other.desktop\",\"size\":9}")
+        assert rig.orders() == [.Receive { id: 1, endpoint: the_server(), ticket: "AQIDBAUGBwgJCgsMDQ4PEA", folder: "/home/someone/Downloads", name: "notes.pdf" }]
     }
 }
 
-test "the question before a file is opened or fetched shows the end of its name, however long its path is" {
+test "files chosen in a dialog go to the pane that it was opened for, also when it is asked for again elsewhere" {
     provide { rex.link.Rex.Memory(), rex.desktop.Desktop.Memory() } {
-        for far in [false, true] {
-            let d = if far { remote_app_rig("") } else { app_rig("") }
-            d.command(.OpenUrl { url: "file:///${"folder-".repeat(60)}/report.pdf.sh" })
-            assert d.app.picture.overlay is .Confirm(asked) && asked.body.contains("report.pdf.sh")
-        }
+        let rig = studio_app_rig()
+        rig.command(.InsertFile)
+        let (x, y) = rig.middle("b2")
+        rig.click(x, y)
+        let _ = rex.desktop.DesktopControl.asked()
+        rig.command(.InsertFile)
+        assert !rex.desktop.DesktopControl.asked().contains(.ChooseFiles)
+        assert rig.notices() == ["A dialog for files is open already. What you choose in it goes to the terminal that it was opened for."]
+        rig.app.on_desktop(.Chosen { addresses: ["file:///a"] }, rig.now)
+        assert rig.orders() == [.Open { id: 1, files: [.Path("/a")] }]
+        rig.transfer_tells(.Ready { id: 1, files: [a_file("a", 5)] })
+        assert rig.asked("upload_begin")[0].contains("\"block_id\":\"b1\"")
     }
 }
 
-test "a line and a column behind a path aren't part of it" {
-    assert without_line("/a/x.rs:12") == "/a/x.rs"
-    assert without_line("/a/x.rs:12:3") == "/a/x.rs"
-    assert without_line("/a/x.rs") == "/a/x.rs"
-    assert without_line("/a/12") == "/a/12"
-    assert without_line("/a:b") == "/a:b"
-    assert without_line(":12") == ":12"
-    assert without_line("") == ""
+test "files and images aren't pasted into the old pane while a new one is on its way" {
+    provide { rex.link.Rex.Memory(), rex.desktop.Desktop.Memory() } {
+        let rig = studio_app_rig()
+        let pane = rig.focused_pane()
+        rig.app.run_command(.NewTab, rig.now)
+        assert rig.app.client.is_awaiting()
+        assert rig.app.paste_files(pane, "file:///a", rig.now)
+        assert !rig.app.paste_files(pane, "", rig.now)
+        rig.app.paste_image(pane, 9, rig.now)
+        rig.run()
+        assert rig.orders() == [.Open { id: 0, files: [.Pipe { fd: 9, name: "pasted-image.png" }] }, .Cancel { id: 0 }]
+        assert rig.notices() == [TOO_EARLY]
+    }
 }

@@ -1,0 +1,200 @@
+namespace rex.app
+
+priv fn AppRig.outlined(rig: AppRig) -> Vec<bool> { [pane.outlined for pane in rig.app.picture.panes] }
+
+test "the focused pane has an outline when the setting says so, whatever the density" {
+    provide { rex.link.Rex.Memory(), rex.desktop.Desktop.Memory() } {
+        for density in ["compact", "comfortable"] {
+            assert app_rig("panes.density = \"$density\"").outlined() == [false, false]
+            assert app_rig("panes.density = \"$density\"\npanes.highlight_active = true").outlined() == [true, false]
+        }
+    }
+}
+
+test "the outline has the accent, or the colour of the terminal's theme that the setting names" {
+    provide { rex.link.Rex.Memory(), rex.desktop.Desktop.Memory() } {
+        assert app_rig("").app.picture.highlight == .None
+        let colors = rex.look.find("dracula") ?? rex.look.default_theme(true)
+        for (name, color) in [("red", colors.terminal.ansi[1]), ("cyan", colors.terminal.ansi[6]), ("text", colors.terminal.fg)] {
+            let rig = app_rig("appearance.terminal_theme = \"dracula\"\npanes.highlight_color = \"$name\"")
+            rig.app.apply_config(rig.now)
+            rig.run()
+            assert rig.app.picture.highlight == .Some(color)
+        }
+    }
+}
+
+test "the other panes fade as the theme or the setting says, unless that is turned off" {
+    provide { rex.link.Rex.Memory(), rex.desktop.Desktop.Memory() } {
+        for (config, opacity) in [("", 0.6f32), ("panes.inactive_opacity = 0.25", 0.25), ("panes.inactive_opacity = 0.25\npanes.fade_inactive = false", 1.0)] {
+            assert [1.0 - pane.fade for pane in app_rig(config).app.picture.panes] == [1.0, opacity]
+        }
+    }
+}
+
+test "a pane that another client sizes has a sign until this one sizes it" {
+    provide { rex.link.Rex.Memory(), rex.desktop.Desktop.Memory() } {
+        let rig = app_rig("")
+        for (owner, signs) in [("client:other", [false, true]), ("client:me", [false, false])] {
+            rig.session_tells(.OwnerChanged { block_id: "b2", owner: .Some(owner.clone()) })
+            assert [pane.foreign for pane in rig.app.picture.panes] == signs
+        }
+    }
+}
+
+test "a click on that sign sizes the pane here, also when the pane has the focus already" {
+    provide { rex.link.Rex.Memory(), rex.desktop.Desktop.Memory() } {
+        let rig = app_rig("")
+        rig.answer_waiting("{\"undoable\":true}")
+        rig.run()
+        rig.session_tells(.OwnerChanged { block_id: "b1", owner: .Some("client:other") })
+        let _ = rig.asked("")
+        assert rig.app.picture.panes[0].foreign && rig.app.picture.panes[0].focused
+        rig.intent(.Pick { id: rig.app.picture.panes[0].id })
+        assert rig.asked("own_block").len() == 1
+    }
+}
+
+test "a right click on the header of a block that isn't a terminal is about that pane" {
+    provide { rex.link.Rex.Memory(), rex.desktop.Desktop.Memory() } {
+        let rig = app_rig("")
+        rig.layout_changes([told_tab("w1", ["page"])], "w1")
+        rig.run()
+        assert rig.app.picture.panes.len() == 1 && rig.app.picture.panes[0].placeholder is .Some(_)
+        let page = rig.app.picture.panes[0].id
+        rig.intent(.OpenMenu { id: page, x: 600.0, y: 60.0 })
+        assert rig.app.panels.is_about_pane() && rig.app.picture.about == .Some(page)
+    }
+}
+
+test "the picture has the shortcuts of its buttons, as the key table has them" {
+    provide { rex.link.Rex.Memory(), rex.desktop.Desktop.Memory() } {
+        let rig = app_rig("[[shortcuts.removals]]\nkeys = \"alt+shift+enter\"\n[[shortcuts.bindings]]\nkeys = \"ctrl+b > n\"\naction = \"client.activity.next\"")
+        let known = rig.app.picture.shortcuts
+        assert known.acts.contains((.Filter, ["Alt+Shift+F"])) && known.acts.contains((.NextNeedy, ["Ctrl+B", "N"]))
+        assert [one.0 for one in known.pane_acts if one.1.is_empty()] == [.Zoom]
+    }
+}
+
+test "whoever wants less motion gets signs that stand still" {
+    provide { rex.link.Rex.Memory(), rex.desktop.Desktop.Memory() } {
+        let rig = app_rig("")
+        assert !rig.app.picture.still
+        rig.app.on_desktop(.MotionChanged { reduced: true }, rig.now)
+        rig.run()
+        assert rig.app.picture.still
+    }
+}
+
+test "the window's title names the host as soon as there is more than one" {
+    provide { rex.link.Rex.Memory(), rex.desktop.Desktop.Memory() } {
+        let rig = app_rig("")
+        assert rig.app.title == "w1 · one"
+        rig.app.state.hosts.push(rex.config.Host { name: "box", address: "http://192.0.2.7:7639" })
+        rig.app.apply_config(rig.now)
+        rig.run()
+        assert rig.app.title == "w1 · one · ${rig.app.client.hosts()[0].name}"
+        assert rig.app.window_requests.any({ request => request is .SetTitle(title) && title == rig.app.title })
+    }
+}
+
+test "a host that was here says why it went, and offers to try again while it connects" {
+    provide { rex.link.Rex.Memory(), rex.desktop.Desktop.Memory() } {
+        let rig = app_rig("")
+        rex.link.RexControl.happen(.Host { host: rig.host, state: .Waiting { retry_at: rig.now + SECOND, why: "The connection was lost." } })
+        rig.host_changes(.Connecting)
+        let stage = empty_stage(rig.app.client.hosts(), rig.app.client.shown(), rig.now)
+        assert stage.title.starts_with("Reconnecting to ") && stage.detail == "The connection was lost."
+        assert stage.action == .Some(("Try again", .Reconnect))
+        assert rig.app.picture.sidebar is .Some(bar) && bar.hosts[0].note == "The connection was lost."
+    }
+}
+
+test "the seconds until a host is tried again go down on their own" {
+    provide { rex.link.Rex.Memory(), rex.desktop.Desktop.Memory() } {
+        let rig = app_rig("")
+        rig.host_changes(.Waiting { retry_at: rig.now + 3 * SECOND, why: "The connection was lost." })
+        for note in ["Trying again in 3 s", "Trying again in 2 s", "Trying again in 1 s", "Trying again"] {
+            assert rig.app.picture.sidebar is .Some(bar) && bar.hosts[0].note == note
+            if note == "Trying again" { break }
+            let due = rig.app.deadline(rig.now) ?? 0
+            assert due > rig.now && due <= rig.now + SECOND
+            rig.now += SECOND
+            rig.run()
+        }
+    }
+}
+
+priv const SEQUENCES: str = """
+[[shortcuts.bindings]]
+keys = "ctrl+b > d"
+action = "pane.split.down"
+
+[[shortcuts.bindings]]
+keys = "ctrl+b > shift+/"
+action = "client.key_hints.show"
+
+[[shortcuts.bindings]]
+keys = "h"
+action = "pane.focus.left"
+mode = "around"
+"""
+
+priv fn AppRig.hinted(rig: AppRig) -> Option<(str, u64)> {
+    let keys = rig.app.picture.keys.clone()?
+    .Some((keys.title, keys.hints.len()))
+}
+
+test "what can follow shows after the first key of a sequence and in a mode, unless the config says no" {
+    provide { rex.link.Rex.Memory(), rex.desktop.Desktop.Memory() } {
+        let rig = app_rig(SEQUENCES)
+        assert rig.hinted() is .None
+        rig.keys("ctrl+b")
+        assert rig.hinted() == .Some(("Ctrl+B", 2))
+        rig.keys("escape")
+        rig.command(.EnterMode { name: "around", once: false })
+        assert rig.hinted() is .Some((_, count)) && count > 0
+
+        let quiet = app_rig("shortcuts.show_hints = false\n$SEQUENCES")
+        quiet.keys("ctrl+b")
+        assert quiet.hinted() is .None
+        quiet.keys("shift+/")
+        assert quiet.hinted() == .Some(("Ctrl+B", 2))
+        quiet.keys("escape ctrl+b")
+        assert quiet.hinted() is .None
+        quiet.keys("escape")
+        quiet.command(.EnterMode { name: "around", once: false })
+        assert quiet.hinted() is .Some((name, 0)) && name == "around"
+    }
+}
+
+test "the hint of copy mode keeps up with output, and goes when a program resets the terminal" {
+    provide { rex.link.Rex.Memory(), rex.desktop.Desktop.Memory() } {
+        let rig = app_rig("")
+        rig.print("b1", "\n".repeat(30))
+        rig.keys("alt+shift+c")
+        assert rig.hinted() == .Some(("Copy mode", 0))
+        rig.print("b1", "\n\n\n")
+        assert rig.hinted() == .Some(("Copy mode, 3 from the bottom", 0))
+        rig.print("b1", "\u{1b}c")
+        assert rig.hinted() is .None
+    }
+}
+
+test "the hint of copy mode follows the wheel and a drag past the edge" {
+    provide { rex.link.Rex.Memory(), rex.desktop.Desktop.Memory() } {
+        let rig = app_rig("")
+        rig.print("b1", "\n".repeat(30))
+        rig.keys("alt+shift+c")
+        let body = rig.app.picture.panes[0].body
+        let (x, y) = (body.x + 50.0, body.y + 50.0)
+        let _ = rig.hear(at(ui.engine.EV_MOVE, x, y))
+        let _ = rig.hear(ui.engine.HostEvent { a: 0, b: 24 * 16, ..at(ui.engine.EV_SCROLL, x, y) })
+        assert rig.hinted() == .Some(("Copy mode, 3 from the bottom", 0))
+        let _ = rig.hear(at(ui.engine.EV_DOWN, x, y))
+        let _ = rig.hear(at(ui.engine.EV_MOVE, x, body.y - 1.0))
+        rig.now += SECOND
+        rig.run()
+        assert rig.hinted() is .Some((title, _)) && title.starts_with("Copy mode, character selection, ") && !title.contains(", 3 from")
+    }
+}

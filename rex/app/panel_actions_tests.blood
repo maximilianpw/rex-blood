@@ -1,0 +1,110 @@
+namespace rex.app
+
+test "a host moves in its menu's direction, and stays there" {
+    provide { rex.link.Rex.Memory(), rex.desktop.Desktop.Memory() } {
+        let rig = app_rig("")
+        let hosts: Vec<rex.config.Host> = [rex.config.Host { name: "forge", address: "http://forge:7297" }, rex.config.Host { name: "attic", address: "http://attic:7297" }]
+        rig.app.perform([.Save(rex.config.State { hosts, ..rig.app.state.clone() })], rig.now)
+        rig.run()
+        let attic = rig.app.client.hosts()[2].host
+        rig.app.update_picture(rig.now)
+        let colours: Vec<(str, u64)> = if rig.app.picture.sidebar is .Some(bar) { [(host.name.clone(), host.hue) for host in bar.hosts] } else { [] }
+        rig.app.perform([.MoveHost { host: attic, before: .Some(rig.app.client.hosts()[1].host) }], rig.now)
+        rig.run()
+        assert [row.name.clone() for row in rig.app.client.hosts()] == ["This computer", "attic", "forge"]
+        assert rig.app.state.host_order is .Some(order) && order[1] == "http://attic:7297"
+        rig.app.update_picture(rig.now)
+        let .Some(moved) = rig.app.picture.sidebar.clone() else { assert false; return }
+        for host in moved.hosts { assert colours.contains((host.name.clone(), host.hue)) }
+        let state = rig.app.state.clone()
+        state.move_host_to("http://attic:7297", "http://loft:7297")
+        rig.app.perform([.Save(state)], rig.now)
+        rig.run()
+        assert [row.address.clone() for row in rig.app.client.hosts()] == ["unix:///run/rex.sock", "http://loft:7297", "http://forge:7297"]
+        assert rig.app.state.host_order is .Some(kept) && kept[1] == "http://loft:7297"
+    }
+}
+
+test "removing a host leaves another one of the same name alone" {
+    provide { rex.link.Rex.Memory(), rex.desktop.Desktop.Memory() } {
+        let forge = rex.config.Host { name: "forge", address: "http://forge:7297" }
+        let other = rex.config.Host { name: "forge", address: "http://attic:7297" }
+        let start = a_start("", rex.config.State { hosts: [forge.clone(), other] })
+        let app = App.new(AppStart { server: .None, ..start }, a_look(), SECOND)
+        app.perform([.RemoveHost { host: app.client.hosts()[1].host }], SECOND)
+        assert app.state.hosts == [forge] && app.client.hosts().len() == 1
+    }
+}
+
+test "which host to use is asked in place of what is open, and asking anew says nothing" {
+    provide { rex.link.Rex.Memory, rex.desktop.Desktop.Memory } {
+        let rig = app_rig("[[hosts]]\nname = \"box\"\naddress = \"http://192.0.2.7:7639\"\n")
+        for row in rig.app.client.hosts() {
+            if row.phase is .Online { continue }
+            rex.link.RexControl.happen(.Host { host: row.host, state: .Online(rex.wire.Bootstrap { client_id: "client:me", instance_id: "other", sessions: [], selected: .None, attached: [] }) })
+        }
+        rig.run()
+        rig.command(.TogglePalette)
+        rig.keys("ctrl+alt+n")
+        assert rig.app.picture.overlay is .List(list) && list.title == "New session on which host?"
+        rig.command(.NewSessionOnHost)
+        assert rig.app.picture.overlay is .List(_) && rig.app.notices.rows().is_empty()
+        rig.keys("escape")
+        assert !rig.app.panels.is_open()
+
+        let prompt = rex.wire.Prompt { call_id: "1", title: "Branch name", placeholder: "", confirm: "", kind: .Input { value: "" } }
+        rex.link.RexControl.happen(.Server { host: rig.host, event: .PromptRequested(prompt) })
+        rig.run()
+        rex.link.RexControl.happen(.Server { host: rig.host, event: .PromptEnded { call_id: "1" } })
+        rig.run()
+        assert !rig.app.panels.is_open() && rig.app.notices.rows().any { row => row.text.contains("“Branch name” was answered elsewhere") }
+    }
+}
+
+test "an inserted path is kept with its host, and all are forgotten when the setting goes off" {
+    provide { rex.link.Rex.Memory, rex.desktop.Desktop.Memory } {
+        let rig = app_rig("")
+        let pane = rig.app.terminals[0].pane
+        rig.app.perform([.InsertPath { pane, path: "/srv/site" }], rig.now)
+        assert rig.saves() && rig.app.state.used_paths == [rex.config.UsedPath { host: "unix:///run/rex.sock", path: "/srv/site" }]
+        rig.app.set_state(rex.config.State { recent_paths: .Some(false), ..rig.app.state.clone() }, rig.now)
+        assert rig.saves() && rig.app.state.used_paths == []
+        rig.app.perform([.InsertPath { pane, path: "/srv/site" }], rig.now)
+        assert !rig.saves() && rig.app.state.used_paths == []
+    }
+}
+
+test "paths from before are forgotten when the config turned them off while no window was open" {
+    provide { rex.link.Rex.Memory, rex.desktop.Desktop.Memory } {
+        for (config, kept) in [("", 1u64), ("terminal.recent_paths = false", 0u64)] {
+            let used: Vec<rex.config.UsedPath> = [rex.config.UsedPath { host: "unix:///run/rex.sock", path: "/srv/site" }]
+            let app = App.new(a_start(config, rex.config.State { used_paths: used }), a_look(), SECOND)
+            assert app.state.used_paths.len() == kept && app.window_requests.any({ request => request is .SaveState }) == (kept == 0)
+        }
+    }
+}
+
+test "the panels hear of the installed fonts only while the settings are open" {
+    provide { rex.link.Rex.Memory, rex.desktop.Desktop.Memory } {
+        let rig = app_rig("")
+        assert !rig.app.wants_fonts()
+        rig.command(.OpenSettings)
+        assert rig.app.wants_fonts()
+        rig.app.fonts = .Some([])
+        assert !rig.app.wants_fonts()
+        rig.app.fonts = .Some([rex.panels.FontFamily { name: "Arc Mono", mono: true }])
+        assert rig.app.facts_now().fonts.len() == 1
+        rig.command(.OpenSettings)
+        assert rig.app.facts_now().fonts.is_empty()
+    }
+}
+
+test "the palette asks for the number of a tab and goes there" {
+    provide { rex.link.Rex.Memory(), rex.desktop.Desktop.Memory() } {
+        let rig = app_rig("")
+        rig.command(.TogglePalette)
+        rig.types("go to tab")
+        rig.keys("enter 2 enter")
+        assert !rig.app.panels.is_open() && rig.app.client.window_on_show() == .Some("w2")
+    }
+}
