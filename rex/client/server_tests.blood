@@ -38,7 +38,11 @@ fn Server.perform(mut s: Server, request: rex.wire.Request) -> Result<str, str> 
     if request.method == "client.keymap" {
         s.keymap_asked = request.payload.clone()
         let answer = s.keymap.clone()
-        answer.bindings.append_move(host_bindings(p))
+        let bindings = asked_bindings(p, "overrides")
+        bindings.append_move(std.mem.take(mut answer.bindings))
+        bindings.append_move(asked_bindings(p, "defaults"))
+        answer.bindings = bindings
+        if !request.payload.contains("\"name\":\"$HOST_LAYER\"") { answer.diagnostics.retain { problem => problem.source != HOST_LAYER } }
         return .Ok(keymap_json(answer))
     }
     if request.method == "session.list" {
@@ -423,18 +427,19 @@ fn bounds_of(p: std.json.Value) -> rex.wire.Frac {
     rex.wire.Frac { x: sides[0], y: sides[1], w: sides[2], h: sides[3] }
 }
 
-/// Another host's shortcuts in a request, which the server's own answer has below those of its config.
-priv fn host_bindings(p: std.json.Value) -> Vec<rex.wire.Binding> {
+/// The shortcuts of ours and of another host in a request, but not rex-blood's defaults.
+priv fn asked_bindings(p: std.json.Value, side: str) -> Vec<rex.wire.Binding> {
     let found: Vec<rex.wire.Binding> = []
-    let .Some(layers) = p.get_view("defaults") else { return found }
+    let .Some(layers) = p.get_view(side) else { return found }
     for i in 0..layers.len() {
         let layer = layers.at(i) catch { NotFound { .. } => continue }
-        if text(layer, "name") != HOST_LAYER { continue }
+        let name = text(layer, "name")
+        if name != HOST_LAYER && !CLIENT_LAYERS.any({ ours => ours == name }) { continue }
         let .Some(bindings) = layer.get_view("bindings") else { continue }
         for k in 0..bindings.len() {
             let binding = bindings.at(k) catch { NotFound { .. } => continue }
             let args = match binding.get_view("args") { .Some(value) => std.json.encode(value), .None => "{}" }
-            found.push(rex.wire.Binding { keys: texts(binding, "keys"), action: text(binding, "action"), args, mode: if text(binding, "mode").is_empty() { .None } else { .Some(text(binding, "mode")) }, source: HOST_LAYER })
+            found.push(rex.wire.Binding { keys: texts(binding, "keys"), action: text(binding, "action"), args, mode: if text(binding, "mode").is_empty() { .None } else { .Some(text(binding, "mode")) }, source: name.clone() })
         }
     }
     found
@@ -468,6 +473,7 @@ fn keymap_json(keymap: rex.wire.Keymap) -> str {
                 w.object() { mut w =>
                     w.field_str("name", mode.name)
                     w.field_bool("exclusive", mode.exclusive)
+                    w.field("blocked", mode.blocked)
                 }
             }
         }
@@ -478,6 +484,8 @@ fn keymap_json(keymap: rex.wire.Keymap) -> str {
                     w.field_str("message", problem.message)
                     w.field_str("source", problem.source)
                     w.field_str("key", problem.key)
+                    if !problem.action.is_empty() { w.field_str("action", problem.action) }
+                    w.field_opt("mode", problem.mode)
                 }
             }
         }

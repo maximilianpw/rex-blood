@@ -20,8 +20,13 @@ Or ask this computer's server for its keymap and send that to the host as overri
 **Why.** The official app runs shortcuts and actions from this computer's config even in remote sessions, and
 that is what a person expects from their own keyboard. Sending the host's keymap down, instead of ours up,
 lets removals in the local config work, because the local server evaluates them itself. `exclusive` is lost on
-the way, so rex-blood copies it from the keymap that declared the mode. A Lua function on this computer can't
-run for a remote pane, because `client.key` reaches only the pane's own server; the key then goes to the pane.
+the way, so rex-blood copies it from the keymap that declared the mode. A key layer can't say it either, so rex-blood puts in
+what its own config says of a mode. That counts first, then this computer's Rex config, then the host's. Two cases
+can't be told apart from a mode that this computer's Rex config doesn't have: it declares one and binds a single key there
+that rex-blood's config frees, or it only declares one and rex-blood's config binds a key there. Then the host's word counts.
+`[[shortcuts.modes]]` settles it. A Lua function on
+this computer can't run for a remote pane, because `client.key` reaches only the pane's own server; the key then goes to the
+pane.
 
 **Changes made in the app.** Layer 4 is made from `[[shortcuts.changed]]` in `state.toml`. Each entry says which
 action it is about, the keys it had and the keys it has now. The layer takes the old keys from that action and

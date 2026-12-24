@@ -1,0 +1,267 @@
+namespace rex.config
+
+/// What came of running a config that is written in Lua, see `rex.native.run_lua_config`.
+pub enum LuaReport {
+    /// It needs this file too.
+    Wants(str)
+    Ran(LuaRun)
+}
+
+/// The calls that it made, in order, and why it stopped if it did.
+pub struct LuaRun {
+    priv calls: Vec<Call>
+    priv error: Option<Problem>
+}
+
+/// A call of one of Rex's functions.
+priv struct Call {
+    /// Such as `rex.set`.
+    name: str
+    place: Place
+    given: toml.Value
+}
+
+/// What `rex.log` and `print` said, for whoever runs the program in a terminal.
+pub struct LuaNote { pub place: Place, pub text: str }
+
+/// Reads a report about the config at `path`. `.None` when it isn't one.
+pub fn read_report(path: str, text: str) -> Option<LuaReport> {
+    let json = try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => return .None }
+    let report = toml_from_json(json)?
+    if report.get("wanted") is .Some(.Str(file)) { return .Some(.Wants(file.clone())) }
+    let .Some(.Array(listed)) = report.get("calls") else { return .None }
+    let directory: str = path[..path.len() - (std.path.file_name(path) ?? "").len()].clone()
+    let calls = [
+        Call { name: given_text(call, "name"), place: Place { file: file_from(directory, call), line: given_number(call, "line") }, given: call.clone() }
+        for call in listed
+    ]
+    let error: Option<Problem> = if report.get("error") is .Some(error) {
+        .Some(Problem { file: file_from(directory, error), line: given_number(error, "line"), path: "", message: given_text(error, "message") })
+    } else { .None }
+    .Some(.Ran(LuaRun { calls, error }))
+}
+
+priv fn given_text(table: toml.Value, key: str) -> str { if table.get(key) is .Some(.Str(text)) { text.clone() } else { "" } }
+
+priv fn given_number(table: toml.Value, key: str) -> u64 { if table.get(key) is .Some(.Int(number)) && number > 0 { number.to_u64() } else { 0 } }
+
+priv fn file_from(directory: str, place: toml.Value) -> str {
+    let path = given_text(place, "file")
+    let inside = std.text.strip_prefix(path, directory) ?? return path
+    // Lua code often adds "/keys.lua" to a directory that ends in a slash already.
+    if directory.is_empty() { inside } else { std.text.trim_matches(inside, "/") }
+}
+
+pub fn LuaRun.notes(run: LuaRun) -> Vec<LuaNote> {
+    [LuaNote { place: call.place.clone(), text: given_text(call.given, "text") } for call in run.calls if call.name == "rex.log"]
+}
+
+/// `reload` for a config in Lua. One that stopped half way gives nothing new, see `hold`.
+pub fn reload_calls(last: Parsed, in_force: Config, run: LuaRun) -> Parsed {
+    if run.error is .Some(error) { return hold(last, in_force, error.clone()) }
+    let c = Calls { config: Config {}, all: idle_walk(), places: Map.new() }
+    for call in run.calls { c.take(call) }
+    let Calls { config, all, places } = move c
+    all.places = .Lua(places)
+    let parsed = settled(move all, move config, last, in_force)
+    for problem in mut parsed.problems { problem.path = spoken_path(problem.path) }
+    parsed
+}
+
+priv struct Calls {
+    config: Config
+    /// The settings and the mistakes of all calls together. Its root is empty.
+    all: Walk
+    /// Where a setting got a value that can be used. The last such call counts.
+    places: Map<str, Place>
+}
+
+priv fn Calls.take(mut c: Calls, call: Call) {
+    if call.given.get("warning") is .Some(.Str(message)) { return c.tell(call, call.name, message, .Warning) }
+    let list = match call.name {
+        "rex.set" => return c.set(call),
+        "rex.bind" => "shortcuts.bindings",
+        "rex.unbind" => "shortcuts.removals",
+        "rex.mode" => "shortcuts.modes",
+        "rex.host" => "hosts",
+        _ => return,
+    }
+    if call.given.get("refused") is .Some(.Str(message)) { return c.tell(call, "$list[0]", message, .Error) }
+    let row = match call.name {
+        "rex.bind" => bind_row(call.given),
+        "rex.unbind" => unbind_row(call.given),
+        "rex.mode" => mode_row(call.given),
+        _ => {
+            let (row, why) = host_row(call.given)
+            if !why.is_empty() { return c.tell(call, "$list[0]", why, .Error) }
+            row
+        }
+    }
+    let modes = c.config.shortcuts.modes.clone()
+    let mode = given_text(call.given, "mode").trim()
+    if call.name == "rex.mode" { c.config.shortcuts.modes.retain { other => other.name != mode } }
+    let entries: Vec<toml.Entry> = []
+    put_at(mut entries, list, .Array([.Table(row)]))
+    let had = c.config.shortcuts.removals.len()
+    c.walk(call, .Table(entries))
+    if call.name == "rex.mode" && !c.config.shortcuts.modes.any({ other => other.name == mode }) { c.config.shortcuts.modes = modes }
+    if c.config.shortcuts.removals.len() > had { c.config.shortcuts.free(c.config.shortcuts.removals[had].clone()) }
+}
+
+/// Takes what a removal is about out of the calls before it.
+priv fn Shortcuts.free(mut shortcuts: Shortcuts, removal: rex.wire.Removal) {
+    if removal.keys.is_empty() {
+        shortcuts.bindings.retain { shortcut => shortcut.binding.mode != removal.mode }
+        shortcuts.modes.retain { mode => removal.mode != .Some(mode.name.clone()) }
+        return
+    }
+    let keys = rex.keys.standard_keys(removal.keys)
+    shortcuts.bindings.retain { shortcut =>
+        let binding = shortcut.binding
+        binding.mode != removal.mode || removal.action is .Some(action) && action != binding.action || rex.keys.standard_keys(binding.keys) != keys
+    }
+}
+
+priv fn Calls.set(mut c: Calls, call: Call) {
+    let path = given_text(call.given, "path")
+    if path == "resume" || path.starts_with("resume.") { return c.tell(call, path, OF_THE_SERVER, .Warning) }
+    if call.given.get("refused") is .Some(.Str(message)) {
+        if path.is_empty() { return c.tell(call, call.name, message, .Error) }
+        if !c.all.set.contains(path) { c.all.set.push(path.clone()) }
+        return c.tell(call, path, message, .Error)
+    }
+    let .Some(value) = call.given.get("value") else { return }
+    let root = value.clone()
+    if !path.is_empty() {
+        let entries: Vec<toml.Entry> = []
+        put_at(mut entries, path, value.clone())
+        root = .Table(entries)
+    }
+    if !(root is .Table(_)) { return c.tell(call, call.name, "Use a table with settings.", .Error) }
+    for (list, name) in [("hosts", "rex.host"), ("shortcuts.bindings", "rex.bind"), ("shortcuts.removals", "rex.unbind"), ("shortcuts.modes", "rex.mode")] {
+        if value_at(root, list) is .None { continue }
+        c.tell(call, list, "Use $name for each of them.", .Error)
+        root = without(root, list)
+    }
+    if root.get("resume") is .Some(_) {
+        c.tell(call, "resume", OF_THE_SERVER, .Warning)
+        root = without(root, "resume")
+    }
+    c.walk(call, root)
+}
+
+priv const OF_THE_SERVER: str = "This is a setting of the Rex server. It belongs in Rex's own init.lua."
+
+priv fn without(table: toml.Value, path: str) -> toml.Value {
+    let .Table(entries) = table else { return table.clone() }
+    let (key, inner) = if (try std.text.split_once(path, ".")) is .Ok(parts) { (parts.before.clone(), parts.after.clone()) } else { (path.clone(), "") }
+    let kept: Vec<toml.Entry> = []
+    for entry in entries {
+        if entry.key != key { kept.push(entry.clone()) } else if !inner.is_empty() { kept.push(toml.Entry { key: key.clone(), value: without(entry.value, inner) }) }
+    }
+    .Table(kept)
+}
+
+priv fn Calls.walk(mut c: Calls, call: Call, move root: toml.Value) {
+    let w = walk_over(move root)
+    let places: Map<str, Place> = Map.new()
+    places.insert("", call.place.clone())
+    w.places = .Lua(places)
+    walk_config(mut w, mut c.config)
+    report_unknown(mut w)
+    for path in w.set {
+        if !c.all.set.contains(path) { c.all.set.push(path.clone()) }
+        if !has_mistake(w, path) { c.places.insert(path.clone(), call.place.clone()) }
+    }
+    c.all.problems.append_move(std.mem.take(mut w.problems))
+    c.all.unknown.append_move(std.mem.take(mut w.unknown))
+}
+
+priv fn Calls.tell(mut c: Calls, call: Call, path: str, message: str, severity: rex.wire.Severity) {
+    c.all.problems.push(Problem { file: call.place.file.clone(), line: call.place.line, path: path.clone(), message: message.clone(), severity })
+}
+
+/// `resize/left` is `left` in the mode `resize`. In `ctrl+/` the slash is a key.
+priv fn put_key(mut row: Vec<toml.Entry>, key: str) {
+    if (try std.text.split_once(key, "/")) is .Ok(parts) && !parts.after.is_empty() && rex.wire.is_mode_name(parts.before) {
+        put_at(mut row, "mode", .Str(parts.before.clone()))
+        put_at(mut row, "keys", .Str(parts.after.clone()))
+    } else {
+        put_at(mut row, "keys", .Str(key.clone()))
+    }
+}
+
+priv fn entries_of(given: toml.Value, key: str) -> Vec<toml.Entry> { if given.get(key) is .Some(.Table(entries)) { entries.clone() } else { [] } }
+
+priv fn bind_row(given: toml.Value) -> Vec<toml.Entry> {
+    let row = entries_of(given, "options")
+    put_key(mut row, given_text(given, "key"))
+    put_at(mut row, "action", .Str(given_text(given, "action")))
+    if given.get("args") is .Some(args) && !(args is .Table(entries) && entries.is_empty()) { put_at(mut row, "args", args.clone()) }
+    row
+}
+
+priv fn unbind_row(given: toml.Value) -> Vec<toml.Entry> {
+    let row: Vec<toml.Entry> = []
+    if given.get("mode") is .Some(mode) {
+        put_at(mut row, "mode", mode.clone())
+        return row
+    }
+    put_key(mut row, given_text(given, "key"))
+    if given.get("action") is .Some(action) { put_at(mut row, "action", action.clone()) }
+    row
+}
+
+priv fn mode_row(given: toml.Value) -> Vec<toml.Entry> {
+    let row = entries_of(given, "options")
+    put_at(mut row, "name", .Str(given_text(given, "mode")))
+    row
+}
+
+/// Rex's names for what a host has. Also why it can't be a host, if so.
+priv fn host_row(given: toml.Value) -> (Vec<toml.Entry>, str) {
+    let row: Vec<toml.Entry> = []
+    let known: Vec<str> = ["label", "endpoint", "endpoints", "remote_control", "id", "icon"]
+    for entry in entries_of(given, "options") {
+        match entry.key {
+            "label" => put_at(mut row, "name", entry.value.clone()),
+            "endpoint" => put_at(mut row, "address", entry.value.clone()),
+            "endpoints" => {
+                // Lua has one empty table for both.
+                if entry.value is .Table(none) && none.is_empty() { return ([], "Add an address to endpoints.") }
+                let .Array(endpoints) = entry.value else { return ([], "Use a list of addresses for endpoints.") }
+                if row.any({ known => known.key == "address" }) { return ([], "Use endpoint or endpoints, not both.") }
+                put_at(mut row, "address", usable_endpoint(endpoints))
+            }
+            "remote_control" => put_at(mut row, "remote_control", entry.value.clone()),
+            "id" | "icon" => {},
+            _ => return ([], "A host has no ${entry.key}.${suggestion(entry.key, known)}"),
+        }
+    }
+    if !row.any({ entry => entry.key == "name" }) { return ([], "Add a label.") }
+    if !row.any({ entry => entry.key == "address" }) { return ([], "Add an endpoint, such as \"http://desk:7297\".") }
+    (row, "")
+}
+
+/// The first that rex-blood can connect to, or else the first.
+priv fn usable_endpoint(endpoints: Vec<toml.Value>) -> toml.Value {
+    let usable = endpoints.find { endpoint => endpoint is .Str(text) && (try rex.wire.Endpoint.parse(text)).is_ok() }
+    if usable is .Some(endpoint) { endpoint.clone() } else { endpoints[0].clone() }
+}
+
+/// What the person wrote in place of a setting's path, such as `rex.bind args.index`.
+priv fn spoken_path(path: str) -> str {
+    let functions = [("hosts[0]", "rex.host"), ("shortcuts.bindings[0]", "rex.bind"), ("shortcuts.removals[0]", "rex.unbind"), ("shortcuts.modes[0]", "rex.mode")]
+    for (row, name) in functions {
+        let rest = std.text.strip_prefix(path, row) catch { std.NotFound { .. } => continue }
+        let part = std.text.strip_prefix(rest, ".") ?? ""
+        let word = match part {
+            "keys" => "key",
+            "address" => "endpoint",
+            "name" => if name == "rex.host" { "label" } else { "name" },
+            _ => part,
+        }
+        return if word.is_empty() { name.clone() } else { "$name $word" }
+    }
+    path.clone()
+}

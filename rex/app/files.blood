@@ -4,6 +4,8 @@ namespace rex.app
 @derive(Eq, Show)
 pub struct Paths {
     pub config: str
+    /// The config in Lua that counts while nothing is at `config`. `.None` when the person named one file.
+    pub lua: Option<str> = .None
     pub state: str
     /// The directory of the themes that were imported. Empty when there is none.
     pub themes: str = ""
@@ -12,15 +14,22 @@ pub struct Paths {
 }
 
 pub fn Paths.find() -> Paths needs { std.sys.Env } {
+    let directory = std.path.join(config_home(), "rex-blood")
     Paths {
-        config: std.path.join(config_home(), "rex-blood/config.toml")
+        config: std.path.join(directory, "config.toml")
+        lua: .Some(std.path.join(directory, "init.lua"))
         state: std.path.join(absolute("XDG_STATE_HOME") ?? std.path.join(home(), ".local/state"), "rex-blood/state.toml")
         themes: std.path.join(absolute("XDG_DATA_HOME") ?? std.path.join(home(), ".local/share"), "rex-blood/themes")
         home: home()
     }
 }
 
-fn Paths.in_directory(path: str) -> Paths { Paths { config: std.path.join(path, "config.toml"), state: std.path.join(path, "state.toml") } }
+fn Paths.in_directory(path: str) -> Paths {
+    Paths { config: std.path.join(path, "config.toml"), lua: .Some(std.path.join(path, "init.lua")), state: std.path.join(path, "state.toml") }
+}
+
+/// The same with the config that the person named.
+fn Paths.with_config(paths: Paths, config: str) -> Paths { Paths { config: config.clone(), lua: .None, ..paths.clone() } }
 
 /// Where Rex Rune keeps its files.
 fn rune_directory() -> str needs { std.sys.Env } { std.sys.Env.var_non_empty("REX_CONFIG_DIR") ?? std.path.join(config_home(), "rex-rune") }
@@ -64,7 +73,71 @@ fn contents(path: str) -> Contents needs { std.sys.Fs } {
     }
 }
 
-/// The config in a file, which gave `last` before. `in_force` is what the app goes by now, unless that is
+@derive(Eq, Show)
+struct TomlConfig {
+    found: Contents
+    /// The one in Lua is there too, and isn't read.
+    has_rival: bool
+}
+
+/// What the config in force was read from.
+enum Source { Toml(TomlConfig), Lua(LuaConfig) }
+
+/// Which config counts now.
+enum Current { Toml(TomlConfig), Lua { path: str } }
+
+fn Current.find(paths: Paths) -> Current needs { std.sys.Fs } {
+    if rex.config.is_lua(paths.config) { return .Lua { path: paths.config.clone() } }
+    let found = contents(paths.config)
+    let .Some(path) = paths.lua else { return .Toml(TomlConfig { found, has_rival: false }) }
+    let has_rival = is_there(path)
+    if found is .Missing && has_rival { .Lua { path: path.clone() } } else { .Toml(TomlConfig { found, has_rival }) }
+}
+
+/// A place that can't be looked at counts as taken.
+fn is_there(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => true } }
+
+fn Source.read(paths: Paths) -> Source needs { std.sys.Fs, rex.native.LuaSys } {
+    match Current.find(paths) {
+        .Toml(config) => .Toml(config),
+        .Lua { path } => .Lua(LuaConfig.read(path)),
+    }
+}
+
+/// The file's. Without any, where `config.toml` would be.
+fn Source.path(source: Source, paths: Paths) -> str { if source is .Lua(config) { config.path() } else { paths.config.clone() } }
+
+fn Source.is_missing(source: Source) -> bool {
+    match source { .Toml(config) => config.found is .Missing, .Lua(config) => config.outcome is .Missing }
+}
+
+fn Source.notes(source: Source) -> Vec<str> { if source is .Lua(config) { config.notes() } else { [] } }
+
+/// The config that it gives. `last` and `in_force` are as in `rex.config.reload`.
+fn Source.parsed(source: Source, last: rex.config.Parsed, in_force: rex.config.Config, themes: rex.look.Themes) -> rex.config.Parsed {
+    match source {
+        .Toml(config) => {
+            let parsed = read_config(last, config.found, .Some(in_force.clone()), themes)
+            if config.has_rival {
+                parsed.problems.push(whole_file("rex-blood's init.lua isn't read as long as config.toml is there too. Keep only one of them."))
+            }
+            parsed
+        }
+        .Lua(config) => match config.outcome {
+            .Missing => rex.config.Parsed {},
+            .Ran(run) => {
+                let parsed = rex.config.reload_calls(last, in_force, run)
+                check_themes(mut parsed, in_force.appearance, themes)
+                parsed
+            }
+            .Failed { why } => rex.config.hold(last, in_force, whole_file(why)),
+        },
+    }
+}
+
+priv fn whole_file(message: str) -> rex.config.Problem { rex.config.Problem { line: 0, path: "", message: message.clone() } }
+
+/// The config in a file in TOML, which gave `last` before. `in_force` is what the app goes by now, unless that is
 /// `last` alone. A setting that can't be used keeps its value from there.
 fn read_config(last: rex.config.Parsed, found: Contents, in_force: Option<rex.config.Config> = .None, themes: rex.look.Themes = rex.look.Themes {}) -> rex.config.Parsed {
     let current = in_force ?? last.config.clone()
@@ -75,7 +148,7 @@ fn read_config(last: rex.config.Parsed, found: Contents, in_force: Option<rex.co
             check_themes(mut parsed, current.appearance, themes)
             parsed
         }
-        .Unreadable { why } => rex.config.hold(last, current, rex.config.Problem { line: 0, column: 0, path: "", message: why.clone() }),
+        .Unreadable { why } => rex.config.hold(last, current, whole_file(why)),
     }
 }
 
@@ -94,25 +167,30 @@ priv fn known_theme(mut parsed: rex.config.Parsed, path: str, place: Option<rex.
     let .Some(at) = place else { return name.clone() }
     if themes.find(name) is .Some(_) { return name.clone() }
     let near = rex.config.suggestion(name, [theme.id.clone() for theme in themes.all()])
-    parsed.problems.push(rex.config.Problem { line: at.line, column: at.column, path: path.clone(), message: "There is no theme called $name.$near" })
+    parsed.problems.push(rex.config.Problem { file: at.file.clone(), line: at.line, column: at.column, path: path.clone(), message: "There is no theme called $name.$near" })
     current.clone()
 }
 
-/// One line for each problem in `parsed`, with its place in the file at `path` if it has one.
+/// One line for each problem in `parsed`, with its place if it has one. `path` is the config's own.
 pub fn problem_lines(path: str, parsed: rex.config.Parsed) -> Vec<str> {
     [problem_line(path, problem) for problem in parsed.problems]
 }
 
-priv fn problem_line(path: str, problem: rex.config.Problem) -> str {
-    if problem.line == 0 { return problem.message.clone() }
-    let place = "$path:${problem.line}:${problem.column}"
-    if problem.path.is_empty() { "$place: ${problem.message}" } else { "$place: ${problem.path}: ${problem.message}" }
+fn problem_line(path: str, problem: rex.config.Problem) -> str {
+    let file = if problem.file.is_empty() { path.clone() } else { std.path.join(std.path.parent(path) ?? "", problem.file) }
+    let parts: Vec<str> = []
+    if problem.line > 0 { parts.push(if problem.column > 0 { "$file:${problem.line}:${problem.column}" } else { "$file:${problem.line}" }) } else if !problem.file.is_empty() { parts.push(file) }
+    if problem.severity == .Warning { parts.push("warning") }
+    if !problem.path.is_empty() { parts.push(problem.path.clone()) }
+    parts.push(problem.message.clone())
+    std.text.join(parts, ": ")
 }
 
 /// The config as last read, and the state as this window last read or saved it.
 struct Files {
     paths: Paths
-    seen: Contents
+    source: Source
+    lua_thread: LuaThread = .Idle
     theme_files: ThemeFiles
     parsed: rex.config.Parsed = rex.config.Parsed {}
     state: rex.config.State = rex.config.State {}
@@ -125,8 +203,8 @@ struct Files {
 }
 
 /// Reads both files. What can't be used gives way to the defaults.
-fn Files.open(paths: Paths) -> Files needs { std.sys.Fs } {
-    let f = Files { paths: paths.clone(), seen: contents(paths.config), theme_files: ThemeFiles.open(paths) }
+fn Files.open(paths: Paths) -> Files needs { std.sys.Fs, rex.native.LuaSys } {
+    let f = Files { paths: paths.clone(), source: Source.read(paths), theme_files: ThemeFiles.open(paths) }
     match stored_state(paths.state) {
         .Good(state) => f.state = state,
         .Newer(state) => {
@@ -140,7 +218,7 @@ fn Files.open(paths: Paths) -> Files needs { std.sys.Fs } {
         }
         .Unreadable => f.state_problem = .Some("${paths.state} can't be read, so what you set in the app before isn't used, and what you change now isn't saved."),
     }
-    f.parsed = read_config(rex.config.Parsed {}, f.seen, .Some(rex.config.apply(rex.config.Config {}, [], f.state)), f.theme_files.themes)
+    f.parsed = f.source.parsed(rex.config.Parsed {}, rex.config.apply(rex.config.Config {}, [], f.state), f.theme_files.themes)
     f
 }
 
@@ -186,22 +264,50 @@ priv fn newer_note(path: str) -> str {
     "$path is from a later version of rex-blood. This one uses what it understands and leaves the file alone, so what you change is lost when the window closes."
 }
 
-/// Reads the config file and the themes again and hands what is new to the app. `asked` answers even when nothing
-/// changed.
-fn Files.check(mut f: Files, mut app: App, asked: bool, now: u64) needs { std.sys.Fs, rex.link.Rex, rex.desktop.Desktop } {
-    let found = contents(f.paths.config)
+/// Looks for changes in the config and the themes and hands what is new to the app. A config in Lua runs beside the window
+/// first, see `follow_run`. `asked` answers even when nothing changed.
+fn Files.check(mut f: Files, mut app: App, asked: bool, now: u64) needs { std.sys.Fs, LuaRunner, rex.link.Rex, rex.desktop.Desktop } {
     let new_themes = f.theme_files.refresh()
     if new_themes { app.set_themes(f.theme_files, now) }
-    if found == f.seen && !new_themes {
-        if asked { app.say("The config file hasn't changed.", .Info, now) }
-        return
+    match Current.find(f.paths) {
+        .Toml(config) => {
+            let is_same = f.source is .Toml(before) && config == before
+            let is_new = (!is_same || new_themes) && f.use_source(.Toml(config), mut app, now)
+            if asked { f.answer(is_new, mut app, now) }
+        }
+        .Lua { path } => {
+            if new_themes { let _ = f.use_source(f.source.clone(), mut app, now) }
+            let is_same = f.source is .Lua(config) && config.is_fresh()
+            if asked || !is_same || f.is_running() { f.start_run(path, mut app, asked, now) }
+        }
     }
-    // A theme that the file names may be there only now.
-    let parsed = read_config(f.parsed, found, .Some(app.config.clone()), f.theme_files.themes)
-    if found != f.seen || parsed != f.parsed { app.set_config(parsed.clone(), now) }
-    f.parsed = parsed
-    f.seen = found
-    if asked && f.parsed.problems.is_empty() { app.say("The config file was read again.", .Success, now) }
+}
+
+/// Puts a config in force and says whether anything is new. It can be the one from before: a theme that it names may be there
+/// only now.
+fn Files.use_source(mut f: Files, source: Source, mut app: App, now: u64) -> bool needs { std.sys.Fs, rex.link.Rex, rex.desktop.Desktop } {
+    let parsed = source.parsed(f.parsed, app.config, f.theme_files.themes)
+    let is_new = parsed != f.parsed || !source.is_from_same(f.source)
+    f.source = source.clone()
+    f.parsed = parsed.clone()
+    app.info.config_path = source.path(f.paths)
+    app.info.config_writable = is_writable(app.info.config_path)
+    if is_new { app.set_config(parsed, now) }
+    is_new
+}
+
+priv fn Source.is_from_same(a: Source, b: Source) -> bool {
+    match (a, b) {
+        (.Toml(x), .Toml(y)) => x == y,
+        (.Lua(x), .Lua(y)) => x.files == y.files,
+        _ => false,
+    }
+}
+
+/// For a person who asked to have the config read again. Mistakes in it are a message of their own.
+fn Files.answer(f: Files, is_new: bool, mut app: App, now: u64) {
+    let name = rex.config.spoken_file(f.source.path(f.paths))
+    if !is_new { app.say("$name hasn't changed.", .Info, now) } else if f.parsed.problems.is_empty() { app.say("$name was read again.", .Success, now) }
 }
 
 /// How often to try for the state file, and how long to wait in between. The window stands still meanwhile.
@@ -292,8 +398,9 @@ fn client_name(config: rex.config.Config) -> str needs { std.sys.Env } {
 fn Files.info(f: Files, client_name: str) -> Info needs { std.sys.Fs, std.sys.Env } {
     let session = std.sys.Env.var_non_empty("XDG_SESSION_TYPE") ?? ""
     let desktop = std.sys.Env.var_non_empty("XDG_CURRENT_DESKTOP") ?? ""
+    let config_path = f.source.path(f.paths)
     Info {
-        config_path: f.paths.config.clone(), config_writable: is_writable(f.paths.config), state_path: f.paths.state.clone(), version: VERSION
+        config_writable: is_writable(config_path), config_path, state_path: f.paths.state.clone(), version: VERSION
         client_name: client_name.clone(), home: f.paths.home.clone(), desktop: std.text.strip_prefix("$session $desktop", " ") ?? "$session $desktop"
     }
 }
@@ -301,7 +408,8 @@ fn Files.info(f: Files, client_name: str) -> Info needs { std.sys.Fs, std.sys.En
 /// False for a link into the Nix store. A file that isn't there yet can be written.
 priv fn is_writable(path: str) -> bool needs { std.sys.Fs } {
     try {
-        std.sys.Fs.close_quiet(std.sys.Fs.open_os(std.path.OsPath.from_str(path), .WriteOnly)?)
+        // For writing alone a named pipe would wait for a reader.
+        std.sys.Fs.close_quiet(std.sys.Fs.open_os(std.path.OsPath.from_str(path), .ReadWrite)?)
         true
     } catch { std.sys.IoError { kind, .. } => kind is .NotFound }
 }

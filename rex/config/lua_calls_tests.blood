@@ -1,0 +1,129 @@
+namespace rex.config
+
+priv const PLACE: str = "/c/init.lua"
+
+/// What Lua reports of the calls that say what a config says.
+priv fn report_of(config: Config) -> str {
+    let w = idle_walk()
+    let written = config.clone()
+    walk_config(mut w, mut written)
+    let calls = [call("rex.set", [entry("path", .Str(valued.path.clone())), entry("value", valued.value.clone())]) for valued in w.values]
+    for host in config.hosts {
+        let options: Vec<toml.Entry> = [entry("label", .Str(host.name.clone())), entry("endpoints", .Array([.Str(host.address.clone())])), entry("remote_control", .Bool(host.remote_control))]
+        calls.push(call("rex.host", [entry("options", .Table(options))]))
+    }
+    for removal in config.shortcuts.removals { calls.push(call("rex.unbind", [entry("key", .Str(std.text.join(removal.keys, ">")))])) }
+    for shortcut in config.shortcuts.bindings {
+        calls.push(call("rex.bind", [entry("key", .Str(std.text.join(shortcut.binding.keys, ">"))), entry("action", .Str(shortcut.binding.action.clone()))]))
+    }
+    for mode in config.shortcuts.modes {
+        calls.push(call("rex.mode", [entry("mode", .Str(mode.name.clone())), entry("options", .Table([entry("exclusive", .Bool(mode.exclusive))]))]))
+    }
+    toml.encode_json(.Table([entry("calls", .Array(calls))]), false)
+}
+
+priv fn entry(key: str, move value: toml.Value) -> toml.Entry { toml.Entry { key: key.clone(), value } }
+
+priv fn call(name: str, move given: Vec<toml.Entry>) -> toml.Value {
+    given.append_move([entry("name", .Str(name.clone())), entry("file", .Str(PLACE)), entry("line", .Int(7))])
+    .Table(given)
+}
+
+test "Lua gives the config that TOML gives, setting by setting" {
+    let of_toml = parse(EVERYTHING)?
+    let read = read_report(PLACE, report_of(of_toml.config))
+    assert read is .Some(.Ran(_))
+    if move read is .Some(.Ran(run)) {
+        let of_lua = reload_calls(Parsed {}, Config {}, run)
+        assert of_lua.problems == []
+        assert without_lines(of_lua.config) == without_lines(of_toml.config)
+        let missing = [path.clone() for path in of_toml.set if !of_lua.set.contains(path)]
+        assert missing == [] && of_lua.set.len() == of_toml.set.len()
+    }
+}
+
+test "what isn't a report is none" {
+    for text in ["", "{", "[]", "{}", "{\"calls\":5}"] { assert read_report(PLACE, text) is .None }
+    assert read_report(PLACE, "{\"wanted\":\"/c/keys.lua\"}") is .Some(.Wants(path)) && path == "/c/keys.lua"
+}
+
+/// What comes of these calls after `last`, each at the line that is its place in the list.
+priv fn calls_after(last: Config, calls: Vec<str>) -> Parsed {
+    let listed = ["{\"file\":\"$PLACE\",\"line\":${i + 1},${calls[i]}}" for i in 0..calls.len()]
+    let read = read_report(PLACE, "{\"calls\":[${std.text.join(listed, ",")}]}")
+    let parsed = Parsed {}
+    if move read is .Some(.Ran(run)) { parsed = reload_calls(Parsed { config: last.clone() }, last, run) }
+    parsed
+}
+
+priv fn call_problems(parsed: Parsed) -> Vec<str> { ["${problem.line} ${problem.path}: ${problem.message}" for problem in parsed.problems] }
+
+test "a call that can't be used leaves what a call before it said" {
+    let modes = calls_after(Config {}, [r#""name":"rex.mode","mode":"resize","options":{"exclusive":true}"#, r#""name":"rex.mode","mode":"resize","options":{"exclusive":"yes"}"#])
+    assert modes.config.shortcuts.modes == [KeyMode { name: "resize", exclusive: true }]
+    assert modes.problems.len() == 1 && modes.problems[0].line == 2
+    let again = calls_after(Config {}, [r#""name":"rex.mode","mode":"resize","options":{"exclusive":true}"#, r#""name":"rex.mode","mode":"resize","options":{}"#])
+    assert again.config.shortcuts.modes == [KeyMode { name: "resize", exclusive: false }] && again.problems.is_empty()
+    let size = calls_after(Config {}, [r#""name":"rex.set","path":"font.size","value":13"#, r#""name":"rex.set","path":"font.size","value":"big""#])
+    assert size.config.font.size == 13.0 && size.problems.len() == 1
+}
+
+test "a broken shortcut keeps rex-blood's own ones, wherever replace_defaults was wrong before" {
+    let bad = calls_after(Config {}, [
+        r#""name":"rex.set","path":"shortcuts.replace_defaults","value":"bad""#
+        r#""name":"rex.set","path":"shortcuts.replace_defaults","value":true"#
+        r#""name":"rex.bind","key":"alt+","action":"pane.zoom","args":{},"options":{}"#
+    ])
+    assert !bad.config.shortcuts.replace_defaults
+    assert bad.problems.len() == 3 && bad.problems[2].line == 2 && bad.problems[2].message.contains("can't leave you without keys")
+}
+
+test "in a table for rex.set only the entry at fault is left out" {
+    let last = Config {}
+    last.shortcuts.replace_defaults = true
+    let listed = calls_after(last, [r#""name":"rex.set","path":"","value":{"font":{"size":13},"hosts":[1],"resume":{"trust":{}},"shortcuts":{"replace_defaults":true,"bindings":{}}}"#])
+    assert listed.config.font.size == 13.0 && listed.config.shortcuts.replace_defaults && listed.set == ["font.size", "shortcuts.replace_defaults"]
+    assert call_problems(listed) == [
+        "1 hosts: Use rex.host for each of them."
+        "1 shortcuts.bindings: Use rex.bind for each of them."
+        "1 resume: This is a setting of the Rex server. It belongs in Rex's own init.lua."
+        "1 shortcuts.replace_defaults: This is ignored while there is a mistake in the shortcuts, so that it can't leave you without keys."
+    ]
+    assert listed.problems[2].severity == .Warning
+}
+
+test "a setting that got something which is no value stays as it was and is the file's" {
+    let last = Config {}
+    last.font.size = 13.0
+    for path in ["font.size", "font"] {
+        let refused = calls_after(last, ["\"name\":\"rex.set\",\"path\":\"$path\",\"refused\":\"Use a value, not nil.\""])
+        assert refused.config.font.size == 13.0 && is_managed(refused.set, "font.size") && refused.problems.len() == 1
+    }
+}
+
+test "a file is named as from the directory of the config, and with its whole path when it is elsewhere" {
+    for directory in ["", "mine/", "/c/", "/c//"] {
+        let known: Vec<(str, str)> = [("/etc/keys.lua", "/etc/keys.lua"), ("${directory}keys.lua", "keys.lua")]
+        if !directory.is_empty() { known.push(("$directory/keys.lua", "keys.lua")) }
+        for (file, name) in known {
+            let bind = "{\"name\":\"rex.bind\",\"file\":\"$file\",\"line\":2,\"key\":\"alt+a\",\"action\":\"pane.zoom\"}"
+            let set = "{\"name\":\"rex.set\",\"file\":\"$file\",\"line\":3,\"path\":\"font.size\",\"value\":99}"
+            let read = read_report("${directory}init.lua", "{\"calls\":[$bind,$set]}")
+            assert read is .Some(.Ran(_))
+            if move read is .Some(.Ran(run)) {
+                let parsed = reload_calls(Parsed {}, Config {}, run)
+                let source = if name.starts_with("/") { "$name:2" } else { "rex-blood/$name:2" }
+                assert parsed.problems[0].file == name && parsed.config.shortcuts.bindings[0].binding.source == source
+            }
+        }
+    }
+}
+
+test "a host needs an address that is one" {
+    let hosts = calls_after(Config {}, [
+        r#""name":"rex.host","options":{"label":"Garden","endpoints":{}}"#
+        r#""name":"rex.host","options":{"label":"Garden","endpoints":"http://garden.example:7297"}"#
+        r#""name":"rex.host","options":{"label":"Garden","endpoint":"http://a.example:1","endpoints":["http://b.example:1"]}"#
+    ])
+    assert call_problems(hosts) == ["1 rex.host: Add an address to endpoints.", "2 rex.host: Use a list of addresses for endpoints.", "3 rex.host: Use endpoint or endpoints, not both."]
+}

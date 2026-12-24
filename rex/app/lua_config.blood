@@ -1,0 +1,178 @@
+namespace rex.app
+
+/// A file that was read for the config or looked for, as it was found.
+@derive(Eq, Show)
+struct Seen { path: str, found: Contents }
+
+struct LuaConfig {
+    /// The config itself, then what it asked for.
+    files: Vec<Seen>
+    outcome: LuaOutcome
+}
+
+enum LuaOutcome {
+    Missing
+    Ran(rex.config.LuaRun)
+    /// `why` is a sentence to show.
+    Failed { why: str }
+}
+
+/// For the config and everything that it loads.
+priv const MOST_CONFIG_FILES: u64 = 200
+
+/// Runs the config at `path`, and again with each file that it asks for. This can take any time.
+fn LuaConfig.read(path: str) -> LuaConfig needs { std.sys.Fs, rex.native.LuaSys } {
+    let files: Vec<Seen> = [Seen { path: path.clone(), found: contents(path) }]
+    if files[0].found is .Missing { return LuaConfig { files, outcome: .Missing } }
+    let outcome: LuaOutcome = try { .Ran(run_with(mut files)?) } catch { CannotRun { why } => .Failed { why } }
+    LuaConfig { files, outcome }
+}
+
+priv struct CannotRun { why: str }
+
+priv fn run_with(mut files: Vec<Seen>) -> rex.config.LuaRun needs { std.sys.Fs, rex.native.LuaSys } fails { CannotRun } {
+    let path = files[0].path.clone()
+    let name = rex.config.spoken_file(path)
+    if files[0].found is .Unreadable { why } { fail CannotRun { why: why.clone() } }
+    loop {
+        let given = [seen.for_lua() for seen in files]
+        let report = match rex.native.run_lua_config(given) { .Ok(report) => report, .Err(why) => fail CannotRun { why: "$name can't be run: $why" } }
+        let wanted = match rex.config.read_report(path, report) {
+            .Some(.Ran(run)) => return run,
+            .Some(.Wants(path)) => path,
+            .None => fail CannotRun { why: "$name can't be run, because of a mistake in rex-blood." },
+        }
+        // What isn't UTF-8 in a name comes back changed.
+        if files.any({ seen => seen.path == wanted }) { fail CannotRun { why: "$name asks for a file with a name that isn't text." } }
+        files.push(Seen { path: wanted.clone(), found: contents(wanted) })
+        if files.len() > MOST_CONFIG_FILES || size_of(files) > MAX_FILE {
+            fail CannotRun { why: "$name asks for too much. All its files together can have 4 MiB, and it can look for $MOST_CONFIG_FILES." }
+        }
+    }
+}
+
+priv fn Seen.for_lua(seen: Seen) -> rex.native.LuaFile {
+    rex.native.LuaFile {
+        path: seen.path.clone()
+        text: match seen.found {
+            .Text(text) => .Ok(text.clone())
+            .Missing => .Err("no file '${seen.path}'")
+            .Unreadable { why } => .Err((std.text.strip_suffix(why, ".") ?? why).clone())
+        }
+    }
+}
+
+priv fn size_of(files: Vec<Seen>) -> u64 {
+    let size: u64 = 0
+    for seen in files { if seen.found is .Text(text) { size += text.len() } }
+    size
+}
+
+/// What it printed, for whoever started the program in a terminal.
+fn LuaConfig.notes(config: LuaConfig) -> Vec<str> {
+    let .Ran(run) = config.outcome else { return [] }
+    ["${note.place.file}:${note.place.line}: ${note.text}" for note in run.notes()]
+}
+
+fn LuaConfig.path(config: LuaConfig) -> str { config.files[0].path.clone() }
+
+/// Whether what it was made from is still there and the same.
+fn LuaConfig.is_fresh(config: LuaConfig) -> bool needs { std.sys.Fs } { config.files.all { seen => contents(seen.path) == seen.found } }
+
+/// Runs a config in Lua away from the window.
+service LuaRunner {
+    /// False when there is no thread for it.
+    fn run(path: str) -> bool
+    /// What came of it, once.
+    fn finished() -> Option<LuaConfig>
+}
+
+/// By the thread that runs `run_configs` on the same channels.
+layer LuaRunner.Live(wanted: std.sync.Channel<str>, done: std.sync.Channel<LuaConfig>): LuaRunner {
+    fn run(path: str) -> bool { wanted.try_send(path.clone()).is_ok() }
+    fn finished() -> Option<LuaConfig> { done.try_recv().ok() }
+}
+
+/// How many runs can wait to have their notes printed. Those of the newest count.
+priv const UNPRINTED: u64 = 4
+
+/// Runs what is `wanted` until that is closed, and wakes the window at `host` after each. Give it a thread of its own, for
+/// nothing can stop a config that waits.
+///
+/// `caller` is the thread that forked this. When no other thread could be had, `fork` runs its work on the caller, where this
+/// would never end, so it closes `wanted` and returns.
+fn run_configs(wanted: std.sync.Channel<str>, done: std.sync.Channel<LuaConfig>, host: u64, caller: u64)
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, rex.native.LuaSys, rex.native.WindowWakeSys }
+{
+    defer done.close()
+    defer wanted.close()
+    if std.perf.thread_id() == caller { return }
+    let runner = std.perf.thread_id()
+    let printed = std.sync.Channel.new<Vec<str>>(UNPRINTED)
+    defer std.sync.Channel.release(move printed)
+    scope {
+        // Printing waits for as long as the terminal takes nothing.
+        let printing = fork {
+            if std.perf.thread_id() != runner {
+                while (try printed.recv()) is .Ok(notes) { for note in notes { std.sys.Stdio.eprintln(note) } }
+            }
+        }
+        while (try wanted.recv()) is .Ok(path) {
+            let config = LuaConfig.read(path)
+            let notes = config.notes()
+            if !notes.is_empty() {
+                if printed.len() == UNPRINTED { let _ = printed.try_recv().is_ok() }
+                let _ = printed.try_send(move notes).is_ok()
+            }
+            let _ = done.send(move config).is_ok()
+            rex.native.wake_window(host)
+        }
+        printed.close()
+        let _ = printing.join()
+    }
+}
+
+/// What the thread that runs the config does.
+@derive(Copy)
+enum LuaThread {
+    Idle
+    /// `asked`: the person waits for an answer. `tell_at` is when to say that it takes long, until that was said.
+    Running { asked: bool, tell_at: Option<u64> }
+    /// It can't be had, and that was said.
+    Missing
+}
+
+/// How long a config may run before the person hears of it.
+priv const LONG_RUN: u64 = 5_000_000_000
+
+/// Runs the config at `path` again, unless it runs already. `follow_run` takes what comes of it.
+fn Files.start_run(mut f: Files, path: str, mut app: App, asked: bool, now: u64) needs { LuaRunner } {
+    let name = rex.config.spoken_file(path)
+    if f.lua_thread is .Running { asked: was_asked, tell_at } {
+        let is_late = tell_at is .Some(at) && now >= at
+        if is_late || asked && tell_at is .None {
+            app.say("$name is still running, so nothing new from it is in use. If it never ends, repair it and open a new window.", .Warning, now)
+        }
+        f.lua_thread = .Running { asked: asked || was_asked, tell_at: if is_late { .None } else { tell_at } }
+    } else if LuaRunner.run(path) {
+        f.lua_thread = .Running { asked, tell_at: .Some(now + LONG_RUN) }
+    } else {
+        if asked || f.lua_thread is .Idle {
+            app.say("$name can't be read again, because this computer has no thread left for it. Open a new window to use it.", .Warning, now)
+        }
+        f.lua_thread = .Missing
+    }
+}
+
+fn Files.is_running(f: Files) -> bool { f.lua_thread is .Running { .. } }
+
+/// Takes what came of the config that ran beside the window.
+fn Files.follow_run(mut f: Files, mut app: App, now: u64) needs { std.sys.Fs, LuaRunner, rex.link.Rex, rex.desktop.Desktop } {
+    let .Running { asked, .. } = f.lua_thread else { return }
+    let .Some(config) = LuaRunner.finished() else { return }
+    f.lua_thread = .Idle
+    // config.toml may have come meanwhile.
+    if !(Current.find(f.paths) is .Lua { .. }) { return }
+    let is_new = f.use_source(.Lua(config), mut app, now)
+    if asked { f.answer(is_new, mut app, now) }
+}

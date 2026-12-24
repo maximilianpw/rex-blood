@@ -1,13 +1,17 @@
 namespace rex.config
 
 /// Something in a file that was left out. `path` is the setting, such as `font.size` or
-/// `hosts[0].address`; `line` and `column` count from 1.
+/// `hosts[0].address`, or the function that was called, such as `rex.host endpoint`. The rest of the place is as in
+/// `Place`, but the line is 0 when the problem is the whole file.
 @derive(Eq, Show)
 pub struct Problem {
+    pub file: str = ""
     pub line: u64
-    pub column: u64
+    pub column: u64 = 0
     pub path: str
     pub message: str
+    /// A warning is about something that is right, but has no effect here.
+    pub severity: rex.wire.Severity = .Error
 }
 
 /// The file isn't TOML, so nothing in it can be used.
@@ -49,9 +53,8 @@ priv struct Valued { path: str, value: toml.Value }
 /// Goes over every setting once: lists it, shows the value it came with and then takes the file's
 /// value for it, if there is one.
 priv struct Walk {
-    source: str
     root: toml.Value
-    places: Map<str, Offsets>
+    places: Places
     settings: Vec<Setting> = []
     shown: Vec<Shown> = []
     /// The values it came with, leaving out lists of tables.
@@ -62,14 +65,22 @@ priv struct Walk {
     unknown: Vec<Unknown> = []
 }
 
+priv enum Places {
+    Toml { text: str, offsets: Map<str, Offsets> }
+    /// What has no place of its own is where the table around it is.
+    Lua(Map<str, Place>)
+}
+
 /// A key that is no setting. `meant` is the setting or table with the nearest name, or empty.
 priv struct Unknown { path: str, meant: str }
 
 priv fn idle_walk() -> Walk { walk_over(.Table([])) }
 
 priv fn walk_over(move root: toml.Value) -> Walk {
-    Walk { source: "", root, places: Map.new<str, Offsets>() }
+    Walk { root, places: .Toml { text: "", offsets: Map.new() } }
 }
+
+priv fn Walk.is_lua(w: Walk) -> bool { w.places is .Lua(_) }
 
 priv fn open_walk(text: str) -> Walk fails { SyntaxError } {
     let bytes: [u8] = text
@@ -79,7 +90,7 @@ priv fn open_walk(text: str) -> Walk fails { SyntaxError } {
     let document = try { toml.parse_cst_bytes_with(bytes, .V1_1)? } catch {
         toml.Error { line, col, msg, .. } => fail SyntaxError { line, column: col, message: msg }
     }
-    Walk { source: text.clone(), root, places: places_in(document) }
+    Walk { root, places: .Toml { text: text.clone(), offsets: places_in(document) } }
 }
 
 priv fn setting<T: Held>(mut w: Walk, path: str, mut held: T, limits: Limits, about: str) {
@@ -89,7 +100,7 @@ priv fn setting<T: Held>(mut w: Walk, path: str, mut held: T, limits: Limits, ab
         match Held.read<T>(value, limits) {
             .Some(read) => held = read,
             .None => if Held.bad_item<T>(value) is .Some(i) {
-                let item = "$path[$i]"
+                let item = "$path[${if w.is_lua() { i + 1 } else { i }}]"
                 report(mut w, item, item, .Value, "Use ${Held.accepts<str>(.Any)}.")
             } else {
                 report(mut w, path, path, .Value, "Use $accepts.")
@@ -133,11 +144,13 @@ priv fn begin(
     if move written is .Some(value) { w.values.push(Valued { path: path.clone(), value }) }
     let found = value_at(w.root, path)
     if found is .Some(_) { w.set.push(path.clone()) }
-    found
+    // Lua has one empty table for both.
+    if w.is_lua() && found is .Some(.Table(entries)) && entries.is_empty() { .Some(.Array([])) } else { found }
 }
 
 /// A list of tables, one `[[path]]` each. An entry with a mistake is left out whole, because half
-/// a shortcut can do something else than was meant. `read` also gets the entries before it.
+/// a shortcut can do something else than was meant. `read` also gets the entries before it. TOML has the whole list,
+/// and a call in Lua adds to it.
 priv fn rows<T>(
     mut w: Walk,
     path: str,
@@ -148,23 +161,22 @@ priv fn rows<T>(
 ) {
     let accepts = "a list of tables, each under [[$path]]"
     w.settings.push(Setting { path: path.clone(), accepts: accepts.clone(), default: .None, about: about.clone() })
-    w.shown.push(Shown { path: path.clone(), value: .None, rows: [written(item) for item in held] })
+    // Nobody writes a config of a single call to a file, and this would go over the whole list again for each.
+    w.shown.push(Shown { path: path.clone(), value: .None, rows: if w.is_lua() { [] } else { [written(item) for item in held] } })
     let .Some(value) = value_at(w.root, path) else { return }
     w.set.push(path.clone())
     let .Array(items) = value else {
         report(mut w, path, path, .Value, "Use $accepts.")
         return
     }
-    held.clear()
+    if !w.is_lua() { held.clear() }
     for i in 0..items.len() {
         let base = "$path[$i]"
-        let line = position(w, base, .Key).line
         if !(items[i] is .Table(_)) {
             report(mut w, base, base, .Value, "Use $accepts.")
             continue
         }
-        let keys_place = position(w, "$base.keys", .Value)
-        let row = Row { base, table: items[i].clone(), line, keys_place, faults: [] }
+        let row = Row { base, table: items[i].clone(), source: source_at(position(w, base, .Key)), faults: [] }
         let item = read(mut row, held)
         if row.faults.is_empty() { held.push(item) }
         for fault in row.faults { report(mut w, fault.at, fault.path, fault.side, fault.message) }
@@ -188,7 +200,7 @@ priv fn report_unknown_in(mut w: Walk, base: str, table: toml.Value) {
                 report_unknown_in(mut w, path, entry.value)
             } else {
                 w.set.push(path.clone())
-                report(mut w, path, path, .Value, "This is a table. Write [$path] and its settings below it.")
+                report(mut w, path, path, .Value, if w.is_lua() { "Use a table with its settings." } else { "This is a table. Write [$path] and its settings below it." })
             }
             continue
         }
@@ -206,15 +218,33 @@ priv fn report_unknown_in(mut w: Walk, base: str, table: toml.Value) {
 
 priv fn report(mut w: Walk, at: str, path: str, side: Side, message: str) {
     let place = position(w, at, side)
-    w.problems.push(Problem { line: place.line, column: place.column, path: path.clone(), message: message.clone() })
+    w.problems.push(Problem { file: place.file, line: place.line, column: place.column, path: path.clone(), message: message.clone() })
+}
+
+/// For `rex.wire.Binding.source`.
+priv fn source_at(place: Place) -> str {
+    let file = if place.file.is_empty() { "config.toml" } else { place.file }
+    if file.starts_with("/") { "$file:${place.line}" } else { "${rex.keys.OWN_FILES}$file:${place.line}" }
 }
 
 priv fn position(w: Walk, at: str, side: Side) -> Place {
+    match w.places {
+        .Toml { text, offsets } => position_in(text, offsets, at, side),
+        .Lua(calls) => call_place(calls, at),
+    }
+}
+
+priv fn call_place(calls: Map<str, Place>, at: str) -> Place {
+    if calls.lookup(at) is .Some(place) { return place }
+    if at.is_empty() { Place { line: 0 } } else { call_place(calls, table_of(at)) }
+}
+
+priv fn position_in(text: str, places: Map<str, Offsets>, at: str, side: Side) -> Place {
     let place = Place { line: 1, column: 1 }
-    let .Some(offsets) = w.places.get_view(at) else { return place }
+    let .Some(offsets) = places.get_view(at) else { return place }
     let end = match side { .Key => offsets.key, .Value => offsets.value }
-    for i in 0..std.num.min(end, w.source.len()) {
-        let byte = w.source.byte(i)
+    for i in 0..std.num.min(end, text.len()) {
+        let byte = text.byte(i)
         if byte == '\n' {
             place.line += 1
             place.column = 1
@@ -245,13 +275,15 @@ priv fn is_incomplete(w: Walk, path: str) -> bool {
 
 /// Where the file gives a value that could be read.
 priv fn place_of(w: Walk, path: str) -> Option<Place> {
+    if w.places is .Lua(calls) { return calls.lookup(path) }
     if !w.set.contains(path) || has_mistake(w, path) { return .None }
     .Some(position(w, path, .Value))
 }
 
+/// Those of calls are in order as they come, and can be in several files.
 priv fn sorted_problems(w: Walk) -> Vec<Problem> {
     let problems = w.problems.clone()
-    problems.sort_by { a, b => a.line.cmp(b.line).then(a.column.cmp(b.column)) }
+    if !w.is_lua() { problems.sort_by { a, b => a.line.cmp(b.line).then(a.column.cmp(b.column)) } }
     problems
 }
 

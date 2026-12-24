@@ -9,7 +9,7 @@ priv enum Words {
     Open {
         @cli.Command(value_name: "ADDRESS", help: "A server, such as unix:///run/rex.sock or http://desk:7297 (default: this computer's)")
         server: Option<str>,
-        @cli.Command(value_name: "FILE", help: "Read this file instead of ~/.config/rex-blood/config.toml")
+        @cli.Command(value_name: "FILE", help: "Read this file, in TOML or Lua, instead of config.toml or init.lua in ~/.config/rex-blood")
         config: Option<str>,
         @cli.Command(value_name: "ID", help: "What the desktop knows the window by, for its rules (default: rex-blood)")
         app_id: Option<str>,
@@ -18,14 +18,14 @@ priv enum Words {
     Attach {
         @cli.Command(value_name: "ADDRESS", help: "A server, such as unix:///run/rex.sock or http://desk:7297 (default: this computer's)")
         server: Option<str>,
-        @cli.Command(value_name: "FILE", help: "Read this file instead of ~/.config/rex-blood/config.toml")
+        @cli.Command(value_name: "FILE", help: "Read this file, in TOML or Lua, instead of config.toml or init.lua in ~/.config/rex-blood")
         config: Option<str>,
         @cli.Command(positional: true, value_name: "SESSION", help: "The label or ID of a session (default: the server's choice)")
         session: Option<str>,
     },
     @cli.Command(help: "Check the config file and show where its mistakes are")
     CheckConfig {
-        @cli.Command(positional: true, value_name: "FILE", help: "The file to check (default: ~/.config/rex-blood/config.toml)")
+        @cli.Command(positional: true, value_name: "FILE", help: "The file to check, in TOML or Lua (default: config.toml or init.lua in ~/.config/rex-blood)")
         file: Option<str>,
     },
     @cli.Command(help: "Make a config from Rex Rune's workspace.json and shortcuts.json, once")
@@ -39,8 +39,8 @@ priv enum Words {
 
 pub fn main() -> u8 {
     provide {
-        std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemProcess, std.sys.Signals.Live, std.sys.Tty.Live, std.sys.Clock.Live
-        std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Random.Live, std.os.Libc, rex.native.GhosttySys, rex.native.TtySys, rex.native.WindowWakeSys, ui.WindowHost, ui.LinuxHost
+        std.sys.SystemEnv, std.sys.SystemFs, std.sys.FsSys, std.sys.SystemStdio, std.sys.SystemProcess, std.sys.Signals.Live, std.sys.Tty.Live, std.sys.Clock.Live
+        std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Random.Live, std.os.Libc, rex.native.GhosttySys, rex.native.LuaSys, rex.native.TtySys, rex.native.WindowWakeSys, ui.WindowHost, ui.LinuxHost
         std.tasks.Tasks = std.tasks.PoolTasks
     } {
         provide { rex.native.Snapshots.Ghostty } {
@@ -52,27 +52,37 @@ pub fn main() -> u8 {
 
 priv fn run(words: Words) -> u8
     needs {
-        rex.native.Snapshots, rex.native.TtySys, rex.native.WindowWakeSys, ui.WindowHost, ui.LinuxHost, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Poll, std.sys.Net, std.sys.Dns
+        rex.native.Snapshots, rex.native.LuaSys, rex.native.TtySys, rex.native.WindowWakeSys, ui.WindowHost, ui.LinuxHost, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Poll, std.sys.Net, std.sys.Dns
         std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Signals, std.sys.Tty, std.os.Libc, std.tasks.Tasks
     }
 {
     match words {
         .Open { server, config, app_id } => run_open(server, config, app_id),
-        .CheckConfig { file } => check_config(file ?? Paths.find().config),
+        .CheckConfig { file } => check_config(own_paths(file)),
         .ImportRune { to, from } => run_import(from ?? rune_directory(), if to is .Some(directory) { Paths.in_directory(directory) } else { Paths.find() }),
         .Attach { server, config, session } => run_attach(server, config, session),
     }
 }
 
-/// 0 when the file is good or there is none, 1 when it has mistakes.
-priv fn check_config(path: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
-    let found = contents(path)
-    if found is .Missing { std.sys.Stdio.eprintln("$path doesn't exist, so every setting has its default.") }
-    let themes = ThemeFiles.open(Paths { config: path.clone(), ..Paths.find() })
-    let lines = problem_lines(path, read_config(rex.config.Parsed {}, found, .None, themes.themes))
-    for problem in themes.problems { lines.push(problem.text()) }
-    for line in lines { std.sys.Stdio.eprintln(line) }
-    if lines.is_empty() { 0 } else { 1 }
+/// `config` is what the person named instead.
+priv fn own_paths(config: Option<str>) -> Paths needs { std.sys.Env, std.sys.FsSys } {
+    let paths = Paths.find()
+    let .Some(path) = config else { return paths }
+    let here = std.sys.cwd() catch { std.sys.IoError { .. } => return paths.with_config(path) }
+    paths.with_config(std.path.join(here, path))
+}
+
+/// 0 when there is nothing wrong in the config and the themes or there are none, 1 otherwise. A warning alone isn't wrong.
+fn check_config(paths: Paths) -> u8 needs { std.sys.Fs, std.sys.Stdio, rex.native.LuaSys } {
+    let source = Source.read(paths)
+    let path = source.path(paths)
+    if source.is_missing() { std.sys.Stdio.eprintln("$path doesn't exist, so every setting has its default.") }
+    for note in source.notes() { std.sys.Stdio.eprintln(note) }
+    let themes = ThemeFiles.open(paths)
+    let parsed = source.parsed(rex.config.Parsed {}, rex.config.Config {}, themes.themes)
+    for line in problem_lines(path, parsed) { std.sys.Stdio.eprintln(line) }
+    for problem in themes.problems { std.sys.Stdio.eprintln(problem.text()) }
+    if themes.problems.is_empty() && !parsed.problems.any({ problem => problem.severity == .Error }) { 0 } else { 1 }
 }
 
 /// 0 when the files were written.
@@ -85,27 +95,24 @@ priv fn run_import(from: str, to: Paths) -> u8 needs { std.sys.Env, std.sys.Fs, 
 
 /// The settings that the window would have, and a line for each thing in the config and theme files that can't be used.
 fn settled_config(files: Files) -> (rex.config.Config, Vec<str>) {
-    let lines = problem_lines(files.paths.config, files.parsed)
+    let lines = problem_lines(files.source.path(files.paths), files.parsed)
     for problem in files.theme_files.problems { lines.push(problem.text()) }
     (rex.config.apply(files.parsed.config, files.parsed.set, files.state), lines)
 }
 
 priv fn run_open(server: Option<str>, config: Option<str>, app_id: Option<str>) -> u8
     needs {
-        rex.native.Snapshots, rex.native.WindowWakeSys, ui.WindowHost, ui.LinuxHost, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Poll
+        rex.native.Snapshots, rex.native.LuaSys, rex.native.WindowWakeSys, ui.WindowHost, ui.LinuxHost, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Poll
         std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Signals, std.os.Libc, std.tasks.Tasks
     }
 {
-    let paths = Paths.find()
-    if config is .Some(path) { paths.config = path.clone() }
+    let files = Files.open(own_paths(config))
+    for note in files.source.notes() { std.sys.Stdio.eprintln(note) }
     let options: Vec<str> = []
     for option in [("--server", server.clone()), ("--config", config.clone()), ("--app-id", app_id.clone())] {
         if option.1 is .Some(value) { options.append_move([option.0.clone(), value.clone()]) }
     }
-    let known = if server is .Some(_) {
-        let files = Files.open(paths)
-        rex.config.apply(files.parsed.config, files.parsed.set, files.state)
-    } else { rex.config.Config {} }
+    let (known, _) = settled_config(files)
     let endpoint: Option<rex.wire.Endpoint> = try { .Some(find_server(server, known)?) } catch {
         rex.wire.BadEndpoint { why } => {
             std.sys.Stdio.eprintln(why)
@@ -113,7 +120,7 @@ priv fn run_open(server: Option<str>, config: Option<str>, app_id: Option<str>) 
             .None
         }
     }
-    try { run_window(endpoint, paths, app_id ?? "rex-blood", options)? } catch {
+    try { run_window(endpoint, move files, app_id ?? "rex-blood", options)? } catch {
         std.sys.IoError { .. } => {
             std.sys.Stdio.eprintln("The connections couldn't be set up, because this computer has no file descriptors left.")
             1
@@ -130,7 +137,7 @@ fn block_beyond_mark() -> Option<str> needs { std.sys.Env } {
 
 priv fn run_attach(server: Option<str>, config_path: Option<str>, session: Option<str>) -> u8
     needs {
-        rex.native.Snapshots, rex.native.TtySys, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Poll, std.sys.Net, std.sys.Dns
+        rex.native.Snapshots, rex.native.LuaSys, rex.native.TtySys, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Poll, std.sys.Net, std.sys.Dns
         std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Tty, std.os.Libc, std.tasks.Tasks
     }
 {
@@ -138,9 +145,8 @@ priv fn run_attach(server: Option<str>, config_path: Option<str>, session: Optio
         std.sys.Stdio.eprintln("rex-blood attach needs a terminal.")
         return 2
     }
-    let paths = Paths.find()
-    if config_path is .Some(path) { paths.config = path.clone() }
-    let files = Files.open(paths)
+    let files = Files.open(own_paths(config_path))
+    for note in files.source.notes() { std.sys.Stdio.eprintln(note) }
     let (config, problems) = settled_config(files)
     for line in problems { std.sys.Stdio.eprintln(line) }
     let endpoint = try { find_server(server, config)? } catch {

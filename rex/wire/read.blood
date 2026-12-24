@@ -687,6 +687,8 @@ pub fn read_text(v: std.json.Value) -> Text fails { Malformed } {
 /// their number: 500 of them take 5 ms at worst.
 pub const MAX_BINDINGS: u64 = 500
 priv const MAX_SEQUENCE: u64 = 5
+/// For the text of a key, and for the name of a mode.
+priv const MAX_KEY: u64 = 200
 priv const MAX_ACTIONS: u64 = 2000
 priv const MAX_MODES: u64 = 100
 priv const MAX_BLOCKED: u64 = 100
@@ -696,20 +698,22 @@ pub const MAX_CLIENT_ACTIONS: u64 = 500
 /// The answer to `client.keymap`. What is over a limit is left out, the shortcuts that come last in the order to try them.
 pub fn read_keymap(v: std.json.Value) -> Keymap fails { Malformed } {
     let config = need(v, "config")?
-    let diagnostics = read_diagnostics(v)?
-    if count(present(v, "bindings"), "bindings")? > MAX_BINDINGS {
-        diagnostics.push(Diagnostic { severity: .Warning, message: "Only the first $MAX_BINDINGS shortcuts work here, and there are more.", source: "", key: "" })
-    }
     Keymap {
         bindings: read_bindings(v)?
         actions: read_actions(v)?
         modes: read_modes(v)?
-        diagnostics
+        diagnostics: read_diagnostics(v)?
         config_path: need_str(config, "path")?
         config_hash: need_str(config, "hash")?
         instance_id: need_str(config, "instance_id")?
+        is_cut: count(present(v, "bindings"), "bindings")? > MAX_BINDINGS
     }
 }
+
+/// Nothing can press a shortcut without keys, and nobody one that is longer than this.
+priv fn can_be_pressed(keys: Vec<str>) -> bool { !keys.is_empty() && keys.len() <= MAX_SEQUENCE && keys.all({ key => key.len() <= MAX_KEY }) }
+
+priv fn can_be_mode(name: str) -> bool { name.len() <= MAX_KEY && is_mode_name(name) }
 
 priv fn read_bindings(v: std.json.Value) -> Vec<Binding> fails { Malformed } {
     let bindings: Vec<Binding> = []
@@ -717,14 +721,14 @@ priv fn read_bindings(v: std.json.Value) -> Vec<Binding> fails { Malformed } {
     for i in 0..std.num.min(count(list, "bindings")?, MAX_BINDINGS) {
         let binding = at(list, i)?
         let keys = strings(binding, "keys")?
-        // Nothing can press the one, and nobody the other.
-        if keys.is_empty() || keys.len() > MAX_SEQUENCE { continue }
+        let mode = opt_id(binding, "mode")?
+        if !can_be_pressed(keys) || mode is .Some(name) && !can_be_mode(name) { continue }
         bindings.push(Binding {
             keys
             action: need_str(binding, "action")?
             args: json_or(binding, "args", "{}")
-            mode: opt_id(binding, "mode")?
-            source: opt_str(binding, "source")? ?? ""
+            mode
+            source: shortened(opt_str(binding, "source")? ?? "", 1000)
         })
     }
     bindings
@@ -762,10 +766,15 @@ priv fn read_modes(v: std.json.Value) -> Vec<KeyMode> fails { Malformed } {
     let list = present(v, "modes")
     for i in 0..std.num.min(count(list, "modes")?, MAX_MODES) {
         let mode = at(list, i)?
+        let name = need_id(mode, "name")?
+        if !can_be_mode(name) { continue }
         let blocked: Vec<Vec<str>> = []
-        let keys = present(mode, "blocked")
-        for k in 0..std.num.min(count(keys, "blocked")?, MAX_BLOCKED) { blocked.push(string_list(at(keys, k)?, "blocked")?) }
-        modes.push(KeyMode { name: need_id(mode, "name")?, exclusive: opt_bool(mode, "exclusive")?, blocked })
+        let entries = present(mode, "blocked")
+        for k in 0..std.num.min(count(entries, "blocked")?, MAX_BLOCKED) {
+            let keys = string_list(at(entries, k)?, "blocked")?
+            if can_be_pressed(keys) { blocked.push(keys) }
+        }
+        modes.push(KeyMode { name, exclusive: opt_bool(mode, "exclusive")?, blocked })
     }
     modes
 }
@@ -777,13 +786,18 @@ priv fn read_diagnostics(v: std.json.Value) -> Vec<Diagnostic> fails { Malformed
         let item = at(list, i)?
         diagnostics.push(Diagnostic {
             severity: if (opt_str(item, "severity")? ?? "") == "error" { .Error } else { .Warning }
-            message: need_str(item, "message")?
-            source: opt_str(item, "source")? ?? ""
-            key: opt_str(item, "key")? ?? ""
+            message: shortened(need_str(item, "message")?, 4000)
+            source: shortened(opt_str(item, "source")? ?? "", 1000)
+            key: shortened(opt_str(item, "key")? ?? "", 200)
+            action: shortened(opt_str(item, "action")? ?? "", 1000)
+            mode: if opt_id(item, "mode")? is .Some(name) { .Some(shortened(name, MAX_KEY)) } else { .None }
         })
     }
     diagnostics
 }
+
+/// Problems are gone over for each picture that shows them, so what nobody could read is cut off.
+priv fn shortened(text: str, most: u64) -> str { if text.len() <= most { text.clone() } else { text[0..std.text.floor_char_boundary(text, most)].clone() } }
 
 /// An action a server's action asked this client to run next. `args` is JSON text.
 @derive(Eq, Show)

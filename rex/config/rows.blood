@@ -5,8 +5,8 @@ priv struct Fault { at: str, path: str, side: Side, message: str }
 priv struct Row {
     base: str
     table: toml.Value
-    line: u64
-    keys_place: Place
+    /// For the shortcut that it makes.
+    source: str
     faults: Vec<Fault>
 }
 
@@ -103,10 +103,10 @@ priv fn read_shortcut(mut row: Row) -> Shortcut {
         keys,
         action,
         args,
-        mode: row_value<str>(mut row, "mode"),
-        source: "config.toml:${row.line}",
+        mode: row_mode(mut row),
+        source: row.source.clone(),
     }
-    Shortcut { binding, when, place: .Some(row.keys_place) }
+    Shortcut { binding, when }
 }
 
 /// Whether the arguments say `when = "searching"`, which is how Rex Rune spells it for two actions.
@@ -137,8 +137,31 @@ priv fn argument_message(action: str, bad: rex.keys.BadArgument) -> str {
 
 priv fn read_removal(mut row: Row) -> rex.wire.Removal {
     allow_keys(mut row, ["keys", "action", "mode"])
-    rex.wire.Removal { keys: row_keys(mut row), action: row_value<str>(mut row, "action"), mode: row_value<str>(mut row, "mode") }
+    let mode = row_mode(mut row)
+    let is_whole_mode = row.table.get("mode") is .Some(_) && row.table.get("keys") is .None && row.table.get("action") is .None
+    rex.wire.Removal { keys: if is_whole_mode { [] } else { row_keys(mut row) }, action: row_value<str>(mut row, "action"), mode }
 }
+
+priv fn read_mode(mut row: Row, others: Vec<KeyMode>) -> KeyMode {
+    allow_keys(mut row, ["name", "exclusive"])
+    let name = needed_text(mut row, "name")
+    if !name.is_empty() && !rex.wire.is_mode_name(name) {
+        row_fault(mut row, "name", .Value, MODE_NAME)
+    }
+    if others.any({ other => other.name == name }) { row_fault(mut row, "name", .Value, "This mode is there already.") }
+    KeyMode { name, exclusive: row_value<bool>(mut row, "exclusive") ?? false }
+}
+
+priv const MODE_NAME: str = "Use lower-case letters, digits, _ and -."
+
+/// The mode of a shortcut. A server takes none of the shortcuts that come with a name it can't use.
+priv fn row_mode(mut row: Row) -> Option<str> {
+    let mode = row_value<str>(mut row, "mode")?
+    if !rex.wire.is_mode_name(mode) { row_fault(mut row, "mode", .Value, MODE_NAME) }
+    .Some(mode)
+}
+
+priv fn mode_text(mode: KeyMode) -> str { "name = ${quoted(mode.name)}\nexclusive = ${mode.exclusive}\n" }
 
 priv fn row_keys(mut row: Row) -> Vec<str> {
     let .Some(value) = row.table.get("keys") else {
@@ -148,7 +171,7 @@ priv fn row_keys(mut row: Row) -> Vec<str> {
     let keys: Option<Vec<str>> = if value is .Str(text) { split_keys(text) } else { Held.read<Vec<str>>(value, .Any) }
     let chords = keys ?? []
     if Held.bad_item<Vec<str>>(value) is .Some(i) { item_fault(mut row, "keys", i, "Use a key in quotes, such as \"ctrl+b\".") } else if chords.is_empty() {
-        row_fault(mut row, "keys", .Value, "Use a shortcut such as \"alt+t\" or \"ctrl+b > c\", or a list of its steps.")
+        row_fault(mut row, "keys", .Value, "Use a shortcut such as \"alt+t\" or \"ctrl+b > c\".")
     }
     if unusable_chord(chords) is .Some((i, why)) {
         if value is .Array(_) { item_fault(mut row, "keys", i, why) } else { row_fault(mut row, "keys", .Value, why) }
@@ -166,9 +189,15 @@ priv fn unusable_chord(chords: Vec<str>) -> Option<(u64, str)> {
     .None
 }
 
-/// The chords of `ctrl+b > c`. `.None` when one is missing.
+/// The chords of `ctrl+b > c`. `.None` when one is missing. A `>` where a key has to come is that key, as in `alt+>`.
 priv fn split_keys(text: str) -> Option<Vec<str>> {
-    let keys = [chord.trim() for chord in text.split(">")]
+    let keys: Vec<str> = []
+    let chord = ""
+    let pieces = text.split(">")
+    for i in 0..pieces.len() {
+        chord.push(pieces[i].trim())
+        if rex.keys.lacks_key(chord) && i + 1 < pieces.len() { chord.push(">") } else { keys.push(std.mem.replace(mut chord, "")) }
+    }
     if keys.any({ chord => chord.is_empty() }) { .None } else { .Some(keys) }
 }
 
@@ -193,7 +222,7 @@ priv fn shortcut_text(shortcut: Shortcut) -> str {
 }
 
 priv fn removal_text(removal: rex.wire.Removal) -> str {
-    let text = keys_line(removal.keys)
+    let text = if removal.keys.is_empty() { "" } else { keys_line(removal.keys) }
     if removal.action is .Some(action) { text.push("action = ${quoted(action)}\n") }
     if removal.mode is .Some(mode) { text.push("mode = ${quoted(mode)}\n") }
     text
