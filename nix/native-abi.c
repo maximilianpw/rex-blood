@@ -1,5 +1,5 @@
-// What rex/native says about the libraries it calls, against their headers. nix/checks.nix makes a macro
-// REX_NAME of every `priv const NAME: i32` there.
+// Blood trusts what rex/native says about C, so this compares it with the headers. nix/checks.nix makes a
+// macro REX_NAME of every `priv const NAME: i32` there.
 #include <ghostty/vt.h>
 #include <lauxlib.h>
 #include <lua.h>
@@ -63,8 +63,8 @@ _Static_assert(sizeof(GhosttyTerminalModeConfig) == 4 && offsetof(GhosttyTermina
 _Static_assert(sizeof(GhosttyColorRgb) == 3 && sizeof(size_t) == 8 && sizeof(GhosttyRow) == 8, "sizes");
 _Static_assert(LUA_VERSION_NUM == 501, "rex/native/lua_prelude.blood is written for Lua 5.1");
 
-// As rex/native/wake.blood and lua.blood declare them. The compiler refuses them if a header says something else.
-// A pointer to a Lua state is a `u64` there, and a `[u8]` is an address and a length.
+// The functions that rex/native/wake.blood and lua.blood declare. The compiler refuses one that a header declares
+// otherwise. There, a pointer is a `u64`, and a `[u8]` is an address and a length.
 uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods, int64_t a, int64_t b);
 lua_State *lua_newstate(lua_Alloc alloc, void *used);
 void *rex_lua_alloc(void *used, void *at, size_t had, size_t wanted);

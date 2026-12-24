@@ -39,7 +39,6 @@ let
     foreground = #d0d8e0
   '';
 
-  # Succeeds when the module's files can't be built, with `message` in what the build says.
   refusing =
     message: options:
     pkgs.testers.testBuildFailure' {
@@ -47,7 +46,7 @@ let
       expectedBuilderLogEntries = [ message ];
     };
 
-  # The module alone, for what it says about settings that it refuses.
+  # Without Home Manager, which throws when an assertion fails.
   refused = pkgs.lib.evalModules {
     specialArgs = { inherit pkgs; };
     modules = [
@@ -85,13 +84,12 @@ in
 
   check = run "check" "blood check rex";
 
-  # Advice counts too, but doesn't change the exit status.
+  # `blood lint` succeeds even when it has advice.
   lint = run "lint" ''
     blood lint rex | tee lint.log
     grep -q '^ok: 0 lint findings' lint.log
   '';
 
-  # Blood trusts what rex.native says about C. This compares it with the headers.
   native-abi = run "native-abi" ''
     {
       sed -nE 's/^priv const ([A-Z_]+): i32 = (.+)$/#define REX_\1 (\2)/p' rex/native/*.blood
@@ -105,8 +103,8 @@ in
       grep -q ' picked=[1-9]' test.log
     '').overrideAttrs
       {
-        # pkg/ui draws a window that isn't shown with this software GPU, and asks fontconfig for a font
-        # called "monospace", which only fontconfig's own rules turn into a monospaced one.
+        # A software GPU draws the windows, which are never shown. Only fontconfig's own rules turn
+        # "monospace" into a font.
         VK_DRIVER_FILES = "${pkgs.mesa}/share/vulkan/icd.d/lvp_icd.x86_64.json";
         FONTCONFIG_FILE = pkgs.makeFontsConf {
           fontDirectories = [ pkgs.dejavu_fonts ];
@@ -181,7 +179,7 @@ in
       package = null;
       lua = pkgs.linkFarm "lua-in-a-folder" { "init.lua/init.lua" = ../docs/examples/init.lua; };
     };
-    # Both examples are in there, and only config.toml would be read.
+    # The examples are one config.toml and one init.lua, and only the first would be read.
     both-files = refusing "rex-blood can't use all of programs.rex-blood's config" {
       lua = ../docs/examples;
     };

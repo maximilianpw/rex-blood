@@ -55,7 +55,7 @@ stdenv.mkDerivation {
     install -Dm755 rex-blood -t $out/bin
     install -Dm644 ${./rex-blood.svg} $out/share/icons/hicolor/scalable/apps/rex-blood.svg
 
-    # The window's own font and the default one of the terminal. rex-blood looks for them here.
+    # rex-blood looks here for the fonts of its window and of terminals.
     install -Dm644 ${inter}/share/fonts/truetype/InterVariable.ttf -t $out/share/rex-blood/fonts
     ln -s ${maple-mono.NF}/share/fonts/truetype $out/share/rex-blood/fonts/maple-mono
 
@@ -78,7 +78,6 @@ stdenv.mkDerivation {
       exec = "rex-blood";
       terminal = false;
       icon = "rex-blood";
-      # X11 takes it from the program's file name, Wayland from the title the window opens with.
       startupWMClass = "rex-blood";
       categories = [
         "System"
