@@ -1,0 +1,170 @@
+namespace rex.config
+
+@derive(Copy)
+enum Limits { Any, Between { least: f64, most: f64 } }
+
+trait SettingValue {
+    /// Completes the sentence "Use ...".
+    fn accepts(limits: Limits) -> str
+    fn read(value: toml.Value, limits: Limits) -> Option<Self>
+    fn written(value: Self) -> Option<toml.Value>
+    fn bad_item(_value: toml.Value) -> Option<u64> { .None }
+}
+
+impl SettingValue for bool {
+    fn accepts(_limits: Limits) -> str { "true or false" }
+    fn read(value: toml.Value, _limits: Limits) -> Option<bool> { if value is .Bool(on) { .Some(on) } else { .None } }
+    fn written(value: bool) -> Option<toml.Value> { .Some(.Bool(value)) }
+}
+
+impl SettingValue for str {
+    fn accepts(_limits: Limits) -> str { "text in quotes that isn't empty" }
+    fn read(value: toml.Value, _limits: Limits) -> Option<str> { if value is .Str(text) { not_empty(text) } else { .None } }
+    fn written(value: str) -> Option<toml.Value> { .Some(.Str(value.clone())) }
+}
+
+fn not_empty(text: str) -> Option<str> {
+    let trimmed = text.trim()
+    if trimmed.is_empty() { .None } else { .Some(trimmed) }
+}
+
+impl SettingValue for f64 {
+    fn accepts(limits: Limits) -> str { "a number${range(limits)}" }
+    fn read(value: toml.Value, limits: Limits) -> Option<f64> {
+        let number = match value {
+            .Int(whole) => whole.to_f64()
+            .Float(number) => number
+            .Str(_) | .Bool(_) | .DateTime { .. } | .Array(_) | .Table(_) => return .None
+        }
+        if limits.allow(number) { .Some(number) } else { .None }
+    }
+    fn written(value: f64) -> Option<toml.Value> { .Some(.Float(value)) }
+}
+
+impl SettingValue for u32 {
+    fn accepts(limits: Limits) -> str { "a whole number${range(limits)}" }
+    fn read(value: toml.Value, limits: Limits) -> Option<u32> {
+        let number = SettingValue.read<f64>(value, limits)?
+        if number < 0.0 || number > std.u32.MAX_U64.to_f64() || std.f64.round(number) != number { return .None }
+        .Some(number.to_u32())
+    }
+    fn written(value: u32) -> Option<toml.Value> { .Some(.Int(value.to_i64())) }
+}
+
+priv fn Limits.allow(limits: Limits, number: f64) -> bool {
+    match limits {
+        .Any => true
+        .Between { least, most } => number >= least && number <= most
+    }
+}
+
+priv fn range(limits: Limits) -> str {
+    match limits {
+        .Any => ""
+        .Between { least, most } => " from ${rex.keys.short_number(least)} to ${rex.keys.short_number(most)}"
+    }
+}
+
+impl SettingValue for Vec<str> {
+    fn accepts(_limits: Limits) -> str { "a list of text in quotes" }
+    fn read(value: toml.Value, limits: Limits) -> Option<Vec<str>> {
+        let .Array(items) = value else { return .None }
+        let texts: Vec<str> = []
+        for item in items { texts.push(SettingValue.read<str>(item, limits)?) }
+        .Some(texts)
+    }
+    fn written(value: Vec<str>) -> Option<toml.Value> { .Some(.Array([.Str(text.clone()) for text in value])) }
+    fn bad_item(value: toml.Value) -> Option<u64> {
+        let .Array(items) = value else { return .None }
+        items.find_index { item => SettingValue.read<str>(item, .Any) is .None }
+    }
+}
+
+impl<T: SettingValue> SettingValue for Option<T> {
+    fn accepts(limits: Limits) -> str { SettingValue.accepts<T>(limits) }
+    fn read(value: toml.Value, limits: Limits) -> Option<Option<T>> { .Some(.Some(SettingValue.read<T>(value, limits)?)) }
+    fn written(value: Option<T>) -> Option<toml.Value> { if value is .Some(held) { SettingValue.written(held) } else { .None } }
+    fn bad_item(value: toml.Value) -> Option<u64> { SettingValue.bad_item<T>(value) }
+}
+
+impl SettingValue for TerminalTheme {
+    fn accepts(_limits: Limits) -> str { "\"follow_window\", \"follow_server\" or a theme's name" }
+    fn read(value: toml.Value, limits: Limits) -> Option<TerminalTheme> {
+        let name = SettingValue.read<str>(value, limits)?
+        .Some(match name.replace("-", "_") {
+            "follow_window" => .FollowWindow
+            "follow_server" => .FollowServer
+            _ => .Named(name)
+        })
+    }
+    fn written(value: TerminalTheme) -> Option<toml.Value> {
+        .Some(.Str(match value {
+            .FollowWindow => "follow_window"
+            .FollowServer => "follow_server"
+            .Named(name) => name.clone()
+        }))
+    }
+}
+
+impl SettingValue for NewTabDirectory {
+    fn accepts(_limits: Limits) -> str { "\"inherit\", \"home\" or a folder's whole path, such as \"~/src\"" }
+    fn read(value: toml.Value, limits: Limits) -> Option<NewTabDirectory> {
+        let text = SettingValue.read<str>(value, limits)?
+        match text {
+            "inherit" => .Some(.Inherit)
+            "home" => .Some(.Home)
+            _ => if folder_problem(text).is_empty() { .Some(.Folder(text)) } else { .None }
+        }
+    }
+    fn written(value: NewTabDirectory) -> Option<toml.Value> {
+        .Some(.Str(match value {
+            .Inherit => "inherit"
+            .Home => "home"
+            .Folder(path) => path.clone()
+        }))
+    }
+}
+
+priv const LONGEST_LINUX_PATH_BYTES: u64 = 4095
+
+pub fn folder_problem(path: str) -> str {
+    if !path.starts_with("/") && !path.starts_with("~/") && path != "~" {
+        return "Type the whole path, which begins with / or ~/."
+    }
+    if path.len() > LONGEST_LINUX_PATH_BYTES { return "This path is too long." }
+    for c in path.chars() {
+        if rex.keys.is_control(c) { return "A path can't have line breaks or other control characters." }
+    }
+    ""
+}
+
+impl SettingValue for UndoClose {
+    fn accepts(_limits: Limits) -> str { "\"off\", or a time in seconds or minutes from \"1s\" to \"10m\"" }
+    fn read(value: toml.Value, _limits: Limits) -> Option<UndoClose> {
+        let .Str(text) = value else { return .None }
+        let time = text.trim()
+        if time == "off" { return .Some(.Off) }
+        let unit: u64 = if time.ends_with("s") { 1 } else if time.ends_with("m") { 60 } else { return .None }
+        let digits = time[0..time.len() - 1]
+        if digits.len() > 4 || std.text.skip_bytes(digits, 0, std.text.is_ascii_digit) != digits.len() { return .None }
+        let seconds = (std.num.parse_u64(digits) ?? 0) * unit
+        if seconds == 0 || seconds > LONGEST_UNDO_SECONDS.to_u64() { .None } else { .Some(.Seconds(seconds.to_u32())) }
+    }
+    fn written(value: UndoClose) -> Option<toml.Value> {
+        .Some(.Str(match value {
+            .Off => "off"
+            .Seconds(seconds) => if seconds % 60 == 0 { "${seconds / 60}m" } else { "${seconds}s" }
+        }))
+    }
+}
+
+/// People may write a hyphen for an underscore.
+fn read_choice<T: std.FromName>(value: toml.Value) -> Option<T> {
+    if value is .Str(text) { std.FromName.from_name<T>(text.trim().replace("-", "_")) } else { .None }
+}
+
+fn choices_of<T: std.Name + std.Variants>() -> str {
+    let names = ["\"${choice.name()}\"" for choice in std.Variants.values<T>()]
+    let last = names.pop() ?? ""
+    "${std.text.join(names, ", ")} or $last"
+}

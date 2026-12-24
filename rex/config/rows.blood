@@ -1,186 +1,137 @@
 namespace rex.config
 
-priv struct Fault { at: str, path: str, side: Side, message: str }
-
-priv struct Row {
+struct Row {
     base: str
     table: toml.Value
-    /// For the shortcut that it makes.
     source: str
-    faults: Vec<Fault>
+    faults: Vec<Fault> = []
 }
 
-priv fn row_fault(mut row: Row, key: str, side: Side, message: str) {
-    let path = joined(row.base, key)
-    row.faults.push(Fault { at: path.clone(), path, side, message: message.clone() })
+priv struct Fault { at: str, path: str, side: Side, message: str }
+
+fn rows<T>(
+    mut w: Walk,
+    path: str,
+    mut list: Vec<T>,
+    about: str,
+    read: (mut Row, Vec<T>) -> T from {},
+    written: T -> str from {},
+) {
+    let accepts = "a list of tables, each under [[$path]]"
+    // Nobody writes a config of a single call to a file, and this would go over the whole list again for each.
+    let shown: Vec<str> = if w.is_lua() { [] } else { [written(item) for item in list] }
+    w.visited.push(Visited { path: path.clone(), accepts: accepts.clone(), about: about.clone(), rows: shown })
+    let .Some(value) = value_at(w.root, path) else { return }
+    w.set.push(path.clone())
+    let .Array(items) = value else { return w.report(path, .Value, "Use $accepts.") }
+    // TOML has the whole list, and a call in Lua adds to it.
+    if !w.is_lua() { list.clear() }
+    for i in 0..items.len() {
+        let base = "$path[$i]"
+        if !(items[i] is .Table(_)) {
+            w.report(base, .Value, "Use $accepts.")
+            continue
+        }
+        let row = Row { base, table: items[i].clone(), source: source_at(w.places.find(base, .Key)) }
+        let item = read(mut row, list)
+        // Half a shortcut can do something else than was meant, so one with a mistake is left out whole.
+        if row.faults.is_empty() { list.push(item) }
+        for fault in row.faults { w.report_at(fault.at, fault.path, fault.side, fault.message) }
+    }
 }
 
-/// About one item of the list at `key`.
-priv fn item_fault(mut row: Row, key: str, item: u64, message: str) {
-    let path = "${joined(row.base, key)}[$item]"
-    row.faults.push(Fault { at: path.clone(), path, side: .Value, message: message.clone() })
+priv fn source_at(place: Place) -> str {
+    let file = if place.file.is_empty() { "config.toml" } else { place.file }
+    if file.starts_with("/") { "$file:${place.line}" } else { "${rex.keys.OWN_FILES}$file:${place.line}" }
 }
 
-priv fn allow_keys(mut row: Row, known: Vec<str>) {
+fn Row.path_of(row: Row, key: str) -> str { child_path(row.base, key) }
+
+fn Row.has(row: Row, key: str) -> bool { row.table.get(key) is .Some(_) }
+
+fn Row.fault(mut row: Row, key: str, side: Side, message: str) {
+    let path = row.path_of(key)
+    row.fault_at(path, path, side, message)
+}
+
+fn Row.item_fault(mut row: Row, key: str, item: u64, message: str) {
+    let path = "${row.path_of(key)}[$item]"
+    row.fault_at(path, path, .Value, message)
+}
+
+priv fn Row.missing(mut row: Row, key: str) { row.fault_at(row.base, row.path_of(key), .Key, "Add $key.") }
+
+fn Row.fault_at(mut row: Row, at: str, path: str, side: Side, message: str) {
+    row.faults.push(Fault { at: at.clone(), path: path.clone(), side, message: message.clone() })
+}
+
+fn Row.allow(mut row: Row, known: Vec<str>) {
     let .Table(entries) = row.table.clone() else { return }
     for entry in entries {
         if !known.contains(entry.key) {
-            row_fault(mut row, entry.key, .Key, "There is no such setting.${suggestion(entry.key, known)}")
+            row.fault(entry.key, .Key, "There is no such setting.${suggestion(entry.key, known)}")
         }
     }
 }
 
-priv fn row_value<T: Held>(mut row: Row, key: str) -> Option<T> {
-    let .Some(value) = row.table.get(key) else { return .None }
-    let held = Held.read<T>(value, .Any)
-    if held is .None { row_fault(mut row, key, .Value, "Use ${Held.accepts<T>(.Any)}.") }
-    held
+fn row_value<T: SettingValue>(mut row: Row, key: str) -> Option<T> {
+    let given = row.table.get(key)?
+    let value = SettingValue.read<T>(given, .Any)
+    if value is .None { row.fault(key, .Value, "Use ${SettingValue.accepts<T>(.Any)}.") }
+    value
 }
 
-priv fn needed_text(mut row: Row, key: str) -> str {
-    if row.table.get(key) is .None { missing_key(mut row, key) }
+fn Row.needed_text(mut row: Row, key: str) -> str {
+    if !row.has(key) { row.missing(key) }
     row_value<str>(mut row, key) ?? ""
 }
 
-/// One spelling for each server.
-priv fn needed_address(mut row: Row, key: str) -> str {
-    let text = needed_text(mut row, key)
+fn Row.needed_address(mut row: Row, key: str) -> str {
+    let text = row.needed_text(key)
     if text.is_empty() { return text }
     try { rex.wire.Endpoint.parse(text)?.format() } catch {
         rex.wire.BadEndpoint { why } => {
-            row_fault(mut row, key, .Value, why)
+            row.fault(key, .Value, why)
             ""
         }
     }
 }
 
-priv fn missing_key(mut row: Row, key: str) {
-    row.faults.push(Fault { at: row.base.clone(), path: joined(row.base, key), side: .Key, message: "Add $key." })
-}
+const MODE_NAME: str = "Use lower-case letters, digits, _ and -."
 
-priv fn read_host(mut row: Row, others: Vec<Host>) -> Host {
-    allow_keys(mut row, ["name", "address", "remote_control"])
-    let name = needed_text(mut row, "name")
-    let address = needed_address(mut row, "address")
-    if others.any({ other => other.address == address }) {
-        row_fault(mut row, "address", .Value, "Another host has this address already.")
-    }
-    Host { name, address, remote_control: row_value<bool>(mut row, "remote_control") ?? false }
-}
-
-priv fn host_text(host: Host) -> str {
-    let text = "name = ${quoted(host.name)}\naddress = ${quoted(host.address)}\n"
-    if host.remote_control { text.push("remote_control = true\n") }
-    text
-}
-
-priv fn read_shortcut(mut row: Row) -> Shortcut {
-    allow_keys(mut row, ["keys", "action", "args", "when", "mode"])
-    let keys = row_keys(mut row)
-    let action = needed_text(mut row, "action")
-    let when = When.Always
-    if row.table.get("when") is .Some(value) {
-        match read_word<When>(value) {
-            .Some(word) => when = word,
-            .None => row_fault(mut row, "when", .Value, "Use ${either([Word.word(word) for word in Word.all<When>()])}."),
-        }
-    }
-    let args: Vec<toml.Entry> = []
-    if row.table.get("args") is .Some(value) {
-        if value is .Table(entries) && fits_json(value) {
-            args = entries.clone()
-        } else {
-            row_fault(mut row, "args", .Value, "Use a table of text, numbers, true, false and lists, such as { index = 1 }.")
-        }
-    }
-    if says_when(action, args) {
-        when = .Searching
-        args.retain { entry => entry.key != "when" }
-    }
-    let args = toml.encode_json(.Table(args), false)
-    if !row.faults.any({ fault => fault.path == joined(row.base, "args") }) { check_arguments(mut row, action, args) }
-    let binding = rex.wire.Binding {
-        keys,
-        action,
-        args,
-        mode: row_mode(mut row),
-        source: row.source.clone(),
-    }
-    Shortcut { binding, when }
-}
-
-/// Whether the arguments say `when = "searching"`, which is how Rex Rune spells it for two actions.
-priv fn says_when(action: str, args: Vec<toml.Entry>) -> bool {
-    rex.keys.takes_when_as_argument(action) && args.any { entry => entry.key == "when" && entry.value is .Str(word) && word == "searching" }
-}
-
-priv fn check_arguments(mut row: Row, action: str, args_json: str) {
-    let args = joined(row.base, "args")
-    for bad in rex.keys.bad_arguments(action, args_json) {
-        let path = joined(args, bad.name)
-        let at = match bad.why {
-            .Missing => if row.table.get("args") is .Some(_) { args.clone() } else { row.base.clone() },
-            _ => path.clone(),
-        }
-        let side: Side = if bad.why is .Unfit { .. } { .Value } else { .Key }
-        row.faults.push(Fault { at, path, side, message: argument_message(action, bad) })
-    }
-}
-
-priv fn argument_message(action: str, bad: rex.keys.BadArgument) -> str {
-    match bad.why {
-        .Missing => "Add ${bad.name}.",
-        .Unknown { known } => if known.is_empty() { "$action takes no arguments." } else { "$action has no such argument.${suggestion(bad.name, known)}" },
-        .Unfit { accepts } => "Use $accepts.",
-    }
-}
-
-priv fn read_removal(mut row: Row) -> rex.wire.Removal {
-    allow_keys(mut row, ["keys", "action", "mode"])
-    let mode = row_mode(mut row)
-    let is_whole_mode = row.table.get("mode") is .Some(_) && row.table.get("keys") is .None && row.table.get("action") is .None
-    rex.wire.Removal { keys: if is_whole_mode { [] } else { row_keys(mut row) }, action: row_value<str>(mut row, "action"), mode }
-}
-
-priv fn read_mode(mut row: Row, others: Vec<KeyMode>) -> KeyMode {
-    allow_keys(mut row, ["name", "exclusive"])
-    let name = needed_text(mut row, "name")
-    if !name.is_empty() && !rex.wire.is_mode_name(name) {
-        row_fault(mut row, "name", .Value, MODE_NAME)
-    }
-    if others.any({ other => other.name == name }) { row_fault(mut row, "name", .Value, "This mode is there already.") }
-    KeyMode { name, exclusive: row_value<bool>(mut row, "exclusive") ?? false }
-}
-
-priv const MODE_NAME: str = "Use lower-case letters, digits, _ and -."
-
-/// The mode of a shortcut. A server takes none of the shortcuts that come with a name it can't use.
-priv fn row_mode(mut row: Row) -> Option<str> {
+/// A server takes none of the shortcuts that come with a name it can't use.
+fn Row.mode(mut row: Row) -> Option<str> {
     let mode = row_value<str>(mut row, "mode")?
-    if !rex.wire.is_mode_name(mode) { row_fault(mut row, "mode", .Value, MODE_NAME) }
+    if !rex.wire.is_mode_name(mode) { row.fault("mode", .Value, MODE_NAME) }
     .Some(mode)
 }
 
-priv fn mode_text(mode: KeyMode) -> str { "name = ${quoted(mode.name)}\nexclusive = ${mode.exclusive}\n" }
+fn Row.args(mut row: Row) -> Vec<toml.Entry> {
+    let .Some(value) = row.table.get("args") else { return [] }
+    if value is .Table(entries) && fits_json(value) { return entries.clone() }
+    row.fault("args", .Value, "Use a table of text, numbers, true, false and lists, such as { index = 1 }.")
+    []
+}
 
-priv fn row_keys(mut row: Row) -> Vec<str> {
+fn Row.keys(mut row: Row) -> Vec<str> {
     let .Some(value) = row.table.get("keys") else {
-        missing_key(mut row, "keys")
+        row.missing("keys")
         return []
     }
-    let keys: Option<Vec<str>> = if value is .Str(text) { split_keys(text) } else { Held.read<Vec<str>>(value, .Any) }
+    let keys: Option<Vec<str>> = if value is .Str(text) { split_keys(text) } else { SettingValue.read<Vec<str>>(value, .Any) }
     let chords = keys ?? []
-    if Held.bad_item<Vec<str>>(value) is .Some(i) { item_fault(mut row, "keys", i, "Use a key in quotes, such as \"ctrl+b\".") } else if chords.is_empty() {
-        row_fault(mut row, "keys", .Value, "Use a shortcut such as \"alt+t\" or \"ctrl+b > c\".")
+    if SettingValue.bad_item<Vec<str>>(value) is .Some(i) {
+        row.item_fault("keys", i, "Use a key in quotes, such as \"ctrl+b\".")
+    } else if chords.is_empty() {
+        row.fault("keys", .Value, "Use a shortcut such as \"alt+t\" or \"ctrl+b > c\".")
     }
     if unusable_chord(chords) is .Some((i, why)) {
-        if value is .Array(_) { item_fault(mut row, "keys", i, why) } else { row_fault(mut row, "keys", .Value, why) }
+        if value is .Array(_) { row.item_fault("keys", i, why) } else { row.fault("keys", .Value, why) }
     }
     chords
 }
 
-/// The first chord that isn't a key and a sentence about it, or `.None` when all of them are.
-priv fn unusable_chord(chords: Vec<str>) -> Option<(u64, str)> {
+fn unusable_chord(chords: Vec<str>) -> Option<(u64, str)> {
     for i in 0..chords.len() {
         if (try rex.keys.Chord.parse(chords[i])) is .Err(error) {
             return .Some((i, "\"${chords[i]}\" can't be used, because ${error.message()}."))
@@ -189,46 +140,35 @@ priv fn unusable_chord(chords: Vec<str>) -> Option<(u64, str)> {
     .None
 }
 
-/// The chords of `ctrl+b > c`. `.None` when one is missing. A `>` where a key has to come is that key, as in `alt+>`.
-priv fn split_keys(text: str) -> Option<Vec<str>> {
+/// `.None` when a chord is missing. A `>` where a key has to come is that key, as in `alt+>`.
+fn split_keys(text: str) -> Option<Vec<str>> {
     let keys: Vec<str> = []
     let chord = ""
     let pieces = text.split(">")
     for i in 0..pieces.len() {
         chord.push(pieces[i].trim())
-        if rex.keys.lacks_key(chord) && i + 1 < pieces.len() { chord.push(">") } else { keys.push(std.mem.replace(mut chord, "")) }
+        if rex.keys.lacks_key(chord) && i + 1 < pieces.len() {
+            chord.push(">")
+        } else {
+            keys.push(std.mem.replace(mut chord, ""))
+        }
     }
-    if keys.any({ chord => chord.is_empty() }) { .None } else { .Some(keys) }
+    if keys.contains("") { .None } else { .Some(keys) }
 }
 
-priv fn keys_line(keys: Vec<str>) -> str {
+fn args_line(args_json: str) -> str {
+    let args = value_from_json(args_json)
+    if args is .Some(.Table(entries)) && entries.is_empty() { return "" }
+    if args is .Some(value) { "${entry_text("args", value)}\n" } else { "" }
+}
+
+fn mode_line(mode: Option<str>) -> str { if mode is .Some(name) { "mode = ${quoted(name)}\n" } else { "" } }
+
+fn keys_line(keys: Vec<str>) -> str {
     let value: toml.Value = if keys.any({ chord => chord.contains(">") }) {
         .Array([.Str(chord.clone()) for chord in keys])
     } else {
         .Str(std.text.join(keys, " > "))
     }
     "${entry_text("keys", value)}\n"
-}
-
-priv fn shortcut_text(shortcut: Shortcut) -> str {
-    let binding = shortcut.binding
-    let text = "${keys_line(binding.keys)}action = ${quoted(binding.action)}\n"
-    if args_from_json(binding.args) is .Some(args) && !(args is .Table(entries) && entries.is_empty()) {
-        text.push("${entry_text("args", args)}\n")
-    }
-    if shortcut.when is .Searching { text.push("when = \"searching\"\n") }
-    if binding.mode is .Some(mode) { text.push("mode = ${quoted(mode)}\n") }
-    text
-}
-
-priv fn removal_text(removal: rex.wire.Removal) -> str {
-    let text = if removal.keys.is_empty() { "" } else { keys_line(removal.keys) }
-    if removal.action is .Some(action) { text.push("action = ${quoted(action)}\n") }
-    if removal.mode is .Some(mode) { text.push("mode = ${quoted(mode)}\n") }
-    text
-}
-
-priv fn args_from_json(text: str) -> Option<toml.Value> {
-    let value = try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => return .None }
-    toml_from_json(value)
 }

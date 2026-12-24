@@ -1,0 +1,54 @@
+namespace rex.config
+
+priv fn chords(text: str) -> Vec<str> { if text.is_empty() { [] } else { text.split(" ") } }
+
+priv fn change(action: str, from: str, to: str) -> ShortcutChange {
+    ShortcutChange { action: action.clone(), from: chords(from), to: chords(to) }
+}
+
+test "a changed shortcut takes its keys from another one, and both can be taken back" {
+    let state = State {}
+    state.change_shortcut(change("client.tab.new", "alt+t", "ctrl+shift+y"))
+    state.change_shortcut(change("client.close", "alt+w", "ctrl+shift+y"))
+    assert state.shortcuts == [change("client.tab.new", "alt+t", ""), change("client.close", "alt+w", "ctrl+shift+y")]
+    state.change_shortcut(change("client.close", "alt+w", "ctrl+b x"))
+    state.restore_shortcut(change("client.tab.new", "Alt+T", ""))
+    assert state.shortcuts == [change("client.close", "alt+w", "ctrl+b x")]
+    state.change_shortcut(change("client.close", "alt+w", "alt+w"))
+    state.change_shortcut(change("client.notices", "", "f6"))
+    state.change_shortcut(change("client.notices", "", ""))
+    assert state.shortcuts.is_empty()
+}
+
+test "shortcuts changed in the app are above Rex's own and below the file's" {
+    let parsed = parse("shortcuts.bindings = [{ keys = \"alt+t\", action = \"pane.zoom\" }]")?
+    let state = State {}
+    state.change_shortcut(change("client.tab.new", "alt+t", "ctrl+b c"))
+    state.change_shortcut(change("client.close", "", "alt+t"))
+    let layers = apply(parsed.config, parsed.set, state).shortcuts.layers()
+    assert [layer.name.clone() for layer in layers] == [APP_LAYER, rex.keys.OWN_LAYER]
+    assert layers[0].removals == [rex.wire.Removal { keys: ["alt+t"], action: .Some("client.tab.new") }]
+    let base = rex.wire.KeyLayer { name: "linux", bindings: [rex.wire.Binding { keys: ["alt+t"], action: "client.tab.new" }], removals: [] }
+    let keymap = rex.keys.resolve_locally([base], layers[..])
+    assert [(binding.action.clone(), std.text.join(binding.keys, " "), binding.source.clone()) for binding in keymap.bindings] == [
+        ("pane.zoom", "alt+t", rex.keys.OWN_LAYER), ("client.close", "alt+t", APP_LAYER), ("client.tab.new", "ctrl+b c", APP_LAYER)
+    ]
+}
+
+test "two windows change different shortcuts, and the later one wins the same" {
+    let before = State { shortcuts: [change("a", "f1", "f2"), change("b", "f3", "f4")] }
+    let theirs = State { shortcuts: [change("b", "f3", "f9"), change("c", "", "f5")] }
+    let after = State { shortcuts: [change("a", "f1", "f5"), change("b", "f3", "f4")] }
+    assert theirs.with_changes(before, after).shortcuts == [change("a", "f1", "f5"), change("b", "f3", "f9")]
+}
+
+test "a changed shortcut with a mistake is left out" {
+    let read = read_state("[[shortcuts.changed]]\naction = \"client.close\"\nto = [\"hyper+x\"]\n[[shortcuts.changed]]\naction = \"client.close\"\nto = [\"f6\"]\n")
+    assert read.state.shortcuts == [change("client.close", "", "f6")] && read.problems.len() == 1
+}
+
+test "a changed shortcut in a mode that no server would take is left out" {
+    let read = read_state("[[shortcuts.changed]]\naction = \"pane.zoom\"\nmode = \"a/b\"\nto = [\"h\"]\n[[shortcuts.changed]]\naction = \"pane.zoom\"\nto = [\"f6\"]\n")
+    assert [change.to.clone() for change in read.state.shortcuts] == [["f6"]]
+    assert [problem.path.clone() for problem in read.problems] == ["shortcuts.changed[0].mode"]
+}

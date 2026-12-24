@@ -1,151 +1,52 @@
 namespace rex.config
 
-/// A config file as read. `Parsed {}` is rex-blood without a file.
+/// One row of the table in `docs/config.md`.
 @derive(Eq, Show)
-pub struct Parsed {
-    pub config: Config = Config {}
-    /// The settings the file gives, such as `font.size` and `hosts`, right or wrong. Also a table's
-    /// name, such as `font`, when the file has something else there.
-    pub set: Vec<str> = []
-    /// In the order of the file.
-    pub problems: Vec<Problem> = []
-    pub theme_places: ThemePlaces = ThemePlaces {}
+pub struct Setting {
+    pub path: str
+    pub accepts: str
+    pub default: Option<str>
+    pub about: str
 }
 
-/// Where the file names its themes, for whoever knows which themes there are. `.None` when it
-/// doesn't, or not in a way that can be read.
-@derive(Eq, Show)
-pub struct ThemePlaces {
-    pub dark: Option<Place> = .None
-    pub light: Option<Place> = .None
-    pub terminal: Option<Place> = .None
+pub fn settings() -> Vec<Setting> {
+    let w = walk_over(Config {})
+    [
+        Setting {
+            path: setting.path.clone()
+            accepts: setting.accepts.clone()
+            default: setting.text()
+            about: setting.about.clone()
+        }
+        for setting in w.visited
+    ]
 }
 
-pub fn parse(text: str) -> Parsed fails { SyntaxError } { read_over(Parsed {}, Config {}, text)? }
-
-/// Reads a file that has changed. `last` is the file as read before, and `in_force` what the app went by
-/// until now, whoever set it. A setting with a mistake keeps its value from `in_force`. While a host or a
-/// shortcut has a mistake, those in `last` stay. Text that isn't TOML is as good as a file that can't be
-/// read, see `hold`.
-pub fn reload(last: Parsed, in_force: Config, text: str) -> Parsed {
-    try { read_over(last, in_force, text)? } catch {
-        SyntaxError { line, column, message } => hold(last, in_force, Problem { line, column, path: "", message })
-    }
+fn text_without_defaults(config: Config) -> str {
+    let defaults = walk_over(Config {}).visited
+    let settings = walk_over(config).visited
+    file_text([settings[i].clone() for i in 0..settings.len() if settings[i].text() != defaults[i].text() || settings[i].rows != defaults[i].rows])
 }
 
-/// For a file that can't be read at all: it goes on giving what it gave, at the values in force.
-pub fn hold(last: Parsed, in_force: Config, move problem: Problem) -> Parsed {
-    let kept = last.clone()
-    put_values(mut kept.config, [valued.clone() for valued in values_of(in_force) if is_managed(last.set, valued.path)])
-    kept.problems = [problem]
-    kept
-}
-
-/// Every setting that has a value, leaving out lists of tables.
-priv fn values_of(config: Config) -> Vec<Valued> {
-    let w = idle_walk()
+fn walk_over(config: Config) -> Walk {
+    let w = empty_walk()
     let shown = config.clone()
     walk_config(mut w, mut shown)
-    w.values
+    w
 }
 
-priv fn read_over(last: Parsed, in_force: Config, text: str) -> Parsed fails { SyntaxError } {
-    let w = open_walk(text)?
-    let config = Config {}
-    walk_config(mut w, mut config)
-    report_unknown(mut w)
-    settled(move w, move config, last, in_force)
-}
+const FONT_SIZE: Limits = .Between { least: 8.0, most: 48.0 }
+const WEIGHT: Limits = .Between { least: 1.0, most: 1000.0 }
+const LINE_HEIGHT: Limits = .Between { least: 0.8, most: 2.0 }
+const OPACITY: Limits = .Between { least: 0.0, most: 1.0 }
+const SIDEBAR_WIDTH: Limits = .Between { least: 200.0, most: 360.0 }
+const ICON_COUNT: Limits = .Between { least: 0.0, most: 5.0 }
+const PADDING: Limits = .Between { least: 0.0, most: 32.0 }
+const FADED: Limits = .Between { least: 0.2, most: 1.0 }
+const SCROLL: Limits = .Between { least: 0.25, most: 5.0 }
+const THICKNESS: Limits = .Between { least: 0.5, most: 3.0 }
 
-/// The config of a whole walk, with what was there before in place of what it couldn't read.
-priv fn settled(move w: Walk, move config: Config, last: Parsed, in_force: Config) -> Parsed {
-    put_values(mut config, [valued.clone() for valued in values_of(in_force) if has_mistake(w, valued.path) && place_of(w, valued.path) is .None])
-    keep_lists(mut w, mut config, last.config.clone())
-    let theme_places = ThemePlaces {
-        dark: place_of(w, "appearance.dark_theme"),
-        light: place_of(w, "appearance.light_theme"),
-        terminal: place_of(w, "appearance.terminal_theme"),
-    }
-    let problems = sorted_problems(w)
-    Parsed { config, set: w.set, problems, theme_places }
-}
-
-priv fn keep_lists(mut w: Walk, mut config: Config, move former: Config) {
-    keep_rows(w, "hosts", mut config.hosts, std.mem.take(mut former.hosts)) { a, b => a.address == b.address }
-    let Shortcuts { bindings, removals, modes, replace_defaults, .. } = std.mem.replace(mut former.shortcuts, Shortcuts {})
-    // The lines aren't those of the file as it is now.
-    for shortcut in mut bindings {
-        if (try std.text.rsplit_once(shortcut.binding.source, ":")) is .Ok(parts) { shortcut.binding.source = parts.before.clone() }
-    }
-    keep_rows(w, "shortcuts.bindings", mut config.shortcuts.bindings, move bindings) { a, b =>
-        a.when == b.when && a.binding.mode == b.binding.mode && same_keys(a.binding.keys, b.binding.keys)
-    }
-    keep_rows(w, "shortcuts.removals", mut config.shortcuts.removals, move removals) { a, b => a == b }
-    keep_rows(w, "shortcuts.modes", mut config.shortcuts.modes, move modes) { a, b => a.name == b.name }
-    hold_replace_defaults(mut w, mut config.shortcuts, replace_defaults)
-}
-
-priv fn put_values(mut config: Config, values: Vec<Valued>) {
-    let entries: Vec<toml.Entry> = []
-    for valued in values { put_at(mut entries, valued.path, valued.value.clone()) }
-    let w = walk_over(.Table(entries))
-    walk_config(mut w, mut config)
-}
-
-/// Keeps what was there before while the list has a mistake, because the entry with the mistake can
-/// be any of them. They go first, where a shortcut gives way to those after it.
-priv fn keep_rows<T: std.Storable>(w: Walk, path: str, mut rows: Vec<T>, move before: Vec<T>, same: (T, T) -> bool from {}) {
-    if !is_incomplete(w, path) { return }
-    before.retain { row => !rows.any({ other => same(row, other) }) }
-    before.append_move(std.mem.take(mut rows))
-    rows = before
-}
-
-/// A shortcut that was left out must not take rex-blood's own with it.
-priv fn hold_replace_defaults(mut w: Walk, mut shortcuts: Shortcuts, before: bool) {
-    let path = "shortcuts.replace_defaults"
-    if !w.set.contains(path) {
-        if is_incomplete(w, path) { shortcuts.replace_defaults = before }
-        return
-    }
-    if !shortcuts.replace_defaults || place_of(w, path) is .None { return }
-    if is_incomplete(w, "shortcuts.bindings") {
-        shortcuts.replace_defaults = before
-        report(mut w, path, path, .Value, "This is ignored while there is a mistake in the shortcuts, so that it can't leave you without keys.")
-    }
-}
-
-/// Every setting of a config file, in the order of the reference.
-pub fn settings() -> Vec<Setting> {
-    let w = idle_walk()
-    let config = Config {}
-    walk_config(mut w, mut config)
-    w.settings
-}
-
-/// Whether the file gives `path`, anything below it or something in place of the table it is in, so
-/// the app can't change it.
-pub fn is_managed(set: Vec<str>, path: str) -> bool {
-    let below = "$path."
-    set.any { given =>
-        let inside = "$given."
-        given == path || given.starts_with(below) || path.starts_with(inside)
-    }
-}
-
-/// The settings that differ from the defaults, as `config.toml`.
-priv fn config_text(config: Config) -> str {
-    let w = idle_walk()
-    let written = config.clone()
-    walk_config(mut w, mut written)
-    let defaults = idle_walk()
-    let untouched = Config {}
-    walk_config(mut defaults, mut untouched)
-    file_text([w.shown[i].clone() for i in 0..w.shown.len() if w.shown[i] != defaults.shown[i]])
-}
-
-/// A test counts the fields of `Config`, so one that isn't visited here fails it.
-priv fn walk_config(mut w: Walk, mut config: Config) {
+fn walk_config(mut w: Walk, mut config: Config) {
     walk_font(mut w, mut config.font)
     walk_appearance(mut w, mut config.appearance)
     walk_sidebar(mut w, mut config.sidebar)
@@ -156,85 +57,74 @@ priv fn walk_config(mut w: Walk, mut config: Config) {
     walk_terminal(mut w, mut config.terminal)
     walk_closing(mut w, mut config.closing)
     walk_client(mut w, mut config.client)
-    rows(mut w, "hosts", mut config.hosts, "Rex servers on other computers. Each has a `name` and an `address`, and may have `remote_control`.", { mut row, others => read_host(mut row, others) }, { host => host_text(host) })
+    rows(mut w, "hosts", mut config.hosts, "Rex servers on other computers. Each has a `name` and an `address`, and may have `remote_control`.", read_host, host_text)
     walk_shortcuts(mut w, mut config.shortcuts)
 }
 
-priv const FONT_SIZE: Limits = .Between { least: 8.0, most: 48.0 }
-priv const WEIGHT: Limits = .Between { least: 1.0, most: 1000.0 }
-priv const LINE_HEIGHT: Limits = .Between { least: 0.8, most: 2.0 }
-priv const OPACITY: Limits = .Between { least: 0.0, most: 1.0 }
-priv const SIDEBAR_WIDTH: Limits = .Between { least: 200.0, most: 360.0 }
-priv const ICON_COUNT: Limits = .Between { least: 0.0, most: 5.0 }
-priv const PADDING: Limits = .Between { least: 0.0, most: 32.0 }
-priv const FADED: Limits = .Between { least: 0.2, most: 1.0 }
-priv const SCROLL: Limits = .Between { least: 0.25, most: 5.0 }
-priv const THICKNESS: Limits = .Between { least: 0.5, most: 3.0 }
-
 priv fn walk_font(mut w: Walk, mut font: Font) {
-    setting(mut w, "font.family", mut font.family, .Any, "The terminal font. The settings page lists the installed ones.")
-    setting(mut w, "font.size", mut font.size, FONT_SIZE, "In points, which are 1/72 inch.")
-    setting(mut w, "font.weight", mut font.weight, WEIGHT, "400 is regular, 500 medium, 700 bold.")
-    setting(mut w, "font.bold_weight", mut font.bold_weight, WEIGHT, "The weight of bold text. Left out, it is 300 more than `font.weight`, up to 900.")
-    setting(mut w, "font.fallbacks", mut font.fallbacks, .Any, "Fonts to try, in order, for characters the font lacks. Emoji come from a colour font first.")
-    setting(mut w, "font.line_height", mut font.line_height, LINE_HEIGHT, "A multiple of the font's own row height.")
-    setting(mut w, "font.ligatures", mut font.ligatures, .Any, "Draws characters such as -> and != as one symbol, where the font has it.")
+    setting(mut w, "font.family", mut font.family, "The terminal font. The settings page lists the installed ones.")
+    setting(mut w, "font.size", mut font.size, "In points, which are 1/72 inch.", FONT_SIZE)
+    setting(mut w, "font.weight", mut font.weight, "400 is regular, 500 medium, 700 bold.", WEIGHT)
+    setting(mut w, "font.bold_weight", mut font.bold_weight, "The weight of bold text. Left out, it is 300 more than `font.weight`, up to 900.", WEIGHT)
+    setting(mut w, "font.fallbacks", mut font.fallbacks, "Fonts to try, in order, for characters the font lacks. Emoji come from a colour font first.")
+    setting(mut w, "font.line_height", mut font.line_height, "A multiple of the font's own row height.", LINE_HEIGHT)
+    setting(mut w, "font.ligatures", mut font.ligatures, "Draws characters such as -> and != as one symbol, where the font has it.")
 }
 
 priv fn walk_appearance(mut w: Walk, mut appearance: Appearance) {
     choice(mut w, "appearance.mode", mut appearance.mode, "`system` follows the desktop's light or dark setting.")
-    setting(mut w, "appearance.dark_theme", mut appearance.dark_theme, .Any, "The theme in dark mode.")
-    setting(mut w, "appearance.light_theme", mut appearance.light_theme, .Any, "The theme in light mode.")
-    setting(mut w, "appearance.terminal_theme", mut appearance.terminal_theme, .Any, "Terminals look like the window, keep the server's colours, or have a theme of their own.")
-    setting(mut w, "appearance.background_opacity", mut appearance.background_opacity, OPACITY, "1 is opaque.")
-    setting(mut w, "appearance.improve_contrast", mut appearance.improve_contrast, .Any, "Moves text that can hardly be read away from its background.")
+    setting(mut w, "appearance.dark_theme", mut appearance.dark_theme, "The theme in dark mode.")
+    setting(mut w, "appearance.light_theme", mut appearance.light_theme, "The theme in light mode.")
+    setting(mut w, "appearance.terminal_theme", mut appearance.terminal_theme, "Terminals look like the window, keep the server's colours, or have a theme of their own.")
+    setting(mut w, "appearance.background_opacity", mut appearance.background_opacity, "1 is opaque.", OPACITY)
+    setting(mut w, "appearance.improve_contrast", mut appearance.improve_contrast, "Moves text that can hardly be read away from its background.")
 }
 
 priv fn walk_sidebar(mut w: Walk, mut sidebar: Sidebar) {
-    setting(mut w, "sidebar.open", mut sidebar.open, .Any, "Whether the sidebar is open.")
-    setting(mut w, "sidebar.width", mut sidebar.width, SIDEBAR_WIDTH, "In pixels.")
-    setting(mut w, "sidebar.idle_in_activity", mut sidebar.idle_in_activity, .Any, "Also lists programs that say they are idle in the activity view.")
+    setting(mut w, "sidebar.open", mut sidebar.open, "Whether the sidebar is open.")
+    setting(mut w, "sidebar.width", mut sidebar.width, "In pixels.", SIDEBAR_WIDTH)
+    setting(mut w, "sidebar.idle_in_activity", mut sidebar.idle_in_activity, "Also lists programs that say they are idle in the activity view.")
 }
 
 priv fn walk_tabs(mut w: Walk, mut tabs: Tabs) {
     choice(mut w, "tabs.position", mut tabs.position, "Tabs in the sidebar or along the top.")
-    setting(mut w, "tabs.icon_count", mut tabs.icon_count, ICON_COUNT, "How many program icons a tab shows.")
+    setting(mut w, "tabs.icon_count", mut tabs.icon_count, "How many program icons a tab shows.", ICON_COUNT)
     choice(mut w, "tabs.icon_color", mut tabs.icon_color, "Which program icons have colours: none, that of the focused pane, those of the tab on show, or all.")
-    setting(mut w, "tabs.new_tab_directory", mut tabs.new_tab_directory, .Any, "A new tab or pane starts in the focused pane's directory, in your home directory or in this folder. `~` is your home on the host. Where the folder doesn't exist, it starts at home.")
-    setting(mut w, "tabs.prefer_generated_titles", mut tabs.prefer_generated_titles, .Any, "Names a tab after its program and folder instead of the title that the shell set.")
+    setting(mut w, "tabs.new_tab_directory", mut tabs.new_tab_directory, "A new tab or pane starts in the focused pane's directory, in your home directory or in this folder. `~` is your home on the host. Where the folder doesn't exist, it starts at home.")
+    setting(mut w, "tabs.prefer_generated_titles", mut tabs.prefer_generated_titles, "Names a tab after its program and folder instead of the title that the shell set.")
     choice(mut w, "tabs.closing_last", mut tabs.closing_last, "What happens to a session when its last tab closes or the last program in it ends.")
-    setting(mut w, "tabs.fill_width", mut tabs.fill_width, .Any, "Tabs along the top share the whole width.")
+    setting(mut w, "tabs.fill_width", mut tabs.fill_width, "Tabs along the top share the whole width.")
 }
 
 priv fn walk_panes(mut w: Walk, mut panes: Panes) {
     choice(mut w, "panes.density", mut panes.density, "Panes edge to edge, or with space around them.")
     choice(mut w, "panes.headers", mut panes.headers, "`auto` shows a header on every pane of a split and on floating ones, and none on a pane alone. `hover` shows one over the top of a pane while the pointer rests there.")
-    setting(mut w, "panes.padding", mut panes.padding, PADDING, "Space around the terminal, in pixels.")
-    setting(mut w, "panes.padding_vertical", mut panes.padding_vertical, PADDING, "Space above and below, when it differs from `panes.padding`.")
-    setting(mut w, "panes.fill_padding", mut panes.fill_padding, .Any, "Gives the padding the background that a program gave the cells next to it.")
-    setting(mut w, "panes.fade_inactive", mut panes.fade_inactive, .Any, "Dims the terminals that don't have the keyboard.")
-    setting(mut w, "panes.inactive_opacity", mut panes.inactive_opacity, FADED, "How much of those terminals stays. Left out, it is 0.6 on a dark ground and 0.92 on a light one.")
-    setting(mut w, "panes.fade_inactive_headers", mut panes.fade_inactive_headers, .Any, "Dims their headers.")
-    setting(mut w, "panes.fade_headers_in_inactive_window", mut panes.fade_headers_in_inactive_window, .Any, "Dims every header while another window is in front.")
-    setting(mut w, "panes.highlight_active", mut panes.highlight_active, .Any, "Outlines the pane that has the keyboard.")
+    setting(mut w, "panes.padding", mut panes.padding, "Space around the terminal, in pixels.", PADDING)
+    setting(mut w, "panes.padding_vertical", mut panes.padding_vertical, "Space above and below, when it differs from `panes.padding`.", PADDING)
+    setting(mut w, "panes.fill_padding", mut panes.fill_padding, "Gives the padding the background that a program gave the cells next to it.")
+    setting(mut w, "panes.fade_inactive", mut panes.fade_inactive, "Dims the terminals that don't have the keyboard.")
+    setting(mut w, "panes.inactive_opacity", mut panes.inactive_opacity, "How much of those terminals stays. Left out, it is 0.6 on a dark ground and 0.92 on a light one.", FADED)
+    setting(mut w, "panes.fade_inactive_headers", mut panes.fade_inactive_headers, "Dims their headers.")
+    setting(mut w, "panes.fade_headers_in_inactive_window", mut panes.fade_headers_in_inactive_window, "Dims every header while another window is in front.")
+    setting(mut w, "panes.highlight_active", mut panes.highlight_active, "Outlines the pane that has the keyboard.")
     choice(mut w, "panes.highlight_color", mut panes.highlight_color, "The colour of that outline: the window theme's accent, or one of the terminal theme's.")
-    setting(mut w, "panes.focus_follows_mouse", mut panes.focus_follows_mouse, .Any, "Moving the pointer into a pane focuses it.")
-    setting(mut w, "panes.autobalance", mut panes.autobalance, .Any, "Evens out a tab's panes when one opens or closes. Dividers that you dragged stay.")
+    setting(mut w, "panes.focus_follows_mouse", mut panes.focus_follows_mouse, "Moving the pointer into a pane focuses it.")
+    setting(mut w, "panes.autobalance", mut panes.autobalance, "Evens out a tab's panes when one opens or closes. Dividers that you dragged stay.")
 }
 
 priv fn walk_notifications(mut w: Walk, mut notifications: Notifications) {
-    setting(mut w, "notifications.show_in_tabs", mut notifications.show_in_tabs, .Any, "Shows on each tab what its agents and programs are doing.")
-    setting(mut w, "notifications.show_working_in_tabs", mut notifications.show_working_in_tabs, .Any, "Also has the word “Working” beside the spinner, which turns either way. Needs `show_in_tabs`.")
-    setting(mut w, "notifications.desktop", mut notifications.desktop, .Any, "Desktop notifications. Off turns off all of those below.")
-    setting(mut w, "notifications.blocked", mut notifications.blocked, .Any, "Notifies when an agent needs you.")
-    setting(mut w, "notifications.error", mut notifications.error, .Any, "Notifies when an agent or program fails.")
-    setting(mut w, "notifications.done", mut notifications.done, .Any, "Notifies when one finishes.")
-    setting(mut w, "notifications.working", mut notifications.working, .Any, "Notifies when one starts working.")
-    setting(mut w, "notifications.program_messages", mut notifications.program_messages, .Any, "Passes on notifications that programs send.")
+    setting(mut w, "notifications.show_in_tabs", mut notifications.show_in_tabs, "Shows on each tab what its agents and programs are doing.")
+    setting(mut w, "notifications.show_working_in_tabs", mut notifications.show_working_in_tabs, "Also has the word “Working” beside the spinner, which turns either way. Needs `show_in_tabs`.")
+    setting(mut w, "notifications.desktop", mut notifications.desktop, "Desktop notifications. Off turns off all of those below.")
+    setting(mut w, "notifications.blocked", mut notifications.blocked, "Notifies when an agent needs you.")
+    setting(mut w, "notifications.error", mut notifications.error, "Notifies when an agent or program fails.")
+    setting(mut w, "notifications.done", mut notifications.done, "Notifies when one finishes.")
+    setting(mut w, "notifications.working", mut notifications.working, "Notifies when one starts working.")
+    setting(mut w, "notifications.program_messages", mut notifications.program_messages, "Passes on notifications that programs send.")
 }
 
 priv fn walk_clipboard(mut w: Walk, mut clipboard: Clipboard) {
-    setting(mut w, "clipboard.copy_on_select", mut clipboard.copy_on_select, .Any, "Copies text as soon as you select it.")
+    setting(mut w, "clipboard.copy_on_select", mut clipboard.copy_on_select, "Copies text as soon as you select it.")
     choice(mut w, "clipboard.write", mut clipboard.write, "Whether programs in a terminal may replace the clipboard.")
     choice(mut w, "clipboard.read", mut clipboard.read, "Whether programs in a terminal may read it.")
 }
@@ -242,33 +132,32 @@ priv fn walk_clipboard(mut w: Walk, mut clipboard: Clipboard) {
 priv fn walk_terminal(mut w: Walk, mut terminal: Terminal) {
     choice(mut w, "terminal.cursor_style", mut terminal.cursor_style, "The cursor's shape, unless a program sets one.")
     choice(mut w, "terminal.cursor_blink", mut terminal.cursor_blink, "How fast the cursor blinks.")
-    setting(mut w, "terminal.cursor_force", mut terminal.cursor_force, .Any, "Keeps the shape of `terminal.cursor_style`, whatever a program asks for.")
-    setting(mut w, "terminal.cursor_thickness", mut terminal.cursor_thickness, THICKNESS, "In pixels, for a bar, an underline and the outline of a block that doesn't have the keyboard. Left out, it is 2, and 1.5 for the outline.")
-    setting(mut w, "terminal.scroll_multiplier", mut terminal.scroll_multiplier, SCROLL, "2 scrolls twice as far.")
+    setting(mut w, "terminal.cursor_force", mut terminal.cursor_force, "Keeps the shape of `terminal.cursor_style`, whatever a program asks for.")
+    setting(mut w, "terminal.cursor_thickness", mut terminal.cursor_thickness, "In pixels, for a bar, an underline and the outline of a block that doesn't have the keyboard. Left out, it is 2, and 1.5 for the outline.", THICKNESS)
+    setting(mut w, "terminal.scroll_multiplier", mut terminal.scroll_multiplier, "2 scrolls twice as far.", SCROLL)
     choice(mut w, "terminal.links_open_apps", mut terminal.links_open_apps, "What a link that opens another app does. Web and mail links always open.")
-    setting(mut w, "terminal.images", mut terminal.images, .Any, "Shows images that programs draw. Without it their room stays empty.")
-    setting(mut w, "terminal.bold_is_bright", mut terminal.bold_is_bright, .Any, "Draws bold text in the bright one of its colour.")
+    setting(mut w, "terminal.images", mut terminal.images, "Shows images that programs draw. Without it their room stays empty.")
+    setting(mut w, "terminal.bold_is_bright", mut terminal.bold_is_bright, "Draws bold text in the bright one of its colour.")
     choice(mut w, "terminal.links_open_files", mut terminal.links_open_files, "What a link to a file does.")
-    setting(mut w, "terminal.recent_paths", mut terminal.recent_paths, .Any, "Lists the paths you inserted last first in Insert Path. It keeps up to 20 for each host in `state.toml`, and none when this is off.")
-
-    setting(mut w, "terminal.startup_command", mut terminal.startup_command, .Any, "What new tabs, panes and sessions on this computer run instead of your shell. Your login shell starts it, so it is found on your `PATH`.")
+    setting(mut w, "terminal.recent_paths", mut terminal.recent_paths, "Lists the paths you inserted last first in Insert Path. It keeps up to 20 for each host in `state.toml`, and none when this is off.")
+    setting(mut w, "terminal.startup_command", mut terminal.startup_command, "What new tabs, panes and sessions on this computer run instead of your shell. Your login shell starts it, so it is found on your `PATH`.")
 }
 
 priv fn walk_closing(mut w: Walk, mut closing: Closing) {
     choice(mut w, "closing.confirm", mut closing.confirm, "Asks before closing. `if_program` asks only while a program runs that doesn't say it is idle.")
-    setting(mut w, "closing.undo", mut closing.undo, .Any, "How long something closed can be brought back. Rex servers older than 1.0.2 always keep it for about a minute.")
+    setting(mut w, "closing.undo", mut closing.undo, "How long something closed can be brought back. Rex servers older than 1.0.2 always keep it for about a minute.")
 }
 
 priv fn walk_client(mut w: Walk, mut client: Client) {
-    setting(mut w, "client.label", mut client.label, .Any, "What servers call this client. Left out, it is the computer's name.")
-    setting(mut w, "client.remote_control", mut client.remote_control, .Any, "Lets `rex do` and other clients of this computer's own server run actions in this one.")
-    setting(mut w, "client.local_rex_config", mut client.local_rex_config, .Any, "Uses this computer's Rex config in sessions on other hosts too.")
+    setting(mut w, "client.label", mut client.label, "What servers call this client. Left out, it is the computer's name.")
+    setting(mut w, "client.remote_control", mut client.remote_control, "Lets `rex do` and other clients of this computer's own server run actions in this one.")
+    setting(mut w, "client.local_rex_config", mut client.local_rex_config, "Uses this computer's Rex config in sessions on other hosts too.")
 }
 
 priv fn walk_shortcuts(mut w: Walk, mut shortcuts: Shortcuts) {
-    setting(mut w, "shortcuts.replace_defaults", mut shortcuts.replace_defaults, .Any, "Starts without rex-blood's own shortcuts.")
-    setting(mut w, "shortcuts.show_hints", mut shortcuts.show_hints, .Any, "Shows what can follow after the first key of a sequence.")
-    rows(mut w, "shortcuts.bindings", mut shortcuts.bindings, "Shortcuts to add. Each has `keys` and an `action`, and may have `args`, `when` and `mode`.", { mut row, _others => read_shortcut(mut row) }, { shortcut => shortcut_text(shortcut) })
-    rows(mut w, "shortcuts.removals", mut shortcuts.removals, "Keys to free. Each has `keys`, and may have an `action` and a `mode`. One with a `mode` alone takes away the whole mode.", { mut row, _others => read_removal(mut row) }, { removal => removal_text(removal) })
-    rows(mut w, "shortcuts.modes", mut shortcuts.modes, "Options for key modes. Each entry has a `name`, and may be `exclusive`: then keys that the mode doesn't bind do nothing while it is on.", { mut row, others => read_mode(mut row, others) }, { mode => mode_text(mode) })
+    setting(mut w, "shortcuts.replace_defaults", mut shortcuts.replace_defaults, "Starts without rex-blood's own shortcuts.")
+    setting(mut w, "shortcuts.show_hints", mut shortcuts.show_hints, "Shows what can follow after the first key of a sequence.")
+    rows(mut w, "shortcuts.bindings", mut shortcuts.bindings, "Shortcuts to add. Each has `keys` and an `action`, and may have `args`, `when` and `mode`.", read_shortcut, shortcut_text)
+    rows(mut w, "shortcuts.removals", mut shortcuts.removals, "Keys to free. Each has `keys`, and may have an `action` and a `mode`. One with a `mode` alone takes away the whole mode.", read_removal, removal_text)
+    rows(mut w, "shortcuts.modes", mut shortcuts.modes, "Options for key modes. Each entry has a `name`, and may be `exclusive`: then keys that the mode doesn't bind do nothing while it is on.", read_mode, mode_text)
 }

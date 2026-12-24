@@ -1,0 +1,166 @@
+namespace rex.config
+
+test "a config in Lua is told apart from Rex's own" {
+    assert is_lua("/c/rex-blood/init.lua") && !is_lua("/c/rex-blood/config.toml")
+    assert spoken_file("/c/rex-blood/init.lua") == "rex-blood's init.lua"
+    assert spoken_file("/c/rex-blood/config.toml") == "config.toml"
+}
+
+test "the places of theme names are known, and only of those that could be read" {
+    let parsed = parse("[appearance]\ndark_theme = \"no-such-theme\"\nlight_theme = 5\n")?
+    assert parsed.theme_places == ThemePlaces { dark: .Some(Place { line: 2, column: 14 }) }
+    let inline = parse("appearance = { light_theme = \"a\", terminal_theme = \"b\" }")?.theme_places
+    assert inline == ThemePlaces { light: .Some(Place { line: 1, column: 30 }), terminal: .Some(Place { line: 1, column: 52 }) }
+}
+
+test "a setting is managed when the file gives it or something below it" {
+    let set = parse("font.size = 12\nhosts = []")?.set
+    assert is_managed(set, "font.size") && is_managed(set, "font") && is_managed(set, "hosts")
+    assert !is_managed(set, "font.family") && !is_managed(set, "fon") && !is_managed(set, "font.siz")
+    let mistyped = parse("font = \"Invented Mono\"")?.set
+    assert is_managed(mistyped, "font.size") && !is_managed(mistyped, "fonts.size")
+}
+
+test "a setting with a mistake keeps its value from before and the rest applies" {
+    let after = reloaded(
+        "font = { size = 13, family = \"Invented Mono\" }\npanes.padding = 4\nclosing.undo = \"5m\"\nclient.label = \"desk\"",
+        "font = { size = 130, weight = 400 }\npanes = \"wide\"\nclosing.undo = \"6h\"\nclient.label = 5",
+    )?
+    assert after.config == Config {
+        font: Font { size: 13.0, weight: 400 },
+        panes: Panes { padding: 4.0 },
+        closing: Closing { undo: .Seconds(300) },
+        client: Client { label: .Some("desk") },
+    }
+    assert [problem.path.clone() for problem in after.problems] == ["font.size", "panes", "closing.undo", "client.label"]
+    assert after.set == ["font.size", "font.weight", "closing.undo", "client.label", "panes"]
+}
+
+test "every setting keeps its value from before, whether it or its table has the mistake" {
+    let before = parse(EVERYTHING)?
+    let tables = ""
+    let each = ""
+    for setting in settings() {
+        let table = parent_path(setting.path)
+        let line = "${if table.is_empty() { setting.path } else { table }} = 5\n"
+        if !tables.contains(line) { tables.push(line) }
+        each.push("${setting.path} = 2026-01-01\n")
+    }
+    for text in [tables, each] {
+        let after = reload(before, before.config, text)
+        assert without_lines(after.config) == without_lines(before.config)
+        assert after.theme_places == ThemePlaces {}
+        assert (for setting in settings() { if !is_managed(after.set, setting.path) { break false } } else { true })
+    }
+    assert reload(before, before.config, "font.size = 12") == parse("font.size = 12")?
+}
+
+test "a value from before outlives several mistakes and gives way to the file at last" {
+    let first = parse("font.size = 13")?
+    let second = reload(first, first.config, "font.size = 130")
+    let third = reload(second, second.config, "font.size = \"13\"")
+    assert third.config.font.size == 13.0
+    assert reload(third, third.config, "font.size = 14").config.font.size == 14.0
+    assert reload(third, third.config, "") == Parsed {}
+}
+
+test "a mistake leaves a setting at what was in force, also when the file didn't give it" {
+    let chosen = Config { clipboard: Clipboard { write: .Deny }, font: Font { size: 20.0 }, panes: Panes { padding: 2.0 } }
+    let after = reload(Parsed {}, chosen, "clipboard.write = \"denny\"\nfont = 5\n")
+    assert after.config == Config { clipboard: Clipboard { write: .Deny }, font: Font { size: 20.0 } }
+    assert is_managed(after.set, "clipboard.write") && !is_managed(after.set, "panes.padding")
+    let gone = reload(after, chosen, "[font")
+    assert gone.config == after.config && gone.set == after.set
+}
+
+test "text that isn't TOML changes nothing" {
+    let before = parse(EVERYTHING)?
+    let after = reload(before, before.config, "[font]\nsize = \n")
+    assert after.problems.len() == 1
+    assert after.problems[0].line == 2 && after.problems[0].path == "" && !after.problems[0].message.is_empty()
+    after.problems = []
+    assert after == before
+}
+
+test "while a host has a mistake, the hosts from before stay" {
+    let before = "hosts = [{ name = \"A\", address = \"a:1\" }, { name = \"B\", address = \"b:1\" }]"
+    let broken = reloaded(before, "hosts = [{ name = \"A\", address = \"a:one\" }, { name = \"New B\", address = \"b:1\" }]")?
+    assert broken.config.hosts == [Host { name: "A", address: "http://a:1" }, Host { name: "New B", address: "http://b:1" }]
+    let mended = reload(broken, broken.config, "hosts = [{ name = \"New B\", address = \"b:1\" }]")
+    assert mended.config.hosts == [Host { name: "New B", address: "http://b:1" }]
+    assert reloaded(before, "hosts = 5")?.config.hosts.len() == 2
+    assert reloaded(before, "")?.config.hosts == []
+}
+
+test "while a shortcut has a mistake, those from before stay below the new ones" {
+    let after = reloaded(
+        """
+shortcuts.bindings = [
+    { keys = "alt+a", action = "pane.zoom" },
+    { keys = "shift+alt+b", action = "pane.zoom" },
+    { keys = "alt+c", action = "client.find.next", when = "searching" },
+]
+shortcuts.removals = [{ keys = "ctrl+k" }]
+""",
+        """
+shortcuts.bindings = [
+    { keys = "alt+a", acton = "pane.close" },
+    { keys = "alt+shift+b", action = "pane.close" },
+    { keys = "alt+c", action = "pane.close" },
+]
+""",
+    )?
+    let bindings = [shortcut.binding.clone() for shortcut in after.config.shortcuts.bindings]
+    assert [(binding.keys[0].clone(), binding.action.clone(), binding.source.clone()) for binding in bindings] == [
+        ("alt+a", "pane.zoom", "rex-blood/config.toml"),
+        ("alt+c", "client.find.next", "rex-blood/config.toml"),
+        ("alt+shift+b", "pane.close", "rex-blood/config.toml:3"),
+        ("alt+c", "pane.close", "rex-blood/config.toml:4"),
+    ]
+    assert after.config.shortcuts.removals == []
+}
+
+test "an unknown key among the shortcuts keeps those from before" {
+    let before = "[shortcuts]\nreplace_defaults = true\nremovals = [{ keys = \"ctrl+k\" }]\nbindings = [{ keys = \"alt+a\", action = \"pane.zoom\" }]"
+    let held = parse(before)?.config.shortcuts
+    for text in [
+        "[[shortcuts.binding]]\nkeys = \"alt+b\"\naction = \"pane.zoom\"",
+        "[[shortcuts.removal]]\nkeys = \"alt+b\"",
+        "[shortcuts]\nreplace_default = true",
+        "[[shortcut.bindings]]\nkeys = \"alt+b\"\naction = \"pane.zoom\"",
+        "shortcuts = 5",
+    ] {
+        let after = reloaded(before, text)?
+        assert after.problems.len() == 1
+        assert after.config.shortcuts.replace_defaults
+        assert after.config.shortcuts.removals == held.removals
+        assert [shortcut.binding.keys.clone() for shortcut in after.config.shortcuts.bindings] == [["alt+a"]]
+    }
+    let typo = reloaded(before, "[shortcuts]\nreplace_default = true\nremovals = []\n[[shortcuts.bindings]]\nkeys = \"alt+b\"\naction = \"pane.zoom\"")?
+    assert [shortcut.binding.keys.clone() for shortcut in typo.config.shortcuts.bindings] == [["alt+a"], ["alt+b"]]
+    assert reloaded(before, "[made_up]\nx = 1")?.config.shortcuts == Shortcuts {}
+    assert reloaded("hosts = [{ name = \"A\", address = \"a:1\" }]", "[[host]]\nname = \"B\"")?.config.hosts.len() == 1
+}
+
+test "replace_defaults is ignored while a shortcut has a mistake" {
+    let note = "shortcuts.replace_defaults: This is ignored while there is a mistake in the shortcuts, so that it can't leave you without keys."
+    for broken in [
+        "[[shortcuts.bindings]]\nkeys = \"alt+a\"\nacton = \"pane.zoom\"",
+        "[[shortcuts.bindings]]\nkeys = \"alt+\"\naction = \"pane.zoom\"",
+        "[shortcuts.bindings]\nkeys = \"alt+a\"\naction = \"pane.zoom\"",
+        "[[shortcuts.binding]]\nkeys = \"alt+a\"\naction = \"pane.zoom\"",
+    ] {
+        let text = "[shortcuts]\nreplace_defaults = true\n$broken"
+        let first = parse(text)?
+        assert !first.config.shortcuts.replace_defaults
+        assert spelled(first.problems[0]) == "2:20 $note"
+        assert first.set.contains("shortcuts.replace_defaults")
+        assert reloaded("shortcuts.replace_defaults = true", text)?.config.shortcuts.replace_defaults
+    }
+}
+
+test "replace_defaults holds when the mistake is elsewhere" {
+    let parsed = parse("font.size = 1\n[shortcuts]\nreplace_defaults = true\n[[shortcuts.removals]]\nkey = \"ctrl+k\"")?
+    assert parsed.config.shortcuts.replace_defaults
+    assert problems_of("shortcuts = { replace_defaults = false, bindings = [{}] }")?.len() == 2
+}

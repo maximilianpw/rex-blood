@@ -1,0 +1,195 @@
+namespace rex.config
+
+/// Goes over every setting once. It notes the value that a setting came with and then takes the one in `root`, if any.
+struct Walk {
+    root: toml.Value
+    places: Places
+    visited: Vec<Visited> = []
+    /// Everything the file gives, right or wrong. Also a table, when the file has something else in its place.
+    set: Vec<str> = []
+    problems: Vec<Problem> = []
+    unknown: Vec<Unknown> = []
+}
+
+struct Visited {
+    path: str
+    accepts: str
+    about: str
+    value: Option<toml.Value> = .None
+    rows: Vec<str> = []
+}
+
+struct Valued { path: str, value: toml.Value }
+
+priv struct Unknown { path: str, nearest_name: str }
+
+fn Visited.text(setting: Visited) -> Option<str> { if setting.value is .Some(value) { .Some(value_text(value)) } else { .None } }
+
+fn empty_walk() -> Walk { walk_value(.Table([])) }
+
+fn walk_value(move root: toml.Value) -> Walk { Walk { root, places: .Toml { text: "", offsets: Map.new() } } }
+
+fn walk_text(text: str) -> Walk fails { Problem } {
+    let bytes: [u8] = text
+    try {
+        let root = toml.parse_with(text, .V1_1)?
+        let document = toml.parse_cst_bytes_with(bytes, .V1_1)?
+        Walk { root, places: .Toml { text: text.clone(), offsets: offsets_in(document) } }
+    } catch {
+        toml.Error { line, col, msg, .. } => fail Problem { line, column: col, path: "", message: msg }
+    }
+}
+
+fn Walk.is_lua(w: Walk) -> bool { w.places is .Lua(_) }
+
+fn setting<T: SettingValue>(mut w: Walk, path: str, mut value: T, about: str = "", limits: Limits = .Any) {
+    let accepts = SettingValue.accepts<T>(limits)
+    let .Some(given) = w.visit(path, accepts, SettingValue.written(value), about) else { return }
+    if move SettingValue.read<T>(given, limits) is .Some(read) {
+        value = read
+    } else if SettingValue.bad_item<T>(given) is .Some(i) {
+        w.report("$path[${if w.is_lua() { i + 1 } else { i }}]", .Value, "Use ${SettingValue.accepts<str>(.Any)}.")
+    } else {
+        w.report(path, .Value, "Use $accepts.")
+    }
+}
+
+fn choice<T: Copy + std.Name + std.FromName + std.Variants>(mut w: Walk, path: str, mut value: T, about: str) {
+    let chosen: Option<T> = .Some(value)
+    maybe_choice(mut w, path, mut chosen, about)
+    value = chosen ?? value
+}
+
+fn maybe_choice<T: Copy + std.Name + std.FromName + std.Variants>(
+    mut w: Walk,
+    path: str,
+    mut value: Option<T>,
+    about: str = "",
+) {
+    let written: Option<toml.Value> = if value is .Some(choice) { .Some(.Str(choice.name())) } else { .None }
+    let accepts = choices_of<T>()
+    let .Some(given) = w.visit(path, accepts, move written, about) else { return }
+    match read_choice<T>(given) {
+        .Some(choice) => value = .Some(choice)
+        .None => w.report(path, .Value, "Use $accepts.")
+    }
+}
+
+priv fn Walk.visit(
+    mut w: Walk,
+    path: str,
+    accepts: str,
+    move value: Option<toml.Value>,
+    about: str,
+) -> Option<toml.Value> {
+    w.visited.push(Visited { path: path.clone(), accepts: accepts.clone(), about: about.clone(), value })
+    let given = value_at(w.root, path)
+    if given is .Some(_) { w.set.push(path.clone()) }
+    // Lua has one empty table for both.
+    if w.is_lua() && given is .Some(.Table(entries)) && entries.is_empty() { .Some(.Array([])) } else { given }
+}
+
+fn Walk.values(w: Walk) -> Vec<Valued> {
+    let out: Vec<Valued> = []
+    for setting in w.visited {
+        if setting.value is .Some(value) { out.push(Valued { path: setting.path.clone(), value: value.clone() }) }
+    }
+    out
+}
+
+/// Goes last, because it takes every name the walk hasn't met for a mistake.
+fn Walk.report_unknown(mut w: Walk) {
+    let root = w.root.clone()
+    w.report_unknown_in("", root)
+}
+
+priv fn Walk.report_unknown_in(mut w: Walk, base: str, table: toml.Value) {
+    let .Table(entries) = table else { return }
+    for entry in entries {
+        let path = child_path(base, entry.key)
+        if w.visited.any({ setting => setting.path == path }) { continue }
+        let below = "$path."
+        if w.visited.any({ setting => setting.path.starts_with(below) }) {
+            if entry.value is .Table(_) {
+                w.report_unknown_in(path, entry.value)
+            } else {
+                w.set.push(path.clone())
+                w.report(path, .Value, if w.is_lua() { "Use a table with its settings." } else {
+                    "This is a table. Write [$path] and its settings below it."
+                })
+            }
+            continue
+        }
+        let known: Vec<str> = []
+        for setting in w.visited {
+            known.push(setting.path.clone())
+            let around = parent_path(setting.path)
+            if !around.is_empty() && around != base && !known.contains(around) { known.push(around) }
+        }
+        let what = if entry.value is .Table(_) { "table" } else { "setting" }
+        w.report(path, .Key, "There is no such $what.${suggestion(path, known)}")
+        w.unknown.push(Unknown { nearest_name: nearest(path, known), path })
+    }
+}
+
+fn Walk.report(mut w: Walk, path: str, side: Side, message: str) { w.report_at(path, path, side, message) }
+
+/// `at` is what has a place in the file, when `path` itself is missing there.
+fn Walk.report_at(mut w: Walk, at: str, path: str, side: Side, message: str) {
+    let Place { file, line, column } = w.places.find(at, side)
+    w.problems.push(Problem { file, line, column, path: path.clone(), message: message.clone() })
+}
+
+/// Those of calls in Lua are in order as they come, and can be in several files.
+fn Walk.sorted_problems(w: Walk) -> Vec<Problem> {
+    let problems = w.problems.clone()
+    if !w.is_lua() { problems.sort_by { a, b => a.line.cmp(b.line).then(a.column.cmp(b.column)) } }
+    problems
+}
+
+fn Walk.has_mistake(w: Walk, path: str) -> bool {
+    let inside = "$path["
+    w.problems.any { problem =>
+        let below = "${problem.path}."
+        problem.path == path || problem.path.starts_with(inside) || path.starts_with(below)
+    }
+}
+
+/// Whether the file may hold more of a list than could be read: an entry has a mistake, or an unknown name can be the
+/// list or its table, misspelt. Any unknown name beside a list in a table counts.
+fn Walk.is_incomplete(w: Walk, path: str) -> bool {
+    let table = parent_path(path)
+    w.has_mistake(path) || w.unknown.any { unknown =>
+        unknown.nearest_name == path || !table.is_empty() && (unknown.nearest_name == table || parent_path(unknown.path) == table)
+    }
+}
+
+/// Where the file gives a value that could be read.
+fn Walk.place_of(w: Walk, path: str) -> Option<Place> {
+    if w.places is .Lua(calls) { return calls.lookup(path) }
+    if !w.set.contains(path) || w.has_mistake(path) { return .None }
+    .Some(w.places.find(path, .Value))
+}
+
+fn file_text(settings: Vec<Visited>) -> str {
+    let tables: Vec<str> = []
+    for setting in settings {
+        let table = parent_path(setting.path)
+        if setting.value is .Some(_) && !tables.contains(table) { tables.push(table) }
+    }
+    let blocks: Vec<str> = []
+    for table in tables {
+        let block = if table.is_empty() { "" } else { "[$table]\n" }
+        for setting in settings {
+            if setting.text() is .Some(value) && parent_path(setting.path) == table {
+                let key = std.text.strip_prefix(setting.path, "$table.") ?? setting.path
+                block.push("$key = $value\n")
+            }
+        }
+        blocks.push(block)
+    }
+    for setting in settings {
+        for row in setting.rows { blocks.push("[[${setting.path}]]\n$row") }
+    }
+    std.text.join(blocks, "\n")
+}

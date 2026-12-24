@@ -1,0 +1,84 @@
+namespace rex.config
+
+priv fn layer(name: str, bindings: [(str, str)]) -> rex.wire.KeyLayer {
+    rex.wire.KeyLayer {
+        name: name.clone(),
+        bindings: [
+            rex.wire.Binding { keys: [key.clone()], action: action.clone(), args: "{}", source: name.clone() }
+            for (key, action) in bindings
+        ],
+        removals: [],
+    }
+}
+
+test "the first of config.toml, this computer's init.lua, the host's and rex-blood's own shortcuts wins" {
+    let own = parse("""
+shortcuts.bindings = [{ keys = "alt+t", action = "pane.zoom" }]
+shortcuts.removals = [{ keys = "alt+n" }, { keys = "alt+e" }, { keys = "alt+j" }]
+""")?.config.shortcuts.layers()
+    let on_host = layer("init.lua", [("alt+t", "pane.copy"), ("alt+u", "pane.zoom"), ("alt+d", "pane.split.down"), ("alt+e", "pane.zoom")])
+    let here = layer("init.lua", [("alt+t", "pane.paste"), ("alt+u", "client.tab.new"), ("alt+j", "pane.zoom")])
+    let from_host = rex.keys.resolve_locally([rex.keys.linux_defaults(), on_host], own[..])
+    let resolved = rex.keys.resolve_locally([rex.keys.as_layer(from_host, "host"), here], own[..])
+    let rows = rex.keys.Table.build(resolved).rows()
+    let expected: Vec<(str, Option<str>)> = [
+        ("Alt+T", .Some("pane.zoom")), ("Alt+U", .Some("client.tab.new")), ("Alt+D", .Some("pane.split.down")), ("Alt+K", .Some("session.switch")),
+        ("Alt+N", .None), ("Alt+E", .None), ("Alt+J", .None),
+    ]
+    for (key, action) in expected {
+        let found = rows.find_index { row => row.keys.contains(key) }
+        let runs: Option<str> = if found is .Some(i) { .Some(rows[i].action.clone()) } else { .None }
+        assert runs == action
+    }
+}
+
+test "a shortcut for while Find is open has the same action, with or without arguments" {
+    let shortcuts = parse("""
+[[shortcuts.removals]]
+keys = "ctrl+k"
+[[shortcuts.bindings]]
+keys = "ctrl+k"
+action = "client.sidebar.toggle"
+[[shortcuts.bindings]]
+keys = "ctrl+k"
+action = "client.key.forward"
+when = "searching"
+[[shortcuts.bindings]]
+keys = "ctrl+j"
+action = "my_action"
+args = { exact = true }
+when = "searching"
+""")?.config.shortcuts
+    let layers = shortcuts.layers()
+    assert [layer.name.clone() for layer in layers] == [rex.keys.OWN_LAYER, rex.keys.SEARCH_LAYER]
+    assert layers[0].removals == shortcuts.removals && layers[1].removals == []
+    assert [binding.args.clone() for binding in layers[1].bindings] == ["{}", "{\"exact\":true}"]
+    assert Shortcuts {}.layers() == []
+
+    let keymap = rex.keys.resolve_locally([rex.keys.linux_defaults()], layers[..])
+    keymap.actions = [rex.wire.ActionInfo { name: "my_action", title: "Tidy Up", kind: .Lua, repeats: false }]
+    let table = rex.keys.Table.build(keymap)
+    let rows = [(row.action.clone(), row.while_searching) for row in table.rows() if row.keys.contains("Ctrl+K") || row.keys.contains("Ctrl+J")]
+    assert rows == [("client.sidebar.toggle", false), ("client.key.forward", true), ("my_action", true)]
+}
+
+priv fn documented(row: rex.keys.KeyRow) -> str {
+    let keys = std.text.join(["`$label`" for label in row.keys], ", ")
+    let condition = if row.while_searching { ", while Find is open" } else { "" }
+    let args = if row.args != "{}" && value_from_json(row.args) is .Some(table) { " with `args = ${value_text(table)}`" } else { "" }
+    "| $keys | ${row.title}$condition | `${row.action}`$args |"
+}
+
+test "the documented shortcuts are exactly rex-blood's own" {
+    provide { std.sys.SystemFs } {
+        let reference = std.sys.Fs.read_text("docs/config.md")?
+        let list = std.text.split_once(reference, "| Keys | What it does | Action |\n|---|---|---|\n")?.after
+        let table = rex.keys.Table.build(rex.keys.resolve_locally([rex.keys.linux_defaults()], []))
+        let rows = table.rows()
+        let wanted = std.text.join([documented(row) for row in rows], "\n")
+        assert std.text.split_once(list, "\n\n")?.before == wanted
+        for row in rows {
+            for label in row.keys { assert rex.keys.Chord.parse(label.replace("+Plus", "++"))?.label() == label }
+        }
+    }
+}

@@ -1,0 +1,320 @@
+namespace rex.config
+
+@derive(Eq, Show)
+pub struct Imported {
+    pub config_toml: str
+    pub state_toml: str
+    pub notes: Vec<str>
+}
+
+priv struct Given { path: str, value: toml.Value, rune_key: str }
+
+struct Import {
+    root: std.json.Value
+    own_server: str
+    given: Vec<Given> = []
+    shortcuts: Shortcuts = Shortcuts {}
+    state: State = State {}
+    unmatched: Vec<str> = []
+    notes: Vec<str> = []
+}
+
+/// `own_server` is that of this computer, whose `remote_control` is a setting of its own in rex-blood.
+pub fn import_rune(
+    workspace_json: Option<str>,
+    shortcuts_json: Option<str>,
+    own_server: Option<rex.wire.Endpoint>,
+) -> Imported {
+    let i = Import { root: .Null, own_server: if own_server is .Some(server) { server.format() } else { "" } }
+    if shortcuts_json is .Some(text) { import_shortcuts(mut i, text) }
+    if workspace_json is .Some(text) { import_workspace(mut i, text) }
+    let w = walk_value(toml_table([Valued { path: given.path.clone(), value: given.value.clone() } for given in i.given]))
+    let config = Config { shortcuts: i.shortcuts }
+    walk_config(mut w, mut config)
+    let notes = i.notes
+    for problem in w.problems {
+        let from = i.given.find { given => given.path == problem.path || problem.path.starts_with("${given.path}[") }
+        let key = if from is .Some(given) { given.rune_key.clone() } else { problem.path.clone() }
+        let accepts = std.text.strip_prefix(problem.message, "Use ") ?? problem.message
+        notes.push("$key has a value that rex-blood can't use. ${problem.path} takes $accepts")
+    }
+    if !i.unmatched.is_empty() {
+        notes.push("rex-blood has no setting for: ${std.text.join(i.unmatched, ", ")}.")
+    }
+    Imported {
+        config_toml: "# Imported from Rex Rune.\n\n${text_without_defaults(config)}"
+        state_toml: write_state(i.state)
+        notes
+    }
+}
+
+priv const SAME_MEANING: Vec<(str, str)> = [
+    ("client_label", "client.label"),
+    ("generated_titles", "tabs.prefer_generated_titles"),
+    ("local_rex_config", "client.local_rex_config"),
+    ("sidebar_open", "sidebar.open"),
+    ("pane_density", "panes.density"),
+    ("pane_header", "panes.headers"),
+    ("pane_padding", "panes.padding"),
+    ("font_family", "font.family"),
+    ("font_fallbacks", "font.fallbacks"),
+    ("interface.background_opacity", "appearance.background_opacity"),
+    ("interface.close_confirm", "closing.confirm"),
+    ("interface.undo_close", "closing.undo"),
+    ("interface.tab_icon_count", "tabs.icon_count"),
+    ("interface.pane_padding_vertical", "panes.padding_vertical"),
+    ("interface.fade_inactive_panes", "panes.fade_inactive"),
+    ("interface.fade_inactive_pane_headers", "panes.fade_inactive_headers"),
+    ("interface.fade_pane_headers_in_inactive_window", "panes.fade_headers_in_inactive_window"),
+    ("interface.focus_follows_mouse", "panes.focus_follows_mouse"),
+    ("notifications.show_in_tabs", "notifications.show_in_tabs"),
+    ("notifications.show_working_in_tabs", "notifications.show_working_in_tabs"),
+    ("notifications.system_notifications", "notifications.desktop"),
+    ("notifications.blocked", "notifications.blocked"),
+    ("notifications.error", "notifications.error"),
+    ("notifications.done", "notifications.done"),
+    ("notifications.working", "notifications.working"),
+    ("notifications.program_messages", "notifications.program_messages"),
+    ("terminal.font.bold_weight", "font.bold_weight"),
+    ("terminal.cursor_style", "terminal.cursor_style"),
+    ("terminal.scroll_multiplier", "terminal.scroll_multiplier"),
+    ("terminal.links_open_apps", "terminal.links_open_apps"),
+    ("terminal.copy_on_selection", "clipboard.copy_on_select"),
+]
+
+/// They need converting or depend on others.
+priv const READ_BY_NAME: Vec<str> = [
+    "hosts", "last_host", "sessions", "window_size", "sidebar_width", "vertical_tabs", "tabs_by_state",
+    "font_size", "font_size_unit", "terminal.font.style", "terminal.font.weight", "terminal.font.line_height",
+    "chrome_theme", "match_system_appearance", "dark_chrome_theme", "light_chrome_theme", "terminal_theme",
+    "interface.tab_icon_color", "interface.highlight_active_pane", "terminal.cursor_blink",
+    "terminal.cursor_blink_ms", "terminal.new_tab_cwd", "terminal.new_tab_cwd_path", "recorded_shortcuts",
+]
+
+/// Where they aren't rex-blood's. Rex Rune leaves many keys out of its file while they are at its own default.
+priv fn rune_defaults() -> Vec<(str, toml.Value)> {
+    [
+        ("font.family", .Str("JetBrainsMono Nerd Font")),
+        ("sidebar.open", .Bool(false)),
+        ("tabs.prefer_generated_titles", .Bool(false)),
+        ("panes.autobalance", .Bool(false)),
+        ("panes.density", .Str("comfortable")),
+        ("panes.fade_inactive", .Bool(false)),
+        ("panes.fade_inactive_headers", .Bool(false)),
+        ("panes.fade_headers_in_inactive_window", .Bool(false)),
+        ("notifications.show_in_tabs", .Bool(true)),
+    ]
+}
+
+priv const RUNE_FONT_SIZE: f64 = 11.0
+
+fn give(mut i: Import, path: str, move value: toml.Value, rune_key: str) {
+    i.given.retain { given => given.path != path }
+    i.given.push(Given { path: path.clone(), value, rune_key: rune_key.clone() })
+}
+
+fn note(mut i: Import, text: str) { i.notes.push(text.clone()) }
+
+fn unmatched(mut i: Import, key: str) {
+    if !i.unmatched.contains(key) { i.unmatched.push(key.clone()) }
+}
+
+/// A null is as good as absent.
+fn json_at(root: std.json.Value, key: str) -> Option<std.json.Value> {
+    if (try std.text.split_once(key, ".")) is .Ok(parts) { return json_at(root.get_view(parts.before)?, parts.after) }
+    let value = root.get_view(key)?
+    if value.is_null() { .None } else { .Some(value.to_owned()) }
+}
+
+fn text_at(root: std.json.Value, key: str) -> Option<str> { json_at(root, key)?.as_str() }
+
+fn flag_at(root: std.json.Value, key: str) -> Option<bool> { json_at(root, key)?.as_bool() }
+
+priv fn number_at(root: std.json.Value, key: str) -> Option<f64> { json_at(root, key)?.as_f64() }
+
+priv fn import_workspace(mut i: Import, text: str) {
+    let root = try { std.json.Value.parse(text)? } catch {
+        std.json.Bad { .. } => {
+            note(mut i, "workspace.json isn't valid JSON, so no settings or hosts were carried over.")
+            return
+        }
+    }
+    if !root.is_object() {
+        note(mut i, "workspace.json doesn't hold a settings object, so no settings or hosts were carried over.")
+        return
+    }
+    i.root = root
+    for (path, value) in rune_defaults() { give(mut i, path, value.clone(), path) }
+    import_keys(mut i, "", i.root.clone())
+    import_font(mut i)
+    import_themes(mut i)
+    import_tabs(mut i)
+    import_terminal(mut i)
+    import_panes(mut i)
+    if number_at(i.root, "sidebar_width") is .Some(width) {
+        give(mut i, "sidebar.width", whole(width), "sidebar_width")
+    }
+    import_hosts(mut i)
+    import_window(mut i)
+    import_recorded(mut i)
+}
+
+/// Rex Rune writes 236 as `236.0`.
+priv fn whole(number: f64) -> toml.Value {
+    let rounded = std.f64.round(number)
+    if rounded >= -1000000.0 && rounded <= 1000000.0 { .Int(rounded.to_i64()) } else { .Float(number) }
+}
+
+priv fn import_keys(mut i: Import, base: str, table: std.json.Value) {
+    let .Object { keys, values } = table else { return }
+    for at in 0..keys.len() {
+        let key = if base.is_empty() { keys.get(at).clone() } else { "$base.${keys.get(at)}" }
+        if READ_BY_NAME.contains(key) { continue }
+        let below = "$key."
+        if values.get(at).is_object() && SAME_MEANING.any({ pair => pair.0.starts_with(below) }) {
+            import_keys(mut i, key, values.get(at))
+            continue
+        }
+        let .Some((_, path)) = SAME_MEANING.find { pair => pair.0 == key } else {
+            unmatched(mut i, key)
+            continue
+        }
+        if values.get(at).is_null() { continue }
+        match toml_from_json(values.get(at)) {
+            .Some(value) => give(mut i, path, value, key)
+            .None => unmatched(mut i, key)
+        }
+    }
+}
+
+priv fn import_font(mut i: Import) {
+    let size = number_at(i.root, "font_size") ?? RUNE_FONT_SIZE
+    let in_pixels = (text_at(i.root, "font_size_unit") ?? "px") == "px"
+    if in_pixels && json_at(i.root, "font_size") is .Some(_) { size = std.f64.round(size * 72.0 / 96.0 * 2.0) / 2.0 }
+    give(mut i, "font.size", .Float(std.num.clamp(size, 8.0, 48.0)), "font_size")
+    let style = text_at(i.root, "terminal.font.style") ?? "regular"
+    let weight = number_at(i.root, "terminal.font.weight") ?? if style.starts_with("bold") { 700.0 } else { 400.0 }
+    give(mut i, "font.weight", whole(weight), "terminal.font.weight")
+    if style.contains("italic") { note(mut i, "terminal.font.style is $style. rex-blood has no italic setting for ordinary text.") }
+    if number_at(i.root, "terminal.font.line_height") is .Some(percent) {
+        give(mut i, "font.line_height", .Float(std.f64.round(100.0 + percent) / 100.0), "terminal.font.line_height")
+    }
+}
+
+priv const LIGHT_THEMES: Vec<str> = [
+    "catppuccin_latte", "merino-light", "alpine-milk", "buttercream-diner", "coastal-linen", "glacier-mint",
+    "ivory-gallery", "lavender-postcard", "newsprint-fog", "orchard-breeze", "peach-veranda", "porcelain-morning",
+    "silver-point-light", "sunlit-parchment", "terracotta-noon",
+]
+
+priv fn import_themes(mut i: Import) {
+    let dark = text_at(i.root, "dark_chrome_theme") ?? "midnight"
+    let light = text_at(i.root, "light_chrome_theme") ?? "merino-light"
+    let manual = text_at(i.root, "chrome_theme") ?? "midnight"
+    if flag_at(i.root, "match_system_appearance") ?? false {
+        give_theme(mut i, "appearance.dark_theme", dark, "dark_chrome_theme")
+        give_theme(mut i, "appearance.light_theme", light, "light_chrome_theme")
+        if json_at(i.root, "chrome_theme") is .Some(_) {
+            note(mut i, "chrome_theme ($manual) was left out, because the window follows the desktop's light or dark setting.")
+        }
+    } else {
+        let is_light = LIGHT_THEMES.contains(manual)
+        give(mut i, "appearance.mode", .Str(if is_light { "light" } else { "dark" }), "match_system_appearance")
+        let (used, other, other_theme, other_key) = if is_light {
+            ("appearance.light_theme", "appearance.dark_theme", dark, "dark_chrome_theme")
+        } else {
+            ("appearance.dark_theme", "appearance.light_theme", light, "light_chrome_theme")
+        }
+        give_theme(mut i, used, manual, "chrome_theme")
+        give_theme(mut i, other, other_theme, other_key)
+        let unused = if is_light { "light_chrome_theme" } else { "dark_chrome_theme" }
+        if text_at(i.root, unused) is .Some(theme) && theme != manual {
+            note(mut i, "$unused ($theme) was left out, because Rex Rune showed chrome_theme ($manual) all the time.")
+        }
+    }
+    match text_at(i.root, "terminal_theme") ?? "follow_server" {
+        "follow_chrome" => give(mut i, "appearance.terminal_theme", .Str("follow_window"), "terminal_theme")
+        "builtin_default" => note(mut i, "terminal_theme is Rex's built-in colours, which rex-blood has no name for. Terminals follow the window instead.")
+        theme => {
+            let name = if theme.starts_with("named:") { theme["named:".len()..theme.len()].clone() } else { "" }
+            if name.is_empty() {
+                give(mut i, "appearance.terminal_theme", .Str("follow_server"), "terminal_theme")
+            } else if name.starts_with("rex/") {
+                give_theme(mut i, "appearance.terminal_theme", name["rex/".len()..name.len()], "terminal_theme")
+            } else {
+                give(mut i, "appearance.terminal_theme", .Str(name), "terminal_theme")
+            }
+        }
+    }
+}
+
+/// Rex Rune writes `_` where rex-blood writes `-`, and names a theme file of its own `custom:x` or `ghostty:x`.
+priv fn give_theme(mut i: Import, path: str, theme: str, rune_key: str) {
+    if theme.contains(":") {
+        note(mut i, "$rune_key names the theme file $theme, which wasn't carried over. Choose a theme for $path.")
+    } else {
+        give(mut i, path, .Str(theme.replace("_", "-")), rune_key)
+    }
+}
+
+priv fn import_tabs(mut i: Import) {
+    let in_sidebar = flag_at(i.root, "vertical_tabs") ?? false
+    give(mut i, "tabs.position", .Str(if in_sidebar { "sidebar" } else { "top" }), "vertical_tabs")
+    if in_sidebar && (flag_at(i.root, "tabs_by_state") ?? false) {
+        note(mut i, "tabs_by_state is on. rex-blood lists tabs by session.")
+    }
+    let color = text_at(i.root, "interface.tab_icon_color") ?? "never"
+    let renamed = match color { "active_pane" => "active_panes", "active_tab" => "active_tabs", _ => color.clone() }
+    give(mut i, "tabs.icon_color", .Str(renamed), "interface.tab_icon_color")
+    let directory = text_at(i.root, "terminal.new_tab_cwd") ?? "inherit"
+    if directory == "custom" {
+        let path = text_at(i.root, "terminal.new_tab_cwd_path") ?? ""
+        if folder_problem(path).is_empty() {
+            give(mut i, "tabs.new_tab_directory", .Str(path), "terminal.new_tab_cwd_path")
+        } else {
+            note(mut i, "terminal.new_tab_cwd is custom, but terminal.new_tab_cwd_path is \"$path\", which isn't a whole path. New tabs start in the focused pane's directory.")
+        }
+    } else {
+        give(mut i, "tabs.new_tab_directory", .Str(directory), "terminal.new_tab_cwd")
+        if json_at(i.root, "terminal.new_tab_cwd_path") is .Some(_) { unmatched(mut i, "terminal.new_tab_cwd_path") }
+    }
+}
+
+priv fn import_panes(mut i: Import) {
+    if text_at(i.root, "pane_header") == .Some("on_hover") { give(mut i, "panes.headers", .Str("hover"), "pane_header") }
+    let comfortable = (text_at(i.root, "pane_density") ?? "comfortable") == "comfortable"
+    let highlight = match json_at(i.root, "interface.highlight_active_pane") {
+        .Some(value) => toml_from_json(value)
+        .None => Option.Some(toml.Value.Bool(comfortable))
+    }
+    if highlight is .Some(value) {
+        give(mut i, "panes.highlight_active", value.clone(), "interface.highlight_active_pane")
+    }
+}
+
+priv fn import_terminal(mut i: Import) {
+    let blink = text_at(i.root, "terminal.cursor_blink") ?? "off"
+    if blink == "custom" {
+        note(mut i, "terminal.cursor_blink is custom, with terminal.cursor_blink_ms. rex-blood has fixed speeds, so it is normal.")
+        give(mut i, "terminal.cursor_blink", .Str("normal"), "terminal.cursor_blink")
+    } else {
+        give(mut i, "terminal.cursor_blink", .Str(blink), "terminal.cursor_blink")
+        if json_at(i.root, "terminal.cursor_blink_ms") is .Some(_) { unmatched(mut i, "terminal.cursor_blink_ms") }
+    }
+}
+
+priv fn import_window(mut i: Import) {
+    let .Some(size) = json_at(i.root, "window_size") else { return }
+    let sides: Vec<u32> = []
+    if size is .List { items } {
+        for at in 0..items.len() {
+            let side = items.get(at).as_f64() ?? 0.0
+            if side >= 1.0 && side <= 65535.0 { sides.push(std.f64.round(side).to_u32()) }
+        }
+    }
+    if sides.len() == 2 {
+        i.state.window = .Some(WindowSize { width: sides[0], height: sides[1] })
+    } else {
+        note(mut i, "window_size isn't a width and a height, so it was left out.")
+    }
+}

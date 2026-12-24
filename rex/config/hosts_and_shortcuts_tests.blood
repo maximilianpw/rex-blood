@@ -1,0 +1,188 @@
+namespace rex.config
+
+test "keys, args, when and mode of a shortcut" {
+    let parsed = parse("""
+[[shortcuts.bindings]]
+keys = "ctrl+b >  d"
+action = "tidy_up"
+args = { direction = "down", amount = 5, exact = true, sizes = [1.5, 2] }
+
+[[shortcuts.bindings]]
+keys = ["ctrl+b", "shift+>"]
+action = "pane.zoom"
+mode = "resize"
+
+[[shortcuts.bindings]]
+keys = "alt+g"
+action = "client.find.next"
+when = "searching"
+[shortcuts.bindings.args]
+""")?
+    assert parsed.problems == []
+    let bindings = parsed.config.shortcuts.bindings
+    assert bindings.len() == 3
+    assert bindings[0] == Shortcut {
+        binding: rex.wire.Binding {
+            keys: ["ctrl+b", "d"],
+            action: "tidy_up",
+            args: "{\"direction\":\"down\",\"amount\":5,\"exact\":true,\"sizes\":[1.5,2]}",
+            source: "rex-blood/config.toml:1",
+        },
+    }
+    assert bindings[1].binding.keys == ["ctrl+b", "shift+>"]
+    assert bindings[1].binding.mode == .Some("resize")
+    assert bindings[1].binding.args == "{}"
+    assert bindings[2].when == .Searching
+}
+
+test "when can be written out, and the steps of a shortcut can have spaces around them" {
+    let parsed = parse("shortcuts.bindings = [{ keys = [\" ctrl+b \", \" d\"], action = \" pane.zoom \", when = \"always\" }]")?
+    assert parsed.problems == []
+    let shortcut = parsed.config.shortcuts.bindings[0]
+    assert shortcut.binding.keys == ["ctrl+b", "d"] && shortcut.binding.action == "pane.zoom" && shortcut.when == .Always
+}
+
+test "Rex Rune's spelling of when is understood for the next and the previous match" {
+    let parsed = parse("""
+shortcuts.bindings = [
+    { keys = "alt+g", action = "client.find.next", args = { when = "searching" } },
+    { keys = "alt+shift+g", action = "client.find.previous", args = { when = "searching" } },
+    { keys = "alt+h", action = "my_action", args = { when = "searching" } },
+]
+""")?
+    assert parsed.problems == []
+    let bindings = parsed.config.shortcuts.bindings
+    assert bindings[0].when == .Searching && bindings[0].binding.args == "{}"
+    assert bindings[1].when == .Searching && bindings[1].binding.args == "{}"
+    assert bindings[2].when == .Always && bindings[2].binding.args == "{\"when\":\"searching\"}"
+}
+
+test "a shortcut with a mistake is left out whole and the others stay" {
+    let text = """
+[[shortcuts.bindings]]
+keys = "alt+a"
+acton = "pane.zoom"
+[[shortcuts.bindings]]
+keys = "ctrl+b > "
+action = "pane.zoom"
+[[shortcuts.bindings]]
+keys = "alt+b"
+action = "pane.zoom"
+[[shortcuts.bindings]]
+keys = "alt+c"
+action = "pane.zoom"
+args = { at = 2026-01-01 }
+when = "later"
+[[shortcuts.removals]]
+action = "pane.zoom"
+"""
+    let parsed = parse(text)?
+    assert [spelled(problem) for problem in parsed.problems] == [
+        "1:1 shortcuts.bindings[0].action: Add action.",
+        "3:1 shortcuts.bindings[0].acton: There is no such setting. Did you mean action?",
+        "5:8 shortcuts.bindings[1].keys: Use a shortcut such as \"alt+t\" or \"ctrl+b > c\".",
+        "13:8 shortcuts.bindings[3].args: Use a table of text, numbers, true, false and lists, such as { index = 1 }.",
+        "14:8 shortcuts.bindings[3].when: Use \"always\" or \"searching\".",
+        "15:1 shortcuts.removals[0].keys: Add keys.",
+    ]
+    assert [shortcut.binding.keys[0].clone() for shortcut in parsed.config.shortcuts.bindings] == ["alt+b"]
+    assert parsed.config.shortcuts.removals == []
+}
+
+test "arguments that one of rex-blood's actions can't take are named" {
+    assert problems_of("""
+shortcuts.bindings = [
+    { keys = "alt+1", action = "client.tab.goto", args = { index = 0 } },
+    { keys = "alt+2", action = "client.tab.goto", args = { idx = 1 } },
+    { keys = "alt+3", action = "client.tab.goto" },
+    { keys = "alt+4", action = "pane.zoom", args = { on = true } },
+    { keys = "alt+5", action = "client.tab.new", args = { when = "searching" } },
+    { keys = "alt+6", action = "my_action", args = { index = 0 } },
+]
+""")? == [
+        "2:68 shortcuts.bindings[0].args.index: Use a whole number from 1, or -1 for the last tab.",
+        "3:51 shortcuts.bindings[1].args.index: Add index.",
+        "3:60 shortcuts.bindings[1].args.idx: client.tab.goto has no such argument. Did you mean index?",
+        "4:5 shortcuts.bindings[2].args.index: Add index.",
+        "5:54 shortcuts.bindings[3].args.on: pane.zoom takes no arguments.",
+        "6:59 shortcuts.bindings[4].args.when: client.tab.new takes no arguments.",
+    ]
+}
+
+test "keys that aren't keys are named, in bindings and removals" {
+    assert problems_of("""
+shortcuts.bindings = [
+    { keys = "ctrl+", action = "pane.zoom" },
+    { keys = ["ctrl+b", "hyper+x"], action = "pane.zoom" },
+    { keys = "ctrl+[KeyT] > ", action = "pane.zoom" },
+]
+shortcuts.removals = [{ keys = "not a key" }]
+""")? == [
+        "2:14 shortcuts.bindings[0].keys: \"ctrl+\" can't be used, because there is no key after the modifiers.",
+        "3:25 shortcuts.bindings[1].keys[1]: \"hyper+x\" can't be used, because \"hyper\" isn't a modifier.",
+        "4:14 shortcuts.bindings[2].keys: Use a shortcut such as \"alt+t\" or \"ctrl+b > c\".",
+        "6:32 shortcuts.removals[0].keys: \"not a key\" can't be used, because \"not a key\" isn't a key rex-blood knows.",
+    ]
+}
+
+test "a > where a key has to come is that key" {
+    let written: Vec<(str, Vec<str>)> = [
+        ("alt+>", ["alt+>"])
+        (">", [">"])
+        ("ctrl+b>>", ["ctrl+b", ">"])
+        ("ctrl+b > alt + > > x", ["ctrl+b", "alt +>", "x"])
+        ("alt++>x", ["alt++", "x"])
+        ("+>>", ["+", ">"])
+        ("ctrl + +>x", ["ctrl + +", "x"])
+        ("ctrl + > > +", ["ctrl +>", "+"])
+    ]
+    for (text, keys) in written {
+        let parsed = parse("shortcuts.bindings = [{ keys = \"$text\", action = \"pane.zoom\" }]")?
+        assert parsed.problems == [] && parsed.config.shortcuts.bindings[0].binding.keys == keys
+    }
+    for text in ["ctrl+b >", ">>", "ctrl+b >> >", "ctrl +", "x > ctrl+"] {
+        assert problems_of("shortcuts.removals = [{ keys = \"$text\" }]")?.len() == 1
+    }
+}
+
+test "a mode with a name that no server takes is a mistake wherever it is named" {
+    assert problems_of("""
+shortcuts.bindings = [{ keys = "h", action = "pane.zoom", mode = "Resize" }]
+shortcuts.removals = [{ mode = "Resize Mode" }, { keys = "h", mode = "" }]
+""")? == [
+        "1:66 shortcuts.bindings[0].mode: Use lower-case letters, digits, _ and -.",
+        "2:32 shortcuts.removals[0].mode: Use lower-case letters, digits, _ and -.",
+        "2:70 shortcuts.removals[1].mode: Use text in quotes that isn't empty.",
+    ]
+}
+
+test "removals name keys and may name an action and a mode" {
+    let parsed = parse("shortcuts.removals = [{ keys = \"ctrl+k\" }, { keys = \"x\", action = \"a\", mode = \"resize\" }]")?
+    assert parsed.config.shortcuts.removals == [
+        rex.wire.Removal { keys: ["ctrl+k"] },
+        rex.wire.Removal { keys: ["x"], action: .Some("a"), mode: .Some("resize") },
+    ]
+}
+
+test "a host has a name, an address rex-blood can connect to and maybe remote control" {
+    let parsed = parse("""
+hosts = [
+    { name = " Garden ", address = " Garden.example:7297 ", remote_control = true },
+    { name = "Shed", address = "/run/shed/rex.sock" },
+    { name = "Far", address = "ssh://far.example" },
+    { name = " ", address = "http://b.example:1" },
+    { name = "Garden again", address = "http://garden.example:7297" },
+    { name = "Attic", address = "http://c.example:1", remote_control = "yes" },
+]
+""")?
+    assert parsed.config.hosts == [
+        Host { name: "Garden", address: "http://garden.example:7297", remote_control: true },
+        Host { name: "Shed", address: "unix:///run/shed/rex.sock" },
+    ]
+    assert [spelled(problem) for problem in parsed.problems] == [
+        "4:31 hosts[2].address: rex-blood doesn't support SSH addresses. Forward the server's socket yourself and use its path.",
+        "5:14 hosts[3].name: Use text in quotes that isn't empty.",
+        "6:40 hosts[4].address: Another host has this address already.",
+        "7:72 hosts[5].remote_control: Use true or false.",
+    ]
+}

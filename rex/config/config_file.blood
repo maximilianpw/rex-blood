@@ -1,0 +1,124 @@
+namespace rex.config
+
+pub fn is_lua(path: str) -> bool { path.ends_with(".lua") }
+
+/// Rex has an `init.lua` too.
+pub fn spoken_file(path: str) -> str {
+    let name = std.path.file_name(path) ?? path
+    if is_lua(path) { "rex-blood's $name" } else { name.clone() }
+}
+
+@derive(Eq, Show)
+pub struct Parsed {
+    pub config: Config = Config {}
+    /// The paths of the settings that the file gives, right or wrong. Also `font`, when the file has something else than a
+    /// table there.
+    pub set: Vec<str> = []
+    pub problems: Vec<Problem> = []
+    pub theme_places: ThemePlaces = ThemePlaces {}
+}
+
+@derive(Eq, Show)
+pub struct ThemePlaces {
+    pub dark: Option<Place> = .None
+    pub light: Option<Place> = .None
+    pub terminal: Option<Place> = .None
+}
+
+pub fn is_managed(set: Vec<str>, path: str) -> bool {
+    let below = "$path."
+    set.any { given =>
+        let inside = "$given."
+        given == path || given.starts_with(below) || path.starts_with(inside)
+    }
+}
+
+pub fn parse(text: str) -> Parsed fails { Problem } {
+    let _ = walk_text(text)?
+    reload(Parsed {}, Config {}, text)
+}
+
+/// `last` is the file as it was read before, and `in_force` is what the app goes by, whoever set it. A setting with a
+/// mistake keeps its value from `in_force`. While a host or a shortcut has a mistake, those in `last` stay.
+pub fn reload(last: Parsed, in_force: Config, text: str) -> Parsed {
+    let w = match move (try walk_text(text)) {
+        .Ok(w) => w
+        .Err(problem) => return hold(last, in_force, problem)
+    }
+    let config = Config {}
+    walk_config(mut w, mut config)
+    w.report_unknown()
+    with_previous_values(move w, move config, last, in_force)
+}
+
+/// For a file that can't be read at all: it goes on giving what it gave, at the values in force.
+pub fn hold(last: Parsed, in_force: Config, move problem: Problem) -> Parsed {
+    let kept = last.clone()
+    let values = walk_over(in_force).values()
+    values.retain { valued => is_managed(last.set, valued.path) }
+    put_values(mut kept.config, values)
+    kept.problems = [problem]
+    kept
+}
+
+fn with_previous_values(move w: Walk, move config: Config, last: Parsed, in_force: Config) -> Parsed {
+    let values = walk_over(in_force).values()
+    values.retain { valued => w.has_mistake(valued.path) && w.place_of(valued.path) is .None }
+    put_values(mut config, values)
+    keep_list(w, "hosts", mut config.hosts, last.config.hosts) { a, b => a.address == b.address }
+    keep_shortcuts(mut w, mut config.shortcuts, last.config.shortcuts)
+    let theme_places = ThemePlaces {
+        dark: w.place_of("appearance.dark_theme")
+        light: w.place_of("appearance.light_theme")
+        terminal: w.place_of("appearance.terminal_theme")
+    }
+    let problems = w.sorted_problems()
+    Parsed { config, set: w.set, problems, theme_places }
+}
+
+fn put_values(mut config: Config, values: Vec<Valued>) {
+    let w = walk_value(toml_table(values))
+    walk_config(mut w, mut config)
+}
+
+priv fn keep_shortcuts(mut w: Walk, mut shortcuts: Shortcuts, before: Shortcuts) {
+    let bindings = before.bindings.clone()
+    // The lines aren't those of the file as it is now.
+    for shortcut in mut bindings {
+        let .Ok(parts) = try std.text.rsplit_once(shortcut.binding.source, ":") else { continue }
+        shortcut.binding.source = parts.before.clone()
+    }
+    keep_list(w, "shortcuts.bindings", mut shortcuts.bindings, bindings) { a, b =>
+        a.when == b.when && a.binding.mode == b.binding.mode && rex.keys.same_chords(a.binding.keys, b.binding.keys)
+    }
+    keep_list(w, "shortcuts.removals", mut shortcuts.removals, before.removals) { a, b => a == b }
+    keep_list(w, "shortcuts.modes", mut shortcuts.modes, before.modes) { a, b => a.name == b.name }
+    keep_replace_defaults(mut w, mut shortcuts, before.replace_defaults)
+}
+
+/// The entry with a mistake can be any of those before, so all of them stay that have no newer one like them.
+priv fn keep_list<T: std.Storable + std.Clone>(
+    w: Walk,
+    path: str,
+    mut list: Vec<T>,
+    before: Vec<T>,
+    same: (T, T) -> bool from {},
+) {
+    if !w.is_incomplete(path) { return }
+    let kept = [item.clone() for item in before if !list.any({ newer => same(item, newer) })]
+    // First, where a shortcut gives way to those after it.
+    kept.append_move(std.mem.take(mut list))
+    list = kept
+}
+
+/// A shortcut that was left out must not take rex-blood's own with it.
+priv fn keep_replace_defaults(mut w: Walk, mut shortcuts: Shortcuts, replaced_before: bool) {
+    let path = "shortcuts.replace_defaults"
+    if !w.set.contains(path) {
+        if w.is_incomplete(path) { shortcuts.replace_defaults = replaced_before }
+        return
+    }
+    if !shortcuts.replace_defaults || w.place_of(path) is .None || !w.is_incomplete("shortcuts.bindings") { return }
+    shortcuts.replace_defaults = replaced_before
+    w.report(path, .Value, "This is ignored while there is a mistake in the shortcuts, so that it can't leave you without keys.")
+}

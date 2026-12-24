@@ -1,0 +1,149 @@
+namespace rex.config
+
+test "any state is the same after writing and reading" (seed: u64) {
+    verify.property(seed: seed, trials: 150) { mut t =>
+        let state = any_state(mut t)
+        read_state(write_state(state)) == StateRead { state, problems: [] }
+    }
+}
+
+test "changes made in the app apply unless the file has the setting" (seed: u64) {
+    verify.property(seed: seed, trials: 60) { mut t =>
+        let state = any_state(mut t)
+        let every = [setting.path.clone() for setting in settings()]
+        let hosts = state.hosts.clone()
+        let untouched = apply(Config {}, every, state)
+        untouched.hosts = []
+        untouched.shortcuts.changed = []
+        let applied = apply(Config {}, [], state)
+        untouched == Config {}
+            && applied.hosts.len() <= hosts.len()
+            && applied.font.size == (state.font_size ?? 14.5)
+            && applied.appearance.mode == (state.mode ?? .System)
+            && applied.panes.density == (state.pane_density ?? .Compact)
+            && applied.closing.undo == (state.undo_close ?? .Seconds(60))
+            && applied.terminal.images == (state.images ?? true)
+    }
+}
+
+test "the app can change every setting but the shortcuts" {
+    let w = empty_walk()
+    let state = State {}
+    walk_state(mut w, mut state)
+    let changeable = [setting.path.clone() for setting in w.visited]
+    let known = [setting.path.clone() for setting in settings()]
+    assert [path.clone() for path in changeable if !known.contains(path)] == [
+        "window", "toolbar", "sidebar.folded", "sidebar.folded_sessions", "sidebar.host_order", "sidebar.parted_hosts", "sidebar.muted_tabs"
+        "sidebar.activity_by_session", "sidebar.activity", "shortcuts.changed", "recent", "used_paths"
+    ]
+    assert [path.clone() for path in known if !changeable.contains(path)] == [
+        "shortcuts.replace_defaults", "shortcuts.bindings", "shortcuts.removals", "shortcuts.modes",
+    ]
+}
+
+test "the file wins, setting by setting" {
+    let parsed = parse("font.size = 12\n[sidebar]\nopen = true\n")?
+    let state = State { font_size: .Some(20.0), font_family: .Some("Invented Mono"), sidebar_open: .Some(false), sidebar_width: .Some(300) }
+    let config = apply(parsed.config, parsed.set, state)
+    assert config.font == Font { family: "Invented Mono", size: 12.0 }
+    assert config.sidebar == Sidebar { open: true, width: 300 }
+}
+
+test "a setting with a mistake in the file, or in place of its table, stays as it was chosen in the app" {
+    let state = State { font_size: .Some(20.0), confirm_close: .Some(.Never), sidebar_open: .Some(false) }
+    let chosen = apply(Config {}, [], state)
+    for text in ["font.size = 1", "font = \"Invented Mono\"\nclosing = [1]"] {
+        let read = reload(Parsed {}, chosen, text)
+        assert !read.problems.is_empty() && is_managed(read.set, "font.size")
+        assert apply(read.config, read.set, state) == chosen
+    }
+}
+
+test "hosts of both files are kept and the file's comes first" {
+    let parsed = parse("hosts = [{ name = \"A\", address = \"HTTP://A.example:7297\" }]")?
+    let state = State {
+        hosts: [
+            Host { name: "Other", address: "http://a.example:7297", remote_control: true },
+            Host { name: "B", address: "http://b.example:7297" },
+        ],
+    }
+    assert apply(parsed.config, parsed.set, state).hosts == [
+        Host { name: "A", address: "http://a.example:7297" },
+        Host { name: "B", address: "http://b.example:7297" },
+    ]
+}
+
+test "a file of a later version is read as far as it goes, without complaints" {
+    assert write_state(State {}) == "version = 1\n"
+    assert read_state("font.size = 15") == read_state("version = 1\nfont.size = 15")
+    let later = "version = 2\nfont.size = 15\nfont.weight = \"heavy\"\nmade_up = [1]\n"
+    assert read_state(later) == StateRead { state: State { font_size: .Some(15.0) }, problems: [], newer: true }
+    for odd in ["0", "-1", "\"2\"", "1.5"] {
+        let read = read_state("version = $odd\nfont.size = 15")
+        assert !read.newer && read.state.font_size == .Some(15.0)
+        assert [problem.path.clone() for problem in read.problems] == ["version"]
+    }
+}
+
+test "a broken state file gives the defaults and says so" {
+    let read = read_state("window = {")
+    assert read.state == State {}
+    assert read.problems.len() == 1 && read.problems[0].line == 1
+}
+
+test "a state file with one bad value keeps the rest" {
+    let read = read_state("window = { width = 0, height = 700 }\nsidebar.width = 5\nfont.size = 15\n[[recent]]\nhost = \"a:1\"\n[[recent]]\nhost = \"a:1\"\nsession_id = \"s1\"\n")
+    assert read.state == State { font_size: .Some(15.0), recent: [Visit { host: "http://a:1", session_id: "s1" }] }
+    assert [problem.path.clone() for problem in read.problems] == ["window", "sidebar.width", "recent[0].session_id"]
+}
+
+test "recent sessions are newest first, once each and at most 64" {
+    let state = State {}
+    for i in 0..80 { state.remember(Visit { host: "http://a:1", session_id: "s$i" }) }
+    state.remember(Visit { host: "http://a:1", session_id: "s40" })
+    assert state.recent.len() == MAX_RECENT
+    assert state.recent[0] == Visit { host: "http://a:1", session_id: "s40" }
+    assert state.recent[1].session_id == "s79"
+    assert state.recent[63].session_id == "s16"
+
+    let long = State { recent: [Visit { host: "http://a:1", session_id: "s$i" } for i in 0..70] }
+    assert read_state(write_state(long)).state.recent == [Visit { host: "http://a:1", session_id: "s$i" } for i in 0..64]
+}
+
+test "a host that was added in the app gets another name, address and place" {
+    let parsed = parse("hosts = [{ name = \"A\", address = \"http://a.example:7297\" }]")?
+    let state = State {
+        hosts: [host("B", "http://b.example:7297"), host("C", "http://c.example:7297")]
+        recent: [Visit { host: "http://c.example:7297", session_id: "s" }]
+        used_paths: [UsedPath { host: "http://c.example:7297", path: "/srv" }, UsedPath { host: "http://sea.example:7297", path: "/srv" }]
+        folded_hosts: .Some(["http://c.example:7297"])
+    }
+    state.rename_host("http://c.example:7297", "Sea")
+    state.host_order = .Some(["http://a.example:7297", "http://c.example:7297", "http://b.example:7297"])
+    state.move_host_to("http://c.example:7297", "http://sea.example:7297")
+    assert apply(parsed.config, parsed.set, state).hosts == [
+        host("A", "http://a.example:7297"), host("Sea", "http://sea.example:7297"), host("B", "http://b.example:7297")
+    ]
+    assert state.recent[0].host == "http://sea.example:7297" && state.folded_hosts == .Some(["http://sea.example:7297"])
+    assert state.paths_on("http://sea.example:7297") == ["/srv"]
+    state.hosts.push(host("New", "http://new.example:7297"))
+    assert apply(parsed.config, parsed.set, state).hosts[3].name == "New"
+}
+
+priv fn used_path(host: u64, path: str) -> UsedPath { UsedPath { host: "http://h$host.example:7297", path: path.clone() } }
+
+test "used paths are newest first, once each, at most 20 on a host and 200 in all" {
+    let state = State {}
+    for host in 0..12 {
+        for i in 0..30 { state.use_path(used_path(host, "/$i")) }
+        state.use_path(used_path(host, "/20"))
+    }
+    assert state.used_paths.len() == 200 && state.paths_on("http://h0.example:7297") == []
+    let paths = state.paths_on("http://h11.example:7297")
+    assert paths.len() == 20 && paths[..3] == ["/20", "/29", "/28"] && paths[19] == "/10"
+    state.use_path(used_path(11, "/${"a".repeat(5000)}"))
+    assert state.paths_on("http://h11.example:7297") == paths
+    assert read_state(write_state(state)) == StateRead { state, problems: [] }
+    let long = State { used_paths: [used_path(0, "/${i / 2}") for i in 0..80] }
+    assert read_state(write_state(long)).state.used_paths == [used_path(0, "/$i") for i in 0..20]
+}

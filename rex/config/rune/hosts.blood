@@ -1,0 +1,76 @@
+namespace rex.config
+
+/// Rex Rune connects to `ws://` as it does to `http://`.
+priv fn address_from(endpoint: str) -> str fails { rex.wire.BadEndpoint } {
+    let plain = endpoint.trim()
+    if plain.starts_with("ws://") { plain = "http${plain["ws".len()..plain.len()]}" }
+    rex.wire.Endpoint.parse(plain)?.format()
+}
+
+fn import_hosts(mut i: Import) {
+    let refused: Vec<str> = []
+    if json_at(i.root, "hosts") is .Some(hosts) {
+        if hosts is .List { items } {
+            for at in 0..items.len() { import_host(mut i, at, items.get(at), mut refused) }
+        } else {
+            note(mut i, "hosts isn't a list, so no hosts were carried over.")
+        }
+    }
+    let last = text_at(i.root, "last_host") ?? ""
+    let older: Vec<Visit> = []
+    if json_at(i.root, "sessions") is .Some(sessions) {
+        if sessions is .Object { keys, values } {
+            for at in 0..keys.len() {
+                let endpoint = keys.get(at)
+                let session = (values.get(at).as_str() ?? "").trim()
+                if session.is_empty() || refused.contains(endpoint) { continue }
+                let host = address_from(endpoint) catch {
+                    rex.wire.BadEndpoint { why } => {
+                        note(mut i, "The recent session on $endpoint was left out. $why")
+                        continue
+                    }
+                }
+                let visit = Visit { host, session_id: session }
+                if endpoint == last { i.state.recent.push(visit) } else { older.push(visit) }
+            }
+        } else {
+            note(mut i, "sessions isn't a table, so no recent sessions were carried over.")
+        }
+    }
+    if !last.is_empty() && i.state.recent.is_empty() && !refused.contains(last) {
+        note(mut i, "last_host ($last) has no session to go back to, so it was left out.")
+    }
+    i.state.recent.append_move(move older)
+}
+
+priv fn import_host(mut i: Import, index: u64, host: std.json.Value, mut refused: Vec<str>) {
+    let endpoint = text_at(host, "endpoint") ?? ""
+    let .Some(written) = not_empty(endpoint) else {
+        note(mut i, "hosts[$index] has no endpoint, so it was left out.")
+        return
+    }
+    let name = not_empty(text_at(host, "label") ?? "") ?? written.clone()
+    let address = address_from(endpoint) catch {
+        rex.wire.BadEndpoint { why } => {
+            note(mut i, "The host $name ($written) was left out. $why")
+            refused.push(endpoint)
+            return
+        }
+    }
+    if host is .Object { keys, .. } {
+        let known: Vec<str> = ["label", "endpoint", "remote_control", "collapsed"]
+        for at in 0..keys.len() {
+            if !known.contains(keys.get(at)) { unmatched(mut i, "hosts.${keys.get(at)}") }
+        }
+    }
+    if i.state.hosts.any({ other => other.address == address }) {
+        note(mut i, "hosts has $address twice, so the second was left out.")
+        return
+    }
+    let remote_control = flag_at(host, "remote_control") ?? false
+    if address == i.own_server && flag_at(host, "remote_control") is .Some(on) {
+        remote_control = false
+        give(mut i, "client.remote_control", .Bool(on), "hosts.remote_control")
+    }
+    i.state.hosts.push(Host { name, address, remote_control })
+}

@@ -1,0 +1,120 @@
+namespace rex.config
+
+@derive(Eq, Show)
+pub struct Place {
+    /// As from the directory of the config file, and empty for that file itself.
+    pub file: str = ""
+    /// 0 for a file as a whole. Lines and columns count from 1.
+    pub line: u64
+    /// 0 when only the line is known, as in Lua.
+    pub column: u64 = 0
+}
+
+@derive(Eq, Show)
+pub struct Problem {
+    pub file: str = ""
+    pub line: u64
+    pub column: u64 = 0
+    /// The setting, such as `hosts[0].address`, or the function that was called, such as `rex.host endpoint`.
+    pub path: str
+    pub message: str
+    pub severity: rex.wire.Severity = .Error
+}
+
+@derive(Copy)
+enum Side { Key, Value }
+
+@derive(Copy)
+struct Offsets { key: u64, value: u64 }
+
+enum Places {
+    Toml { text: str, offsets: Map<str, Offsets> }
+    Lua(Map<str, Place>)
+}
+
+fn Places.find(places: Places, path: str, side: Side) -> Place {
+    match places {
+        .Toml { text, offsets } => match offsets.get_view(path) {
+            .Some(found) => place_at(text, match side { .Key => found.key, .Value => found.value })
+            .None => Place { line: 1, column: 1 }
+        }
+        .Lua(calls) => call_place(calls, path)
+    }
+}
+
+/// What has no place of its own is where the table around it is.
+priv fn call_place(calls: Map<str, Place>, path: str) -> Place {
+    if calls.lookup(path) is .Some(place) { return place }
+    if path.is_empty() { Place { line: 0 } } else { call_place(calls, parent_path(path)) }
+}
+
+priv fn place_at(text: str, offset: u64) -> Place {
+    let place = Place { line: 1, column: 1 }
+    for i in 0..std.num.min(offset, text.len()) {
+        let byte = text.byte(i)
+        if byte == '\n' {
+            place.line += 1
+            place.column = 1
+        } else if byte & 0xC0 != 0x80 {
+            place.column += 1
+        }
+    }
+    place
+}
+
+fn offsets_in(document: toml.CstDoc) -> Map<str, Offsets> {
+    let offsets = Map.new<str, Offsets>()
+    for section in document.sections {
+        let base = ""
+        for i in 0..section.addr.len() {
+            let start = section.header_keys[i].span.start
+            base = child_path(base, section.addr[i].key)
+            add_offsets(mut offsets, base, start, start)
+            if section.addr[i].aot_index is .Some(index) {
+                base = "$base[$index]"
+                let header = section.header_indent_span.end
+                add_offsets(mut offsets, base, header, header)
+            }
+        }
+        for item in section.items {
+            if item is .Entry(entry) { add_entry(mut offsets, base, entry.keys, entry.value_span.start, entry.value) }
+        }
+    }
+    offsets
+}
+
+priv fn add_entry(
+    mut offsets: Map<str, Offsets>,
+    base: str,
+    keys: Vec<toml.KeySegment>,
+    value_start: u64,
+    value: toml.CstValue,
+) {
+    let path = base.clone()
+    for i in 0..keys.len() {
+        path = child_path(path, keys[i].name)
+        let start = keys[i].span.start
+        add_offsets(mut offsets, path, start, if i + 1 == keys.len() { value_start } else { start })
+    }
+    add_inside(mut offsets, path, value)
+}
+
+priv fn add_inside(mut offsets: Map<str, Offsets>, path: str, value: toml.CstValue) {
+    match value {
+        .Scalar(_) => ()
+        .Array(array) => for i in 0..array.items.len() {
+            let start = array.items[i].value_span.start
+            let item = "$path[$i]"
+            add_offsets(mut offsets, item, start, start)
+            add_inside(mut offsets, item, array.items[i].value)
+        }
+        .InlineTable(table) => for entry in table.entries {
+            add_entry(mut offsets, path, entry.keys, entry.value_span.start, entry.value)
+        }
+    }
+}
+
+/// The first mention counts: `[a.b]` then `[a.c]` puts `a` at the first header.
+priv fn add_offsets(mut offsets: Map<str, Offsets>, path: str, key: u64, value: u64) {
+    if !offsets.contains(path) { offsets.insert(path.clone(), Offsets { key, value }) }
+}
