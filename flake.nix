@@ -26,5 +26,19 @@
         # Blood's own terminal: the window toolkit without any of our code.
         bterm = pkgs.callPackage ./nix/bterm.nix { inherit blood blood-cc; };
       };
+
+      apps.${system}.vendor = {
+        type = "app";
+        program = pkgs.lib.getExe (pkgs.callPackage ./nix/vendor.nix { inherit blood; });
+        meta.description = "Copy the pinned Blood packages into std/ and pkg/";
+      };
+
+      devShells.${system}.default = pkgs.mkShellNoCC {
+        packages = [
+          blood-cc
+          blood
+        ];
+        env.BLOOD_CC = "${blood-cc}/bin/clang";
+      };
     };
 }
