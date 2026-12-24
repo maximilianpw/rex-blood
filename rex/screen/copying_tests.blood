@@ -14,6 +14,30 @@ priv fn copying(cols: u16, rows: u16, contents: str) -> Screen {
     s
 }
 
+/// Copy mode on lines 5 to 7 of ten, with a program on the other screen that has written "vi".
+priv fn copying_under_program() -> Screen {
+    let s = copying(20, 3, lines_of(10))
+    let _ = keys(mut s, "kkkk")
+    s.feed("\u{1b}[?1049h\u{1b}[Hvi", 2 * SECOND)
+    s.settle()
+    assert s.rows_on_show() == ["line 5", "line 6", "line 7"]
+    s
+}
+
+priv fn Screen.rows_on_show(s: Screen) -> Vec<str> {
+    [std.text.join([run.text.clone() for run in row.runs], "").trim_end().clone() for row in s.pane.snap.rows]
+}
+
+/// What was selected first.
+priv fn text_of(acts: Vec<Act>) -> str { match acts.get_cloned(0) { .Some(.Selected(text)) => text, _ => "" } }
+
+/// Drags over a whole row and gives what that selects.
+priv fn dragged_over(mut s: Screen, row: u64, now: u64) -> str {
+    let acts = drag(mut s, (0, row), (s.size.cols.to_u64() - 1, row), NONE, now)
+    s.settle()
+    text_of(acts).trim_end().clone()
+}
+
 test "copy mode selects, copies and gives the terminal back" {
     let s = copying(20, 3, "\u{1b}[32malpha\u{1b}[m beta\r\ngamma")
     assert s.mode_text() == .Some("Copy mode")
@@ -89,35 +113,266 @@ test "a full reset ends copy mode, its search and a drag in a terminal that neve
     assert !s.has_selection() && acts == []
 }
 
-test "another screen in between ends copy mode and a drag, however the output is cut" {
-    for there in ["", "\u{1b}[?1049h"] {
-        let away = if there.is_empty() { "\u{1b}[?1049hless\u{1b}[?1049l" } else { "\u{1b}[?1049l$$ vi\u{1b}[?1049h" }
-        for size in [1u64, 5, 100] {
-            let s = copying(20, 3, "${there}text")
-            let _ = keys(mut s, "gv")
-            let at: u64 = 0
-            while at < away.len() {
-                s.feed(away[at..std.num.min(at + size, away.len())], 2 * SECOND)
-                at += size
-            }
-            assert !s.is_copying() && !s.has_selection()
-            let acts: Vec<Act> = []
-            let (x, y) = middle_of(0, 0)
-            s.pointer(.Pressed { button: .Left, x, y }, rex.keys.Mods {}, 3 * SECOND, mut acts)
-            s.feed(away, 3 * SECOND)
-            s.pointer(.Moved { x: x + 40.0, y }, rex.keys.Mods {}, 4 * SECOND, mut acts)
-            assert !s.has_selection()
+test "copy mode stays on the first screen while a program shows the other one, however the output is cut" {
+    let away = "\u{1b}[?1049hless\u{1b}[?1049l\r\nafter"
+    for size in [1u64, 5, 100] {
+        let s = copying(20, 3, lines_of(10))
+        let _ = keys(mut s, "kkkkvj")
+        let at: u64 = 0
+        while at < away.len() {
+            s.feed(away[at..std.num.min(at + size, away.len())], 2 * SECOND)
+            s.settle()
+            assert s.mode_text() == .Some("Copy mode, character selection, ${s.pane.term.viewport_offset()} from the bottom")
+            assert s.rows_on_show()[0] == "line 5"
+            at += size
         }
+        let acts = keys(mut s, "$$y")
+        assert acts.contains(.Copy("5\nline 6"))
+        assert !s.is_copying() && s.pane.term.viewport_offset() == 0
+        s.settle()
+        assert s.rows_on_show()[2] == "after"
     }
 }
 
-test "a program that takes over the screen ends copy mode" {
+test "leaving copy mode shows what the program put on the other screen meanwhile" {
     let s = copying(20, 3, lines_of(10))
     let _ = keys(mut s, "kv")
-    s.feed("\u{1b}[?1049h", 2 * SECOND)
-    assert !s.is_copying() && !s.has_selection()
+    s.feed("\u{1b}[?1049h\u{1b}[Hvi", 2 * SECOND)
+    s.resize(grid(20, 4), 2 * SECOND)
+    s.feed("!", 2 * SECOND)
+    s.settle()
+    assert s.is_copying() && s.rows_on_show()[0] != "vi!"
+    let _ = keys(mut s, "gg")
+    s.settle()
+    assert s.rows_on_show()[0] == "line 0"
+    let _ = keys(mut s, "q")
+    s.settle()
+    assert !s.is_copying() && !s.has_selection() && s.pane.term.is_alt_screen()
+    assert s.rows_on_show()[0] == "vi!"
     s.feed("\u{1b}[?1049l", 2 * SECOND)
-    assert !s.has_selection()
+    s.settle()
+    assert s.rows_on_show()[3] == "line 9"
+}
+
+test "copy mode on a program's own screen ends with it" {
+    for away in ["\u{1b}[?1049l", "\u{1b}[?1049l$$ vi\u{1b}[?1049h"] {
+        let s = copying(20, 3, "\u{1b}[?1049h\u{1b}[Htext")
+        let _ = keys(mut s, "gv")
+        s.feed(" more", 2 * SECOND)
+        s.settle()
+        assert s.is_copying() && s.has_selection() && s.rows_on_show()[0] == "text more"
+        s.feed(away, 2 * SECOND)
+        assert !s.is_copying() && !s.has_selection()
+    }
+}
+
+test "a reset ends copy mode also while the program is on the other screen" {
+    for there in ["", "\u{1b}[?1049h"] {
+        let s = copying_under_program()
+        s.feed("\u{1b}c${there}new", 2 * SECOND)
+        s.settle()
+        assert !s.is_copying() && s.pane.term.is_alt_screen() == !there.is_empty() && s.rows_on_show()[0] == "new"
+    }
+}
+
+test "another screen in between ends a drag" {
+    for there in ["", "\u{1b}[?1049h"] {
+        let away = if there.is_empty() { "\u{1b}[?1049hless\u{1b}[?1049l" } else { "\u{1b}[?1049l$$ vi\u{1b}[?1049h" }
+        let s = screen_with(20, 3, "${there}text")
+        let _ = point(mut s, "d", 0, 0, NONE, 3 * SECOND)
+        s.feed(away, 3 * SECOND)
+        let _ = point(mut s, "m", 4, 0, NONE, 4 * SECOND)
+        assert !s.has_selection()
+    }
+}
+
+test "copy mode shows the first screen directly after another size or look" {
+    let s = copying_under_program()
+    s.dress(test_look(), 3 * SECOND)
+    s.settle()
+    assert s.is_copying() && s.rows_on_show() == ["line 5", "line 6", "line 7"]
+    for (cols, rows) in [(20u16, 3u16), (20, 5), (30, 3)] {
+        let s = copying_under_program()
+        s.resize(grid(cols, rows), 3 * SECOND)
+        s.settle()
+        assert s.is_copying() && s.rows_on_show()[..3] == ["line 5", "line 6", "line 7"]
+    }
+}
+
+test "a frame that a program holds back never shows through copy mode" {
+    for frame in ["\u{1b}[?2026h\u{1b}[Hpart", "\u{1b}[?2026h\u{1b}[?2026l", "\u{1b}[?2026h\u{1b}[?1049l", "\u{1b}[?2026h\u{1b}[?1049l\u{1b}[?1049h"] {
+        let s = copying_under_program()
+        s.feed(frame, 2 * SECOND)
+        s.settle()
+        assert s.rows_on_show() == ["line 5", "line 6", "line 7"]
+        s.feed("more", 4 * SECOND)
+        s.settle()
+        assert s.rows_on_show() == ["line 5", "line 6", "line 7"]
+        assert keys(mut s, "0v$$y").contains(.Copy("line 5"))
+    }
+}
+
+test "a frame that is held back on copy mode's own screen waits for its end or a second" {
+    let s = copying(20, 3, "text")
+    let acts: Vec<Act> = []
+    for (piece, at, shown) in [("\u{1b}[?2026h\rpart", 20u64, "text"), ("", 30, "part"), ("y", 35, "part"), ("\u{1b}[?2026l", 36, "party")] {
+        s.feed(piece, at * SECOND / 10)
+        s.tick(at * SECOND / 10, mut acts)
+        s.settle()
+        assert s.is_copying() && s.rows_on_show()[0] == shown
+    }
+}
+
+test "leaving copy mode in the middle of a frame shows what there is of it" {
+    let s = copying_under_program()
+    s.feed("\u{1b}[?2026h\u{1b}[Hpart", 2 * SECOND)
+    s.settle()
+    let _ = keys(mut s, "q")
+    s.settle()
+    assert s.rows_on_show()[0] == "part"
+    assert dragged_over(mut s, 0, 3 * SECOND) == "part"
+    s.feed("y\u{1b}[?2026l", 3 * SECOND)
+    s.settle()
+    assert s.rows_on_show()[0] == "party"
+}
+
+test "a frame that a program begins or goes on with on copy mode's screen shows there when it is whole, or after a second" {
+    let away = "\u{1b}[?1049h"
+    let frames: [(bool, Vec<str>)] = [
+        (false, ["\u{1b}[?2026h\rpart$away"]), (false, ["\u{1b}[?2026h", "\rpart$away", "more"])
+        (true, ["\u{1b}[?2026h\u{1b}[?1049l\rpart"]), (true, ["\u{1b}[?2026h", "\u{1b}[?1049l\rpart"])
+        (true, ["\u{1b}[?2026h\u{1b}[?1049l\rpart$away"]), (true, ["\u{1b}[?2026h", "\u{1b}[?1049l\rpart$away", "more"])
+    ]
+    let acts: Vec<Act> = []
+    let wrong: Vec<str> = []
+    for i in 0..frames.len {
+        for whole in [true, false] {
+            let (is_away, pieces) = frames[i]
+            let s = copying(20, 3, "text")
+            if is_away { s.feed(away, 2 * SECOND) }
+            for piece in pieces {
+                s.feed(piece, 2 * SECOND)
+                s.settle()
+                if !s.is_copying() || s.rows_on_show()[0] != "text" { wrong.push("frame $i shows ${s.rows_on_show()[0]}") }
+            }
+            if whole { s.feed("\u{1b}[?2026l", 2 * SECOND) } else { s.tick(3 * SECOND, mut acts) }
+            s.settle()
+            if s.rows_on_show()[0] != "part" { wrong.push("frame $i ends with ${s.rows_on_show()[0]}") }
+        }
+    }
+    assert std.text.join(wrong, ", ") == ""
+}
+
+test "a program that goes to the other screen after more than a second in a frame leaves the frame on show in copy mode" {
+    let s = copying(20, 3, "text")
+    s.feed("\u{1b}[?2026h\rpart", 2 * SECOND)
+    s.feed("\u{1b}[?1049hvi", 4 * SECOND)
+    s.settle()
+    assert s.is_copying() && s.rows_on_show()[0] == "part"
+}
+
+test "copy mode isn't held up by a program that stays in a frame on the other screen" {
+    let s = copying(20, 3, lines_of(10))
+    s.feed("\u{1b}[?2026h\u{1b}[?1049hvi", 2 * SECOND)
+    let acts: Vec<Act> = []
+    s.tick(3 * SECOND, mut acts)
+    s.settle()
+    s.feed("more", 3 * SECOND)
+    let _ = keys(mut s, "g")
+    s.settle()
+    assert s.rows_on_show()[0] == "line 0"
+}
+
+test "what gets selected is on show, also when a held frame has other rows: on another screen, in another width or after scrolling" {
+    let frames: [(str, str, u16)] = [
+        ("alpha", "\u{1b}[?2026h\u{1b}[?1049h\u{1b}[Hbravo", 20), ("alpha", "\u{1b}[?2026h\rbravo", 5)
+        ("\u{1b}[?1049h\u{1b}[Halpha\r\nbravo\r\nlast", "\u{1b}[?2026h\r\nnew", 20)
+    ]
+    let wrong: Vec<str> = []
+    for (before, frame, cols) in frames {
+        for how in ["mouse", "copy mode", "all"] {
+            let s = screen_with(20, 3, before)
+            s.feed(frame, 2 * SECOND)
+            s.settle()
+            assert s.rows_on_show()[0] == "alpha"
+            s.resize(grid(cols, 3), 2 * SECOND)
+            let acts: Vec<Act> = []
+            let selected = match how {
+                "mouse" => dragged_over(mut s, 0, 2 * SECOND),
+                "copy mode" => {
+                    assert s.run(.EnterCopyMode, 2 * SECOND, mut acts)
+                    text_of(keys(mut s, "gD"))
+                }
+                _ => {
+                    assert s.run(.SelectAll, 2 * SECOND, mut acts)
+                    let lines = text_of(acts).split("\n")
+                    lines[0].trim_end().clone()
+                }
+            }
+            s.settle()
+            if s.rows_on_show()[0] != "bravo" || selected != "bravo" { wrong.push("$how selects $selected on ${s.rows_on_show()[0]} after $frame") }
+        }
+    }
+    assert std.text.join(wrong, ", ") == ""
+}
+
+test "in a frame that is held back copy mode's cursor is on the row that it copies" {
+    let s = copying(20, 3, lines_of(10))
+    s.feed("\u{1b}[?2026h", 2 * SECOND)
+    let _ = keys(mut s, "kkk")
+    s.settle()
+    assert s.rows_on_show()[0] == "line 7" && s.pane.snap.cursor == .ScrolledAway
+    let _ = keys(mut s, "jj")
+    s.settle()
+    assert s.pane.snap.cursor is .Visible { row: 1, .. }
+    assert text_of(keys(mut s, "0D")) == "line 8"
+}
+
+test "a frame that begins with clearing the history in copy mode's sight doesn't leave rows on show that are gone" {
+    let s = copying(20, 3, lines_of(10))
+    let _ = keys(mut s, "g")
+    s.settle()
+    s.feed("\u{1b}[?2026h\u{1b}[3J", 2 * SECOND)
+    s.settle()
+    assert s.rows_on_show()[0] == "line 7" && s.pane.snap.cursor is .Visible { row: 0, .. }
+    assert text_of(keys(mut s, "0D")) == "line 7"
+}
+
+test "leaving copy mode without having moved shows the program" {
+    let s = copying(20, 3, "text")
+    s.feed("\u{1b}[?1049h\u{1b}[Hvi", 2 * SECOND)
+    s.settle()
+    s.presented()
+    let _ = keys(mut s, "q")
+    assert s.is_dirty()
+    s.settle()
+    assert s.rows_on_show()[0] == "vi"
+}
+
+test "what the server sends anew under copy mode has its own first screen" {
+    let s = copying_under_program()
+    s.restore(grid(20, 3), "new", 2 * SECOND)
+    s.feed(" more", 2 * SECOND)
+    s.settle()
+    assert !s.pane.term.is_alt_screen() && s.rows_on_show()[0] == "new more"
+}
+
+test "a drag in copy mode goes on when a program takes the screen" {
+    let s = copying(20, 3, lines_of(10))
+    assert point(mut s, "d", 0, 0, NONE, 3 * SECOND) == []
+    assert point(mut s, "m", 3, 0, NONE, 3 * SECOND) == []
+    s.feed("\u{1b}[?1049hvi", 3 * SECOND)
+    assert point(mut s, "m", 5, 0, NONE, 4 * SECOND) == []
+    assert point(mut s, "u", 5, 0, NONE, 4 * SECOND) == [Act.Selected("line 7")]
+}
+
+test "leaving copy mode ends a drag, whose rows aren't on the program's screen" {
+    let s = copying(20, 3, lines_of(10))
+    assert point(mut s, "d", 0, 0, NONE, 3 * SECOND) == []
+    s.feed("\u{1b}[?1049h\u{1b}[Hprogram", 3 * SECOND)
+    let _ = keys(mut s, "q")
+    assert point(mut s, "m", 5, 0, NONE, 4 * SECOND) == []
+    assert point(mut s, "u", 5, 0, NONE, 4 * SECOND) == [] && !s.has_selection()
 }
 
 test "copy mode searches from its cursor in both directions" {
@@ -197,6 +452,81 @@ test "copy mode survives another grid and any output" {
         }
         let rows = s.pane.term.row_count()
         match s.pane.term.selection() { .Some(sel) => sel.anchor.abs_row < rows && sel.focus.abs_row < rows, .None => true }
+    }
+}
+
+test "copy mode is on as long as it has to be, what is selected is on show, and leaving shows what a terminal without copy mode does" {
+    let pieces = [
+        "\r\nnew\r\nlines", "\u{1b}[2J", "\u{1b}[3J", "\u{1b}[?1049h", "\u{1b}[?1049h\u{1b}[Hprogram", "\u{1b}[?1049l", "\u{1b}[?47h", "\u{1b}[?47l"
+        "\u{1b}[H日本語", "\u{1b}[?2026h", "\u{1b}[?2026l", "\u{1b}[?2026h\u{1b}[?2026l", "\u{1b}[?2026h\u{1b}[?1049l", "\u{1b}[?2026h\rpart\u{1b}[?1049h"
+        "\u{1b}[2;3r", "\u{1b}7", "\u{1b}8", "\u{1b}c"
+    ]
+    verify.property(seed: 6, trials: 200) { mut t =>
+        let contents = lines_of(t.pick(12) + 1)
+        let s = copying(12, 4, contents)
+        let plain = screen_with(12, 4, contents)
+        // The screen that copy mode has to be on.
+        let on: Option<vt.ActiveScreen> = .Some(.Primary)
+        let now = SECOND
+        let acts: Vec<Act> = []
+        let same = true
+        for _ in 0..t.pick(40) {
+            now += [0u64, SECOND / 10, 2 * SECOND][t.pick(3)]
+            // Copy mode's cursor goes by what is written by now, so of a row that a held frame has cut it copies less.
+            let is_cut = s.is_copying() && (s.pane.sync_hold_since_ns is .Some(_))
+            match t.pick(10) {
+                0 => {
+                    let size = grid((t.pick(16) + 2).to_u16(), (t.pick(8) + 1).to_u16())
+                    s.resize(size, now)
+                    plain.resize(size, now)
+                }
+                1 => {
+                    s.tick(now, mut acts)
+                    plain.tick(now, mut acts)
+                }
+                2 => {
+                    let key = ["k", "v", "g", "G", "q"][t.pick(5)]
+                    let _ = keys(mut s, key)
+                    if key == "q" { on = .None }
+                }
+                3 => {
+                    let _ = s.run(.EnterCopyMode, now, mut acts)
+                    if on is .None { on = .Some(plain.pane.term.modes.screen) }
+                }
+                4 => {
+                    let row = t.pick(s.pane.term.rows())
+                    // Or this press and the one before could make a double click.
+                    now += SECOND
+                    let text = dragged_over(mut s, row, now)
+                    same = same && (text == s.rows_on_show()[row] || is_cut && s.rows_on_show()[row].contains(text))
+                }
+                5 => if on is .Some(_) && s.pane.snap.cursor is .Visible { row, .. } {
+                    let shown = s.rows_on_show()[row].clone()
+                    let text = text_of(keys(mut s, "0D"))
+                    same = same && (text.trim_end() == shown || is_cut && shown.contains(text))
+                    on = .None
+                }
+                _ => {
+                    let piece = pieces[t.pick(pieces.len())]
+                    s.feed(piece, now)
+                    plain.feed(piece, now)
+                    if piece == "\u{1b}c" || on == .Some(.Alternate) && !plain.pane.term.is_alt_screen() { on = .None }
+                }
+            }
+            s.settle()
+            plain.settle()
+            same = same && s.is_copying() == (on is .Some(_))
+            if s.pane.sync_hold_since_ns is .None {
+                same = same && s.rows_on_show() == [s.pane.term.row_text(row).trim_end().clone() for row in 0..s.pane.term.rows()]
+            }
+        }
+        s.leave_copy_mode()
+        s.scroll_to(.Bottom)
+        s.feed("\u{1b}[?2026l", now)
+        plain.feed("\u{1b}[?2026l", now)
+        s.settle()
+        plain.settle()
+        same && s.rows_on_show() == plain.rows_on_show() && s.pane.term.is_alt_screen() == plain.pane.term.is_alt_screen()
     }
 }
 

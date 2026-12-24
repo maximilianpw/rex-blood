@@ -162,7 +162,16 @@ reply is dropped.
 Copy mode, Find and a drag know rows by number. `Screen.lost_rows` tells how far the numbers moved up because rows
 left the history. `vt.Terminal.renumbered` counts what gives every number another row: the other screen, a reset,
 another width. The first two end copy mode and a drag, also when a program is back within one piece of output, and so
-does a terminal that the server sends anew. After all of them Find hides its marks until it has searched again.
+does a terminal that the server sends anew. But while a program shows the other screen, the rows of the primary one stay
+as they are. So copy mode there goes on, and a drag in it too, until a reset, which `vt.Screen.reflow_gen` tells apart.
+The terminal stays on the primary screen meanwhile, except while it takes in output. Leaving copy mode shows the
+program's screen and ends a drag. After all of them Find hides its marks until it has searched again.
+
+A program can hold back a frame until it is whole (mode 2026), for a second at most. The picture on show is an older one
+then, and rows are pointed at and copied as they are in it. That can't be done when it is of the other screen or begins
+with rows that are gone. So choosing rows ends such a frame (`Screen.catch_up`), and so do another size and leaving copy
+mode for the program's screen. Under copy mode the primary screen is held apart from the program's: when a program goes to
+the other screen in the middle of a frame, what it wrote before stays out of sight until the frame is whole.
 
 History out of sight is compressed while nothing happens, and reading one cell of a compressed page unpacks all of
 it. What reads more than a few cells there has to unpack the history first, as `Screen.steered` and

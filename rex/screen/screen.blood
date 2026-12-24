@@ -162,6 +162,8 @@ pub fn Screen.resize(mut s: Screen, size: rex.wire.GridSize, now: u64) {
     s.pane.tick(now + RESIZE_SETTLED, mut actions)
     count_with_server_cells(mut s.pane, size)
     if s.pane.term.size() == before { return }
+    // The server's own terminal ends a frame here too.
+    s.end_frame()
     s.mouse.forget_drag()
     s.find.due = s.find.open || s.find.marked
     s.recount_copy_mode()
@@ -176,10 +178,13 @@ pub fn Screen.feed(mut s: Screen, bytes: [u8], now: u64) {
     let rows = s.pane.term.primary.pages.total_rows
     let renumbered = s.pane.term.renumbered
     s.questions.watch(bytes)
-    s.take_in(bytes, now)
+    let goes_on = if s.copying is .Some(_) && !s.pane.term.is_alt_screen() { s.take_in_under_copy_mode(bytes, now) } else {
+        s.take_in(bytes, now)
+        s.pane.term.renumbered == renumbered
+    }
     s.forget_gone_rows(rows)
     s.find.contents_changed(now)
-    if s.pane.term.renumbered == renumbered { s.follow_output() } else { s.forget_places() }
+    if goes_on { s.follow_output() } else { s.forget_places() }
 }
 
 /// Clearing the history leaves the terminal's selection on rows that are gone. So does selecting text that a reset
@@ -191,7 +196,7 @@ priv fn Screen.forget_gone_rows(mut s: Screen, rows_before: u64) {
     if s.mouse.drag is .Some(drag) && drag.from.row >= s.lost_rows() + s.pane.term.row_count() { s.mouse.forget_drag() }
 }
 
-priv fn Screen.take_in(mut s: Screen, bytes: [u8], now: u64) {
+fn Screen.take_in(mut s: Screen, bytes: [u8], now: u64) {
     s.undress()
     s.cursor.watch(bytes)
     let actions: Vec<ui.terminal.PaneAction> = []
@@ -284,6 +289,20 @@ fn Screen.settle(mut s: Screen) {
     s.pane.hover = s.mouse.link.clone()
 }
 
+/// Shows what a program has held back so far, and the rest of its frame as it comes.
+priv fn Screen.end_frame(mut s: Screen) {
+    let screen = s.pane.term.modes.screen
+    s.turn_to(screen, .None)
+}
+
+/// Before rows are chosen: in the middle of a frame the picture on show can be of the program's other screen, or begin with
+/// rows that are gone. No number leads to the rows of such a picture, so this ends the frame.
+fn Screen.catch_up(mut s: Screen) {
+    let scroll = s.pane.snap.scroll
+    let top = s.pane.snap_evicted_rows + scroll.scrollback_len.saturating_sub(scroll.viewport_offset)
+    if s.pane.snap.screen != s.pane.term.modes.screen || top < s.lost_rows() { s.end_frame() }
+}
+
 /// The colour behind the text, which a program may have chosen.
 fn Screen.ground(s: Screen) -> rex.look.Rgb {
     let c = s.pane.snap_palette.get(if s.pane.snap_reverse_video { .Foreground } else { .Background })
@@ -336,11 +355,21 @@ pub fn Screen.composing(s: Screen) -> str {
     match s.pane.ime { .Preedit { text, .. } => text.clone(), .Inactive => "" }
 }
 
-/// Where the text cursor is, for the input method's own window.
+/// Where text goes, for an input method. Also under a hidden cursor, because a program that hides it to draw
+/// one of its own takes text all the same.
 pub fn Screen.caret(s: Screen) -> Option<rex.model.Area> {
     if s.find.open { return .Some(s.find_caret()) }
+    if s.is_copying() { return .None }
     let at: vt.CursorSnapshot = match s.plain { .Some(plain) => plain.cursor, .None => s.pane.snap.cursor }
-    let .Visible { row, col, .. } = at else { return .None }
+    let (row, col) = match at {
+        .Visible { row, col, .. } => (row, col),
+        .Hidden => {
+            let cursor = s.pane.term.cursor()
+            (cursor.row + s.pane.term.viewport_offset(), cursor.col)
+        }
+        .ScrolledAway => return .None,
+    }
+    if row >= s.size.rows.to_u64() { return .None }
     let cell = s.cells_area(row, col, col + 1)
     .Some(rex.model.Area { x: cell.x, y: cell.y, w: cell.w, h: cell.h })
 }

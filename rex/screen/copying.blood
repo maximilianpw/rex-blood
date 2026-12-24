@@ -11,7 +11,13 @@ struct Copying {
     forward: bool = true
     /// To come back to when a search is given up.
     before_search: Option<CopyMode> = .None
+    /// The program, while it shows the alternate screen and the primary one stays on show instead.
+    covered: Option<Covered> = .None
 }
+
+/// A program on the alternate screen, and whether it holds back output there.
+@derive(Copy)
+struct Covered { in_frame: bool }
 
 pub fn Screen.is_copying(s: Screen) -> bool { s.copying is .Some(_) }
 
@@ -64,6 +70,7 @@ priv fn Screen.follow_step(mut s: Screen, step: CopyStep, mut acts: Vec<Act>) {
 
 fn Screen.enter_copy_mode(mut s: Screen) {
     if s.copying is .Some(_) { return }
+    s.catch_up()
     s.close_search()
     s.clear_selection()
     s.pane.term.decompress_all_scrollback()
@@ -84,11 +91,45 @@ fn Screen.leave_copy_mode(mut s: Screen) {
     let .Some(copying) = std.mem.replace(mut s.copying, Option.None) else { return }
     s.close_search()
     s.clear_selection()
+    s.mouse.forget_drag()
     s.dirty = true
     match copying.came_from {
         .None => s.scroll_to(.Bottom),
         .Some(row) => s.show_from(row.saturating_sub(s.lost_rows())),
     }
+    if copying.covered is .Some(_) { s.turn_to(.Alternate, .None) }
+}
+
+fn Screen.turn_to(mut s: Screen, screen: vt.ActiveScreen, held_since: Option<u64>) {
+    s.pane.term.modes.screen = screen
+    s.pane.term.modes.sync_output = held_since is .Some(_)
+    s.pane.sync_hold_since_ns = held_since
+    s.pane.snap_dirty = true
+}
+
+/// Takes in output while copy mode is on the primary screen, which stays on show when the program shows the other one.
+/// False after a reset.
+fn Screen.take_in_under_copy_mode(mut s: Screen, bytes: [u8], now: u64) -> bool {
+    let (renumbered, reflows, held_since) = (s.pane.term.renumbered, s.pane.term.primary.reflow_gen, s.pane.sync_hold_since_ns)
+    let covered: Option<Covered> = if s.copying is .Some(copying) { copying.covered } else { .None }
+    if covered is .Some(program) {
+        s.turn_to(.Alternate, if program.in_frame { .Some(now) } else { .None })
+        // Else a frame that begins puts the program's screen on show first.
+        s.pane.snap_dirty = false
+    }
+    s.take_in(bytes, now)
+    if s.pane.term.primary.reflow_gen != reflows { return false }
+    let is_away = s.pane.term.is_alt_screen()
+    if (covered is .None) && !is_away { return true }
+    let frame = s.pane.sync_hold_since_ns
+    let is_untouched = (covered is .Some(_)) && s.pane.term.renumbered == renumbered
+    s.turn_to(.Primary, if is_untouched && (frame is .Some(_)) { held_since } else { frame })
+    // The rest of the frame is for the other screen, so this one is held for a second at most.
+    if is_away { s.pane.term.modes.sync_output = false }
+    if s.copying.take() is .Some(copying) {
+        s.copying = .Some(Copying { covered: if is_away { .Some(Covered { in_frame: frame is .Some(_) }) } else { .None }, ..copying })
+    }
+    true
 }
 
 /// A copy of copy mode's state to move about in, for `steer` to put back.
@@ -132,10 +173,11 @@ fn Screen.follow_output(mut s: Screen) {
     let mode = copying.mode.after_loss(gone, s.pane.term)
     let before_search: Option<CopyMode> = match copying.before_search { .Some(before) => .Some(before.after_loss(gone, s.pane.term)), .None => .None }
     s.copying = .Some(Copying { mode, lost, before_search, ..copying })
+    s.catch_up()
     s.apply_copy_mode()
 }
 
-/// A program that takes over the screen, gives it back or resets the terminal ends copy mode and a drag.
+/// After a reset or on another screen the numbers mean other rows, so copy mode and a drag end.
 fn Screen.forget_places(mut s: Screen) {
     s.mouse.forget_drag()
     if s.copying.take() is .None { return }
