@@ -144,6 +144,8 @@ Characters that none of these fonts has, such as Chinese or emoji, come from the
 | `panes.focus_follows_mouse` | `false` | true or false | Moving the pointer into a pane focuses it. |
 | `panes.autobalance` | `true` | true or false | Evens out a tab's panes when one opens or closes. Dividers that you dragged stay. |
 
+A floating pane has a header with every value of `panes.headers`, because it is moved by it.
+
 ### Notifications
 
 | Setting | Default | Use | What it does |

@@ -1,7 +1,7 @@
 # Shortcuts
 
-How to bind, change and free keys, which shortcut wins when several places bind the same keys, and all shortcuts that
-rex-blood has by itself.
+This page says how to bind, change and free keys, and which shortcut wins when several places bind the same ones. The
+last section lists all shortcuts that rex-blood has by itself.
 
 - [In the config](#in-the-config)
 - [Changing a shortcut in the app](#changing-a-shortcut-in-the-app)
@@ -99,8 +99,8 @@ Whoever runs a server elsewhere writes its Rex config. Unless the host is [liste
 - Diagnostics names each shortcut that was left out. A message says what was left out of an action. One answer can have
   at most 32 things done.
 - To have such a shortcut all the same, bind it in this computer's `config.toml` or Rex config, which may do anything.
-- A shortcut there that names an action of this computer's Rex config runs the host's own action of that name. Only one
-  that you have too, on the same keys, runs this computer's.
+- A shortcut in the host's config that names an action of this computer's Rex config runs the host's own action of that
+  name. Only one that you have too, on the same keys, runs this computer's.
 - Of one server, 500 shortcuts count, with at most 5 keys each. Its actions can have 16 questions open at once.
 
 ## Changing a setting with a shortcut
