@@ -1,17 +1,17 @@
 namespace rex.client
 
 /// `rex do` stops waiting after 10 seconds.
-priv const PERFORM_TIME: u64 = 9 * SECOND
+priv const REMOTE_ACTION_TIME: u64 = 9 * SECOND
 
 /// How often a host whose programs aren't let in is mentioned.
 priv const REFUSAL_GAP: u64 = 60 * SECOND
 
 /// An action that another program asked for and that hasn't been answered yet.
-struct Performed {
+struct RemoteAction {
     host: rex.link.HostId
     call_id: str
     until: u64
-    wants: Wanted
+    task: RemoteTask
     /// It still waits for the pane that it is about.
     ahead: bool = false
     /// What it asked the servers for.
@@ -20,7 +20,7 @@ struct Performed {
 }
 
 @derive(Eq, Show)
-priv enum Wanted { Closes(Closing), Runs(rex.keys.Command) }
+priv enum RemoteTask { Close(Closing), Run(rex.keys.Command) }
 
 /// Another program asks this window to run one of its actions, as `rex do` does. It hears at once why that
 /// can't be, or else what came of it, once that is known.
@@ -50,7 +50,7 @@ fn Client.on_perform(mut c: Client, i: u64, perform: rex.wire.Perform) needs { r
 }
 
 /// The command and the place that it names, or a code of the protocol and a sentence that says why it can't run.
-priv fn Client.accepted(c: Client, i: u64, perform: rex.wire.Perform) -> Result<(rex.keys.Command, Option<Here>), (str, str)> {
+priv fn Client.accepted(c: Client, i: u64, perform: rex.wire.Perform) -> Result<(rex.keys.Command, Option<UserAt>), (str, str)> {
     if !c.is_invited(i, perform) {
         return .Err(("refused", "This window doesn't let programs on that host run its actions. To allow it, ${c.hosts[i].remedy()}."))
     }
@@ -61,7 +61,7 @@ priv fn Client.accepted(c: Client, i: u64, perform: rex.wire.Perform) -> Result<
         .Ok(found) => found
         .Err(why) => return .Err(("refused", why))
     }
-    let target: Option<Here> = if is_about_window(perform.action) { .None } else { named }
+    let target: Option<UserAt> = if is_about_window(perform.action) { .None } else { named }
     let place = if target is .None { c.here() } else { target }
     if !c.able_at(place).allows(command) { return .Err(("refused", "There is nothing for ${perform.action} to act on now.")) }
     if c.missing(command) is .Some(why) { return .Err(("refused", why)) }
@@ -104,7 +104,7 @@ priv fn is_about_window(action: str) -> bool {
 }
 
 /// The place that an action names, or `.None` when it names none. Fails with what isn't there.
-priv fn Client.target_of(c: Client, i: u64, perform: rex.wire.Perform) -> Result<Option<Here>, str> {
+priv fn Client.target_of(c: Client, i: u64, perform: rex.wire.Perform) -> Result<Option<UserAt>, str> {
     let named = rex.model.clean_text(perform.session_id ?? "", 100)
     let block = perform.block_id.clone()
     let at: Option<u64> = if perform.session_id is .Some(session) { c.session_at(i, session) } else if block is .Some(wanted) {
@@ -113,7 +113,7 @@ priv fn Client.target_of(c: Client, i: u64, perform: rex.wire.Perform) -> Result
     let .Some(j) = at else {
         return .Err(if named.is_empty() { "There is no pane with the ID ${rex.model.clean_text(block ?? "", 100)}." } else { "There is no session with the ID $named." })
     }
-    let here = Here { host: c.hosts[i].id, session: c.hosts[i].sessions[j].id.clone() }
+    let here = UserAt { host: c.hosts[i].id, session: c.hosts[i].sessions[j].id.clone() }
     let .Some(view) = c.shown_view(i, j) else { return .Err("The session ${c.hosts[i].sessions[j].name()} is still being read. Try again in a moment.") }
     if block is .Some(wanted) {
         let .Some((t, _, _)) = find_block(view, wanted) else { return .Err("There is no pane with the ID ${rex.model.clean_text(wanted, 100)} in that session.") }
@@ -152,7 +152,7 @@ fn Client.has_mode(c: Client, name: str) -> bool {
     } catch { rex.keys.UnknownMode { .. } => false }
 }
 
-priv fn Client.is_live_at(c: Client, place: Option<Here>) -> bool {
+priv fn Client.is_live_at(c: Client, place: Option<UserAt>) -> bool {
     let .Some(here) = place else { return false }
     let .Some(block) = here.block else { return false }
     c.pane_of(here.host, block) is .Some(p) && c.takes_input(p)
@@ -164,17 +164,17 @@ priv fn Client.perform_for(mut c: Client, i: u64, call_id: str, move command: re
     let ahead = c.waits(command)
     let asked = command.clone()
     c.perform_or_wait(move command)
-    c.performed.push(Performed { host: c.hosts[i].id, call_id: call_id.clone(), until: c.now + PERFORM_TIME, ahead, calls: c.deeds_since(first), wants: .Runs(move asked) })
+    c.remote_actions.push(RemoteAction { host: c.hosts[i].id, call_id: call_id.clone(), until: c.now + REMOTE_ACTION_TIME, ahead, calls: c.user_changes_since(first), task: .Run(move asked) })
 }
 
 priv fn Client.close_for(mut c: Client, i: u64, call_id: str, what: Closing) {
     c.effects.push(.Close(what.clone()))
-    c.performed.push(Performed { host: c.hosts[i].id, call_id: call_id.clone(), until: c.now + PERFORM_TIME, wants: .Closes(what.clone()) })
+    c.remote_actions.push(RemoteAction { host: c.hosts[i].id, call_id: call_id.clone(), until: c.now + REMOTE_ACTION_TIME, task: .Close(what.clone()) })
 }
 
-priv fn Purpose.is_deed(purpose: Purpose) -> bool {
+priv fn Purpose.is_user_change(purpose: Purpose) -> bool {
     match purpose {
-        .Wish { .. } | .Typed { .. } | .Key | .Said { .. } | .CreateSession | .SentTab { .. } | .MovedOut { .. } | .Closed(_)
+        .PendingChange { .. } | .Typed { .. } | .Key | .Said { .. } | .CreateSession | .SentTab { .. } | .MovedOut { .. } | .Closed(_)
             | .Moved | .Undone | .Action { .. } | .Folders(.Change { .. }) => true
         .View { .. } | .Attach { .. } | .Own { .. } | .Resize { .. } | .Nothing | .ProgramAnswer | .Read(_) | .Keymap { .. } | .Hosts | .Sessions
             | .Version | .Foreign { .. } | .CopyPart { .. } | .Folders(.Read(_)) | .Ports { .. } | .Passage { .. } => false
@@ -182,66 +182,66 @@ priv fn Purpose.is_deed(purpose: Purpose) -> bool {
 }
 
 /// What has been asked of the servers since `first`, other than what the client asks for by itself.
-priv fn Client.deeds_since(c: Client, first: u64) -> Vec<u64> {
-    [asked.id for asked in c.calls if asked.id >= first && asked.purpose.is_deed()]
+priv fn Client.user_changes_since(c: Client, first: u64) -> Vec<u64> {
+    [asked.id for asked in c.calls if asked.id >= first && asked.purpose.is_user_change()]
 }
 
 /// What was kept for a pane on its way has now asked the servers for everything since `first`.
-fn Client.note_ahead_done(mut c: Client, first: u64) {
-    let calls = c.deeds_since(first)
-    for performed in mut c.performed { if performed.ahead { performed.calls.append_move(calls.clone()) } }
+fn Client.note_typed_ahead_done(mut c: Client, first: u64) {
+    let calls = c.user_changes_since(first)
+    for remote in mut c.remote_actions { if remote.ahead { remote.calls.append_move(calls.clone()) } }
 }
 
 /// Before the answer to a call is acted on.
-fn Client.note_outcome(mut c: Client, i: u64, call: u64, result: Result<std.json.Value, rex.link.CallError>) {
+fn Client.note_remote_outcome(mut c: Client, i: u64, call: u64, result: Result<std.json.Value, rex.link.CallError>) {
     let why: Option<str> = match result { .Ok(_) => .None, .Err(error) => .Some(c.reason(i, error)) }
-    let closing: Option<Closing> = match c.closings.under_way.find({ leaving => leaving.call == .Some(call) }) { .Some(leaving) => .Some(leaving.what), .None => .None }
-    for performed in mut c.performed {
-        let is_its = performed.calls.contains(call)
-            || performed.wants is .Closes(what) && closing is .Some(closed)
+    let closing: Option<Closing> = match c.closings.under_way.find({ closing => closing.call == .Some(call) }) { .Some(closing) => .Some(closing.what), .None => .None }
+    for remote in mut c.remote_actions {
+        let is_its = remote.calls.contains(call)
+            || remote.task is .Close(what) && closing is .Some(closed)
                 && (what.parts().contains(closed) || closed == (Closing.Session { host: what.host(), session: what.session() }))
-        performed.calls = [id for id in performed.calls if id != call]
-        if is_its && why is .Some(_) { performed.failed = why.clone() }
+        remote.calls = [id for id in remote.calls if id != call]
+        if is_its && why is .Some(_) { remote.failed = why.clone() }
     }
 }
 
 /// The window couldn't do a command that came to it as an effect. `why` is a sentence for the program that asked for
 /// it, if one did. Call it before the next `tick`.
 pub fn Client.window_failed(mut c: Client, command: rex.keys.Command, why: str) {
-    for performed in mut c.performed { if performed.failed is .None && performed.wants == .Runs(command.clone()) { performed.failed = .Some(why.clone()) } }
+    for remote in mut c.remote_actions { if remote.failed is .None && remote.task == .Run(command.clone()) { remote.failed = .Some(why.clone()) } }
 }
 
 /// `.None` while it isn't known yet. A failure is a code of the protocol and a sentence.
-priv fn Client.outcome(c: Client, performed: Performed) -> Option<Option<(str, str)>> {
-    let late = c.now >= performed.until
-    if performed.failed is .Some(why) { return .Some(.Some(("internal", "It failed: $why"))) }
-    if performed.wants is .Closes(what) && c.place_of(what) is .Some(_) {
+priv fn Client.outcome(c: Client, remote: RemoteAction) -> Option<Option<(str, str)>> {
+    let late = c.now >= remote.until
+    if remote.failed is .Some(why) { return .Some(.Some(("internal", "It failed: $why"))) }
+    if remote.task is .Close(what) && c.place_of(what) is .Some(_) {
         return if late { .Some(.Some(("refused", "It hasn't been closed. The person at that window may have been asked and hasn't agreed."))) } else { .None }
     }
-    if performed.calls.is_empty() && !(performed.ahead && c.awaiting is .Some(_)) { return .Some(.None) }
+    if remote.calls.is_empty() && !(remote.ahead && c.awaiting is .Some(_)) { return .Some(.None) }
     if late { .Some(.Some(("internal", "The Rex server hasn't answered yet, so nobody knows whether it worked."))) } else { .None }
 }
 
 /// Tells the programs that asked what has become of their actions. The window has done its part by now.
-fn Client.answer_performed(mut c: Client) needs { rex.link.Rex } {
+fn Client.answer_remote_actions(mut c: Client) needs { rex.link.Rex } {
     let at: u64 = 0
-    while at < c.performed.len() {
-        let .Some(outcome) = c.outcome(c.performed[at]) else {
+    while at < c.remote_actions.len() {
+        let .Some(outcome) = c.outcome(c.remote_actions[at]) else {
             at += 1
             continue
         }
-        let .Some(performed) = c.performed.try_remove(at) else { return }
-        let .Some(i) = c.host_at(performed.host) else { continue }
+        let .Some(remote) = c.remote_actions.try_remove(at) else { return }
+        let .Some(i) = c.host_at(remote.host) else { continue }
         let reply = match outcome {
-            .Some((code, why)) => rex.wire.ask.reply_error(performed.call_id, code, why)
-            .None => try { rex.wire.ask.reply_result(performed.call_id, "null")? } catch { std.json.Bad { .. } => continue }
+            .Some((code, why)) => rex.wire.ask.reply_error(remote.call_id, code, why)
+            .None => try { rex.wire.ask.reply_result(remote.call_id, "null")? } catch { std.json.Bad { .. } => continue }
         }
         let _ = c.ask(i, .Nothing, move reply)
     }
 }
 
-fn Client.performed_due(c: Client) -> Option<u64> {
+fn Client.remote_actions_due(c: Client) -> Option<u64> {
     let next: Option<u64> = .None
-    for performed in c.performed { next = earliest(next, .Some(if c.outcome(performed) is .Some(_) { 0 } else { performed.until })) }
+    for remote in c.remote_actions { next = earliest(next, .Some(if c.outcome(remote) is .Some(_) { 0 } else { remote.until })) }
     next
 }

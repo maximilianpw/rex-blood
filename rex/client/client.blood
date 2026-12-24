@@ -109,7 +109,7 @@ pub struct Client {
     /// The addresses of hosts in the order that the person gave them.
     priv host_order: Vec<str> = []
     /// The addresses of the hosts that the person disconnected.
-    priv parted: Vec<str> = []
+    priv disconnected: Vec<str> = []
     /// Tabs that were muted in an earlier window and haven't been found on a host yet.
     priv muted_before: Vec<str> = []
     priv label: Label
@@ -123,23 +123,23 @@ pub struct Client {
     priv colors: Option<rex.wire.ask.Theme> = .None
     priv panes: Vec<Pane> = []
     priv calls: Vec<Asked> = []
-    priv awaiting: Option<Awaited> = .None
+    priv awaiting: Option<AwaitedPane> = .None
     /// Take every visible pane of the tab on show, whoever owns it, the next time there is one.
     priv claim_all: bool = false
     /// Goes up whenever the person turns to another pane or asks for one here.
     priv moves: u64 = 0
     /// Goes up whenever another tab is on show, to tell which panes were shown last.
     priv turn: u64 = 0
-    priv on_show: Option<Tabspot> = .None
-    priv sought: Option<Sought> = .None
+    priv on_show: Option<TabAt> = .None
+    priv wanted_pane: Option<WantedPane> = .None
     priv visits: Visits = Visits {}
     /// The tab on show, when the person has marked it as unread.
-    priv left_unread: Option<Tabspot> = .None
-    priv choosing: Option<Choosing> = .None
-    priv performed: Vec<Performed> = []
+    priv left_unread: Option<TabAt> = .None
+    priv host_question: Option<HostQuestion> = .None
+    priv remote_actions: Vec<RemoteAction> = []
     priv own_keys: OwnKeys
     priv matcher: rex.keys.Matcher
-    priv held: Vec<Held> = []
+    priv keys_down: Vec<KeyDown> = []
     priv link_offers: LinkOffers = LinkOffers {}
     /// A session that was made or brought back, to go to when the server announces it.
     priv expected: Option<Spot> = .None
@@ -164,7 +164,7 @@ struct NextIds { host: u32 = 1u32, pane: u64 = 1, call: u64 = 1, forward: u64 = 
 struct Label { now: str, at_connect: str }
 
 @derive(Eq, Show)
-struct Tabspot {
+struct TabAt {
     host: rex.link.HostId
     session: str
     window: str
@@ -176,7 +176,7 @@ pub fn Client.new(move setup: Setup, now: u64) -> Client needs { rex.link.Rex } 
         config: setup.config.clone()
         history: std.mem.take(mut setup.history)
         host_order: std.mem.take(mut setup.kept.host_order)
-        parted: std.mem.take(mut setup.kept.parted_hosts)
+        disconnected: std.mem.take(mut setup.kept.parted_hosts)
         muted_before: std.mem.take(mut setup.kept.muted_tabs)
         label: Label { now: setup.label.clone(), at_connect: setup.label.clone() }
         own_keys: OwnKeys.build(setup.config, rex.keys.Layout.new())
@@ -204,7 +204,7 @@ pub fn Client.configure(mut c: Client, move setup: Setup, now: u64, mut effects:
     let trusted = [host.id for host in c.hosts if host.is_trusted()]
     c.match_hosts(setup.hosts)
     for i in 0..c.hosts.len() {
-        c.want_listed(i)
+        c.ask_for_listed_hosts(i)
         if same_keys && c.hosts[i].is_trusted() != trusted.contains(c.hosts[i].id) { c.want_keymap(i) }
     }
     c.touch()
@@ -228,7 +228,7 @@ pub fn Client.tick(mut c: Client, now: u64, mut effects: Vec<Effect>) needs { re
     c.now = now
     c.expire_awaited()
     c.pace_views()
-    c.pace_wishes()
+    c.pace_changes()
     c.pace_sizes()
     c.notice_slow()
     c.expire_keymaps()
@@ -236,7 +236,7 @@ pub fn Client.tick(mut c: Client, now: u64, mut effects: Vec<Effect>) needs { re
     c.type_folder_changes()
     c.pump_reads()
     c.pump_notices()
-    c.answer_performed()
+    c.answer_remote_actions()
     c.finish(mut effects)
 }
 
@@ -244,17 +244,17 @@ pub fn Client.deadline(c: Client) -> Option<u64> {
     if c.dirty || c.unsettled || !c.effects.is_empty() { return .Some(0) }
     let next: Option<u64> = .None
     if c.awaiting is .Some(awaited) { next = .Some(awaited.until) }
-    if c.sought is .Some(sought) { next = earliest(next, .Some(sought.until)) }
+    if c.wanted_pane is .Some(wanted) { next = earliest(next, .Some(wanted.until)) }
     for due in [
         c.views_due()
-        c.wishes_due()
+        c.changes_due()
         c.sizes_due()
         c.opening_due()
         c.keymaps_due()
         c.closed_due()
         c.folder_changes_due()
         c.reads_due()
-        c.performed_due()
+        c.remote_actions_due()
         c.notices_due()
     ] { next = earliest(next, due) }
     next
@@ -331,7 +331,7 @@ fn Client.finish(mut c: Client, mut effects: Vec<Effect>) needs { rex.link.Rex }
 
 /// Brings what is attached, owned and sized in line with what is on show.
 fn Client.settle(mut c: Client) needs { rex.link.Rex } {
-    c.pursue()
+    c.go_to_wanted_pane()
     if !c.unsettled { return }
     c.unsettled = false
     c.choose_session()
@@ -340,15 +340,15 @@ fn Client.settle(mut c: Client) needs { rex.link.Rex } {
     c.claim_visible()
     c.fit_panes()
     c.tell_focus()
-    c.end_holds()
-    c.forget_left()
+    c.release_keys()
+    c.drop_finished_closings()
     c.forget_muted()
-    c.see()
+    c.mark_seen()
     c.withdraw_gone()
     c.forget_forwards()
     c.note_visit()
     c.pump_reads()
-    if c.run_ahead() { c.settle() }
+    if c.run_typed_ahead() { c.settle() }
 }
 
 fn Client.say(mut c: Client, tone: Tone, text: str, offers: Option<rex.keys.Command> = .None) {

@@ -5,7 +5,7 @@ priv const AWAIT_SECONDS: u64 = 10
 
 /// A pane that was asked for and will have the focus. What the person types until its terminal is
 /// open is meant for it, not for the pane that still has the focus.
-struct Awaited {
+struct AwaitedPane {
     host: rex.link.HostId
     call: u64
     session: str
@@ -13,7 +13,7 @@ struct Awaited {
     /// It isn't in the window yet, so a command that closes "this pane" means that one.
     is_new: bool = false
     until: u64
-    ahead: Vec<Ahead> = []
+    typed: Vec<TypedAhead> = []
 }
 
 @derive(Eq, Show)
@@ -30,7 +30,7 @@ priv fn Arrival.block(arrival: Arrival) -> Option<str> {
 }
 
 @derive(Eq, Show)
-enum Ahead {
+enum TypedAhead {
     Key { key: rex.wire.KeyPress, prefix: Vec<str> }
     Text(str)
     Paste(str)
@@ -41,8 +41,8 @@ enum Ahead {
 
 fn Client.await_view(mut c: Client, i: u64, call: u64, session: str) {
     c.moves += 1
-    let ahead: Vec<Ahead> = match c.awaiting.take() { .Some(before) => before.ahead, .None => [] }
-    c.awaiting = .Some(Awaited { host: c.hosts[i].id, call, session: session.clone(), until: c.now + AWAIT_SECONDS * SECOND, ahead: move ahead })
+    let typed: Vec<TypedAhead> = match c.awaiting.take() { .Some(before) => before.typed, .None => [] }
+    c.awaiting = .Some(AwaitedPane { host: c.hosts[i].id, call, session: session.clone(), until: c.now + AWAIT_SECONDS * SECOND, typed: move typed })
 }
 
 /// Whether what is typed now is meant for a pane that is still on its way.
@@ -63,7 +63,7 @@ fn Client.waits(c: Client, command: rex.keys.Command) -> bool {
 }
 
 fn Client.perform_or_wait(mut c: Client, move command: rex.keys.Command, only: Option<rex.link.HostId> = .None) needs { rex.link.Rex } {
-    if c.waits(command) { let _ = c.keep_ahead(.Command { command: move command, only }) } else { c.perform(move command) }
+    if c.waits(command) { let _ = c.keep_for_awaited(.Command { command: move command, only }) } else { c.perform(move command) }
 }
 
 /// The server did it. Without a revision the pane is taken to be there already.
@@ -89,7 +89,7 @@ fn Client.await_session(mut c: Client, i: u64, call: u64, session: str, block: O
 }
 
 /// The server won't do it, so what was typed for the new pane is let go.
-fn Client.give_up_awaited(mut c: Client, call: u64) {
+fn Client.stop_awaiting(mut c: Client, call: u64) {
     if c.awaiting is .Some(awaited) && awaited.call == call { c.awaiting = .None }
 }
 
@@ -97,7 +97,7 @@ fn Client.give_up_awaited(mut c: Client, call: u64) {
 /// when it is back.
 fn Client.break_awaited(mut c: Client, i: u64) {
     if !(c.awaiting is .Some(awaited) && awaited.host == c.hosts[i].id && awaited.arrival.block() is .None) { return }
-    if c.awaiting.take() is .Some(awaited) && !awaited.ahead.is_empty() {
+    if c.awaiting.take() is .Some(awaited) && !awaited.typed.is_empty() {
         c.say(.Warning, "What you typed was dropped, because the connection to ${c.hosts[i].name} was lost.")
     }
 }
@@ -112,7 +112,7 @@ fn Client.note_awaited(mut c: Client, session: str, revision: u64) {
 fn Client.expire_awaited(mut c: Client) {
     if !(c.awaiting is .Some(awaited) && c.now >= awaited.until) { return }
     let .Some(late) = c.awaiting.take() else { return }
-    if !late.ahead.is_empty() {
+    if !late.typed.is_empty() {
         c.say(.Warning, "What you typed was dropped, because the ${if late.is_new { "new pane took" } else { "server took" }} more than $AWAIT_SECONDS seconds to ${if late.is_new { "open" } else { "answer" }}.")
     } else if late.is_new {
         c.say(.Info, "The new pane takes more than $AWAIT_SECONDS seconds to open. What you type goes to the pane on show again.")
@@ -121,37 +121,37 @@ fn Client.expire_awaited(mut c: Client) {
 
 /// Keeps something for the pane that is on its way. False when there is none to wait for. Everything
 /// that writes to the focused pane goes through here first.
-fn Client.keep_ahead(mut c: Client, move typed: Ahead) -> bool {
+fn Client.keep_for_awaited(mut c: Client, move typed: TypedAhead) -> bool {
     let .Some(awaited) = c.awaiting.take() else { return false }
-    awaited.ahead.push(move typed)
+    awaited.typed.push(move typed)
     c.awaiting = .Some(move awaited)
     true
 }
 
 /// Whether the last that was kept of a key is that it went down.
-fn Client.is_down_ahead(c: Client, name: str) -> bool {
+fn Client.is_key_down_ahead(c: Client, name: str) -> bool {
     let down = false
     if c.awaiting is .Some(awaited) {
-        for typed in awaited.ahead { if typed is .Key { key, .. } && key.key == name { down = key.motion != .Release } }
+        for typed in awaited.typed { if typed is .Key { key, .. } && key.key == name { down = key.motion != .Release } }
     }
     down
 }
 
 /// Lets what was typed ahead happen once the pane it was meant for can take it. True when anything did.
-fn Client.run_ahead(mut c: Client) -> bool needs { rex.link.Rex } {
+fn Client.run_typed_ahead(mut c: Client) -> bool needs { rex.link.Rex } {
     if !(c.awaiting is .Some(awaited) && awaited.arrival is .There { .. }) || c.is_opening() { return false }
     let .Some(awaited) = c.awaiting.take() else { return false }
-    let any = !awaited.ahead.is_empty()
+    let any = !awaited.typed.is_empty()
     if any && awaited.arrival.block() is .Some(block) && !(c.focus() is .Some(spot) && spot.block == block) {
         c.say(.Warning, "What you typed was dropped, because another pane has the focus now.")
         return false
     }
     let first = c.next.call
-    for typed in move awaited.ahead {
+    for typed in move awaited.typed {
         // One of them may have asked for yet another pane, which the rest is meant for.
-        if c.awaiting is .Some(_) { let _ = c.keep_ahead(move typed) } else { c.do_ahead(move typed) }
+        if c.awaiting is .Some(_) { let _ = c.keep_for_awaited(move typed) } else { c.do_typed_ahead(move typed) }
     }
-    c.note_ahead_done(first)
+    c.note_typed_ahead_done(first)
     any
 }
 
@@ -162,7 +162,7 @@ priv fn Client.is_opening(c: Client) -> bool {
     c.panes[p].stream is .Opening || c.host_at(c.panes[p].spot.host) is .Some(i) && !c.hosts[i].is_online()
 }
 
-priv fn Client.do_ahead(mut c: Client, move typed: Ahead) needs { rex.link.Rex } {
+priv fn Client.do_typed_ahead(mut c: Client, move typed: TypedAhead) needs { rex.link.Rex } {
     match move typed {
         .Key { key, prefix } => { let _ = c.forward(key, prefix) }
         .Text(text) => if c.focused_pane() is .Some(pane) { let _ = c.write(pane, text, c.now) }

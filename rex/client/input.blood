@@ -35,7 +35,7 @@ priv fn Client.reopen(mut c: Client, p: u64) needs { rex.link.Rex } {
 /// Text from the clipboard. False when the pane can't take input now; nothing is kept for later.
 pub fn Client.paste(mut c: Client, pane: rex.link.PaneId, text: str, now: u64) -> bool needs { rex.link.Rex } {
     c.now = now
-    if c.focused_pane() == .Some(pane) && c.keep_ahead(.Paste(text.clone())) { return true }
+    if c.focused_pane() == .Some(pane) && c.keep_for_awaited(.Paste(text.clone())) { return true }
     let .Some(p) = c.ready_pane(pane, true) else { return false }
     let spot = c.panes[p].spot.clone()
     c.send_input(p, .Typed { failed: "The text couldn't be pasted" }, rex.wire.ask.paste(spot.session, spot.block, text))
@@ -98,7 +98,7 @@ priv const WRITE: str = "com.superlogical.terminal.write"
 /// Bytes that an ordinary key press can't express, such as text from an input method. Ordered with keys.
 pub fn Client.write(mut c: Client, pane: rex.link.PaneId, text: str, now: u64) -> bool needs { rex.link.Rex } {
     c.now = now
-    if c.focused_pane() == .Some(pane) && c.keep_ahead(.Text(text.clone())) { return true }
+    if c.focused_pane() == .Some(pane) && c.keep_for_awaited(.Text(text.clone())) { return true }
     let .Some(p) = c.ready_pane(pane, true) else { return false }
     c.write_to(p, text, .Typed { failed: "The text couldn't be typed" })
 }
@@ -135,7 +135,7 @@ pub enum Pressed {
 }
 
 /// A key that is down in a pane. The rest of it goes there too, wherever the focus is by then.
-struct Held {
+struct KeyDown {
     key: rex.wire.KeyPress
     pane: rex.link.PaneId
 }
@@ -156,7 +156,7 @@ pub fn Client.press(
     if before != 0 || !matcher.pending_keys().is_empty() { c.dirty = true }
     c.matcher = move matcher
     if press.released {
-        c.let_go(press.to_wire())
+        c.release_key(press.to_wire())
         c.finish(mut effects)
         return .Taken
     }
@@ -182,46 +182,46 @@ pub fn Client.press(
 /// Sends a key to the server, which runs a Lua function bound to it or hands it to the program.
 fn Client.forward(mut c: Client, key: rex.wire.KeyPress, prefix: Vec<str>) -> Pressed needs { rex.link.Rex } {
     if key.motion == .Release {
-        c.let_go(key)
+        c.release_key(key)
         return .Taken
     }
-    let at = c.held.find_index { held => held.key.key == key.key }
+    let at = c.keys_down.find_index { down => down.key.key == key.key }
     if key.motion == .Repeat {
         if at is .Some(h) {
-            let pane = c.held[h].pane
+            let pane = c.keys_down[h].pane
             return if c.focused_pane() == .Some(pane) && c.send_key(pane, key, prefix, false) { .Sent } else { .Taken }
         }
-        if c.is_down_ahead(key.key) { let _ = c.keep_ahead(.Key { key: key.clone(), prefix: prefix.clone() }) }
+        if c.is_key_down_ahead(key.key) { let _ = c.keep_for_awaited(.Key { key: key.clone(), prefix: prefix.clone() }) }
         return .Taken
     }
-    if c.keep_ahead(.Key { key: key.clone(), prefix: prefix.clone() }) { return .Taken }
+    if c.keep_for_awaited(.Key { key: key.clone(), prefix: prefix.clone() }) { return .Taken }
     let .Some(pane) = c.focused_pane() else { return .Taken }
     if !c.send_key(pane, key, prefix, true) { return .Taken }
     if c.spot_of(pane) is .Some(spot) { c.link_offers.touched = .Some((spot, c.now)) }
-    if at is .Some(h) { let _ = c.held.try_remove(h) }
-    c.held.push(Held { key: key.clone(), pane })
+    if at is .Some(h) { let _ = c.keys_down.try_remove(h) }
+    c.keys_down.push(KeyDown { key: key.clone(), pane })
     .Sent
 }
 
 /// The release goes to the pane that got the press, or nowhere.
-priv fn Client.let_go(mut c: Client, key: rex.wire.KeyPress) needs { rex.link.Rex } {
-    if c.held.find_index({ held => held.key.key == key.key }) is .Some(h) {
-        let pane = c.held[h].pane
-        let _ = c.held.try_remove(h)
+priv fn Client.release_key(mut c: Client, key: rex.wire.KeyPress) needs { rex.link.Rex } {
+    if c.keys_down.find_index({ down => down.key.key == key.key }) is .Some(h) {
+        let pane = c.keys_down[h].pane
+        let _ = c.keys_down.try_remove(h)
         let _ = c.send_key(pane, key, [], false)
-    } else if c.is_down_ahead(key.key) { let _ = c.keep_ahead(.Key { key: key.clone(), prefix: [] }) }
+    } else if c.is_key_down_ahead(key.key) { let _ = c.keep_for_awaited(.Key { key: key.clone(), prefix: [] }) }
 }
 
 /// Lets go of the keys that are down in a pane once it has lost the focus.
-fn Client.end_holds(mut c: Client) needs { rex.link.Rex } {
+fn Client.release_keys(mut c: Client) needs { rex.link.Rex } {
     let focused: Option<rex.link.PaneId> = if c.focused { c.focused_pane() } else { .None }
     let h: u64 = 0
-    while h < c.held.len() {
-        if focused == .Some(c.held[h].pane) {
+    while h < c.keys_down.len() {
+        if focused == .Some(c.keys_down[h].pane) {
             h += 1
             continue
         }
-        let Held { key, pane } = c.held.try_remove(h) ?? return
+        let KeyDown { key, pane } = c.keys_down.try_remove(h) ?? return
         let _ = c.send_key(pane, rex.wire.KeyPress { motion: .Release, text: "", ..key }, [], false)
     }
 }

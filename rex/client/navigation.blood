@@ -47,19 +47,19 @@ fn Client.focus(c: Client) -> Option<Spot> {
 
 /// Where a person was when they asked for something. It says what "this pane" meant to them.
 @derive(Eq, Show)
-struct Here {
+struct UserAt {
     host: rex.link.HostId
     session: str
     window: Option<str> = .None
     block: Option<str> = .None
 }
 
-fn Client.here(c: Client) -> Option<Here> { c.here_at(c.host_at(c.current?)?) }
+fn Client.here(c: Client) -> Option<UserAt> { c.here_at(c.host_at(c.current?)?) }
 
 /// The same for a host that need not be on show: its session that was on show last.
-fn Client.here_at(c: Client, i: u64) -> Option<Here> {
+fn Client.here_at(c: Client, i: u64) -> Option<UserAt> {
     let session = c.hosts[i].selected.clone()?
-    let here = Here { host: c.hosts[i].id, session }
+    let here = UserAt { host: c.hosts[i].id, session }
     let view = c.shown_view(i, c.session_at(i, here.session)?)
     if view is .Some(shown) && active_tab(shown) is .Some(k) {
         here.window = .Some(shown.tabs[k].window_id.clone())
@@ -81,13 +81,13 @@ pub fn Client.show(
 ) needs { rex.link.Rex } {
     c.now = now
     if block is .Some(wanted) {
-        c.sought = .Some(Sought { host, block: wanted.clone(), moves: c.moves, until: c.now + SEEK_TIME })
+        c.wanted_pane = .Some(WantedPane { host, block: wanted.clone(), moves: c.moves, until: c.now + WANTED_PANE_TIME })
     } else { c.go_to(host, session, window, .None) }
     c.finish(mut effects)
 }
 
 /// A pane to go to once it is known which session has it now.
-struct Sought {
+struct WantedPane {
     host: rex.link.HostId
     block: str
     /// `Client.moves` when it was asked for. The person who goes somewhere else since no longer wants it.
@@ -95,23 +95,23 @@ struct Sought {
     until: u64
 }
 
-priv const SEEK_TIME: u64 = 10 * SECOND
+priv const WANTED_PANE_TIME: u64 = 10 * SECOND
 
 /// Goes to the pane that is sought when it is known where it is, and gives up when it is nowhere.
-fn Client.pursue(mut c: Client) needs { rex.link.Rex } {
-    let .Some(sought) = c.sought.take() else { return }
-    if c.moves != sought.moves { return }
-    let .Some(i) = c.host_at(sought.host) else { return }
+fn Client.go_to_wanted_pane(mut c: Client) needs { rex.link.Rex } {
+    let .Some(wanted) = c.wanted_pane.take() else { return }
+    if c.moves != wanted.moves { return }
+    let .Some(i) = c.host_at(wanted.host) else { return }
     let online = c.hosts[i].is_online()
     let there = c.hosts[i].sessions.find_index { session =>
-        !(session.stale && online) && session.shown is .Some(view) && find_block(view, sought.block) is .Some(_)
+        !(session.stale && online) && session.shown is .Some(view) && find_block(view, wanted.block) is .Some(_)
     }
     if there is .Some(j) {
-        c.go_to(sought.host, c.hosts[i].sessions[j].id.clone(), .None, .Some(sought.block))
+        c.go_to(wanted.host, c.hosts[i].sessions[j].id.clone(), .None, .Some(wanted.block))
         return
     }
-    if c.now < sought.until && (!online || c.hosts[i].sessions.any({ session => session.stale || session.view is .None })) {
-        c.sought = .Some(move sought)
+    if c.now < wanted.until && (!online || c.hosts[i].sessions.any({ session => session.stale || session.view is .None })) {
+        c.wanted_pane = .Some(move wanted)
         return
     }
     c.say(.Info, if online { "That pane has closed." } else { "That pane can't be shown, because ${c.hosts[i].name} isn't connected." })
@@ -136,11 +136,11 @@ fn Client.go_to(
     let .Some(view) = c.hosts[i].sessions[j].shown else { return }
     if block is .Some(wanted) && find_block(view, wanted) is .Some((t, _, _)) {
         let there = active_tab(view) == .Some(t) && view.tabs[t].focused_block_id == .Some(wanted.clone())
-        if !there { c.wish_focus(i, j, wanted) }
+        if !there { c.focus_and_raise(i, j, wanted) }
         return
     }
     if window is .Some(wanted) && tab_index(view, wanted) is .Some(t) && active_tab(view) != .Some(t) {
-        c.wish(i, j, .ShowTab { window: wanted.clone() })
+        c.change_at_once(i, j, .ShowTab { window: wanted.clone() })
     }
 }
 
@@ -183,21 +183,21 @@ fn Client.focus_block(mut c: Client, block: str, claims: bool) needs { rex.link.
     if !focused {
         // Keys typed so far were meant for the other pane.
         c.matcher.cancel_sequence()
-        c.wish_focus(i, j, block)
+        c.focus_and_raise(i, j, block)
     } else { c.awaiting = .None }
     if claims && c.focused && c.pane_of(c.hosts[i].id, block) is .Some(p) { c.claim_pane(p) }
 }
 
 /// Focus alone leaves a floating layer behind the ones that cover it.
-priv fn Client.wish_focus(mut c: Client, i: u64, j: u64, block: str) needs { rex.link.Rex } {
+priv fn Client.focus_and_raise(mut c: Client, i: u64, j: u64, block: str) needs { rex.link.Rex } {
     if c.shown_view(i, j) is .Some(view) && find_block(view, block) is .Some((t, l, _)) {
         let layer = view.tabs[t].layers[l].clone()
         if layer.kind == .Floating && l + 1 < view.tabs[t].layers.len() {
-            c.wish(i, j, .Restore { layer: layer.layer_id.clone() })
+            c.change_at_once(i, j, .Restore { layer: layer.layer_id.clone() })
             if layer.blocks.len() == 1 { return }
         }
     }
-    c.wish(i, j, .Focus { block: block.clone() })
+    c.change_at_once(i, j, .Focus { block: block.clone() })
 }
 
 /// Sees to it that the host on show has a session on show, if it has any.
@@ -229,8 +229,8 @@ fn Client.follow_session(mut c: Client) needs { rex.link.Rex } {
     }
     let session = c.hosts[i].sessions[j].id.clone()
     c.remember(c.hosts[i].address(), session)
-    let here: Option<Tabspot> = match c.window_on_show() {
-        .Some(window) => .Some(Tabspot { host: c.hosts[i].id, session: session.clone(), window })
+    let here: Option<TabAt> = match c.window_on_show() {
+        .Some(window) => .Some(TabAt { host: c.hosts[i].id, session: session.clone(), window })
         .None => .None
     }
     if here != c.on_show && c.hosts[i].sessions[j].attached == .Refused { c.hosts[i].sessions[j].attached = .No }
