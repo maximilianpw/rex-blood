@@ -205,6 +205,14 @@ With `tabs.closing_last = "close_session"` closing the last tab or its last pane
 question and that undo. A session whose programs have all ended by themselves is closed as well. One whose last tab
 moved elsewhere, or was closed by another client, stays.
 
+## Panels
+
+`Panels.open` opens what a command of the window asks for, and closes it when it is on top already. It takes the place
+of everything else that is open, as if that had been left with Escape, so a theme that was only tried is taken back.
+Only questions of scripts stay under it, because an action waits for their answers. What a panel opens itself, such as
+the list of themes from the settings, lies on top of it. The shortcuts of these commands work over any panel, and so do
+those for full screen, for inserting a file and for what asks which host to use. The keys of all others go to the panel.
+
 ## Input
 
 Every key goes to the server as `client.key` with the pane it is meant for, or runs a command of ours when
@@ -256,6 +264,9 @@ all of them have said what they have.
   may from a session here too. "This computer's server" is one that is reached over a socket file.
 - What an action asks for afterwards happens in the pane it was started in. When that has gone or the person
   has turned elsewhere, it is left out, and a message says so.
+- An action that was chosen in the palette runs on the host that was on show then, in the session last shown there,
+  also when another host is on show by the time its arguments are typed. One about a pane is refused then.
+- Every server counts the questions of its scripts for itself, so a question is known by its host and its ID.
 - Other programs may run actions in the window (`rex -C LABEL do ACTION`) when they are clients of this
   computer's own server ([decision 12](decisions/0012-remote-control.md)), and those of another host only with
   `remote_control` at that host. Being refused shows in the window, once a minute per host. The answer comes after a check that the pane and the session they name are there and that the action can run.

@@ -1,0 +1,104 @@
+namespace rex.panels
+
+priv fn looking_for(text: str, facts: Facts) -> Panels {
+    let p = opened(.OpenSettings, facts)
+    let _ = p.type_text(text, facts)
+    p
+}
+
+priv fn found_rows(p: Panels, facts: Facts) -> Vec<str> { [row.label.clone() for row in rows_of(settings_of(p, facts))] }
+
+test "typing in the settings lists the rows of every page by their title, their help and their name in the file" {
+    let facts = facts_with_shortcuts()
+    let shown = settings_of(looking_for("theme", facts), facts)
+    assert shown.page == shown.pages.len() && shown.searching && shown.search.text == "theme" && shown.sections[0].title == "Appearance · Theme"
+    for (text, page, label) in [("Dark THEME", "Appearance · Theme", "Dark theme"), ("iterm colour", "Appearance · Theme", "Add a theme"), ("cursor_blink", "Terminal · Cursor", "Blinking"), ("new tab", "Shortcuts · Tab", "New Tab"), ("add a host", "Hosts", "Add a host")] {
+        let found = settings_of(looking_for(text, facts), facts)
+        assert found.sections.any { section => section.title == page && section.rows.any({ row => row.label == label && row.control is .Found(_) }) }
+    }
+    assert found_rows(looking_for("dark theme", facts), facts) == ["Dark theme"]
+    let nothing = settings_of(looking_for("xylophone", facts), facts)
+    assert nothing.sections.len() == 1 && nothing.sections[0].rows.is_empty() && nothing.sections[0].note == "No setting matches “xylophone”."
+}
+
+test "Enter or a click opens the page at the row that was found, and changes nothing" {
+    let facts = sample_facts()
+    let p = looking_for("theme", facts)
+    let rows = rows_of(settings_of(p, facts))
+    assert settings_of(p, facts).focused == rows[0].id
+    for key in ["down", "tab", "up"] { assert p.tap(key, facts)?.is_empty() }
+    assert settings_of(p, facts).focused == rows[1].id && p.tap("enter", facts)?.is_empty()
+    let page = settings_of(p, facts)
+    assert page.page == 1 && page.focused == rows[1].id && page.search.text == "" && found_rows(p, facts).contains("Light or dark")
+
+    let switch = setting_named("Copy on select", facts)?.id
+    let clicked = looking_for("copy on select", facts)
+    assert clicked.told_intent(.Change { id: switch, to: .Press }, facts).is_empty()
+    assert settings_of(clicked, facts).page == 0 && settings_of(clicked, facts).focused == switch
+    assert saved(clicked.tap("space", facts)?)?.copy_on_select is .Some(_)
+}
+
+test "Escape clears the search before it closes the settings, and the close button closes them at once" {
+    let facts = sample_facts()
+    let p = opened(.OpenSettings, facts)
+    let _ = p.told_intent(.Page { index: 2 }, facts)
+    let page = p.overlay(facts)
+    let _ = p.type_text("theme", facts)
+    assert p.overlay(facts) != page && p.tap("escape", facts)?.is_empty() && p.overlay(facts) == page
+    assert p.tap("escape", facts)?.is_empty() && !p.is_open()
+    let closed = looking_for("theme", facts)
+    assert closed.told_intent(.Dismiss, facts).is_empty() && !closed.is_open()
+}
+
+test "a question of a script waits under the settings while something is looked for" {
+    let facts = sample_facts()
+    let prompt = rex.wire.Prompt { call_id: "1", title: "Branch name", placeholder: "", confirm: "", kind: .Input { value: "" } }
+    for command in [rex.keys.Command.OpenSettings, .EditShortcuts] {
+        let p = opened(command, facts)
+        let _ = p.type_text("the", facts)
+        let before = p.overlay(facts)
+        p.ask(host_id(1), prompt, facts)
+        assert p.overlay(facts) == before
+        for _ in 0u32..2 { let _ = p.tap("escape", facts)? }
+        assert p.overlay(facts) is .Entry(entry) && entry.title == "Branch name" && entry.field.text == ""
+    }
+}
+
+test "a space and the arrows belong to the text once there is one" {
+    let facts = sample_facts()
+    let p = looking_for("dak", facts)
+    let _ = p.tap("left", facts)?
+    let _ = p.type_text("r", facts)
+    let _ = p.tap("end", facts)?
+    let _ = p.type_text(" theme", facts)
+    assert settings_of(p, facts).search.text == "dark theme" && found_rows(p, facts) == ["Dark theme"]
+    p.pick_text(rex.chrome.Picked { id: 0, anchor: 0, caret: 4 })
+    let _ = p.type_text("light", facts)
+    assert found_rows(p, facts) == ["Light theme"]
+}
+
+test "the shortcuts page keeps its own search until the one for every page is clicked" {
+    let facts = facts_with_shortcuts()
+    let p = opened(.EditShortcuts, facts)
+    let _ = p.type_text("close", facts)
+    assert !settings_of(p, facts).searching && settings_of(p, facts).search.text == ""
+    let _ = p.tap("escape", facts)?
+    assert p.is_open() && p.overlay(facts) == opened(.EditShortcuts, facts).overlay(facts)
+
+    let _ = p.type_text("close", facts)
+    let _ = p.told_intent(.SearchSettings, facts)
+    assert settings_of(p, facts).searching && p.type_text("new tab", facts).is_empty()
+    let sections = settings_of(p, facts).sections
+    let row = sections[sections.len() - 1].rows[0].clone()
+    assert row.label == "New Tab"
+    let _ = p.told_intent(.Change { id: row.id, to: .Press }, facts)
+    let page = settings_of(p, facts)
+    assert page.pages[page.page] == "Shortcuts" && !page.searching && page.focused == row.id
+    assert row_called(p, facts, "New Tab").id == row.id
+}
+
+test "a search that finds a lot lists only so much, and says so" {
+    let facts = facts_with_shortcuts()
+    let shown = settings_of(looking_for("e", facts), facts)
+    assert rows_of(shown).len() == MAX_FOUND && shown.sections[shown.sections.len() - 1].note.starts_with("Only the first 60")
+}
