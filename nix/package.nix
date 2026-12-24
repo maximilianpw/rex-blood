@@ -1,11 +1,14 @@
 {
   lib,
   stdenv,
+  unzip,
   blood,
   blood-cc,
   blood-packages,
   copyDesktopItems,
+  inter,
   makeDesktopItem,
+  maple-mono,
   versionCheckHook,
 }:
 stdenv.mkDerivation {
@@ -30,6 +33,7 @@ stdenv.mkDerivation {
     blood-cc
     blood
     copyDesktopItems
+    unzip
   ];
   env.BLOOD_CC = "${blood-cc}/bin/clang";
 
@@ -50,9 +54,15 @@ stdenv.mkDerivation {
     install -Dm755 rex-blood -t $out/bin
     install -Dm644 ${./rex-blood.svg} $out/share/icons/hicolor/scalable/apps/rex-blood.svg
 
+    # The window's own font and the default one of the terminal. rex-blood looks for them here.
+    install -Dm644 ${inter}/share/fonts/truetype/InterVariable.ttf -t $out/share/rex-blood/fonts
+    ln -s ${maple-mono.NF}/share/fonts/truetype $out/share/rex-blood/fonts/maple-mono
+
     licenses=$out/share/licenses/rex-blood
     install -Dm644 LICENSE THIRD-PARTY-NOTICES.md -t $licenses
     install -Dm644 ${blood.src}/{LICENSE,THIRD-PARTY-NOTICES.md,UNICODE-LICENSE.txt} -t $licenses/blood
+    install -Dm644 ${inter.src}/LICENSE.txt $licenses/inter/LICENSE.txt
+    unzip -p ${maple-mono.NF.src} LICENSE.txt | install -Dm644 /dev/stdin $licenses/maple-mono/LICENSE.txt
     find rex -name NOTICE.md -exec install -Dm644 {} $licenses/{} \;
     runHook postInstall
   '';

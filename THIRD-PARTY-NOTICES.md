@@ -19,6 +19,14 @@ rex-blood is unofficial. Rex belongs to its owners, who have no part in this pro
   `THIRD-PARTY-NOTICES.md` and `UNICODE-LICENSE.txt`. They aren't in this repository. `nix run .#vendor`
   copies them from <https://github.com/anomalyco/blood>.
 
+## Installed with it
+
+Two fonts under the SIL Open Font License 1.1, unchanged and from their own releases:
+
+- Inter (© 2016 The Inter Project Authors, <https://github.com/rsms/inter>), for the window.
+- Maple Mono NF (© 2022 The Maple Mono Project Authors, <https://github.com/subframe7536/maple-font>), for
+  terminals. It contains the icons of Nerd Fonts (<https://github.com/ryanoasis/nerd-fonts>).
+
 ## Loaded when it starts
 
 libghostty-vt, wgpu-native, wayland, libxcb, libxkbcommon, HarfBuzz, Fontconfig, FreeType, D-Bus and the
