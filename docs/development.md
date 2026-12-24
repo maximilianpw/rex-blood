@@ -84,14 +84,27 @@ never shown. Tangled runs the same command for pushes to `main` and for pull req
 
 `nix/checks.nix` has the checks. This runs one of them: `nix build .#checks.x86_64-linux.test -L`.
 
+## Names and tests
+
+The word in front of a declaration says who uses it:
+
+- `pub`: other packages.
+- No word: other files of the same package. Blood 0.0.19 lets other packages use it too, so only this rule stops them.
+- `priv`: mostly its own file. Blood keeps it in the package, and a `priv` method also in its file.
+
+The tests of `NAME.blood` are in `NAME_tests.blood` beside it. What several test files of a package share is in its
+`support_tests.blood`. The `fake_server_tests.blood` of `rex/client`, `rex/link` and `rex/transfer` is a Rex server made
+up for the tests, and `rex/desktop/fake_session_bus_tests.blood` a D-Bus session.
+
 ## Change the config
 
 A new setting needs a field in `Config`, a line in a `walk_` function in `rex/config/settings.blood`, a row in
-`docs/config.md` and a line in both files of `docs/examples`. The tests say what is missing. It works in TOML and in Lua
-then, because one piece of code reads both.
+[config.md](config.md) and a line in both files of `docs/examples`. The tests say what is missing. It works in TOML
+and in Lua then, because one piece of code reads both.
 
 The functions that a config in Lua can call are in `rex/native/lua_prelude.blood`, and what their calls mean is in
-`rex/config/lua_calls.blood`. Lua is a C library, so only the tests of `rex/native` and `rex/app` run it.
+`rex/config/lua_calls.blood`. `rex/config` calls no C, so a test that runs Lua belongs in `rex/native` or in
+`rex/app/config`.
 
 ## Change Blood's packages
 
