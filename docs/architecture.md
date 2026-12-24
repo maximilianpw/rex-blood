@@ -39,7 +39,8 @@ program.
   many threads as the program forks. They share one queue, and names never take the last one. A look-up
   can't be interrupted: when `Bridge.is_busy()` after `has_left()`, the program exits without joining.
 - Files travel on a worker of their own (`rex.transfer.work`), in pieces of 64 KiB, so a long one never holds up
-  a terminal or the window. None is ever whole in memory, apart from an image from the clipboard.
+  a terminal or the window. None is ever whole in memory, apart from an image from the clipboard. When the window
+  closes, that worker isn't waited for long, so `Bridge.remove_unfinished` takes away what it was still writing.
 - `Rex.send` puts an order on a shared desk and wakes the worker. The worker puts events there and rings
   the `Doorbell` once, until the UI drains them.
 - A pane with 2 MiB of contents and output that wasn't drained, or that waits for its snapshot to be
@@ -106,6 +107,12 @@ What we make of it:
   waits for a program that reads nothing is dropped with its forward, and the program sees a reset.
 - All forwards of all hosts together carry 256 connections. The next ones wait in the listeners' queues.
   After 1 MiB in one turn of the worker, the terminals come first.
+- A connection gives its place back without the host's close too: 5 seconds after both directions have ended, or
+  120 while the host is still taking what was sent. The client then closes with 1000 itself.
+- A program here that has said all it wanted may still wait for its answer, and to the poller one that has closed
+  altogether looks the same. Only what is sent to it tells: the kernel answers with a reset. So once its direction has
+  ended, TCP keepalive asks every 10 seconds. A program that has closed is noticed after 60 to 80 seconds, since
+  its kernel answers for it for the first 60. One that was reset is noticed at once.
 - When the host's connection is lost, the connections are reset. The listener stays, and who connects waits
   there until the host is back with a new block. A forward that wasn't ready yet is given up, and the window says so.
 - `com.superlogical.terminal.ports` tells of one terminal only. The chooser asks up to 100 terminals of the
@@ -296,7 +303,15 @@ are those of a terminal's stream. After that:
 
 `download_begin` takes a path as it is, resolves `~` and folders on its own host, and knows no line numbers or
 `file://`: `without_line` and `rex.transfer.path_of` take those off first. The name in its answer is only a wish.
-`safe_name` makes a plain name out of it, and the worker creates the file under one that isn't taken.
+`safe_name` makes a plain name out of it, and the worker creates the file under one that isn't taken. A download that
+can't be written, or that is longer than 2 GiB, has failed for good and is removed, whatever the server still says.
+
+A file goes to the address that the host's own connection is on (`rex.transfer.Addresses`, which `rex.link` answers), so
+the worker looks up no names. While that connection is away it asks again for 8 seconds, and then says that the host can't
+be reached. When the person disconnects the host, its transfers end at once.
+
+What counts as sent is what the other side's kernel has acknowledged. The socket here takes megabytes of a file in
+an instant, and a slow line would stand at 99 % for all the time it needs.
 
 A file whose size changes while it is read fails, because the server was told another one. What another program
 puts on the clipboard as an image comes through a pipe. The worker reads it to its end, at most 64 MiB in at most
