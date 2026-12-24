@@ -101,7 +101,7 @@ Rex 1.0.1 server.
 | Sessions, tabs, splits, zoom, floating panes, in step with other clients | done | [commands](rex/client/commands_tests.blood), [other clients](rex/client/shown_tests.blood), [panes](rex/app/panes_tests.blood); looked at | |
 | Sidebar with folding, filter, order by dragging, menus | done | [sidebar](rex/app/sidebar_tests.blood), [menus](rex/panels/menus_tests.blood); looked at | |
 | Tabs in the sidebar or on top, dragging them, icons, names | partial | [view](rex/chrome/view_tests.blood), [dragging](rex/app/activity_tests.blood); looked at | Tabs below or on the right, an icon for each agent |
-| Dragging a pane by its header to another place | missing | | Use the keys or the palette |
+| Dragging a pane by its header to another place | done | [carrying](rex/app/carry_tests.blood), [landing](rex/chrome/carry_tests.blood); looked at | |
 | Closing with a question, and undoing it | done | [closing](rex/client/closing_tests.blood); looked at | |
 | Status of programs (OSC 7501, OSC 9;4) on tabs and sessions, "needs you" count, activity view | done | [status](rex/model/status_tests.blood), [status](rex/client/status_tests.blood); looked at | |
 | Desktop notifications that lead to the pane | partial | [status](rex/model/status_tests.blood), [app](rex/app/app_tests.blood), [attention](rex/client/attention_tests.blood); looked at | Sounds, a notification for the bell |

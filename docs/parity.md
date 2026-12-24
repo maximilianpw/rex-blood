@@ -2,7 +2,7 @@
 
 What the official Rex client for the Mac does, by its documentation for Rex 1.0.1, and how far rex-blood does it. The last two sections are about features of its own. The README has a [short version](../README.md#compared-with-the-official-client).
 
-Of 379 entries 197 are done, 73 are partial, 87 are missing and 22 have no meaning on Linux or for this client.
+Of 379 entries 198 are done, 73 are partial, 86 are missing and 22 have no meaning on Linux or for this client.
 
 The evidence for an entry is one or more tests that cover it, by their names. Run them with `blood test`, as [development.md](development.md) describes. "Looked at" means that it was tried in the window and has no test of its own.
 
@@ -140,7 +140,7 @@ The evidence for an entry is one or more tests that cover it, by their names. Ru
 | Which client decides a pane's size | done | [a pane that another client takes is left to it](../rex/client/panes_tests.blood) |  |
 | A sign that another client sizes the pane | done | [a pane that another client sizes has a sign until this one sizes it](../rex/app/panes_tests.blood) | A small sign in the pane's lower right corner says so; click it to size the pane here. |
 | Blocks that aren't terminals | done | [a block that isn't a terminal has a pane but no stream](../rex/client/panes_tests.blood) |  |
-| Drag a pane by its header to swap, dock or move it to a tab | missing |  | Panes of a split are moved by keys and commands only. |
+| Drag a pane by its header to swap, dock or move it to a tab | done | [a pane dropped at the edge of another asks once for a split there, and the layout waits for the server](../rex/app/carry_tests.blood)<br>[a pane dropped on a tab in the sidebar moves there](../rex/app/carry_tests.blood)<br>[a carried pane goes to another tab of the session on show, and that tab says so](../rex/chrome/carry_tests.blood) | Drop it near an edge of another pane to split that one, in its middle to change places, or on another tab of the session. Escape or the right button leaves it where it was. A floating pane's header moves the pane itself. |
 
 ## Splits
 
