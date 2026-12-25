@@ -1,11 +1,11 @@
 Every key press and release comes as one complete event, which `ui.engine.KeyFacts` reads: the physical key,
-what it types with and without Shift, and the modifiers. Dead keys, Compose, Ctrl+Q and F11 reach the program too.
+what it types with and without Shift, and the modifiers. Ctrl+Q and F11 reach the program too.
 
 diff --git a/pkg/ui/linux/shell_linux.c b/pkg/ui/linux/shell_linux.c
-index 7f37f0b..b299242 100644
+index d21cdc8..57150d6 100644
 --- a/pkg/ui/linux/shell_linux.c
 +++ b/pkg/ui/linux/shell_linux.c
-@@ -447,10 +447,8 @@ UI_LINUX_INTERNAL void shell_die(LinuxShell *s) {
+@@ -547,10 +547,8 @@ UI_LINUX_INTERNAL void shell_die(LinuxShell *s) {
      pthread_mutex_unlock(&s->mu);
  }
  
@@ -18,7 +18,7 @@ index 7f37f0b..b299242 100644
  static int32_t named_key_code(xkb_keysym_t sym) {
      switch (sym) {
          case XKB_KEY_Tab: case XKB_KEY_ISO_Left_Tab: return 9;
-@@ -458,10 +456,16 @@ static int32_t named_key_code(xkb_keysym_t sym) {
+@@ -558,10 +556,16 @@ static int32_t named_key_code(xkb_keysym_t sym) {
          case XKB_KEY_Escape: return 27;
          case XKB_KEY_BackSpace: return 127;
          case XKB_KEY_space: return 32;
@@ -35,7 +35,7 @@ index 7f37f0b..b299242 100644
          case XKB_KEY_F1:  return UI_KEY_F1;
          case XKB_KEY_F2:  return UI_KEY_F2;
          case XKB_KEY_F3:  return UI_KEY_F3;
-@@ -479,8 +483,16 @@ static int32_t named_key_code(xkb_keysym_t sym) {
+@@ -579,8 +583,16 @@ static int32_t named_key_code(xkb_keysym_t sym) {
          case XKB_KEY_End: case XKB_KEY_KP_End: return 0xF72B;
          case XKB_KEY_Page_Up: case XKB_KEY_KP_Page_Up: return 0xF72C;
          case XKB_KEY_Page_Down: case XKB_KEY_KP_Page_Down: return 0xF72D;
@@ -54,11 +54,12 @@ index 7f37f0b..b299242 100644
  }
  
  UI_LINUX_INTERNAL uint32_t xkb_mods(struct xkb_state *st) {
-@@ -492,47 +504,202 @@ UI_LINUX_INTERNAL uint32_t xkb_mods(struct xkb_state *st) {
+@@ -593,8 +605,57 @@ UI_LINUX_INTERNAL uint32_t xkb_mods(struct xkb_state *st) {
      return m;
  }
  
 -static uint64_t toggle_fullscreen(LinuxShell *s);
+-static void push_text(LinuxShell *s, uint32_t ch, uint32_t mods, uint64_t ts);
 +#define XKB_EVDEV_OFFSET 8u
 +#define EVDEV_KEY_F13    183u
 +#define EVDEV_KEY_F24    194u
@@ -110,59 +111,81 @@ index 7f37f0b..b299242 100644
 +    if (xkb_state_mod_name_is_active(st, XKB_MOD_NAME_NUM, XKB_STATE_MODS_EFFECTIVE) > 0) k.flags |= UI_KEY_NUM_LOCK;
 +    return k;
 +}
-+
-+typedef enum ComposeStep { COMPOSE_PASS, COMPOSE_WAIT, COMPOSE_TYPED } ComposeStep;
-+
-+static bool compose_start(LinuxShell *s) {
-+    if (s->compose) return true;
-+    if (!s->xkb_ctx) return false;
-+    const char *locale = getenv("LC_ALL");
-+    if (!locale || !locale[0]) locale = getenv("LC_CTYPE");
-+    if (!locale || !locale[0]) locale = getenv("LANG");
-+    if (locale && locale[0]) {
-+        s->compose_table = xkb_compose_table_new_from_locale(s->xkb_ctx, locale, XKB_COMPOSE_COMPILE_NO_FLAGS);
-+    }
-+    if (!s->compose_table) {
-+        s->compose_table = xkb_compose_table_new_from_locale(s->xkb_ctx, "en_US.UTF-8", XKB_COMPOSE_COMPILE_NO_FLAGS);
-+    }
-+    if (s->compose_table) s->compose = xkb_compose_state_new(s->compose_table, XKB_COMPOSE_STATE_NO_FLAGS);
-+    return s->compose != NULL;
-+}
-+
-+// Runs a press through the dead-key and Compose sequences. COMPOSE_TYPED leaves their text in `out`.
-+static ComposeStep compose_feed(LinuxShell *s, xkb_keysym_t sym, char *out, size_t cap) {
-+    if (!compose_start(s)) return COMPOSE_PASS;
-+    if (xkb_compose_state_feed(s->compose, sym) == XKB_COMPOSE_FEED_IGNORED) return COMPOSE_PASS;
-+    switch (xkb_compose_state_get_status(s->compose)) {
-+        case XKB_COMPOSE_COMPOSING: return COMPOSE_WAIT;
-+        case XKB_COMPOSE_CANCELLED: xkb_compose_state_reset(s->compose); return COMPOSE_WAIT;
-+        case XKB_COMPOSE_COMPOSED: {
-+            int n = xkb_compose_state_get_utf8(s->compose, out, cap);
-+            xkb_compose_state_reset(s->compose);
-+            return n > 0 && (size_t)n < cap ? COMPOSE_TYPED : COMPOSE_WAIT;
-+        }
-+        case XKB_COMPOSE_NOTHING: break;
-+    }
-+    return COMPOSE_PASS;
-+}
-+
-+UI_LINUX_INTERNAL void compose_cancel(LinuxShell *s) {
-+    if (s->compose) xkb_compose_state_reset(s->compose);
-+}
-+
-+static void release_compose(LinuxShell *s) {
-+    if (s->compose) xkb_compose_state_unref(s->compose);
-+    if (s->compose_table) xkb_compose_table_unref(s->compose_table);
-+    s->compose = NULL;
-+    s->compose_table = NULL;
-+}
  
- static inline uint32_t linux_key_event_mods(uint32_t mods, bool is_repeat) {
-     return is_repeat ? (mods | MOD_REPEAT) : mods;
+ // Dead keys and Compose sequences, from the locale's Compose table. EV_TEXT is Unicode in every
+ // locale, so C and POSIX, like a locale with no table, use the en_US.UTF-8 one.
+@@ -624,32 +685,44 @@ UI_LINUX_INTERNAL void compose_reset(LinuxShell *s) {
+     if (s->compose) xkb_compose_state_reset(s->compose);
  }
  
--// One resolved keysym (with its Unicode scalar for plain text, or 0) as a HostEvent.
--UI_LINUX_INTERNAL void key_down_sym_repeat(LinuxShell *s, xkb_keysym_t sym, uint32_t text_ch, bool is_repeat) {
+-// Feeds one pressed key to the Compose state; true when a sequence took it. A key that breaks a
+-// sequence types nothing, as in Xlib.
+-static bool compose_key(LinuxShell *s, xkb_keysym_t sym, uint32_t mods, bool is_repeat, uint64_t ts) {
+-    if (!s->compose) return false;
+-    if (is_repeat) return s->compose_held;
++typedef enum ComposeStep { COMPOSE_PASS, COMPOSE_WAIT, COMPOSE_TYPED } ComposeStep;
++
++// Runs one key through the Compose state. COMPOSE_WAIT: a sequence took it, and it types nothing. A
++// key that breaks a sequence does the same, as in Xlib. COMPOSE_TYPED: its text went out as `ev`.
++static ComposeStep compose_key(LinuxShell *s, xkb_keysym_t sym, HostEvent ev, bool chord, bool is_repeat) {
++    if (!s->compose) return COMPOSE_PASS;
++    if (is_repeat) return s->compose_held ? COMPOSE_WAIT : COMPOSE_PASS;
+     // Shift, AltGr and the other modifiers are ignored here and leave the sequence open.
+-    if (xkb_compose_state_feed(s->compose, sym) == XKB_COMPOSE_FEED_IGNORED) return false;
+-    if ((mods & (MOD_PRIMARY | MOD_ALT | MOD_SUPER)) != 0) {
++    if (xkb_compose_state_feed(s->compose, sym) == XKB_COMPOSE_FEED_IGNORED) return COMPOSE_PASS;
++    if (chord) {
+         compose_reset(s);
+         s->compose_held = false;
+-        return false;
++        return COMPOSE_PASS;
+     }
+     enum xkb_compose_status status = xkb_compose_state_get_status(s->compose);
+-    if (status == XKB_COMPOSE_COMPOSED) {
+-        char out[256];
+-        int need = xkb_compose_state_get_utf8(s->compose, out, sizeof(out));
+-        size_t len = need > 0 ? strnlen(out, sizeof(out)) : 0u;
+-        len = ui_utf8_clamp((const uint8_t *)out, len, len);
+-        for (size_t i = 0u; i < len; i++) {
+-            if (((uint8_t)out[i] & 0xC0u) == 0x80u) continue;
+-            push_text(s, ui_utf8_scalar_at((const uint8_t *)out, len, i), mods, ts);
+-        }
+-    }
+-    if (status == XKB_COMPOSE_COMPOSED || status == XKB_COMPOSE_CANCELLED) compose_reset(s);
+     s->compose_held = status != XKB_COMPOSE_NOTHING;
+-    return s->compose_held;
++    if (status == XKB_COMPOSE_NOTHING) return COMPOSE_PASS;
++    if (status == XKB_COMPOSE_COMPOSING) return COMPOSE_WAIT;
++    if (status == XKB_COMPOSE_CANCELLED) {
++        compose_reset(s);
++        return COMPOSE_WAIT;
++    }
++    char out[256];
++    int need = xkb_compose_state_get_utf8(s->compose, out, sizeof(out));
++    size_t len = need > 0 ? strnlen(out, sizeof(out)) : 0u;
++    len = ui_utf8_clamp((const uint8_t *)out, len, len);
++    compose_reset(s);
++    ComposeStep step = COMPOSE_WAIT;
++    ev.kind = EV_TEXT;
++    for (size_t i = 0u; i < len; i++) {
++        if (((uint8_t)out[i] & 0xC0u) == 0x80u) continue;
++        ev.b = (int32_t)printable_or_zero(ui_utf8_scalar_at((const uint8_t *)out, len, i));
++        if (ev.b == 0) continue;
++        push(s, ev);
++        ev.a = 0;
++        step = COMPOSE_TYPED;
++    }
++    return step;
+ }
+ 
+ static inline uint32_t linux_key_event_mods(uint32_t mods, bool is_repeat) {
+@@ -657,45 +730,84 @@ static inline uint32_t linux_key_event_mods(uint32_t mods, bool is_repeat) {
+ }
+ 
+ // Typed text: a character that is not text on the wire is dropped.
+-static void push_text(LinuxShell *s, uint32_t ch, uint32_t mods, uint64_t ts) {
+-    if (ch >= 32u && ch != 127u && (ch < 0xD800u || ch > 0xDFFFu) && (ch < 0xF700u || ch > 0xF8FFu) && ch <= 0x10FFFFu) {
+-        push(s, (HostEvent){ .kind = EV_TEXT, .mods = mods, .b = (int32_t)ch, .t_ns = ts });
 +static void push_held_key_up(LinuxShell *s, LinuxHeldKey held) {
 +    uint32_t mods = s->xkb_st ? xkb_mods(s->xkb_st) : 0u;
 +    push(s, (HostEvent){ .kind = UI_EV_KEY_UP, .mods = mods | held.mods, .a = held.a, .t_ns = mono_ns() });
@@ -179,10 +202,12 @@ index 7f37f0b..b299242 100644
 +        push_held_key_up(s, s->held[0]);
 +        s->held_n--;
 +        memmove(&s->held[0], &s->held[1], s->held_n * sizeof(s->held[0]));
-+    }
+     }
 +    s->held[s->held_n++] = key;
-+}
-+
+ }
+ 
+-// One resolved keysym (with its Unicode scalar for plain text, or 0) as a HostEvent.
+-UI_LINUX_INTERNAL void key_down_sym_repeat(LinuxShell *s, xkb_keysym_t sym, uint32_t text_ch, bool is_repeat) {
 +UI_LINUX_INTERNAL void key_up(LinuxShell *s, uint32_t key) {
 +    for (uint32_t i = 0u; i < s->held_n; i++) {
 +        if (s->held[i].code + XKB_EVDEV_OFFSET != key) continue;
@@ -216,23 +241,12 @@ index 7f37f0b..b299242 100644
 +    };
 +}
 +
-+static void push_composed(LinuxShell *s, HostEvent ev, const char *text) {
-+    const uint8_t *utf8 = (const uint8_t *)text;
-+    size_t len = strlen(text);
-+    ev.kind = EV_TEXT;
-+    for (size_t i = 0u; i < len; i++) {
-+        if ((utf8[i] & 0xC0u) == 0x80u) continue;
-+        ev.b = (int32_t)ui_utf8_first_scalar(utf8 + i, len - i);
-+        push(s, ev);
-+        ev.a = 0;
-+    }
-+}
-+
 +UI_LINUX_INTERNAL void key_down_sym_repeat(LinuxShell *s, uint32_t key, xkb_keysym_t sym, bool is_repeat) {
      if (!s->xkb_st) return;
      uint32_t mods = xkb_mods(s->xkb_st);
 -    uint32_t ev_mods = linux_key_event_mods(mods, is_repeat);
 -    uint64_t ts = mono_ns();
+-    if (compose_key(s, sym, mods, is_repeat, ts)) return;
 -    int32_t named = named_key_code(sym);
 -    // The chords the shell owns, as the Mac's menu bar owns Quit and Enter Full Screen, run here
 -    // and nowhere else.
@@ -249,26 +263,19 @@ index 7f37f0b..b299242 100644
 -        if (ch >= 'A' && ch <= 'Z') ch += 32u;
 -        if (ch >= 32u && ch < 0xF700u) push(s, (HostEvent){ .kind = EV_KEY, .mods = ev_mods, .a = (int32_t)ch, .t_ns = ts });
 -    } else {
--        // Typed text: the character with Shift and Alt applied; a key that types nothing is not text.
--        uint32_t ch = text_ch;
--        if (ch >= 32u && ch != 127u && (ch < 0xD800u || ch > 0xDFFFu) && (ch < 0xF700u || ch > 0xF8FFu) && ch <= 0x10FFFFu) {
--            push(s, (HostEvent){ .kind = EV_TEXT, .mods = ev_mods, .b = (int32_t)ch, .t_ns = ts });
--        }
+-        // The character with Shift and Alt applied; a key that types nothing is not text.
+-        push_text(s, text_ch, ev_mods, ts);
 +    LinuxKey k = read_key(s, key, sym);
 +    HostEvent ev = key_event(&k, mods, is_repeat);
++    ComposeStep step = compose_key(s, sym, ev, is_chord(&k, mods), is_repeat);
++    if (step == COMPOSE_WAIT) return;
 +    // Only Wayland tells a release from the pause between two repeats.
 +    bool tracks_release = s->wl_kbd != NULL;
 +    if (is_repeat) {
 +        if (!tracks_release || key_is_held(s, k.code)) push(s, ev);
 +        return;
 +    }
-+    char text[64];
-+    ComposeStep step = COMPOSE_PASS;
-+    if (is_chord(&k, mods)) compose_cancel(s);
-+    else step = compose_feed(s, sym, text, sizeof(text));
-+    if (step == COMPOSE_WAIT) return;
-+    if (step == COMPOSE_TYPED) push_composed(s, ev, text);
-+    else push(s, ev);
++    if (step == COMPOSE_PASS) push(s, ev);
 +    if (tracks_release) {
 +        hold_key(s, (LinuxHeldKey){
 +            .code = k.code, .mods = (k.flags & UI_KEY_KEYPAD) | (k.code << UI_KEY_CODE_SHIFT), .a = ev.a,
@@ -286,16 +293,7 @@ index 7f37f0b..b299242 100644
  }
  
  UI_LINUX_INTERNAL void key_down(LinuxShell *s, uint32_t key) {
-@@ -880,6 +1047,8 @@ uint64_t blood_linux_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, ui
-         }
-     } else {
-         drain_wake(s);
-+        // Events that already wait must not hide a key release: the key would go on repeating.
-+        if (!s->dead && s->kind == UI_SURFACE_WAYLAND && !wayland_wait(s, 0)) shell_die(s);
-     }
-     if (!s->dead) {
-         if (s->kind == UI_SURFACE_WAYLAND) {
-@@ -895,7 +1064,8 @@ uint64_t blood_linux_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, ui
+@@ -1257,7 +1369,8 @@ uint64_t blood_linux_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, ui
              s->rep_active = false;
          } else {
              key_down_repeat(s, s->rep_key, true);
@@ -305,27 +303,11 @@ index 7f37f0b..b299242 100644
          }
      }
      if (drive_ticks && now >= tick_due_ns(s)) {
-@@ -1132,6 +1302,7 @@ static void destroy_shell(LinuxShell *s, bool save_png) {
-     ui_gpu_destroy(s->gpu);
-     teardown_wayland(s);
-     teardown_x11(s);
-+    release_compose(s);
-     if (s->xkb_ctx) xkb_context_unref(s->xkb_ctx);
-     if (s->wake_fds[0] >= 0) close(s->wake_fds[0]);
-     if (s->wake_fds[1] >= 0) close(s->wake_fds[1]);
 diff --git a/pkg/ui/linux/shell_linux.h b/pkg/ui/linux/shell_linux.h
-index dd1278f..3541c9b 100644
+index 9b92392..7dd29ea 100644
 --- a/pkg/ui/linux/shell_linux.h
 +++ b/pkg/ui/linux/shell_linux.h
-@@ -45,6 +45,7 @@
- #  define UI_LINUX_HAS_XRANDR 0
- #endif
- #include <xkbcommon/xkbcommon.h>
-+#include <xkbcommon/xkbcommon-compose.h>
- #include <xkbcommon/xkbcommon-keysyms.h>
- 
- #ifndef UI_LINUX_A11Y_ENABLED
-@@ -87,6 +88,15 @@
+@@ -90,6 +90,15 @@
  #define MOD_REPEAT  16u
  _Static_assert(MOD_REPEAT == UI_MOD_REPEAT, "MOD_REPEAT must match UI_MOD_REPEAT");
  
@@ -338,56 +320,48 @@ index dd1278f..3541c9b 100644
 +
 +#define HELD_KEY_CAP 16u
 +
- typedef struct LinuxShell {
-     UiSurfaceKind kind;
-     UiGpu        *gpu;
-@@ -178,6 +188,10 @@ typedef struct LinuxShell {
-     struct xkb_context   *xkb_ctx;
-     struct xkb_keymap    *xkb_map;
+ // Events from blood_ui_post_event, apart from the shell's own inbox so that a producer on any
+ // thread can never use up the room compositor events need. Guarded by LinuxShell.mu.
+ typedef struct LinuxPosts {
+@@ -205,6 +214,8 @@ typedef struct LinuxShell {
      struct xkb_state     *xkb_st;
-+    struct xkb_compose_table *compose_table;
-+    struct xkb_compose_state *compose;
+     struct xkb_compose_state *compose; // NULL without a Compose table: keys then type as they are
+     bool                  compose_held; // the last key went into a sequence, so its repeats type nothing
 +    LinuxHeldKey          held[HELD_KEY_CAP];
 +    uint32_t              held_n;
      int32_t               rep_rate;
      int32_t               rep_delay_ms;
      bool                  rep_active;
-@@ -272,8 +286,11 @@ UI_LINUX_INTERNAL void     set_size(LinuxShell *s, uint32_t w, uint32_t h);
- UI_LINUX_INTERNAL void     shell_die(LinuxShell *s);
+@@ -322,8 +333,10 @@ UI_LINUX_INTERNAL void     shell_die(LinuxShell *s);
  UI_LINUX_INTERNAL uint32_t xkb_mods(struct xkb_state *st);
+ UI_LINUX_INTERNAL void     compose_reset(LinuxShell *s);
  UI_LINUX_INTERNAL void     key_down(LinuxShell *s, uint32_t key);
 -UI_LINUX_INTERNAL void     key_down_sym_repeat(LinuxShell *s, xkb_keysym_t sym, uint32_t text_ch, bool is_repeat);
 +UI_LINUX_INTERNAL void     key_down_sym_repeat(LinuxShell *s, uint32_t key, xkb_keysym_t sym, bool is_repeat);
  UI_LINUX_INTERNAL void     key_down_repeat(LinuxShell *s, uint32_t key, bool is_repeat);
 +UI_LINUX_INTERNAL void     key_up(LinuxShell *s, uint32_t key);
 +UI_LINUX_INTERNAL void     key_up_all(LinuxShell *s);
-+UI_LINUX_INTERNAL void     compose_cancel(LinuxShell *s);
  #if UI_LINUX_HAS_TEXT_INPUT
  UI_LINUX_INTERNAL void     ui_linux_ime_queue_commit_locked(LinuxShell *s, const uint8_t *bytes, uint32_t len, bool composed, uint64_t ts);
  #endif
 diff --git a/pkg/ui/linux/wayland_linux.c b/pkg/ui/linux/wayland_linux.c
-index 6ec2697..72910f3 100644
+index b2fa39b..c60cd71 100644
 --- a/pkg/ui/linux/wayland_linux.c
 +++ b/pkg/ui/linux/wayland_linux.c
-@@ -399,8 +399,15 @@ static void kbd_enter(void *d, struct wl_keyboard *k, uint32_t ser, struct wl_su
- }
+@@ -463,7 +463,12 @@ static void reset_keyboard_state(LinuxShell *s) {
  static void kbd_leave(void *d, struct wl_keyboard *k, uint32_t ser, struct wl_surface *sf) {
      (void)k; (void)ser; (void)sf;
--    ((LinuxShell *)d)->rep_active = false;
--    set_focus((LinuxShell *)d, false);
-+    LinuxShell *s = d;
-+    s->rep_active = false;
-+    compose_cancel(s);
-+    if (s->xkb_st && s->focused) {
-+        xkb_state_update_mask(s->xkb_st, 0, 0, 0, 0, 0, 0);
+     LinuxShell *s = d;
++    bool told_keys = s->xkb_st && s->focused;
+     reset_keyboard_state(s);
++    if (told_keys) {
 +        key_up_all(s);
 +        ui_linux_push(s, (HostEvent){ .kind = EV_MODS, .t_ns = mono_ns() });
 +    }
-+    set_focus(s, false);
+     set_focus(s, false);
  }
  static void kbd_key(void *d, struct wl_keyboard *k, uint32_t ser, uint32_t t, uint32_t key, uint32_t state) {
-     (void)k; (void)t;
-@@ -415,8 +422,9 @@ static void kbd_key(void *d, struct wl_keyboard *k, uint32_t ser, uint32_t t, ui
+@@ -479,8 +484,9 @@ static void kbd_key(void *d, struct wl_keyboard *k, uint32_t ser, uint32_t t, ui
              s->rep_key = kc;
              s->rep_next_ns = mono_ns() + (uint64_t)s->rep_delay_ms * 1000000uLL;
          }
@@ -399,19 +373,19 @@ index 6ec2697..72910f3 100644
      }
  }
  static void kbd_mods(void *d, struct wl_keyboard *k, uint32_t ser, uint32_t dep, uint32_t lat, uint32_t lock, uint32_t grp) {
-@@ -493,6 +501,7 @@ static void release_wl_keyboard(LinuxShell *s) {
+@@ -604,6 +610,7 @@ static void release_wl_keyboard(LinuxShell *s) {
      else wl_keyboard_destroy(s->wl_kbd);
      s->wl_kbd = NULL;
-     s->rep_active = false;
+     reset_keyboard_state(s);
 +    s->held_n = 0u;
  }
  
  static void release_wl_pointer(LinuxShell *s) {
 diff --git a/pkg/ui/linux/x11_linux.c b/pkg/ui/linux/x11_linux.c
-index f9b36dd..b8854d6 100644
+index 844bd7f..ee75d2a 100644
 --- a/pkg/ui/linux/x11_linux.c
 +++ b/pkg/ui/linux/x11_linux.c
-@@ -1111,7 +1111,7 @@ UI_LINUX_INTERNAL void pump_x11(LinuxShell *s) {
+@@ -1305,7 +1305,7 @@ UI_LINUX_INTERNAL void pump_x11(LinuxShell *s) {
                  xkb_keysym_t core_sym = x11_lookup_core_keysym(s, kp->detail, kp->state, xkb_sym, &core_override);
                  if (core_override) {
                      if (core_sym != XKB_KEY_NoSymbol) {
@@ -421,10 +395,18 @@ index f9b36dd..b8854d6 100644
                  } else {
                      key_down_repeat(s, kp->detail, is_rep);
 diff --git a/pkg/ui/linux_shell_tests.blood b/pkg/ui/linux_shell_tests.blood
-index 7d1bff5..0e9237f 100644
+index 82498ea..e282e34 100644
 --- a/pkg/ui/linux_shell_tests.blood
 +++ b/pkg/ui/linux_shell_tests.blood
-@@ -1322,10 +1322,14 @@ test "X11 and Linux key repeat classification helpers match UI_MOD_REPEAT contra
+@@ -2428,6 +2428,7 @@ int main(void) {
+     kbd_leave(&s, NULL, 0, NULL);
+     ptr_button(&s, NULL, 0, 0, 0x110, WL_POINTER_BUTTON_STATE_PRESSED);
+     ptr_button(&s, NULL, 0, 0, 0x110, WL_POINTER_BUTTON_STATE_RELEASED);
++    expect(&s, EV_MODS, 0);
+     expect(&s, EV_BLUR, 0);
+     expect(&s, EV_DOWN, 0);
+     expect(&s, EV_UP, 0);
+@@ -2695,10 +2696,14 @@ test "X11 and Linux key repeat classification helpers match UI_MOD_REPEAT contra
          assert xc_ix > 0 && xr_ix > xc_ix && xe_end > xr_ix
          let x11_helpers: str = x11[xc_ix..xe_end].clone()
  
@@ -439,7 +421,7 @@ index 7d1bff5..0e9237f 100644
          let linux_helpers: str = c[lm_ix..kn_end].clone()
  
          let td = std.r#test.TempDir.with_prefix("ui_linux_repeat")?
-@@ -1336,7 +1340,9 @@ test "X11 and Linux key repeat classification helpers match UI_MOD_REPEAT contra
+@@ -2709,7 +2714,9 @@ test "X11 and Linux key repeat classification helpers match UI_MOD_REPEAT contra
          let c_src: str = r##"#include <stdbool.h>
  #include <stdint.h>
  #include <stdio.h>
@@ -449,7 +431,7 @@ index 7d1bff5..0e9237f 100644
  
  #define UI_LINUX_INTERNAL static
  #define MOD_PRIMARY 1u
-@@ -1350,37 +1356,40 @@ test "X11 and Linux key repeat classification helpers match UI_MOD_REPEAT contra
+@@ -2723,38 +2730,41 @@ test "X11 and Linux key repeat classification helpers match UI_MOD_REPEAT contra
  _Static_assert(MOD_REPEAT == UI_MOD_REPEAT, "MOD_REPEAT must match UI_MOD_REPEAT");
  
  typedef uint32_t xkb_keysym_t;
@@ -500,10 +482,12 @@ index 7d1bff5..0e9237f 100644
  static uint64_t mono_ns(void) { return 1uLL; }
 -static int g_fs_toggles = 0;
 -static uint64_t toggle_fullscreen(LinuxShell *s) { (void)s; g_fs_toggles++; return 0u; }
+-static bool compose_key(LinuxShell *, xkb_keysym_t, uint32_t, bool, uint64_t) { return false; }
++
  static HostEvent g_events[8];
  static int g_event_count = 0;
  static void push(LinuxShell *s, HostEvent ev) {
-@@ -1389,16 +1398,35 @@ static void push(LinuxShell *s, HostEvent ev) {
+@@ -2763,16 +2773,41 @@ static void push(LinuxShell *s, HostEvent ev) {
  }
  static void reset_events(void) {
      g_event_count = 0;
@@ -527,20 +511,26 @@ index 7d1bff5..0e9237f 100644
 +                       .unshifted = s->xkb_st->unshifted, .used_mods = s->xkb_st->used_mods };
 +}
 +typedef enum ComposeStep { COMPOSE_PASS, COMPOSE_WAIT, COMPOSE_TYPED } ComposeStep;
-+static ComposeStep compose_feed(LinuxShell *s, xkb_keysym_t sym, char *out, size_t cap) {
++static ComposeStep compose_key(LinuxShell *s, xkb_keysym_t sym, HostEvent ev, bool chord, bool is_repeat) {
++    if (is_repeat) return COMPOSE_PASS;
 +    if (sym == XKB_KEY_dead_acute) { s->composing = true; return COMPOSE_WAIT; }
-+    if (!s->composing) return COMPOSE_PASS;
++    bool typed = s->composing && !chord;
 +    s->composing = false;
-+    snprintf(out, cap, "%s", "\xC3\xA9!");
++    if (!typed) return COMPOSE_PASS;
++    ev.kind = EV_TEXT;
++    ev.b = 0xE9;
++    push(s, ev);
++    ev.a = 0;
++    ev.b = '!';
++    push(s, ev);
 +    return COMPOSE_TYPED;
 +}
-+static void compose_cancel(LinuxShell *s) { s->composing = false; }
 +#define KEY_BITS(key) (((key) - 8u) << UI_KEY_CODE_SHIFT)
 +"##)
          c_src.push(x11_helpers)
          c_src.push("\n")
          c_src.push(linux_helpers)
-@@ -1420,45 +1448,75 @@ int main(void) {
+@@ -2794,45 +2829,75 @@ int main(void) {
      // Named key fresh vs repeat.
      set_key(&st, XKB_KEY_Return, 0u, MOD_SHIFT);
      key_down_repeat(&s, 36u, false);
@@ -640,19 +630,54 @@ index 7d1bff5..0e9237f 100644
  
      // X11: same detail+time release->press repeats, and consuming the press clears has_rel.
      bool has_rel = false;
-@@ -2732,70 +2790,48 @@ int main(void) {
+@@ -4266,6 +4331,7 @@ static void focus(bool on) {
+         pending = (xcb_generic_event_t *)ev;
+         pump_x11(&s);
+     }
++    if (!on && !x11) sent(EV_MODS, 0);
+     sent(on ? EV_FOCUS : EV_BLUR, 0);
+ }
+ 
+@@ -4278,7 +4344,7 @@ static void sequences(void) {
+     press(APOSTROPHE); press(SPACE); typed('\'');
+ 
+     // Shift neither joins nor ends the sequence.
+-    press(APOSTROPHE); press(LSHIFT);
++    press(APOSTROPHE); press(LSHIFT); sent(EV_KEY, 0);
+     hold(1u);
+     press(E); typed(0xC9);
+     hold(0u);
+@@ -4301,7 +4367,7 @@ static void sequences(void) {
+     for (size_t i = 0u; i < 3u; i++) {
+         press(APOSTROPHE);
+         hold(chords[i]);
+-        press(K); sent(chords[i] == 8u ? EV_TEXT : EV_KEY, 'k'); none();
++        press(K); sent(EV_KEY, 'k'); none();
+         hold(0u);
+         press(E); typed('e');
+     }
+@@ -4358,7 +4424,7 @@ int main(void) {
+     compose_open(&s);
+     assert(!s.compose);
+     load("intl");
+-    press(APOSTROPHE); none();
++    press(APOSTROPHE); sent(EV_KEY, 0); none();
+     press(E); typed('e');
+     compose_close(&s);
+ 
+@@ -6613,71 +6679,48 @@ int main(void) {
          let ran = run([bpath])?
          assert ran.status is std.sys.Exit.Code { code: 0 }
  
 -        // Executable check of `key_down_sym_repeat` Unicode scalar filtering and chord routing.
--        let ks_start = sh_c.find("UI_LINUX_INTERNAL void key_down_sym_repeat(") ?? 0
+-        let ks_start = sh_c.find("static void push_text(LinuxShell *s, uint32_t ch, uint32_t mods, uint64_t ts) {") ?? 0
 -        let ks_stop = sh_c.find("UI_LINUX_INTERNAL void key_down_repeat(") ?? 0
 -        assert ks_start > 0 && ks_stop > ks_start
 +        // Executable check of `key_event` Unicode scalar filtering and chord routing.
 +        let kt_start = sh_c.find("typedef struct LinuxKey {") ?? 0
 +        let kt_stop = sh_c.find("static bool xkb_mod_used(") ?? 0
 +        let ks_start = sh_c.find("static bool is_chord(") ?? 0
-+        let ks_stop = sh_c.find("static void push_composed(") ?? 0
++        let ks_stop = sh_c.find("UI_LINUX_INTERNAL void key_down_sym_repeat(") ?? 0
 +        assert kt_start > 0 && kt_stop > kt_start && ks_start > kt_stop && ks_stop > ks_start
          let kpath: str = td.join("kdsym.c")?
          let kbin: str = td.join(bin_name("kdsym"))?
@@ -683,6 +708,7 @@ index 7d1bff5..0e9237f 100644
 -static int32_t named_key_code(xkb_keysym_t sym) { return sym == XKB_KEY_space ? 32 : 0; }
 -static uint32_t xkb_keysym_to_utf32(xkb_keysym_t sym) { return sym; }
 -static uint64_t toggle_fullscreen(LinuxShell *s) { (void)s; return 0u; }
+-static bool compose_key(LinuxShell *, xkb_keysym_t, uint32_t, bool, uint64_t) { return false; }
 -static HostEvent g_ev[16];
 -static int g_n = 0;
 -static void push(LinuxShell *s, HostEvent ev) { (void)s; if (g_n < 16) g_ev[g_n++] = ev; }
@@ -737,7 +763,7 @@ index 7d1bff5..0e9237f 100644
  }
  "##)
 diff --git a/pkg/ui/s_tier_input_tests.blood b/pkg/ui/s_tier_input_tests.blood
-index cf37d90..1a64d6e 100644
+index 829ebce..e999ab7 100644
 --- a/pkg/ui/s_tier_input_tests.blood
 +++ b/pkg/ui/s_tier_input_tests.blood
 @@ -186,6 +186,8 @@ test "P0-3: styled View.field renders placeholder and routes typed input, Shift
@@ -749,31 +775,17 @@ index cf37d90..1a64d6e 100644
      let shift = ui.Mods { shift: true }
      w.input_with(mut app, ui.Input.Key { key: ui.KeyIn.Left, mods: shift }, query_app_draw, query_app_on)
      assert app.query.value == "ab"
-diff --git a/pkg/ui/step.blood b/pkg/ui/step.blood
-index 2ba985d..6fcef57 100644
---- a/pkg/ui/step.blood
-+++ b/pkg/ui/step.blood
-@@ -3592,7 +3592,8 @@ priv fn own_key<Msg: std.Clone>(mut w: ui.Scene<Msg>, key: ui.KeyIn, mods: ui.Mo
-             (ui.engine.FrameKind.Idle, .Done)
-         }
-         ui.KeyIn.Char { ch } => {
--            if ui.engine.focused_single_field(w) is .Some {
-+            let names_key = ch >= 0xF700u32 && ch <= 0xF8FFu32
-+            if !names_key && ui.engine.focused_single_field(w) is .Some {
-                 let field = w.eph.focus
-                 let text = std.text.from_scalar(ch)
-                 return (.Idle, field_action(ui.engine.field_type(mut w, field, move text)))
 diff --git a/pkg/ui/ui_host_abi.h b/pkg/ui/ui_host_abi.h
-index 9d167a3..88c5874 100644
+index 98b3d20..6538226 100644
 --- a/pkg/ui/ui_host_abi.h
 +++ b/pkg/ui/ui_host_abi.h
-@@ -101,11 +101,19 @@
+@@ -101,12 +101,19 @@
  #define UI_KEY_F10        0xF70D
  #define UI_KEY_F11        0xF70E
  #define UI_KEY_F12        0xF70F
 +#define UI_KEY_F13        0xF710
 +#define UI_KEY_F24        0xF71B
-+#define UI_KEY_INSERT     0xF727
+ #define UI_KEY_INSERT     0xF727
  #define UI_KEY_DELETE     0xF728
  #define UI_KEY_HOME       0xF729
  #define UI_KEY_END        0xF72B
@@ -787,7 +799,7 @@ index 9d167a3..88c5874 100644
  
  // UI_EV_A11Y_ACTION mods values (pkg/ui/shell_core.blood's A11Y_ACT_*).
  #define UI_A11Y_ACT_PRESS 1u
-@@ -149,6 +157,14 @@
+@@ -150,6 +157,14 @@
  // (kind == 16) events generated by OS key auto-repeat (never on UI_EV_MODS, UI_EV_KEY_UP,
  // EV_SCROLL (kind == 6), composed UI_EV_COMMIT, or blood_ui_register_hotkey).
  #define UI_MOD_REPEAT 16u
@@ -803,16 +815,16 @@ index 9d167a3..88c5874 100644
  // Enforced by macOS (windowed surfaces closed off the main thread) and Windows (windowed surfaces
  // closed off their owning UI thread; Windows also sets ERROR_ACCESS_DENIED): both return
 diff --git a/pkg/ui/window/core.blood b/pkg/ui/window/core.blood
-index a97863c..e6b61ac 100644
+index 847e086..9ceb5b0 100644
 --- a/pkg/ui/window/core.blood
 +++ b/pkg/ui/window/core.blood
-@@ -111,11 +111,47 @@ pub const HOST_KEY_F9: i32 = 63244
+@@ -111,12 +111,47 @@ pub const HOST_KEY_F9: i32 = 63244
  pub const HOST_KEY_F10: i32 = 63245
  pub const HOST_KEY_F11: i32 = 63246
  pub const HOST_KEY_F12: i32 = 63247
 +pub const HOST_KEY_F13: i32 = 63248
 +pub const HOST_KEY_F24: i32 = 63259
-+pub const HOST_KEY_INSERT: i32 = 63271
+ pub const HOST_KEY_INSERT: i32 = 63271
  pub const HOST_KEY_DELETE: i32 = 63272
  pub const HOST_KEY_HOME: i32 = 63273
  pub const HOST_KEY_END: i32 = 63275
@@ -854,7 +866,7 @@ index a97863c..e6b61ac 100644
  
  /// Reconstructs the 64-bit `ui.Id` packed into `EV_A11Y_ACTION`'s `(a, b)` low/high 32-bit halves.
  @budget(max_heap_allocs: 0)
-@@ -499,7 +535,7 @@ pub fn HostEvent.input(ev: ui.engine.HostEvent, pointer_x: f32, pointer_y: f32)
+@@ -500,7 +535,7 @@ pub fn HostEvent.input(ev: ui.engine.HostEvent, pointer_x: f32, pointer_y: f32)
              }
          }
      } else if ev.kind == ui.engine.EV_KEY && ev.a > 0 {
@@ -863,7 +875,7 @@ index a97863c..e6b61ac 100644
      } else if ev.kind == ui.engine.EV_TEXT && ev.b > 0 {
          Option<ui.Input>.Some { value: ui.Input.Key { key: ui.engine.mac_key(ev.b), mods: ui.engine.mac_mods(ev.mods) } }
      } else if ev.kind == ui.engine.EV_HOTKEY {
-@@ -1199,6 +1235,40 @@ pub fn mac_mods(bits: u32) -> ui.Mods {
+@@ -1303,6 +1338,40 @@ pub fn mac_mods(bits: u32) -> ui.Mods {
      ui.Mods { cmd: (bits & 1u32) != 0u32, shift: (bits & 2u32) != 0u32, opt: (bits & 4u32) != 0u32, ctrl: (bits & 8u32) != 0u32 }
  }
  

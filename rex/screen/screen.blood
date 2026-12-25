@@ -21,7 +21,7 @@ pub struct Screen {
     priv focused: bool = true,
     priv dirty: bool = true,
     priv blink: Blink = Blink {},
-    priv saved_snapshot: Option<SavedSnapshot> = .None,
+    priv real_cursor: Option<vt.CursorSnapshot> = .None,
     priv mouse: Mouse = Mouse {},
     priv wheel: WheelRest = WheelRest {},
     priv thumb: Thumb = Thumb {},
@@ -31,9 +31,6 @@ pub struct Screen {
     priv left_copy_mode_with: Option<rex.keys.Key> = .None,
     priv images_to_free: Vec<ui.terminal.MediaGpuOp> = [],
 }
-
-@derive(Copy)
-priv struct SavedSnapshot { cursor: vt.CursorSnapshot, scroll: vt.ScrollInfo }
 
 priv const RESIZE_SETTLED: u64 = 100_000_000
 
@@ -51,6 +48,9 @@ pub fn Screen.new(size: rex.wire.GridSize, look: Look, now: u64) -> Screen {
 priv fn new_pane(size: rex.wire.GridSize, look: Look) -> ui.terminal.PaneState {
     let pane = ui.terminal.PaneState.new(size.rows.to_u64(), size.cols.to_u64(), theme_kind(look.theme))
     pane.media_cache = media_share()
+    pane.draws_aids = false
+    // The server skips Sixel pictures, so its cursor doesn't move for one.
+    pane.term.sink.kitty.takes_sixel = false
     pane.set_custom_theme(terminal_theme(look.theme), theme_kind(look.theme))
     pane
 }
@@ -59,7 +59,7 @@ pub fn Screen.restore(mut s: Screen, size: rex.wire.GridSize, contents: [u8], no
     let old = std.mem.replace(mut s.pane, new_pane(size, s.look))
     s.images_to_free.append_move(plan_to_free(move old))
     s.size = size
-    s.saved_snapshot = .None
+    s.real_cursor = .None
     s.mouse = Mouse {}
     s.wheel = WheelRest {}
     s.thumb = Thumb {}
@@ -76,7 +76,7 @@ pub fn Screen.restore(mut s: Screen, size: rex.wire.GridSize, contents: [u8], no
 
 /// The grid is the server's: this is the only thing that changes it.
 pub fn Screen.resize(mut s: Screen, size: rex.wire.GridSize, now: u64) {
-    s.undo_snapshot_changes()
+    s.restore_cursor()
     s.size = size
     let before = s.pane.term.size()
     let m = s.pane.metrics
@@ -107,7 +107,7 @@ pub fn Screen.feed(mut s: Screen, bytes: [u8], now: u64) {
 }
 
 fn Screen.take_in(mut s: Screen, bytes: [u8], now: u64) {
-    s.undo_snapshot_changes()
+    s.restore_cursor()
     s.output.watch(bytes)
     let ignored: Vec<ui.terminal.PaneAction> = []
     s.pane.feed_deferred(bytes, now, mut ignored)
@@ -139,7 +139,7 @@ fn Screen.body_size(s: Screen) -> (f32, f32) {
 }
 
 pub fn Screen.tick(mut s: Screen, now: u64) {
-    s.undo_snapshot_changes()
+    s.restore_cursor()
     let due = s.pane.has_pending_snapshot()
     if due { s.pane.snap_dirty = false }
     let actions: Vec<ui.terminal.PaneAction> = []
@@ -166,15 +166,14 @@ pub fn Screen.prepare(mut s: Screen, mut window: ui.Window) needs { ui.WindowHos
 }
 
 fn Screen.prepare_snapshot(mut s: Screen) {
-    s.undo_snapshot_changes()
+    s.restore_cursor()
     if s.find.freshness == .SearchDue { s.search_again() }
     if s.pane.has_pending_snapshot() { s.pane.flush_snapshot() }
     s.look_for_link()
     s.pane.focused = s.has_keyboard()
     s.pane.bg_alpha = if s.look.opacity < 1.0 && s.ground() == s.look.theme.terminal.bg { 0.0 } else { 1.0 }
-    s.saved_snapshot = .Some(SavedSnapshot { cursor: s.pane.snap.cursor, scroll: s.pane.snap.scroll })
+    s.real_cursor = .Some(s.pane.snap.cursor)
     s.pane.snap.cursor = s.shown_cursor()
-    s.pane.snap.scroll.viewport_rows = 0
     if s.pane.selection_fg_override is .None {
         s.pane.selection_fg_override = .Some(srgb(s.look.theme.terminal.selection_fg))
     }
@@ -200,11 +199,8 @@ fn Screen.ground(s: Screen) -> rex.look.Rgb {
 }
 
 /// Call it before anything that could rebuild the snapshot.
-fn Screen.undo_snapshot_changes(mut s: Screen) {
-    let .Some(plain) = s.saved_snapshot else { return }
-    s.pane.snap.cursor = plain.cursor
-    s.pane.snap.scroll = plain.scroll
-    s.saved_snapshot = .None
+fn Screen.restore_cursor(mut s: Screen) {
+    if s.real_cursor.take() is .Some(cursor) { s.pane.snap.cursor = cursor }
 }
 
 pub fn Screen.presented(mut s: Screen) {
@@ -248,7 +244,7 @@ pub fn Screen.caret(s: Screen) -> Option<rex.model.Area> {
 
 priv fn Screen.cursor_area(s: Screen) -> Option<ui.Rect> {
     if s.is_copying() { return .None }
-    let at: vt.CursorSnapshot = match s.saved_snapshot { .Some(plain) => plain.cursor, .None => s.pane.snap.cursor }
+    let at: vt.CursorSnapshot = s.real_cursor ?? s.pane.snap.cursor
     let (row, col) = match at {
         .Visible { row, col, .. } => (row, col),
         .Hidden => {

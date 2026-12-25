@@ -1,6 +1,6 @@
 # Development
 
-You need Nix with flakes on x86-64 Linux, and a CPU with AVX2. The flake pins everything else: Blood 0.0.19,
+You need Nix with flakes on x86-64 Linux, and a CPU with AVX2. The flake pins everything else: Blood 0.0.23,
 libghostty-vt, Lua 5.1 and the window libraries.
 
 ## Build and run
@@ -65,7 +65,7 @@ blood test rex            # or one package, such as rex/wire
 blood test rex -k "reads every accepted form"   # every test with this text in its name
 blood show rex.wire.Endpoint.parse --callers    # who uses a function or a type, before you change it
 blood run --dev rex.app.main -- check-config docs/examples/init.lua
-blood build rex.app.main -o .blood/rex-blood
+blood build rex.app.main -o .build/rex-blood
 ```
 
 Name `rex` every time. Without it Blood checks and tests its own packages too. `nix fmt .` formats the Nix files with
@@ -92,7 +92,7 @@ The word in front of a declaration says who uses it:
 - No word: other files of its package.
 - `priv`: its file, and the tests of that file.
 
-Blood 0.0.19 enforces less. It lets the whole package use what is `priv`, and other packages what has no word. Only
+Blood enforces less. It lets the whole package use what is `priv`, and other packages what has no word. Only
 a `priv` method, and a dot call on a `priv` type, stay in their file, so what tests call that way has no word.
 
 Fields, cases and match arms on a line of their own end with a comma, because Blood has no formatter to settle it.
@@ -152,7 +152,7 @@ goes for a `state.toml` that has it, because somebody changed it in the app: rex
 ## Change Blood's packages
 
 Each file in `patches/` begins with a sentence or two on what it does, and they apply in the order of their names:
-the window, fonts and the GPU, the terminal view, `pkg/vt`, and last a fix from a later Blood.
+the window, fonts and the GPU, the terminal view and `pkg/vt`.
 [Decision 7](decisions/0007-patched-window-library.md) says why there are any.
 
 Several patches touch the same lines, so let Git carry a change through the later ones. In a folder outside the
@@ -186,9 +186,7 @@ done
 
 Make the commits of [the patches](#change-bloods-packages) first, with the old version. Then:
 
-1. `blood-recipe` in `flake.nix` is nixpkgs' own recipe, at a commit that had 0.0.19. nixpkgs took Blood out again on
-   23 December 2026, because Blood calls itself pre-alpha, so a newer version needs a recipe in this repository. Copy
-   that file to `nix/blood.nix`, change its version and hashes, and let `flake.nix` use it.
+1. Change `version` and the two hashes in `nix/blood.nix`. With an empty `hash`, `nix build .#blood` says the right one.
 2. Change `toolchain` in `workspace.blood`.
 3. In the folder with the commits, start `git rebase -i --root` and mark the first commit with `edit`. Replace its
    `std` and `pkg` by the new ones, from `nix build .#blood.src` in the checkout. Then `git add -Af`,

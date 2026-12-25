@@ -16,7 +16,6 @@ runCommand "blood-packages-${blood.version}" {nativeBuildInputs = [wayland-scann
   cd pkg/ui/linux/third_party
   for protocol in \
     stable/viewporter/viewporter \
-    staging/cursor-shape/cursor-shape-v1 \
     staging/fractional-scale/fractional-scale-v1 \
     staging/xdg-activation/xdg-activation-v1 \
     unstable/primary-selection/primary-selection-unstable-v1 \

@@ -1,6 +1,6 @@
 # rex-blood
 
-An unofficial desktop client for the Rex terminal multiplexer on Linux, in Blood 0.0.19.
+An unofficial desktop client for the Rex terminal multiplexer on Linux, in Blood 0.0.23.
 
 ## Commands
 

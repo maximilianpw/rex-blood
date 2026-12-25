@@ -10,8 +10,8 @@ writeShellApplication {
       echo "This isn't the top of a rex-blood checkout: workspace.blood or rex/ is missing. Nothing was changed." >&2
       exit 1
     fi
-    mkdir -p .blood
-    new=$(mktemp -d .blood/vendor.XXXXXX)
+    mkdir -p .build
+    new=$(mktemp -d .build/vendor.XXXXXX)
     trap 'rm -rf "$new"' EXIT
     cp -R --no-preserve=mode ${blood-packages}/{std,pkg} "$new"
     rm -rf std pkg
