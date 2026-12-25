@@ -351,7 +351,7 @@ Doesn't apply:
 | Font weight and faces: `font.weight`, `font.bold_weight` | partial | Weights from 100 to 900, and any other number becomes the nearest of those. No face can be chosen by its name, for ordinary, bold, italic or bold italic text, nor a width such as Condensed. |
 | Bold and italic styles | partial | A font without italics is slanted automatically, and one without bold gets no imitation. Neither the imitation nor bold and italic text can be turned off. Looked at. |
 | Blinking cursor: `terminal.cursor_blink` | partial | Three fixed speeds, and off by default. It stops a minute after the last key. |
-| Font and its size: `font.family`, `font.size`, `client.font.increase`, `client.font.decrease`, `client.font.reset` | done | The settings list the installed fonts, monospaced ones first, and also take a name. A point is 1/72 inch, so the same number looks larger than on a Mac. Alt with =, - and 0 changes the size until the window closes. Looked at: the shortcuts. |
+| Font and its size: `font.family`, `font.size`, `client.font.increase`, `client.font.decrease`, `client.font.reset` | done | The settings list the installed fonts, monospaced ones first, and also take a name. A point is 1/72 inch, so the same number looks larger than on a Mac. Alt with =, - and 0, or Ctrl and the wheel, changes the size until the window closes. `terminal.ctrl_scroll_resizes_font` turns the wheel off. Looked at: the shortcuts and the wheel. |
 | Line height: `font.line_height` | done | From 0.8 to 2 times the font's own height. Looked at. |
 | Ligatures: `font.ligatures` | done | On by default, for fonts that have them. Looked at. |
 | Fallback fonts: `font.fallbacks` | done | Emoji come from a colour font first, whatever the list says. Looked at. |
@@ -374,7 +374,7 @@ here.
 | Look of a selection | partial | Only `selection-foreground` and `selection-background` in a theme file of your own set its colours. Its corners are square, and nothing on the screen confirms a copy. |
 | Copy mode: `pane.copy_mode.enter`, `pane.copy_mode.exit` | partial | Alt+Shift+C enters it, and Escape and q leave. Its keys are those of vi, as on the Mac, and come before shortcuts with the same keys. They can't be changed or run as actions: `move`, `select`, `swap_ends`, `yank`, `copy_to_line_end`, `search`, `search_again`, `find`, `find_again` and `count` of `pane.copy_mode` are missing. |
 | Images | partial | Kitty graphics, still and animated. Sixel pictures aren't drawn, as in the server's own library. |
-| Selecting, copying and pasting: `pane.select_all`, `pane.copy`, `pane.paste`, `clipboard.copy_on_select` | done | Alt+A, Alt+C and Alt+V, or Ctrl+Shift+C and Ctrl+Shift+V. Alt and drag selects a block, and Shift and click extends the selection. The middle mouse button pastes selected text, whatever the setting says. |
+| Selecting, copying and pasting: `pane.select_all`, `pane.copy`, `pane.paste`, `clipboard.copy_on_select`, `clipboard.trim_paste` | done | Alt+A, Alt+C and Alt+V, or Ctrl+Shift+C and Ctrl+Shift+V. A single line is pasted without the line break at its end. Alt and drag selects a block, and Shift and click extends the selection. The middle mouse button pastes selected text, whatever the setting says. |
 | Programs that use the clipboard (OSC 52): `clipboard.write`, `clipboard.read` | done | Only the one in the focused pane may. Each setting allows it, asks first or refuses. |
 | Mouse for programs | done | Shift keeps the mouse for selecting text. |
 | Telling programs about the focus (DEC 1004) | done | |

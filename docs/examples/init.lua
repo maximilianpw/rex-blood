@@ -70,6 +70,7 @@ rex.set("notifications", {
 
 rex.set("clipboard", {
   copy_on_select = false,
+  trim_paste = true,
   write = "allow",
   read = "ask",
 })
@@ -81,6 +82,7 @@ rex.set("terminal", {
   -- 2, and 1.5 for the outline of a block.
   -- cursor_thickness = 2,
   scroll_multiplier = 1.0,
+  ctrl_scroll_resizes_font = true,
   links_open_apps = "ask_first",
   images = true,
   bold_is_bright = false,
