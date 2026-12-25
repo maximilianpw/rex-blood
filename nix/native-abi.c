@@ -1,5 +1,5 @@
 // Blood trusts what rex/native says about C, so this compares it with the headers. nix/checks.nix makes a
-// macro REX_NAME of every `priv const NAME: i32` there.
+// macro REX_NAME of every `const NAME: i32` there, `priv` or not.
 #include <ghostty/vt.h>
 #include <lauxlib.h>
 #include <lua.h>

@@ -93,8 +93,9 @@ The word in front of a declaration says who uses it:
 - `priv`: its file, and the tests of that file.
 
 Blood 0.0.19 enforces less. It lets the whole package use what is `priv`, and other packages what has no word. Only
-a `priv` method, and a dot call on a `priv` type, stay in their file, so what tests call that way has no word. In
-`rex/native`, the numbers from C are `priv` wherever they are used, because the check `native-abi` looks for that.
+a `priv` method, and a dot call on a `priv` type, stay in their file, so what tests call that way has no word.
+
+Fields, cases and match arms on a line of their own end with a comma, because Blood has no formatter to settle it.
 
 The tests of `NAME.blood` are in `NAME_tests.blood` beside it. What several test files of a package share is in its
 `support_tests.blood`. The `fake_server_tests.blood` of `rex/client`, `rex/link` and `rex/transfer` is a Rex server made

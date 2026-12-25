@@ -93,7 +93,7 @@ in {
 
   native-abi = run "native-abi" ''
     {
-      sed -nE 's/^priv const ([A-Z_]+): i32 = (.+)$/#define REX_\1 (\2)/p' rex/native/*.blood
+      sed -nE 's/^(priv )?const ([A-Z_]+): i32 = (.+)$/#define REX_\2 (\3)/p' rex/native/*.blood
       cat ${./native-abi.c}
     } | clang -I pkg/ui -Werror=unused-macros -fsyntax-only -xc -
   '';
