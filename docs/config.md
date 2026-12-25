@@ -126,7 +126,7 @@ Characters that none of these fonts has, such as Chinese or emoji, come from the
 | `tabs.icon_color` | `"never"` | "never", "active_panes", "active_tabs" or "always" | Which program icons have colours: none, that of the focused pane, those of the tab on show, or all. |
 | `tabs.new_tab_directory` | `"inherit"` | "inherit", "home" or a folder's whole path, such as "~/src" | A new tab or pane starts in the focused pane's directory, in your home directory or in this folder. `~` is your home on the host. Where the folder doesn't exist, it starts at home. |
 | `tabs.prefer_generated_titles` | `true` | true or false | Names a tab after its program and folder instead of the title that the shell set. |
-| `tabs.closing_last` | `"keep_session"` | "keep_session" or "close_session" | What happens to a session when its last tab closes or the last program in it ends. |
+| `tabs.closing_last` | `"close_session"` | "keep_session" or "close_session" | What happens to a session when its last tab closes or the last program in it ends. |
 | `tabs.fill_width` | `false` | true or false | Tabs along the top share the whole width. |
 
 ### Panes
@@ -190,7 +190,7 @@ A floating pane has a header with every value of `panes.headers`, because it is 
 
 | Setting | Default | Use | What it does |
 |---|---|---|---|
-| `closing.confirm` | `"always"` | "always", "never" or "if_program" | Asks before closing. `if_program` asks only while a program runs that doesn't say it is idle. |
+| `closing.confirm` | `"if_program"` | "always", "never" or "if_program" | Asks before closing. `if_program` asks only while a program runs that doesn't say it is idle. |
 | `closing.undo` | `"1m"` | "off", or a time in seconds or minutes from "1s" to "10m" | How long something closed can be brought back. Rex servers older than 1.0.2 always keep it for about a minute. |
 
 ### This client

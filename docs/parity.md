@@ -151,9 +151,9 @@ Tests: [app/commands](../rex/app/commands_tests.blood), [app/pane_drag](../rex/a
 | Close: `client.close` | partial | Alt+W closes an open panel, the pane or the tab, but never the window. |
 | Closing a pane, a tab or a session: `pane.close`, `client.tab.close`, `session.close` | done | Ctrl+Alt+W closes the tab. |
 | Closing all others: `pane.close_others`, `client.tab.close_others` | done | |
-| Question before closing: `closing.confirm` | done | `if_program` asks while a program works, waits or has just finished, and also about programs that report no status, such as vim. |
+| Question before closing: `closing.confirm` | done | By default it asks while a program works, waits or has just finished, and also about programs that report no status, such as vim. The shortcut that asked, pressed again, says yes. |
 | Undo: `session.undo_close`, `closing.undo` | done | The message about what closed has an Undo button for six seconds. Alt+Shift+T works for one minute, or as long as `closing.undo` says, at most ten. Rex servers older than 1.0.2 keep what was closed for a minute at most. |
-| Closing the last tab: `tabs.closing_last` | done | The session stays by default. With `close_session` it also closes when its last program ends. |
+| Closing the last tab: `tabs.closing_last` | done | The session closes with it by default, also when its last program ends. With `keep_session` it stays, without a tab. |
 | Closing the window: `client.window.close` | done | Alt+Shift+W. Everything runs on. |
 
 Tests: [app/commands](../rex/app/commands_tests.blood), [app/notices](../rex/app/notices_tests.blood),

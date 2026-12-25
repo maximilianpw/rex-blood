@@ -35,7 +35,7 @@ rex.set("tabs", {
   icon_color = "never",
   new_tab_directory = "inherit",
   prefer_generated_titles = true,
-  closing_last = "keep_session",
+  closing_last = "close_session",
   fill_width = false,
 })
 
@@ -91,7 +91,7 @@ rex.set("terminal", {
 })
 
 rex.set("closing", {
-  confirm = "always",
+  confirm = "if_program",
   undo = "1m",
 })
 
