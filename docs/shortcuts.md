@@ -33,10 +33,11 @@ action = "session.switch"
 
 - `keys` is one shortcut, or several with `>` between them to press one after the other. It can also be a list,
   `["ctrl+b", "d"]`. A `>` where a key has to come is that key, as in `alt+>` and `ctrl+b>>`.
-- A key is named by the character it types on your keyboard. `ctrl+[KeyT]` is the key where a US keyboard has T instead,
-  whatever yours types there. The names are the [W3C codes](https://www.w3.org/TR/uievents-code/#code-value-tables),
-  such as `[Digit1]` and `[Slash]`. Once you have pressed the key, rex-blood shows such a shortcut with the character
-  that is on it.
+- A key is named by the character it types without Shift on your keyboard. On a US keyboard `>` is therefore `shift+.`,
+  and `%` is `shift+5`.
+- `ctrl+[KeyT]` is the key where a US keyboard has T, whatever yours types there. The names are the
+  [W3C codes](https://www.w3.org/TR/uievents-code/#code-value-tables), such as `[Digit1]` and `[Slash]`. Once you have
+  pressed the key, rex-blood shows such a shortcut with the character that is on it.
 - `action` is the name of an action of rex-blood, of Rex or of your own Rex config.
 - `args` is a table of the action's arguments. Those of rex-blood's own actions are checked with the rest of the file.
   Only the server knows the others, and it says so when they don't fit.

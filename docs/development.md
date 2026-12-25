@@ -133,8 +133,9 @@ The functions that a config in Lua can call are in `rex/native/lua_prelude.blood
 
 `nix flake check` finds a link to a file that is gone, as from parity.md to a test.
 
-A config that still has the setting gets the message "There is no such setting.", and the rest of it counts. For
-somebody who changed it in the app, `state.toml` is then [damaged](config.md#statetoml).
+A config that still has the setting gets the message "There is no such setting.", and the rest of it counts. The same
+goes for a `state.toml` that has it, because somebody changed it in the app: rex-blood says so once, keeps a copy as
+`state.toml.broken`, and goes on with the rest.
 
 ## Change Blood's packages
 
