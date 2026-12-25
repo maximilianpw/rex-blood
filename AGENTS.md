@@ -27,7 +27,8 @@ Name `rex` in the `blood` commands. Without it they work on Blood's own packages
 - `rex/screen`, `chrome`, `panels`: one terminal, what is around it, and what opens over it.
 - `rex/app`: the program, which connects the rest. `rex/attach`: `rex-blood attach`, one terminal without a window.
 - `std/`, `pkg/`: copies of Blood's packages. [A patch](docs/development.md#change-bloods-packages) changes them.
-- [reading.md](docs/reading.md): where to start, and where a change goes. [development.md](docs/development.md): how to
+- [architecture.md](docs/architecture.md): how the parts work together. [development.md](docs/development.md): how to
+  [add an action](docs/development.md#add-an-action) or
   [take a feature out](docs/development.md#take-a-feature-out). [rex-protocol.md](docs/rex-protocol.md): what a Rex
   server does.
 

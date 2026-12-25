@@ -1,7 +1,7 @@
 # Development
 
 You need Nix with flakes on x86-64 Linux, and a CPU with AVX2. The flake pins everything else: Blood 0.0.19,
-libghostty-vt, Lua 5.1 and the window libraries. [Reading the code](reading.md) says where to start.
+libghostty-vt, Lua 5.1 and the window libraries.
 
 ## Build and run
 
@@ -97,6 +97,9 @@ a `priv` method, and a dot call on a `priv` type, stay in their file, so what te
 
 Fields, cases and match arms on a line of their own end with a comma, because Blood has no formatter to settle it.
 
+In `rex/client`, `i` is the place of a host in `c.hosts`, `j` that of a session, `k` that of a tab, and `p` that of a
+pane in `c.panes`. `now` is a time in nanoseconds that callers pass in, so a test can choose it.
+
 The tests of `NAME.blood` are in `NAME_tests.blood` beside it. What several test files of a package share is in its
 `support_tests.blood`. The `fake_server_tests.blood` of `rex/client`, `rex/link` and `rex/transfer` is a Rex server made
 up for the tests, and `rex/desktop/fake_session_bus_tests.blood` a D-Bus session.
@@ -112,6 +115,17 @@ A new default shortcut, and a new setting that a shortcut can change, need a row
 The functions that a config in Lua can call are in `rex/native/lua_prelude.blood`, and what their calls mean is in
 `rex/config/lua_calls.blood`. `rex/config` calls no C, so a test that runs Lua belongs in `rex/native` or in
 `rex/app/config`.
+
+## Add an action
+
+It needs a case of `Command` (`rex/keys/command.blood`) and a row in `rex/keys/catalogue.blood`, which also puts it into
+the palette. `blood check rex` then names each `match` that has to know it, but not those that end with `_`. So nothing
+complains when you forget these:
+
+- What it does goes into `Client.perform` when the client can do it alone, `panel_for` when it opens a panel,
+  `Screen.run` when one terminal can do it alone, and `App.run_window_command` otherwise.
+- `is_about_focus` in `rex/client/typed_ahead.blood` takes it for an action on the focused pane.
+- `icon_of` in `rex/panels/palette.blood` gives it no icon.
 
 ## Take a feature out
 
@@ -129,9 +143,7 @@ The functions that a config in Lua can call are in `rex/native/lua_prelude.blood
    - a field that is set and never read, and a case of an enum that is never made
    - a row in [config.md](config.md), [nix.md](nix.md) or [the README](../README.md)
    - the row in [parity.md](parity.md), which becomes `missing` when the official client has the feature, and the
-     numbers there: at the top, and of the actions in [Settings](parity.md#settings)
-
-`nix flake check` finds a link to a file that is gone, as from parity.md to a test.
+     number of actions in [Settings](parity.md#settings) there
 
 A config that still has the setting gets the message "There is no such setting.", and the rest of it counts. The same
 goes for a `state.toml` that has it, because somebody changed it in the app: rex-blood says so once, keeps a copy as

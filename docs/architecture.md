@@ -3,30 +3,8 @@
 rex-blood is a client. The Rex server owns sessions, tabs, layouts, terminals and custom actions. rex-blood draws them,
 sends input and asks for changes. Every change is a request, and the window follows the server's next view.
 
-This page says what the code can't say in one place. [reading.md](reading.md) follows a key, a byte of output and a new
-tab through the files. [rex-protocol.md](rex-protocol.md) says what the server does on its side.
-
-## Packages
-
-A package uses only those above it in this table. One with an empty last column touches no file, socket or C library.
-
-| Package | Holds | Touches |
-|---|---|---|
-| `rex.wire` | What a server and a client say to each other | |
-| `rex.look` | Themes, colours and sizes | |
-| `rex.keys` | Shortcuts, commands, and what a key press means | |
-| `rex.model` | Where panes go, what tabs say about their programs | |
-| `rex.config` | Settings, the state file, the import from Rex Rune: text in, values out | |
-| `rex.native` | Every call into C: libghostty-vt, Lua and a few small ones | C libraries |
-| `rex.link` | Connections to hosts, behind the service `Rex` | sockets |
-| `rex.desktop` | Notifications, light or dark, links and file dialogs over D-Bus, behind `Desktop` | the session bus |
-| `rex.transfer` | Files to and from hosts, behind `Carrier` | sockets, files |
-| `rex.client` | What the program knows and decides, without a window | servers, through `Rex` |
-| `rex.screen` | One terminal as a person sees it: scrolling, selection, Find, copy mode, pictures | |
-| `rex.chrome` | Everything around the terminals: a `Scene` in, a picture and `Intent`s out | |
-| `rex.panels` | What opens over the window: palette, lists, menus, settings, questions | |
-| `rex.attach` | `rex-blood attach`: one terminal in the terminal that the person is in | that terminal, servers |
-| `rex.app` | The program: the window, files on disk, and what connects the rest | window, files |
+This page says what the code can't say in one place. [AGENTS.md](../AGENTS.md#layout) lists the packages, and
+[rex-protocol.md](rex-protocol.md) says what the server does on its side.
 
 ## Threads
 
@@ -45,10 +23,11 @@ A package uses only those above it in this table. One with an empty last column 
 
 ## Connections
 
-`Machine` in `rex.link` is one host's connections as a state machine that never touches a socket
-([decision 2](decisions/0002-one-link-service.md)). It says which sockets to open and what to write, and is told what
-arrived and what time it is. The worker gives it real sockets. The tests give it a simulated server that cuts, delays,
-drops and refuses at random. The connection to D-Bus, forwarded ports and `rex-blood attach` are made in the same way.
+`Machine` in `rex.link` is one host's connections as a state machine that never touches a socket. Tickets, resuming and
+lifetimes tie the control connection to the terminal streams, so one service, `Rex`, has them all. The machine says which
+sockets to open and what to write, and is told what arrived and what time it is. The worker gives it real sockets. The
+tests give it a simulated server that cuts, delays, drops and refuses at random. The connection to D-Bus, forwarded
+ports and `rex-blood attach` are made in the same way.
 
 It takes care of what no caller should have to know:
 
@@ -149,7 +128,7 @@ within 2 seconds. Any other is a question, at most every 10 seconds.
 
 ## Closing
 
-Everything that closes something goes one way ([decision 9](decisions/0009-one-way-to-close.md)). `Client.closing` says
+Everything that closes something goes one way, because a wrong close ends a running program. `Client.closing` says
 what a command means now, as a `Closing` with IDs. `Client.question` says what to ask first, and `Client.close` closes
 exactly that, wherever the focus is by then. A close that comes from a server or a shortcut goes back to the window as
 `Effect.Close`, so nothing gets around the question.

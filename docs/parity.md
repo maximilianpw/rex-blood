@@ -1,35 +1,11 @@
 # Compared with the official client
 
 This page says how far rex-blood does what the official Rex client for the Mac does, by its documentation for Rex
-1.0.1. Each feature has one row, with its actions and its settings. The
-[README](../README.md#compared-with-the-official-client) has a short version.
+1.0.1. Each feature has one row, with its actions and its settings.
 
-| Section | Done | Partial | Missing |
-|---|---|---|---|
-| [Hosts](#hosts) | 7 | 2 | 3 |
-| [Sessions and sidebar](#sessions-and-sidebar) | 10 | 2 | 3 |
-| [Tabs](#tabs) | 5 | 5 | 0 |
-| [Panes](#panes) | 11 | 4 | 1 |
-| [Closing](#closing) | 6 | 1 | 0 |
-| [Status and notifications](#status-and-notifications) | 10 | 5 | 1 |
-| [Command palette and menus](#command-palette-and-menus) | 4 | 3 | 0 |
-| [Shortcuts](#shortcuts) | 8 | 3 | 0 |
-| [Actions in Lua](#actions-in-lua) | 5 | 2 | 1 |
-| [Settings](#settings) | 5 | 3 | 1 |
-| [Themes](#themes) | 6 | 3 | 6 |
-| [Fonts and cursor](#fonts-and-cursor) | 5 | 3 | 3 |
-| [Terminal](#terminal) | 7 | 4 | 2 |
-| [Links and files](#links-and-files) | 3 | 3 | 1 |
-| [Windows](#windows) | 3 | 2 | 6 |
-| [Managing the server](#managing-the-server) | 0 | 1 | 9 |
-| All 178 | 95 | 46 | 37 |
-
-A partial feature lacks something, and its row says what. After a table come the features that mean nothing on Linux or
-for this client. They aren't counted.
-
-The files named after a table test its features. Run them as [development.md](development.md) describes. "Looked at"
-means tried in the running window against a real Rex 1.0.1 server. A row says so when no test covers it. What is done or
-partial in the README's table was looked at, too.
+A partial feature lacks something, and its row says what. "Looked at" means that no test covers it, and that it was tried
+in the running window against a real Rex 1.0.1 server. After a table come the features that mean nothing on Linux or for
+this client.
 
 ## Hosts
 
@@ -47,15 +23,6 @@ partial in the README's table was looked at, too.
 | Forwarding ports: `client.host.forward_port`, `client.host.close_port_forward` | done | Forward Port… lists the ports that programs on another computer listen on, or takes a number. This computer reaches the port at 127.0.0.1 until the window closes. A `localhost` link in a remote terminal does the same. `rex forward` works on its own. |
 | Choosing the server to start with: `rex-blood --server`, `REX_SERVER` | done | Looked at with an address, a socket file and the name of a host in the config. |
 | Hosts that `rex hosts` lists | done | Those with only an HTTPS or SSH address are listed as not supported. |
-
-Tests: [app/links](../rex/app/links_tests.blood), [client/connecting](../rex/client/connecting_tests.blood),
-[client/forwards](../rex/client/forwards_tests.blood), [client/hosts](../rex/client/hosts_tests.blood),
-[client/port_search](../rex/client/port_search_tests.blood),
-[client/saved_state](../rex/client/saved_state_tests.blood), [link/pane](../rex/link/pane_tests.blood),
-[link/tunnels](../rex/link/tunnels_tests.blood), [link/worker](../rex/link/worker_tests.blood),
-[panels/entry](../rex/panels/entry_tests.blood), [panels/hosts](../rex/panels/hosts_tests.blood),
-[panels/menus](../rex/panels/menus_tests.blood), [panels/settings_pages](../rex/panels/settings_pages_tests.blood),
-[wire/endpoint](../rex/wire/endpoint_tests.blood)
 
 ## Sessions and sidebar
 
@@ -77,16 +44,6 @@ Tests: [app/links](../rex/app/links_tests.blood), [client/connecting](../rex/cli
 | Back and forward through the panes that you were in: `client.navigate.back`, `client.navigate.forward` | done | Ctrl+Alt+[ and Ctrl+Alt+], or the side buttons of the mouse, also where a program follows the mouse. |
 | Showing what other clients change in sessions, tabs and panes | done | When the server had to leave out events (`event_dropped`), every status is read again. |
 
-Tests: [app/commands](../rex/app/commands_tests.blood),
-[app/config/state_file](../rex/app/config/state_file_tests.blood), [app/filter](../rex/app/filter_tests.blood),
-[app/pointer](../rex/app/pointer_tests.blood), [app/settings](../rex/app/settings_tests.blood),
-[app/sidebar](../rex/app/sidebar_tests.blood), [chrome/sidebar](../rex/chrome/sidebar_tests.blood),
-[client/commands](../rex/client/commands_tests.blood), [client/connecting](../rex/client/connecting_tests.blood),
-[client/hosts](../rex/client/hosts_tests.blood), [client/navigation](../rex/client/navigation_tests.blood),
-[client/pending_changes](../rex/client/pending_changes_tests.blood),
-[client/terminal_facts](../rex/client/terminal_facts_tests.blood), [link/pane](../rex/link/pane_tests.blood),
-[panels/entry](../rex/panels/entry_tests.blood)
-
 Doesn't apply: starting programs again by the resume rules (OSC 7577), which the server does alone, whichever client
 is connected.
 
@@ -104,15 +61,6 @@ is connected.
 | Moving a tab, also by dragging: `client.tab.move`, `client.tab.move.backward`, `client.tab.move.forward`, `client.tab.move_to_previous_session`, `client.tab.move_to_next_session` | done | It can go to another session of the same host. Drop it on that session in the sidebar. |
 | Names of tabs and panes: `client.tab.rename`, `pane.rename`, `tabs.prefer_generated_titles` | done | A tab is called what you called it, or else after what runs in it. |
 | Startup command for new terminals: `terminal.startup_command` | done | It is for this computer only. |
-
-Tests: [app/commands](../rex/app/commands_tests.blood), [app/intents](../rex/app/intents_tests.blood),
-[app/program_icons](../rex/app/program_icons_tests.blood), [app/reveal](../rex/app/reveal_tests.blood),
-[chrome/bar](../rex/chrome/bar_tests.blood), [chrome/drag](../rex/chrome/drag_tests.blood),
-[chrome/icon](../rex/chrome/icon_tests.blood), [chrome/sidebar](../rex/chrome/sidebar_tests.blood),
-[chrome/tabs](../rex/chrome/tabs_tests.blood), [client/commands](../rex/client/commands_tests.blood),
-[client/creating](../rex/client/creating_tests.blood), [client/pane_commands](../rex/client/pane_commands_tests.blood),
-[client/rows](../rex/client/rows_tests.blood), [panels/menus](../rex/panels/menus_tests.blood),
-[panels/panels](../rex/panels/panels_tests.blood)
 
 ## Panes
 
@@ -135,15 +83,6 @@ Tests: [app/commands](../rex/app/commands_tests.blood), [app/intents](../rex/app
 | Blocks that aren't terminals | done | Their pane shows the name of their kind. |
 | Copying the ID of a pane: `pane.copy_id` | done | Called Copy Pane ID. |
 
-Tests: [app/commands](../rex/app/commands_tests.blood), [app/pane_drag](../rex/app/pane_drag_tests.blood),
-[app/picture](../rex/app/picture_tests.blood), [app/pointer](../rex/app/pointer_tests.blood),
-[app/reveal](../rex/app/reveal_tests.blood), [chrome/pane_drag](../rex/chrome/pane_drag_tests.blood),
-[client/creating](../rex/client/creating_tests.blood), [client/input](../rex/client/input_tests.blood),
-[client/pane_commands](../rex/client/pane_commands_tests.blood), [client/panes](../rex/client/panes_tests.blood),
-[look/metrics](../rex/look/metrics_tests.blood), [look/palette](../rex/look/palette_tests.blood),
-[model/layout](../rex/model/layout_tests.blood), [panels/panels](../rex/panels/panels_tests.blood),
-[screen/padding](../rex/screen/padding_tests.blood)
-
 ## Closing
 
 | Feature | State | Remarks |
@@ -155,12 +94,6 @@ Tests: [app/commands](../rex/app/commands_tests.blood), [app/pane_drag](../rex/a
 | Undo: `session.undo_close`, `closing.undo` | done | The message about what closed has an Undo button for six seconds. Alt+Shift+T works for one minute, or as long as `closing.undo` says, at most ten. Rex servers older than 1.0.2 keep what was closed for a minute at most. |
 | Closing the last tab: `tabs.closing_last` | done | The session closes with it by default, also when its last program ends. With `keep_session` it stays, without a tab. |
 | Closing the window: `client.window.close` | done | Alt+Shift+W. Everything runs on. |
-
-Tests: [app/commands](../rex/app/commands_tests.blood), [app/notices](../rex/app/notices_tests.blood),
-[chrome/bar](../rex/chrome/bar_tests.blood), [client/closing](../rex/client/closing_tests.blood),
-[client/commands](../rex/client/commands_tests.blood), [client/creating](../rex/client/creating_tests.blood),
-[client/pane_commands](../rex/client/pane_commands_tests.blood), [panels/entry](../rex/panels/entry_tests.blood),
-[panels/menus](../rex/panels/menus_tests.blood), [panels/panels](../rex/panels/panels_tests.blood)
 
 ## Status and notifications
 
@@ -183,14 +116,6 @@ Tests: [app/commands](../rex/app/commands_tests.blood), [app/notices](../rex/app
 | Status that was reported before the window opened | done | |
 | Not trusting what programs send: control characters, markup, floods of notifications | done | |
 
-Tests: [app/activity](../rex/app/activity_tests.blood), [app/app](../rex/app/app_tests.blood),
-[app/notices](../rex/app/notices_tests.blood), [chrome/tip](../rex/chrome/tip_tests.blood),
-[chrome/view_state](../rex/chrome/view_state_tests.blood), [client/attention](../rex/client/attention_tests.blood),
-[client/hosts](../rex/client/hosts_tests.blood), [client/notifications](../rex/client/notifications_tests.blood),
-[client/rows](../rex/client/rows_tests.blood), [client/terminal_facts](../rex/client/terminal_facts_tests.blood),
-[desktop/clean_text](../rex/desktop/clean_text_tests.blood), [model/notice](../rex/model/notice_tests.blood),
-[model/status](../rex/model/status_tests.blood), [panels/sessions](../rex/panels/sessions_tests.blood)
-
 Doesn't apply: the badge on the Dock icon, because Linux has no Dock. The toolbar and the sidebar count the tabs that
 need you.
 
@@ -205,12 +130,6 @@ need you.
 | Go to Anything: `pane.go_to` | done | Alt+P lists sessions, panes and agents, but none of a host that is offline. The Mac's New quick switcher, which needs developer mode, does the same. |
 | List of sessions with their status: `session.switch` | done | Alt+K. |
 | Menus of hosts, sessions, tabs, panes and the sidebar | done | A right click on a pane's header opens the pane's menu, too. |
-
-Tests: [app/pointer](../rex/app/pointer_tests.blood), [chrome/tip](../rex/chrome/tip_tests.blood),
-[client/commands](../rex/client/commands_tests.blood), [client/connecting](../rex/client/connecting_tests.blood),
-[panels/go_to_anything](../rex/panels/go_to_anything_tests.blood), [panels/menus](../rex/panels/menus_tests.blood),
-[panels/palette](../rex/panels/palette_tests.blood), [panels/panels](../rex/panels/panels_tests.blood),
-[panels/sessions](../rex/panels/sessions_tests.blood)
 
 ## Shortcuts
 
@@ -228,13 +147,6 @@ Tests: [app/pointer](../rex/app/pointer_tests.blood), [chrome/tip](../rex/chrome
 | Sending keys: `pane.send_key`, `client.key.forward` | done | Alt+Backspace, Alt+Left and Alt+Right send Ctrl+U, Ctrl+A and Ctrl+E. |
 | Finding actions: `rex -C LABEL actions`, `rex keymap` | done | The label is the computer's name, or `client.label`. |
 
-Tests: [app/picture](../rex/app/picture_tests.blood), [client/keymaps](../rex/client/keymaps_tests.blood),
-[client/pane_commands](../rex/client/pane_commands_tests.blood),
-[config/state/shortcut_changes](../rex/config/state/shortcut_changes_tests.blood),
-[keys/layout](../rex/keys/layout_tests.blood), [keys/matcher](../rex/keys/matcher_tests.blood),
-[keys/resolve](../rex/keys/resolve_tests.blood), [keys/table](../rex/keys/table_tests.blood),
-[panels/shortcut_recording](../rex/panels/shortcut_recording_tests.blood), [wire/keymap](../rex/wire/keymap_tests.blood)
-
 Doesn't apply: the Option key, which sends Alt or types characters. Here Alt always sends Alt, and AltGr types the
 characters of the keyboard layout.
 
@@ -250,12 +162,6 @@ characters of the keyboard layout.
 | Asking for text: `rex.ui.input` | done | Questions that arrive together are asked one after the other. Only one from another computer names its host. Without a label from the script the button says Continue. |
 | Calls to other hosts: `rex.server` | done | Only actions on this computer may make them. |
 | Running actions from outside: `rex do`, `client.perform`, `client.remote_control`, `remote_control` of a host | done | This computer's server may do it unless that is turned off. Any other host has to be allowed first: with a switch on the Hosts page for a host added in the app, or with `remote_control = true` in the config file. A host that only the Rex server lists has to be added first. |
-
-Tests: [client/keymaps](../rex/client/keymaps_tests.blood), [client/links](../rex/client/links_tests.blood),
-[client/prompts](../rex/client/prompts_tests.blood), [client/remote_actions](../rex/client/remote_actions_tests.blood),
-[client/server_actions](../rex/client/server_actions_tests.blood),
-[panels/arguments](../rex/panels/arguments_tests.blood), [panels/palette](../rex/panels/palette_tests.blood),
-[panels/question](../rex/panels/question_tests.blood)
 
 Doesn't apply:
 
@@ -291,15 +197,6 @@ of new tabs: `interface.appearance.tint`, `interface.toolbar.auto_hide_toolbar`,
 `notifications.activity.sound_volume`, `remote_hosts.ssh.agent`, `remote_hosts.ssh.custom_path`,
 `developer.mode.enabled`, `developer.experimental.terminal_anchor`, `developer.experimental.new_quick_switcher`.
 
-Tests: [app/commands](../rex/app/commands_tests.blood), [app/settings](../rex/app/settings_tests.blood),
-[client/commands](../rex/client/commands_tests.blood), [client/saved_state](../rex/client/saved_state_tests.blood),
-[client/shortcut_problems](../rex/client/shortcut_problems_tests.blood),
-[config/settings](../rex/config/settings_tests.blood),
-[config/state/one_setting](../rex/config/state/one_setting_tests.blood),
-[keys/setting_actions](../rex/keys/setting_actions_tests.blood),
-[panels/diagnostics](../rex/panels/diagnostics_tests.blood), [panels/panels](../rex/panels/panels_tests.blood),
-[panels/settings_pages](../rex/panels/settings_pages_tests.blood)
-
 Doesn't apply:
 
 - updates of the app and their channel (`client.update`), because your package manager updates it.
@@ -331,11 +228,6 @@ Doesn't apply:
 | Better contrast: `appearance.improve_contrast` | done | |
 | Transparency: `appearance.background_opacity` | done | From 0 to 1. |
 
-Tests: [app/config/theme_files](../rex/app/config/theme_files_tests.blood),
-[app/settings](../rex/app/settings_tests.blood), [chrome/paint](../rex/chrome/paint_tests.blood),
-[client/panes](../rex/client/panes_tests.blood), [look/theme_file](../rex/look/theme_file_tests.blood),
-[panels/themes](../rex/panels/themes_tests.blood), [screen/view](../rex/screen/view_tests.blood)
-
 Doesn't apply:
 
 - the Glass style, which is a material of macOS.
@@ -356,10 +248,6 @@ Doesn't apply:
 | Ligatures: `font.ligatures` | done | On by default, for fonts that have them. Looked at. |
 | Fallback fonts: `font.fallbacks` | done | Emoji come from a colour font first, whatever the list says. Looked at. |
 | Shape of the cursor: `terminal.cursor_style`, `terminal.cursor_force`, `terminal.cursor_thickness` | done | A program can choose another shape, unless you force yours. |
-
-Tests: [app/window/fonts](../rex/app/window/fonts_tests.blood),
-[panels/settings_pages](../rex/panels/settings_pages_tests.blood), [screen/cursor](../rex/screen/cursor_tests.blood),
-[screen/screen](../rex/screen/screen_tests.blood), [screen/view](../rex/screen/view_tests.blood)
 
 Doesn't apply: font smoothing, which is macOS's own way to draw thicker text. The edges of text are always smooth
 here.
@@ -382,16 +270,6 @@ here.
 | Titles, the directory and prompts: `client.prompt.previous`, `client.prompt.next` | done | Alt+Up and Alt+Down go from prompt to prompt. |
 | Compose key, dead keys and input methods | done | Text being composed shows in the terminal, in Find, in panels and in the sidebar's filter. Tried with fcitx5. |
 
-Tests: [app/clipboard](../rex/app/clipboard_tests.blood), [app/input](../rex/app/input_tests.blood),
-[app/keyboard](../rex/app/keyboard_tests.blood), [client/clipboard](../rex/client/clipboard_tests.blood),
-[client/keymaps](../rex/client/keymaps_tests.blood), [client/panes](../rex/client/panes_tests.blood),
-[look/theme_file](../rex/look/theme_file_tests.blood), [native/agreement](../rex/native/agreement_tests.blood),
-[native/pictures](../rex/native/pictures_tests.blood), [screen/copy_mode](../rex/screen/copy_mode_tests.blood),
-[screen/copy_session](../rex/screen/copy_session_tests.blood), [screen/images](../rex/screen/images_tests.blood),
-[screen/pointer](../rex/screen/pointer_tests.blood), [screen/screen](../rex/screen/screen_tests.blood),
-[screen/scrollbar](../rex/screen/scrollbar_tests.blood), [screen/scrolling](../rex/screen/scrolling_tests.blood),
-[screen/search](../rex/screen/search_tests.blood), [screen/selection](../rex/screen/selection_tests.blood)
-
 ## Links and files
 
 | Feature | State | Remarks |
@@ -403,12 +281,6 @@ Tests: [app/clipboard](../rex/app/clipboard_tests.blood), [app/input](../rex/app
 | Links to pages and apps: `terminal.links_open_apps`, `client.url.open` | done | OSC 8 and plain addresses. Ctrl+click opens a link, and while Ctrl is held a line shows where it leads. The pane's menu opens or copies it, but not a plain path. Web and mail links open at once. The setting is about all others, and asks first by default. |
 | Links to files: `terminal.links_open_files` | done | Files on this computer open after a question, which the setting changes. Those on other hosts are downloaded first. |
 | Insert Path: `pane.insert_path`, `terminal.recent_paths` | done | Ctrl+Alt+I. The paths used last come first. |
-
-Tests: [app/links](../rex/app/links_tests.blood), [app/panel_actions](../rex/app/panel_actions_tests.blood),
-[app/pointer](../rex/app/pointer_tests.blood), [app/transfers](../rex/app/transfers_tests.blood),
-[client/directories](../rex/client/directories_tests.blood), [panels/folders](../rex/panels/folders_tests.blood),
-[panels/menus](../rex/panels/menus_tests.blood), [screen/links](../rex/screen/links_tests.blood),
-[transfer/transfer](../rex/transfer/transfer_tests.blood)
 
 Doesn't apply: inserting from the photo library and Quick Look (`pane.insert_photo`, `client.quick_look`), which exist
 only on the Mac.
@@ -429,8 +301,6 @@ only on the Mac.
 | Full screen: `client.window.fullscreen.toggle` | done | Ctrl+Alt+F. Looked at. |
 | Title of the window | done | With more than one host it names the host, too. |
 
-Tests: [app/commands](../rex/app/commands_tests.blood), [app/picture](../rex/app/picture_tests.blood)
-
 Doesn't apply: hiding the drop-down terminal while the screen is shared, which on Wayland only the compositor can do.
 
 ## Managing the server
@@ -448,8 +318,6 @@ Doesn't apply: hiding the drop-down terminal while the screen is shared, which o
 | Superlogical Networking, and reaching other hosts through a server's Tailscale | missing | With Tailscale on this computer, hosts of the tailnet work over plain HTTP. |
 | Status and version of a server | partial | The Hosts page shows whether it is online, its version and API revision, and since when it runs, in UTC. It says when a server is too old or away, but not whether rex-blood can use all of it, nor which changes are pending. |
 
-Tests: [panels/settings_pages](../rex/panels/settings_pages_tests.blood)
-
 Doesn't apply:
 
 - running the server, which is a service of its own. rex-blood connects to it and says when it is away.
@@ -463,8 +331,3 @@ Doesn't apply:
 - `terminal.images = false` keeps the room for pictures empty.
 - This computer's Rex shortcuts and actions also work in sessions on other hosts. `client.local_rex_config = false`
   turns that off.
-
-Tests: [app/config/lua_calls](../rex/app/config/lua_calls_tests.blood),
-[app/config/lua_example](../rex/app/config/lua_example_tests.blood),
-[app/config/rune_import](../rex/app/config/rune_import_tests.blood), [attach/attach](../rex/attach/attach_tests.blood),
-[client/combined_keymaps](../rex/client/combined_keymaps_tests.blood), [screen/images](../rex/screen/images_tests.blood)

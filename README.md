@@ -104,43 +104,18 @@ settings and shortcuts.
 
 ## Compared with the official client
 
-The state is measured against the documentation of Rex 1.0.1 for the Mac. [docs/parity.md](docs/parity.md) has every
-feature, what each of them lacks, and the tests that cover them. Each state here links to its section there.
+Much of what Rex 1.0.1 for the Mac does works here too. These are the larger gaps:
 
-| Feature | State | What is missing |
-|---|---|---|
-| Hosts over Unix sockets and plain HTTP, several at once | [done](docs/parity.md#hosts) | |
-| Hosts over HTTPS or SSH | [missing](docs/parity.md#hosts) | Left out on purpose |
-| Reconnecting, with input paused and a clear offline state | [done](docs/parity.md#hosts) | |
-| Forwarding ports of another host | [done](docs/parity.md#hosts) | |
-| Sidebar with sessions, folding, a filter, order by dragging, menus | [done](docs/parity.md#sessions-and-sidebar) | |
-| Opening where you were | [partial](docs/parity.md#sessions-and-sidebar) | The font size changed with keys |
-| Tabs in the sidebar or on top, dragging them, icons, names | [partial](docs/parity.md#tabs) | Tabs below or on the right, an icon for each agent |
-| Sessions, tabs, splits, zoom, floating panes, in step with other clients | [done](docs/parity.md#panes) | |
-| Dragging a pane by its header to another place | [done](docs/parity.md#panes) | |
-| Closing with a question, and undoing it | [done](docs/parity.md#closing) | |
-| Status of programs (OSC 7501, OSC 9;4) on tabs and sessions, "needs you" count, activity view | [partial](docs/parity.md#status-and-notifications) | A program's message on the tab itself |
-| Desktop notifications that lead to the pane | [partial](docs/parity.md#status-and-notifications) | Sounds, a notification for the bell |
-| Command palette, Go to Anything, list of sessions | [done](docs/parity.md#command-palette-and-menus) | |
-| Shortcuts, key sequences and modes from `init.lua` and the config | [done](docs/parity.md#shortcuts) | |
-| Changing shortcuts in the app | [done](docs/parity.md#shortcuts) | |
-| Actions written in Lua, their questions, `rex do` | [done](docs/parity.md#actions-in-lua) | |
-| Settings in the app and in a file, in TOML or Lua | [partial](docs/parity.md#settings) | About half of the Mac's settings, among them animations and cursor shaders |
-| Themes, following the desktop's light and dark | [partial](docs/parity.md#themes) | An editor for themes |
-| Fonts, weights, ligatures, fallbacks, line height | [partial](docs/parity.md#fonts-and-cursor) | Faces by name, letter spacing |
-| Search in the history | [done](docs/parity.md#terminal) | |
-| Scrolling through the history | [partial](docs/parity.md#terminal) | Smooth scrolling |
-| Copy mode with the Mac's keys | [partial](docs/parity.md#terminal) | Changing its keys, running its steps as actions |
-| Selection, clipboard, programs that use the clipboard (OSC 52) | [done](docs/parity.md#terminal) | |
-| Images | [partial](docs/parity.md#terminal) | Sixel |
-| Compose key, dead keys and input methods | [done](docs/parity.md#terminal) | |
-| Links to pages and files | [partial](docs/parity.md#links-and-files) | A list of trusted links |
-| Pasting and dropping files, uploads and downloads | [partial](docs/parity.md#links-and-files) | Folders for other hosts, downloading by path |
-| Drop-down terminal | [partial](docs/parity.md#windows) | The compositor shows and hides it, not the app |
-| Several windows | [partial](docs/parity.md#windows) | Moving a tab into a window of its own |
-| Animations, touchpad gestures | [missing](docs/parity.md#windows) | |
-| Screen readers | [missing](docs/parity.md#windows) | The window library's bridge is switched off |
-| Managing the server: updates, pairing, Tailscale | [missing](docs/parity.md#managing-the-server) | Use the `rex` command |
+- hosts over HTTPS or SSH, which are left out on purpose
+- managing the server: updates, pairing, Tailscale. Use the `rex` command.
+- about half of the Mac's settings, and an editor for themes
+- smooth scrolling, Sixel images, and changing the keys of copy mode
+- tabs below or on the right, and moving a tab into a window of its own
+- sounds, and a notification for the bell
+- sending folders to other hosts, and downloading a file by its path
+- animations, touchpad gestures and screen readers
+
+[docs/parity.md](docs/parity.md) has every feature and what each of them lacks.
 
 ## Documentation
 
@@ -155,7 +130,6 @@ To use it:
 
 To work on it:
 
-- [Reading the code](docs/reading.md): where to start
 - [Architecture](docs/architecture.md): how it is put together
 - [The Rex server](docs/rex-protocol.md): what it does, as tried
 - [Development](docs/development.md): build it, try a change, test it
