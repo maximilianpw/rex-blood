@@ -10,10 +10,10 @@ them: `rex/look` (colours and sizes), `rex/config` (settings) and `rex/native` (
 
 | Package | Begin with | What you know then |
 |---|---|---|
-| `rex/wire` | `request.blood`, `view.blood`, `event.blood` | How a server is asked, what a session looks like, what a server reports by itself |
+| `rex/wire` | `tabs.blood`, `view.blood`, `event.blood` | How a server is asked, what a session looks like, what a server reports by itself |
 | `rex/model` | `layout.blood`, `status.blood` | Where the panes of a tab go, and what its programs say about themselves |
 | `rex/keys` | `command.blood`, `matcher.blood` | Everything a shortcut can do, and how a key press becomes one of these |
-| `rex/link` | `service.blood`, `machine.blood`, `pane.blood`, `worker.blood` | How connections are kept. `service.blood` is all that the others see of it |
+| `rex/link` | `service.blood`, `machine.blood`, `pane.blood`, `worker.blood` | How connections are kept. `service.blood` is all that `rex/client` sees of it |
 | `rex/client` | `client.blood`, `sessions.blood`, `panes.blood`, `commands.blood` | What the program knows and decides |
 | `rex/screen` | `screen.blood`, `view.blood` | One terminal |
 | `rex/chrome` | `scene.blood`, `intent.blood`, `draw.blood` | What is drawn around the terminals, and what a click on it means |
@@ -22,6 +22,14 @@ them: `rex/look` (colours and sizes), `rex/config` (settings) and `rex/native` (
 
 `package.blood` in each folder says in a sentence what the package is for. The names of the tests are sentences too. To
 learn what the program does, read those of `rex/client`.
+
+A host has sessions, a session has tabs, and a tab has panes. What comes from the server keeps
+[Rex's own words](rex-protocol.md): a tab is a `window` there, and a pane a `block`. The panes of a tab are in layers.
+The first layer has the tiled panes, and each other one floats above them.
+
+`blood show rex.client.Client.settle` prints a function or a type, whatever file it is in, and
+`blood map --sig rex/client/panes.blood` lists what is in a file. Both need
+[the shell of `nix develop`](development.md#work-on-the-code).
 
 Skip at first what has `lua` in its name, `rex/transfer` (files on their way), `rex/desktop` (D-Bus), `rex/attach` (one
 terminal without a window), `rune/` in `rex/config` (the import from Rex Rune), `pictures.blood` and
@@ -33,9 +41,9 @@ from more than one computer), and forwarded ports: `tunnels.blood`, `relay.blood
 
 1. `run_loop` in `rex/app/window/run.blood` goes round for as long as the window is open. `Window.handle_events`
    (`window.blood` beside it) hands the key to `App.on_window_event` and `App.on_key` (`rex/app/input.blood`).
-2. An open panel gets the key first. Without one it goes to `Client.press` (`rex/client/input.blood`), which asks
-   `Matcher.press` (`rex/keys/matcher.blood`) what the key means now. `.Perform` is an action, `.Forward` is for the
-   terminal.
+2. An open panel, the filter of the sidebar and copy mode get the key first. Otherwise it goes to `Client.press`
+   (`rex/client/input.blood`), which asks `Matcher.press` (`rex/keys/matcher.blood`) what the key means now.
+   `.Perform` is an action, `.Forward` is for the terminal.
 3. `Client.forward` puts the key into a request, `rex.wire.ask.client_key`, and gives it to `rex.link.Rex.send`.
 4. `Rex.Live` (`rex/link/bridge.blood`) puts it into a mailbox and wakes the worker thread. There
    `Worker.take_order` (`worker.blood`) and `Host.command` (`host.blood`) hand it to `Machine.command`
@@ -71,6 +79,12 @@ from more than one computer), and forwarded ports: `tunnels.blood`, `relay.blood
 
 ## What is unusual in Blood
 
+`blood guide language` explains the language on one page, and `blood guide list` names the other pages. This much you
+need first.
+
+There are no imports. A name without dots is from the same package, and any other is written in full, as in
+`rex.wire.Event`. What `let` names can change later.
+
 A function says in its signature what it may touch. `needs` lists services, and a service is a set of functions like an
 interface. `provide` says which implementation, a `layer`, counts in the block after it. A test provides another one, so
 it needs no socket:
@@ -88,8 +102,8 @@ except for the value before the dot: `app.on_link(move event, now)`.
 
 A case of an enum can carry values. Where the type is known, its name alone is enough: `.Online`. `match` has to name
 every case or end with `_`. `is` tests for one case and takes its values out. There is no null: what can be missing is
-an `Option`, so `.Some(x)` or `.None`. A function that can fail says so with `fails`. `?` passes an error on, and
-`catch` deals with it:
+an `Option`, so `.Some(x)` or `.None`. A function that can fail says so with `fails`. `?` passes an error or a `.None`
+on to the caller, `??` takes another value instead, and `catch` deals with an error:
 
 ```blood
 let .Some(p) = c.pane_at(pane) else { return .None }
@@ -105,12 +119,20 @@ pane in `c.panes`. `now` is a time in nanoseconds. Callers pass it in, so a test
 - How a tab looks: `rex/chrome/tabs.blood` for tabs on top, `sidebar_rows.blood` for those in the sidebar. Colours are
   in `rex/look/palette.blood` and sizes in `metrics.blood`. What a tab says comes from `rex/client/rows.blood` and
   `rex/app/sidebar.blood`.
-- A new action: a case of `Command` (`rex/keys/command.blood`) and a row in `rex/keys/catalogue.blood`. Then
-  `blood check rex` names each `match` that has to know it. What the client can do alone goes into `Client.perform`, and
-  what needs the window into `App.run_window_command` (`rex/app/commands.blood`). `is_about_focus` in
-  `rex/client/typed_ahead.blood` takes it for an action on the focused pane unless you say otherwise. A default shortcut
-  goes into `rex/keys/defaults.blood` and [shortcuts.md](shortcuts.md#rex-bloods-own-shortcuts).
+- A new action: a case of `Command` (`rex/keys/command.blood`), and a row in `rex/keys/catalogue.blood`, which also puts
+  it into the palette. Then `blood check rex` names each `match` that has to know it, except those that end with `_`.
+  What it does goes into one of these, and nothing complains when you forget that:
+  - `Client.perform` (`rex/client/commands.blood`) when the client can do it alone. All others are handed over there.
+  - `panel_for` (`rex/panels/panels.blood`) when it opens a panel.
+  - `Screen.run` (`rex/screen/screen.blood`) when one terminal can do it alone.
+  - `App.run_window_command` (`rex/app/commands.blood`) for the rest.
+
+  Unless you say otherwise, `is_about_focus` (`rex/client/typed_ahead.blood`) takes it for an action on the focused
+  pane, and `icon_of` (`rex/panels/palette.blood`) gives it no icon.
+- A new default shortcut: `rex/keys/defaults.blood`, and the same place in the table of
+  [shortcuts.md](shortcuts.md#rex-bloods-own-shortcuts).
 - A new setting: [Change the config](development.md#change-the-config).
 - Another request to the server: a function in `rex/wire`, and a `Purpose` in `rex/client/calls.blood`, which says what
   the answer is for. [rex-protocol.md](rex-protocol.md) says how the server behaves.
 - The terminal emulation or the window library: [Change Blood's packages](development.md#change-bloods-packages).
+- One feature less: [Take a feature out](development.md#take-a-feature-out).

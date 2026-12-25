@@ -10,7 +10,8 @@ nix develop             # the blood commands need this shell. For a single one: 
 blood check rex
 blood lint rex          # has to end with 0 findings
 blood test rex/client   # one package. By name: blood test rex -k TEXT
-blood show rex.wire.Endpoint.parse --callers   # before you rename or delete something
+blood show rex.wire.Endpoint.parse --callers   # who uses a function or a type, before you rename or delete it
+blood lint --dead rex   # what nothing uses any more, after you deleted something
 tools/test-server.sh    # a Rex server to try things on, until Ctrl+C or SIGTERM. It prints how to open a window on it
 nix flake check -L      # everything, before a push. Nix sees only files that Git knows
 ```
@@ -26,7 +27,9 @@ Name `rex` in the `blood` commands. Without it they work on Blood's own packages
 - `rex/screen`, `chrome`, `panels`: one terminal, what is around it, and what opens over it.
 - `rex/app`: the program, which connects the rest. `rex/attach`: `rex-blood attach`, one terminal without a window.
 - `std/`, `pkg/`: copies of Blood's packages. [A patch](docs/development.md#change-bloods-packages) changes them.
-- [reading.md](docs/reading.md): where to start. [rex-protocol.md](docs/rex-protocol.md): what a Rex server does.
+- [reading.md](docs/reading.md): where to start, and where a change goes. [development.md](docs/development.md): how to
+  [take a feature out](docs/development.md#take-a-feature-out). [rex-protocol.md](docs/rex-protocol.md): what a Rex
+  server does.
 
 ## Rules
 

@@ -104,8 +104,8 @@ settings and shortcuts.
 
 ## Compared with the official client
 
-The state is measured against the documentation of Rex 1.0.1 for the Mac. [docs/parity.md](docs/parity.md) has all 178
-features one by one, what each of them lacks, and the tests that cover them. Each state here links to its section there.
+The state is measured against the documentation of Rex 1.0.1 for the Mac. [docs/parity.md](docs/parity.md) has every
+feature, what each of them lacks, and the tests that cover them. Each state here links to its section there.
 
 | Feature | State | What is missing |
 |---|---|---|

@@ -63,7 +63,7 @@ blood check rex           # types and ownership
 blood lint rex            # has to end with 0 findings
 blood test rex            # or one package, such as rex/wire
 blood test rex -k "reads every accepted form"   # every test with this text in its name
-blood show rex.wire.Endpoint.parse --callers    # who uses a function, before you change it
+blood show rex.wire.Endpoint.parse --callers    # who uses a function or a type, before you change it
 blood run --dev rex.app.main -- check-config docs/examples/init.lua
 blood build rex.app.main -o .blood/rex-blood
 ```
@@ -112,6 +112,29 @@ A new default shortcut, and a new setting that a shortcut can change, need a row
 The functions that a config in Lua can call are in `rex/native/lua_prelude.blood`, and what their calls mean is in
 `rex/config/lua_calls.blood`. `rex/config` calls no C, so a test that runs Lua belongs in `rex/native` or in
 `rex/app/config`.
+
+## Take a feature out
+
+1. Search for its name, as in `grep -rn fill_padding rex docs README.md`. That shows the setting or the action, the code
+   behind it and the pages that have it.
+2. Delete where it begins: the field in `Config`, the case of `Command` with its row in `rex/keys/catalogue.blood`, or
+   the call that draws it. `blood check rex` then names each place that still uses it. `blood show --callers` doesn't
+   know fields and cases of an enum. Go on until it says `ok: check`.
+3. `blood lint --dead rex` lists the functions, types and constants that nothing uses any more, and those that only
+   tests use. Without `--dead` it doesn't. Always there are `lua_alloc`, which C calls, with its `MOST_MEMORY`, and the
+   stand-ins of the tests, such as `Rex.Memory`.
+4. `blood test rex` fails while a setting is still in `docs/examples` or `rex/keys/setting_actions.blood`, a shortcut
+   still in `rex/keys/defaults.blood` or either of them in the tables of [shortcuts.md](shortcuts.md).
+5. Search for the name again, because nothing complains about these:
+   - a field that is set and never read, and a case of an enum that is never made
+   - a row in [config.md](config.md), [nix.md](nix.md) or [the README](../README.md)
+   - the row in [parity.md](parity.md), which becomes `missing` when the official client has the feature, and the
+     numbers there: at the top, and of the actions in [Settings](parity.md#settings)
+
+`nix flake check` finds a link to a file that is gone, as from parity.md to a test.
+
+A config that still has the setting gets the message "There is no such setting.", and the rest of it counts. For
+somebody who changed it in the app, `state.toml` is then [damaged](config.md#statetoml).
 
 ## Change Blood's packages
 
