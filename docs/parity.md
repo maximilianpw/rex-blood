@@ -154,8 +154,8 @@ characters of the keyboard layout.
 
 | Feature | State | Remarks |
 |---|---|---|
-| Telling Lua hooks about copied text: `terminal.selection_copied` | missing | Selecting text here isn't reported to the server. |
-| Telling Lua hooks about links: `terminal.url_clicked` | partial | Links that the server reports as clicked open, but a click in rex-blood itself never reaches the hooks. |
+| Telling Lua hooks about copied text: `terminal.selection_copied` | partial | The server hears of text that you select with the mouse on the screen itself, but not in the scrollback, as a block or in copy mode. |
+| Telling Lua hooks about links: `terminal.url_clicked` | done | For links that a program printed, not for addresses in plain text, as on the Mac. |
 | Lists to pick from: `rex.ui.pick` | partial | In a list with several choices, Tab ticks an item and Enter confirms. With nothing ticked, Enter answers with the chosen row instead of an empty list. Tick and untick one for that. |
 | Actions of `init.lua` on keys and in the palette | done | The palette asks for each required argument in turn. Optional ones are left out. |
 | Actions that an action queues: `rex.client.queue` | done | Every action that rex-blood has can be queued. For another one, such as moving copy mode's cursor, a message says that rex-blood can't do it. |
