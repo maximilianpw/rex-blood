@@ -1,0 +1,260 @@
+namespace rex.keys
+
+pub const COPY_MODE: str = "copy"
+
+@derive(Copy, Eq, Show)
+pub enum CopyMotion {
+    Left,
+    Right,
+    Up,
+    Down,
+    WordForward,
+    WordBackward,
+    WordEnd,
+    BigWordForward,
+    BigWordBackward,
+    BigWordEnd,
+    LineStart,
+    LineFirstNonBlank,
+    LineEnd,
+    ScreenTop,
+    ScreenMiddle,
+    ScreenBottom,
+    HalfPageUp,
+    HalfPageDown,
+    PageUp,
+    PageDown,
+    ScrollUp,
+    ScrollDown,
+    HistoryTop,
+    HistoryBottom,
+    ParagraphBackward,
+    ParagraphForward,
+    MatchingBracket,
+}
+
+@derive(Copy, Eq, Show)
+pub enum CopyShape { Char, Line, Block }
+
+@derive(Copy, Eq, Show)
+pub enum CopyCommand {
+    Move { to: CopyMotion, count: Option<u64>, select: bool },
+    Select { shape: CopyShape },
+    SwapEnds,
+    Yank { or_lines: bool },
+    YankLines,
+    YankToLineEnd,
+    Search { forward: bool },
+    SearchAgain { against: bool },
+    FindLetter { forward: bool, till: bool },
+    FindLetterAgain { against: bool },
+    AddToCount { digit: u64 },
+}
+
+/// An action of copy mode that takes arguments.
+@derive(Copy)
+enum CopyAction { Move, Select, Yank, Search, SearchAgain, FindLetter, FindLetterAgain, Count }
+
+priv const MOTIONS: [(str, CopyMotion); 27] = [
+    ("left", .Left), ("right", .Right), ("up", .Up), ("down", .Down),
+    ("word_forward", .WordForward), ("word_backward", .WordBackward), ("word_end", .WordEnd),
+    ("big_word_forward", .BigWordForward), ("big_word_backward", .BigWordBackward), ("big_word_end", .BigWordEnd),
+    ("line_start", .LineStart), ("line_first_non_blank", .LineFirstNonBlank), ("line_end", .LineEnd),
+    ("screen_top", .ScreenTop), ("screen_middle", .ScreenMiddle), ("screen_bottom", .ScreenBottom),
+    ("half_page_up", .HalfPageUp), ("half_page_down", .HalfPageDown), ("page_up", .PageUp), ("page_down", .PageDown),
+    ("scroll_up", .ScrollUp), ("scroll_down", .ScrollDown), ("history_top", .HistoryTop), ("history_bottom", .HistoryBottom),
+    ("paragraph_backward", .ParagraphBackward), ("paragraph_forward", .ParagraphForward), ("matching_bracket", .MatchingBracket),
+]
+
+priv const SHAPES: [(str, CopyShape); 3] = [("char", .Char), ("line", .Line), ("block", .Block)]
+
+priv const WAYS: [(str, bool); 2] = [("forward", true), ("backward", false)]
+
+priv const AGAINST: [(str, bool); 2] = [("same", false), ("opposite", true)]
+
+priv const MOST_TIMES: i64 = 9999
+
+fn CopyAction.arguments(action: CopyAction) -> Vec<Argument> {
+    match action {
+        .Move => [
+            Argument { name: "to", kind: .OneOf(words_of(MOTIONS)), needed: true },
+            Argument { name: "count", kind: .WholeFrom(1), about: "How many times. The default is the count typed before it, or 1." },
+            Argument { name: "select", kind: .Flag, about: "Start to select when nothing is selected. The default is false." },
+        ],
+        .Select => [Argument { name: "mode", kind: .OneOf(words_of(SHAPES)), needed: true }],
+        .Yank => [
+            Argument { name: "lines", kind: .Flag, about: "When nothing is selected, wait for the key once more and copy the line. The default is to leave." },
+        ],
+        .Search => [Argument { name: "direction", kind: .OneOf(words_of(WAYS)), needed: true }],
+        .SearchAgain | .FindLetterAgain => [Argument { name: "direction", kind: .OneOf(words_of(AGAINST)), needed: true }],
+        .FindLetter => [
+            Argument { name: "direction", kind: .OneOf(words_of(WAYS)), needed: true },
+            Argument { name: "till", kind: .Flag, about: "Stop one character before it. The default is false." },
+        ],
+        .Count => [Argument { name: "digit", kind: .WholeFrom(0), needed: true, about: "From 0 to 9." }],
+    }
+}
+
+fn CopyAction.read(action: CopyAction, mut r: Reader) -> CopyCommand {
+    match action {
+        .Move => {
+            let count: Option<u64> = if r.given("count") is .Some(_) {
+                .Some(r.whole("count", "a whole number from 1 to $MOST_TIMES") { n => n >= 1 && n <= MOST_TIMES }.to_u64())
+            } else { .None }
+            .Move { to: r.choice("to", MOTIONS), count, select: r.optional_flag("select") ?? false }
+        },
+        .Select => .Select { shape: r.choice("mode", SHAPES) },
+        .Yank => .Yank { or_lines: r.optional_flag("lines") ?? false },
+        .Search => .Search { forward: r.choice("direction", WAYS) },
+        .SearchAgain => .SearchAgain { against: r.choice("direction", AGAINST) },
+        .FindLetter => .FindLetter { forward: r.choice("direction", WAYS), till: r.optional_flag("till") ?? false },
+        .FindLetterAgain => .FindLetterAgain { against: r.choice("direction", AGAINST) },
+        .Count => .AddToCount { digit: r.whole("digit", "a whole number from 0 to 9", { n => n >= 0 && n <= 9 }).to_u64() },
+    }
+}
+
+fn CopyCommand.title(command: CopyCommand) -> Option<str> {
+    match command {
+        .Move { to, count, select } => {
+            let title = match to {
+                .ScrollUp => "Scroll Up a Line",
+                .ScrollDown => "Scroll Down a Line",
+                .HalfPageUp | .HalfPageDown | .PageUp | .PageDown => "${if select { "Select" } else { "Move" }} ${to.title()}",
+                _ => "${if select { "Select to" } else { "Move to" }} ${to.title()}",
+            }
+            if count is .Some(times) { title.push(", $times ${if times == 1 { "Time" } else { "Times" }}") }
+            .Some(title)
+        },
+        .Select { shape } => .Some(match shape {
+            .Char => "Select Characters",
+            .Line => "Select Lines",
+            .Block => "Select a Block",
+        }),
+        .Yank { or_lines: true } => .Some("Copy Selection, or the Line When Pressed Twice"),
+        .Search { forward } => .Some(if forward { "Search Forward" } else { "Search Backward" }),
+        .SearchAgain { against } => .Some(if against { "Previous Match" } else { "Next Match" }),
+        .FindLetter { forward, till } => {
+            let title = if forward { "Find Character Forward" } else { "Find Character Backward" }
+            if till { title.push(", Stop Before It") }
+            .Some(title)
+        },
+        .FindLetterAgain { against } => .Some(if against { "Find Character Again, Other Way" } else { "Find Character Again" }),
+        .AddToCount { digit: 0 } => .Some("Add 0 to the Count, or Move to Line Start"),
+        .AddToCount { digit } => .Some("Add $digit to the Count"),
+        .Yank { or_lines: false } | .SwapEnds | .YankLines | .YankToLineEnd => .None,
+    }
+}
+
+priv fn CopyMotion.title(to: CopyMotion) -> str {
+    match to {
+        .Left => "the Left",
+        .Right => "the Right",
+        .Up => "the Line Above",
+        .Down => "the Line Below",
+        .WordForward => "Next Word",
+        .WordBackward => "Previous Word",
+        .WordEnd => "End of Word",
+        .BigWordForward => "Next Word Between Spaces",
+        .BigWordBackward => "Previous Word Between Spaces",
+        .BigWordEnd => "End of Word Between Spaces",
+        .LineStart => "Line Start",
+        .LineFirstNonBlank => "First Character of the Line",
+        .LineEnd => "Line End",
+        .ScreenTop => "Top of the Screen",
+        .ScreenMiddle => "Middle of the Screen",
+        .ScreenBottom => "Bottom of the Screen",
+        .HalfPageUp => "Half a Page Up",
+        .HalfPageDown => "Half a Page Down",
+        .PageUp => "a Page Up",
+        .PageDown => "a Page Down",
+        .ScrollUp => "the Line Above",
+        .ScrollDown => "the Line Below",
+        .HistoryTop => "the Top",
+        .HistoryBottom => "the Bottom",
+        .ParagraphBackward => "Previous Paragraph",
+        .ParagraphForward => "Next Paragraph",
+        .MatchingBracket => "Matching Bracket",
+    }
+}
+
+priv const MOVES: [(str, str); 27] = [
+    ("h left backspace", "left"),
+    ("l right space", "right"),
+    ("k up", "up"),
+    ("j down", "down"),
+    ("w", "word_forward"),
+    ("b", "word_backward"),
+    ("e", "word_end"),
+    ("shift+w", "big_word_forward"),
+    ("shift+b", "big_word_backward"),
+    ("shift+e", "big_word_end"),
+    ("home", "line_start"),
+    ("shift+6", "line_first_non_blank"),
+    ("shift+4 end", "line_end"),
+    ("shift+h", "screen_top"),
+    ("shift+m", "screen_middle"),
+    ("shift+l", "screen_bottom"),
+    ("ctrl+u", "half_page_up"),
+    ("ctrl+d", "half_page_down"),
+    ("ctrl+b pageup", "page_up"),
+    ("ctrl+f pagedown", "page_down"),
+    ("ctrl+y", "scroll_up"),
+    ("ctrl+e", "scroll_down"),
+    ("g", "history_top"),
+    ("shift+g", "history_bottom"),
+    ("shift+[", "paragraph_backward"),
+    ("shift+]", "paragraph_forward"),
+    ("shift+5", "matching_bracket"),
+]
+
+priv const SELECTING_MOVES: [(str, str); 12] = [
+    ("shift+left", "left"),
+    ("shift+right", "right"),
+    ("shift+up", "up"),
+    ("shift+down", "down"),
+    ("alt+shift+left", "word_backward"),
+    ("alt+shift+right", "word_end"),
+    ("shift+home", "line_start"),
+    ("shift+end", "line_end"),
+    ("shift+pageup", "page_up"),
+    ("shift+pagedown", "page_down"),
+    ("alt+shift+up", "history_top"),
+    ("alt+shift+down", "history_bottom"),
+]
+
+priv const OTHERS: [(str, str, str); 18] = [
+    ("v", "pane.copy_mode.select", "{\"mode\":\"char\"}"),
+    ("shift+v", "pane.copy_mode.select", "{\"mode\":\"line\"}"),
+    ("ctrl+v", "pane.copy_mode.select", "{\"mode\":\"block\"}"),
+    ("o", "pane.copy_mode.swap_ends", "{}"),
+    ("y", "pane.copy_mode.yank", "{\"lines\":true}"),
+    ("enter", "pane.copy_mode.yank", "{}"),
+    ("shift+y", "pane.copy_mode.yank_lines", "{}"),
+    ("shift+d", "pane.copy_mode.copy_to_line_end", "{}"),
+    ("/", "pane.copy_mode.search", "{\"direction\":\"forward\"}"),
+    ("shift+/", "pane.copy_mode.search", "{\"direction\":\"backward\"}"),
+    ("n", "pane.copy_mode.search_again", "{\"direction\":\"same\"}"),
+    ("shift+n", "pane.copy_mode.search_again", "{\"direction\":\"opposite\"}"),
+    ("f", "pane.copy_mode.find", "{\"direction\":\"forward\"}"),
+    ("shift+f", "pane.copy_mode.find", "{\"direction\":\"backward\"}"),
+    ("t", "pane.copy_mode.find", "{\"direction\":\"forward\",\"till\":true}"),
+    ("shift+t", "pane.copy_mode.find", "{\"direction\":\"backward\",\"till\":true}"),
+    (";", "pane.copy_mode.find_again", "{\"direction\":\"same\"}"),
+    (",", "pane.copy_mode.find_again", "{\"direction\":\"opposite\"}"),
+]
+
+priv fn in_copy_mode(key: str, action: str, args: str) -> rex.wire.Binding {
+    rex.wire.Binding { keys: [key.clone()], action: action.clone(), args: args.clone(), mode: .Some(COPY_MODE.clone()) }
+}
+
+fn copy_mode_bindings() -> Vec<rex.wire.Binding> {
+    let bindings: Vec<rex.wire.Binding> = []
+    for (keys, to) in MOVES {
+        for key in keys.split(" ") { bindings.push(in_copy_mode(key, "pane.copy_mode.move", "{\"to\":\"$to\"}")) }
+    }
+    for (key, to) in SELECTING_MOVES { bindings.push(in_copy_mode(key, "pane.copy_mode.move", "{\"to\":\"$to\",\"select\":true}")) }
+    for (key, action, args) in OTHERS { bindings.push(in_copy_mode(key, action, args)) }
+    for digit in 0..10u64 { bindings.push(in_copy_mode("$digit", "pane.copy_mode.count", "{\"digit\":$digit}")) }
+    bindings.push(in_copy_mode("q", "pane.copy_mode.exit", "{}"))
+    bindings
+}

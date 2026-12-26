@@ -109,9 +109,9 @@ Much of what Rex 1.0.1 for the Mac does works here too. These are the larger gap
 - hosts over HTTPS or SSH, which are left out on purpose
 - managing the server: updates, pairing, Tailscale. Use the `rex` command.
 - about half of the Mac's settings, and an editor for themes
-- smooth scrolling, Sixel images, and changing the keys of copy mode
+- smooth scrolling and Sixel images
 - tabs below or on the right, and moving a tab into a window of its own
-- sounds, and a notification for the bell
+- choosing the sounds
 - sending folders to other hosts, and downloading a file by its path
 - animations, touchpad gestures and screen readers
 

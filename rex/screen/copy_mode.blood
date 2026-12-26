@@ -1,10 +1,7 @@
 namespace rex.screen
 
 @derive(Copy, Eq, Show)
-priv enum Shape { Char, Line, Block }
-
-@derive(Copy, Eq, Show)
-struct Mark { at: Place, shape: Shape }
+struct Mark { at: Place, shape: rex.keys.CopyShape }
 
 @derive(Eq, Show)
 struct CopyMode {
@@ -18,10 +15,10 @@ struct CopyMode {
 }
 
 @derive(Copy, Eq, Show)
-priv enum Waiting { Nothing, LetterFind { forward: bool, beside: bool }, YankLines }
+priv enum Waiting { Nothing, LetterFind { forward: bool, till: bool }, YankLines }
 
 @derive(Copy, Eq, Show)
-enum CopyStep { Moved, Unused, Leave, Yank(vt.Selection), Find { forward: bool }, NextMatch { against: bool } }
+enum CopyStep { Moved, Leave, Yank(vt.Selection), Find { forward: bool }, NextMatch { against: bool } }
 
 priv const LINE_END: u64 = std.u64.MAX
 priv const MAX_COUNT: u64 = 9999
@@ -85,35 +82,21 @@ fn CopyMode.shown_cursor(m: CopyMode, top: u64, rows: u64) -> vt.CursorSnapshot 
     .Visible { row: m.cursor.row - top, col: m.cursor.col, shape: .Block, blink: false }
 }
 
-fn CopyMode.key(mut m: CopyMode, press: rex.keys.Press, term: vt.Terminal) -> CopyStep {
-    if press.repeat && ignores_repeat(press) { return .Moved }
-    let waiting = std.mem.replace(mut m.waiting, Waiting.Nothing)
-    let chorded = press.mods.cmd || press.mods.ctrl || press.mods.alt
-    if (press.key == .Escape && !chorded) || press.chord() == CTRL_C { return m.escape(waiting) }
-    if waiting is .LetterFind { forward, beside } && !chorded {
-        let .Some(letter) = typed_letter(press) else { return .Moved }
-        m.go_to_letter(LetterFind { letter, forward, beside }, false, term)
-        return .Moved
-    }
-    if m.takes_digit(press) { return .Moved }
-    let count = m.count
-    m.count = 0
-    if chorded { return m.chord_key(press, count, term) }
-    if waiting == .YankLines && command_letter(press) == .Some('y') { return m.yank_lines(std.num.max(count, 1), term) }
-    match press.key {
-        .Char(_) => match command_letter(press) { .Some(letter) => m.letter_key(letter, count, term), .None => .Unused },
-        .Enter => m.yank_selection(),
-        _ => m.named_key(press, count, term),
-    }
-}
+fn CopyMode.awaits_letter(m: CopyMode) -> bool { m.waiting is .LetterFind { .. } }
 
-priv fn CopyMode.escape(mut m: CopyMode, waiting: Waiting) -> CopyStep {
-    if waiting != .Nothing || m.count > 0 {
-        m.count = 0
+fn CopyMode.take_key(mut m: CopyMode, press: rex.keys.Press, term: vt.Terminal) -> CopyStep {
+    let waiting = std.mem.replace(mut m.waiting, Waiting.Nothing)
+    let count = std.mem.take(mut m.count)
+    let chorded = press.mods.cmd || press.mods.ctrl || press.mods.alt
+    if (press.key == .Escape && !chorded) || press.chord() == CTRL_C {
+        if waiting != .Nothing || count > 0 { return .Moved }
+        if m.mark is .None { return .Leave }
+        m.mark = .None
         return .Moved
     }
-    if m.mark is .None { return .Leave }
-    m.mark = .None
+    if waiting is .LetterFind { forward, till } && !chorded && typed_letter(press) is .Some(letter) {
+        m.go_to_letter(LetterFind { letter, forward, beside: till }, false, term)
+    }
     .Moved
 }
 
@@ -125,132 +108,80 @@ priv fn typed_letter(press: rex.keys.Press) -> Option<u32> {
     }
 }
 
-priv fn command_letter(press: rex.keys.Press) -> Option<u32> {
-    let letter = typed_letter(press)?
-    if letter < 0x250 { .Some(letter) } else { typed_letter(rex.keys.Press.from_chord(press.chord())) }
-}
-
-priv fn ignores_repeat(press: rex.keys.Press) -> bool {
-    if press.key is .Escape | .Enter { return true }
-    if press.mods.ctrl { return press.chord() == CTRL_C || press.chord().key == .Char('v') }
-    match command_letter(press) ?? 0 {
-        'v' | 'V' | 'o' | 'y' | 'Y' | 'D' | '/' | '?' | 'q' => true,
-        _ => false,
-    }
-}
-
-priv fn CopyMode.takes_digit(mut m: CopyMode, press: rex.keys.Press) -> bool {
-    if press.mods.ctrl || press.mods.alt || press.mods.cmd { return false }
-    let .Char(c) = press.key else { return false }
-    if c < '0' || c > '9' || (c == '0' && m.count == 0) { return false }
-    m.count = std.num.min(m.count * 10 + (c - '0').to_u64(), MAX_COUNT)
-    true
-}
-
-priv fn CopyMode.letter_key(mut m: CopyMode, letter: u32, count: u64, term: vt.Terminal) -> CopyStep {
-    let times = std.num.max(count, 1)
-    match letter {
-        'h' => m.left(times, term),
-        'l' | ' ' => m.right(times, term),
-        'k' => m.up(times, term),
-        'j' => m.down(times, term),
-        'w' => m.repeat(times, term) { p => word_forward(term, p, false) },
-        'W' => m.repeat(times, term) { p => word_forward(term, p, true) },
-        'b' => m.repeat(times, term) { p => word_back(term, p, false) },
-        'B' => m.repeat(times, term) { p => word_back(term, p, true) },
-        'e' => m.repeat(times, term) { p => word_end(term, p, false) },
-        'E' => m.repeat(times, term) { p => word_end(term, p, true) },
-        '{' => m.repeat(times, term) { p => paragraph_back(term, p) },
-        '}' => m.repeat(times, term) { p => paragraph_forward(term, p) },
-        '0' => m.go(Place { row: m.cursor.row, col: 0 }, term),
-        '^' => m.go(Place { row: m.cursor.row, col: first_written_col(term, m.cursor.row) }, term),
-        '$' => m.to_line_end(times, term),
-        'g' => m.go(Place { row: count.saturating_sub(1), col: 0 }, term),
-        'G' => m.go(Place { row: if count > 0 { count - 1 } else { term.total_rows() - 1 }, col: 0 }, term),
-        'H' => m.to_row(m.top + std.num.min(times, term.rows()) - 1, term),
-        'M' => m.to_row(m.top + (term.rows() - 1) / 2, term),
-        'L' => m.to_row(m.top + term.rows() - std.num.min(times, term.rows()), term),
-        '%' => if matching_bracket(term, m.cursor) is .Some(at) { m.go(at, term) },
-        'f' => m.waiting = .LetterFind { forward: true, beside: false },
-        'F' => m.waiting = .LetterFind { forward: false, beside: false },
-        't' => m.waiting = .LetterFind { forward: true, beside: true },
-        'T' => m.waiting = .LetterFind { forward: false, beside: true },
-        ';' | ',' => if m.last_find is .Some(last) {
-            for _ in 0..times { m.go_to_letter(LetterFind { forward: last.forward == (letter == ';'), ..last }, true, term) }
-            m.last_find = .Some(last)
+fn CopyMode.run(mut m: CopyMode, command: rex.keys.CopyCommand, term: vt.Terminal) -> CopyStep {
+    let waiting = std.mem.replace(mut m.waiting, Waiting.Nothing)
+    let count = std.mem.take(mut m.count)
+    match command {
+        .AddToCount { digit } => if digit == 0 && count == 0 { m.move_to(.LineStart, 0, term) } else {
+            m.count = std.num.min(count * 10 + digit, MAX_COUNT)
         },
-        'v' => m.toggle(.Char, term),
-        'V' => m.toggle(.Line, term),
-        'o' => if m.mark is .Some(mark) {
+        .Move { to, count: given, select } => {
+            if select && m.mark is .None { m.mark = .Some(Mark { at: m.cursor, shape: .Char }) }
+            let selects_all = select && to == .HistoryBottom
+            m.move_to(to, given ?? count, term)
+            if selects_all && (given ?? count) == 0 { m.to_line_end(1, term) }
+        },
+        .Select { shape } => m.toggle(shape, term),
+        .SwapEnds => if m.mark is .Some(mark) {
             m.mark = .Some(Mark { at: m.cursor, shape: mark.shape })
             m.go(mark.at, term)
         },
-        'y' => {
-            if m.mark is .Some(_) { return m.yank_selection() }
+        .Yank { or_lines } => {
+            if m.selection() is .Some(selection) { return .Yank(selection) }
+            if !or_lines { return .Leave }
+            if waiting == .YankLines { return m.yank_lines(count, term) }
             m.waiting = .YankLines
             m.count = count
         },
-        'Y' => return m.yank_lines(times, term),
-        'D' => {
+        .YankLines => return m.yank_lines(count, term),
+        .YankToLineEnd => {
             let end = Place { row: m.cursor.row, col: last_written_col(term, m.cursor.row) }
             return .Yank(selection_between(m.cursor, end, .Char))
         },
-        '/' => return .Find { forward: true },
-        '?' => return .Find { forward: false },
-        'n' => return .NextMatch { against: false },
-        'N' => return .NextMatch { against: true },
-        'q' => return .Leave,
-        _ => return .Unused,
+        .Search { forward } => return .Find { forward },
+        .SearchAgain { against } => return .NextMatch { against },
+        .FindLetter { forward, till } => m.waiting = .LetterFind { forward, till },
+        .FindLetterAgain { against } => if m.last_find is .Some(last) {
+            for _ in 0..std.num.max(count, 1) { m.go_to_letter(LetterFind { forward: last.forward != against, ..last }, true, term) }
+            m.last_find = .Some(last)
+        },
     }
     .Moved
 }
 
-priv fn CopyMode.named_key(mut m: CopyMode, press: rex.keys.Press, count: u64, term: vt.Terminal) -> CopyStep {
+/// A `count` of 0 is none, which is not 1 for going to a line by its number.
+priv fn CopyMode.move_to(mut m: CopyMode, to: rex.keys.CopyMotion, count: u64, term: vt.Terminal) {
     let times = std.num.max(count, 1)
-    let selects = press.key is .Left | .Right | .Up | .Down | .Home | .End | .PageUp | .PageDown
-    if selects && press.mods.shift { m.start_selecting() }
-    match press.key {
-        .Left | .Backspace => m.left(times, term),
-        .Right | .Space => m.right(times, term),
+    let half = std.num.max(term.rows() / 2, 1)
+    match to {
+        .Left => m.left(times, term),
+        .Right => m.right(times, term),
         .Up => m.up(times, term),
         .Down => m.down(times, term),
-        .Home => m.go(Place { row: m.cursor.row, col: 0 }, term),
-        .End => m.to_line_end(times, term),
+        .WordForward => m.repeat(times, term) { p => word_forward(term, p, false) },
+        .BigWordForward => m.repeat(times, term) { p => word_forward(term, p, true) },
+        .WordBackward => m.repeat(times, term) { p => word_back(term, p, false) },
+        .BigWordBackward => m.repeat(times, term) { p => word_back(term, p, true) },
+        .WordEnd => m.repeat(times, term) { p => word_end(term, p, false) },
+        .BigWordEnd => m.repeat(times, term) { p => word_end(term, p, true) },
+        .LineStart => m.go(Place { row: m.cursor.row, col: 0 }, term),
+        .LineFirstNonBlank => m.go(Place { row: m.cursor.row, col: first_written_col(term, m.cursor.row) }, term),
+        .LineEnd => m.to_line_end(times, term),
+        .ScreenTop => m.to_row(m.top + std.num.min(times, term.rows()) - 1, term),
+        .ScreenMiddle => m.to_row(m.top + (term.rows() - 1) / 2, term),
+        .ScreenBottom => m.to_row(m.top + term.rows() - std.num.min(times, term.rows()), term),
+        .HalfPageUp => m.page(0 - (half * times).to_i64(), term),
+        .HalfPageDown => m.page((half * times).to_i64(), term),
         .PageUp => m.page(0 - page_rows(times, term), term),
         .PageDown => m.page(page_rows(times, term), term),
-        _ => return .Unused,
+        .ScrollUp => m.scroll(0 - times.to_i64(), term),
+        .ScrollDown => m.scroll(times.to_i64(), term),
+        .HistoryTop => m.go(Place { row: times - 1, col: 0 }, term),
+        .HistoryBottom => m.go(Place { row: if count > 0 { count - 1 } else { term.total_rows() - 1 }, col: 0 }, term),
+        .ParagraphBackward => m.repeat(times, term) { p => paragraph_back(term, p) },
+        .ParagraphForward => m.repeat(times, term) { p => paragraph_forward(term, p) },
+        .MatchingBracket => if matching_bracket(term, m.cursor) is .Some(at) { m.go(at, term) },
     }
-    .Moved
-}
-
-priv fn CopyMode.chord_key(mut m: CopyMode, press: rex.keys.Press, count: u64, term: vt.Terminal) -> CopyStep {
-    let times = std.num.max(count, 1)
-    let mods = press.mods
-    if mods.ctrl && !mods.alt && !mods.cmd && !mods.shift {
-        let .Char(c) = press.chord().key else { return .Unused }
-        let half = std.num.max(term.rows() / 2, 1)
-        match c {
-            'u' => m.page(0 - (half * times).to_i64(), term),
-            'd' => m.page((half * times).to_i64(), term),
-            'b' => m.page(0 - page_rows(times, term), term),
-            'f' => m.page(page_rows(times, term), term),
-            'y' => m.scroll(0 - times.to_i64(), term),
-            'e' => m.scroll(times.to_i64(), term),
-            'v' => m.toggle(.Block, term),
-            _ => return .Unused,
-        }
-        return .Moved
-    }
-    if !mods.shift || !mods.alt || mods.cmd || mods.ctrl || !(press.key is .Left | .Right | .Up | .Down) { return .Unused }
-    m.start_selecting()
-    let last_row = term.total_rows() - 1
-    match press.key {
-        .Left => m.repeat(times, term) { p => word_back(term, p, false) },
-        .Right => m.repeat(times, term) { p => word_end(term, p, false) },
-        .Up => m.go(Place { row: 0, col: 0 }, term),
-        _ => m.go(Place { row: last_row, col: last_written_col(term, last_row) }, term),
-    }
-    .Moved
 }
 
 fn CopyMode.go(mut m: CopyMode, to: Place, term: vt.Terminal) {
@@ -319,11 +250,7 @@ priv fn CopyMode.go_to_letter(mut m: CopyMode, find: LetterFind, again: bool, te
     if find_letter(term, m.cursor, find, again) is .Some(at) { m.go(at, term) }
 }
 
-priv fn CopyMode.start_selecting(mut m: CopyMode) {
-    if m.mark is .None { m.mark = .Some(Mark { at: m.cursor, shape: .Char }) }
-}
-
-priv fn CopyMode.toggle(mut m: CopyMode, shape: Shape, term: vt.Terminal) {
+priv fn CopyMode.toggle(mut m: CopyMode, shape: rex.keys.CopyShape, term: vt.Terminal) {
     m.mark = match m.mark {
         .Some(mark) => if mark.shape == shape { .None } else { .Some(Mark { at: mark.at, shape }) },
         .None => .Some(Mark { at: m.cursor, shape }),
@@ -331,11 +258,7 @@ priv fn CopyMode.toggle(mut m: CopyMode, shape: Shape, term: vt.Terminal) {
     m.clamp(term)
 }
 
-priv fn CopyMode.yank_selection(m: CopyMode) -> CopyStep {
-    match m.selection() { .Some(selection) => .Yank(selection), .None => .Leave }
-}
-
 priv fn CopyMode.yank_lines(m: CopyMode, count: u64, term: vt.Terminal) -> CopyStep {
-    let row = std.num.min(m.cursor.row + count - 1, term.total_rows() - 1)
+    let row = std.num.min(m.cursor.row + std.num.max(count, 1) - 1, term.total_rows() - 1)
     .Yank(selection_between(m.cursor, Place { row, col: 0 }, .Line))
 }

@@ -1,0 +1,100 @@
+namespace rex.keys
+
+const COPYING: Context = Context { copying: true, keeps_keys: true }
+
+priv fn moving(to: CopyMotion) -> Outcome { .Perform { command: .InCopyMode(.Move { to, count: .None, select: false }) } }
+
+test "the keys of copy mode are shortcuts that can be changed, taken away and added to" {
+    let own = rex.wire.KeyLayer {
+        name: "config.toml",
+        bindings: [
+            in_mode("copy", "j", "pane.copy_mode.move", "{\"to\":\"half_page_down\"}"),
+            in_mode("copy", "z>t", "pane.copy_mode.move", "{\"to\":\"screen_top\"}"),
+            in_mode("copy", "x", "tidy_up", "{}"),
+            in_mode("copy", "escape", "pane.zoom", "{}"),
+        ],
+        removals: [rex.wire.Removal { keys: ["w"], mode: .Some("copy") }],
+    }
+    let keymap = resolve_locally([linux_defaults()], [own])
+    keymap.actions = [server_action("tidy_up", .Lua)]
+    let table = Table.build(keymap)
+    let m = Matcher.new()
+    assert tap_in(mut m, table, "j", COPYING) == moving(.HalfPageDown)
+    assert tap_in(mut m, table, "k", COPYING) == moving(.Up)
+    assert tap_in(mut m, table, "w", COPYING) == .Consumed
+    assert tap_in(mut m, table, "x", COPYING) is .Invoke { .. }
+    assert tap_in(mut m, table, "escape", COPYING) == .Perform { command: .ZoomPane }
+    assert tap_in(mut m, table, "z", COPYING) == .Pending && m.hints(table)[0].key == "T"
+    assert tap_in(mut m, table, "t", COPYING) == moving(.ScreenTop)
+    assert tap_in(mut m, table, "s", COPYING) == .Kept
+    for keys in ["j", "k", "w", "x", "escape", "z"] { assert tap(mut m, table, keys) == .Forward { prefix: [] } }
+}
+
+test "keys of copy mode come before the same keys outside it, and after those of a mode that is on" {
+    let table = Table.build(keymap_of([
+        in_mode("copy", "ctrl+u", "pane.copy_mode.move", "{\"to\":\"half_page_up\"}"),
+        in_mode("resize", "ctrl+u", "pane.balance", "{}"),
+        bound("ctrl+u", "pane.zoom"),
+        bound("ctrl+t", "client.tab.new"),
+    ]))
+    let m = Matcher.new()
+    assert tap(mut m, table, "ctrl+u") == .Perform { command: .ZoomPane }
+    assert tap_in(mut m, table, "ctrl+u", COPYING) == moving(.HalfPageUp)
+    assert tap_in(mut m, table, "ctrl+t", COPYING) == .Perform { command: .NewTab }
+    m.enter(table, "resize", false)?
+    assert tap_in(mut m, table, "ctrl+u", COPYING) == .Perform { command: .BalancePanes }
+}
+
+test "an exclusive copy mode leaves the shortcuts outside it alone, and Escape still takes back" {
+    let keymap = keymap_of([in_mode("copy", "j", "pane.copy_mode.move", "{\"to\":\"down\"}"), bound("ctrl+t", "client.tab.new")])
+    keymap.modes = [mode_of("copy", true, [])]
+    let table = Table.build(keymap)
+    let m = Matcher.new()
+    for keys in ["ctrl+t", "escape", "ctrl+c"] { assert tap_in(mut m, table, keys, COPYING) == .Kept }
+    assert tap_in(mut m, table, "j", COPYING) == moving(.Down)
+    assert tap(mut m, table, "ctrl+t") == .Perform { command: .NewTab }
+}
+
+test "a held Escape takes back one thing" {
+    let table = Table.build(resolve_locally([linux_defaults()], []))
+    let m = Matcher.new()
+    assert tap_in(mut m, table, "escape", COPYING) == .Kept
+    for context in [COPYING, Context {}] {
+        assert m.press(table, Press { key: .Escape, repeat: true }, context) { _ => true } == .Consumed
+    }
+}
+
+priv fn typing(c: u32, name: str, unshifted: u32, shift: bool = false) -> Press {
+    Press { key: .Char(c), mods: Mods { shift }, physical: .Some(PhysicalKey { name: name.clone(), unshifted }) }
+}
+
+test "copy mode knows its keys by the character, wherever a keyboard has it" {
+    let table = Table.build(resolve_locally([linux_defaults()], []))
+    let m = Matcher.new()
+    for (press, wanted) in [
+        (typing('{', "digit_7", '7'), moving(.ParagraphBackward)),
+        (typing('$', "bracket_right", '$'), moving(.LineEnd)),
+        (typing('/', "digit_7", '7', true), Outcome.Perform { command: .InCopyMode(.Search { forward: true }) }),
+        (typing('7', "digit_7", 0xe8, true), .Perform { command: .InCopyMode(.AddToCount { digit: 7 }) }),
+        (typing('G', "key_g", 'g'), moving(.HistoryBottom)),
+        (typing(0x43e, "key_j", 0x43e), moving(.Down)),
+    ] {
+        assert m.press(table, press, COPYING) { _ => true } == wanted
+    }
+    assert m.press(table, typing('$', "bracket_right", '$'), Context {}) { _ => true } == .Forward { prefix: [] }
+}
+
+test "what the actions of copy mode take" {
+    assert Command.parse("pane.copy_mode.move", "{\"to\":\"down\",\"count\":5,\"select\":true}")
+        == .Some(.InCopyMode(.Move { to: .Down, count: .Some(5), select: true }))
+    assert Command.parse("pane.copy_mode.yank", "{}") == .Some(.InCopyMode(.Yank { or_lines: false }))
+    assert Command.parse("pane.copy_mode.find", "{\"direction\":\"forward\",\"till\":true}")
+        == .Some(.InCopyMode(.FindLetter { forward: true, till: true }))
+    for (action, args) in [
+        ("move", "{}"), ("move", "{\"to\":\"away\"}"), ("move", "{\"to\":\"down\",\"count\":0}"), ("move", "{\"to\":\"down\",\"count\":10000}"),
+        ("move", "{\"to\":\"down\",\"select\":1}"), ("select", "{\"mode\":\"word\"}"), ("count", "{\"digit\":10}"), ("count", "{\"digit\":-1}"),
+        ("search", "{\"direction\":\"same\"}"), ("search_again", "{\"direction\":\"forward\"}"), ("swap_ends", "{\"to\":\"left\"}"),
+    ] {
+        assert Command.parse("pane.copy_mode.$action", args).is_none()
+    }
+}

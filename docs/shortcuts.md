@@ -1,7 +1,7 @@
 # Shortcuts
 
 This page says how to bind, change and free keys, and which shortcut wins when several places bind the same ones. The
-last section lists all shortcuts that rex-blood has by itself.
+last two sections list all shortcuts that rex-blood has by itself.
 
 - [In the config](#in-the-config)
 - [Changing a shortcut in the app](#changing-a-shortcut-in-the-app)
@@ -9,6 +9,7 @@ last section lists all shortcuts that rex-blood has by itself.
 - [What another host's config can't do](#what-another-hosts-config-cant-do)
 - [Changing a setting with a shortcut](#changing-a-setting-with-a-shortcut)
 - [rex-blood's own shortcuts](#rex-bloods-own-shortcuts)
+- [The keys of copy mode](#the-keys-of-copy-mode)
 
 The examples are for `config.toml`. [config-lua.md](config-lua.md#what-to-write) shows the same in Lua. "Rex config"
 means Rex's own `init.lua`, which a Rex server reads.
@@ -49,7 +50,7 @@ action = "session.switch"
 - A removal frees the keys from rex-blood's own shortcuts and from those of the Rex config. With an `action` it frees
   them from that action only. It never touches your own `bindings`, so to replace a shortcut, remove the keys and bind
   them again.
-- `replace_defaults = true` starts without any of rex-blood's own shortcuts.
+- `replace_defaults = true` starts without any of rex-blood's own shortcuts, except the keys of copy mode.
 
 ## Changing a shortcut in the app
 
@@ -264,3 +265,93 @@ You can write the keys in `config.toml` as they are here, or in lower case, with
 Two of the official actions have no shortcut of their own here. `client.toolbar.reveal` hides the toolbar, and
 `client.pane_header.reveal` the headers of the panes. While those are hidden, they show the toolbar, or the header of
 the focused pane, over the panes for three seconds, and longer while the pointer is on it.
+
+## The keys of copy mode
+
+They are shortcuts in the mode `copy`, which is on while copy mode is. Change them in Settings, in Rex's `init.lua` as
+`copy/KEY`, or in the config:
+
+```toml
+[[shortcuts.bindings]]
+keys = "j"
+action = "pane.copy_mode.move"
+args = { to = "down", count = 5 }
+mode = "copy"
+```
+
+- A number typed before a motion repeats it. `count` in `args` comes before that number.
+- Escape and `Ctrl+C` take back one thing at a time: the number or a started command, then the selection, then copy mode
+  itself. They need no entry here, and one of your own comes first.
+- The characters are found wherever your keyboard has them. `shift+4`, for example, is `$` on any keyboard.
+- Outside copy mode these actions do nothing.
+
+| Keys | What it does | Action |
+|---|---|---|
+| `H`, `Left`, `Backspace` | Move to the Left | `pane.copy_mode.move` with `args = { to = "left" }` |
+| `L`, `Right`, `Space` | Move to the Right | `pane.copy_mode.move` with `args = { to = "right" }` |
+| `K`, `Up` | Move to the Line Above | `pane.copy_mode.move` with `args = { to = "up" }` |
+| `J`, `Down` | Move to the Line Below | `pane.copy_mode.move` with `args = { to = "down" }` |
+| `W` | Move to Next Word | `pane.copy_mode.move` with `args = { to = "word_forward" }` |
+| `B` | Move to Previous Word | `pane.copy_mode.move` with `args = { to = "word_backward" }` |
+| `E` | Move to End of Word | `pane.copy_mode.move` with `args = { to = "word_end" }` |
+| `Shift+W` | Move to Next Word Between Spaces | `pane.copy_mode.move` with `args = { to = "big_word_forward" }` |
+| `Shift+B` | Move to Previous Word Between Spaces | `pane.copy_mode.move` with `args = { to = "big_word_backward" }` |
+| `Shift+E` | Move to End of Word Between Spaces | `pane.copy_mode.move` with `args = { to = "big_word_end" }` |
+| `Home` | Move to Line Start | `pane.copy_mode.move` with `args = { to = "line_start" }` |
+| `Shift+6` | Move to First Character of the Line | `pane.copy_mode.move` with `args = { to = "line_first_non_blank" }` |
+| `Shift+4`, `End` | Move to Line End | `pane.copy_mode.move` with `args = { to = "line_end" }` |
+| `Shift+H` | Move to Top of the Screen | `pane.copy_mode.move` with `args = { to = "screen_top" }` |
+| `Shift+M` | Move to Middle of the Screen | `pane.copy_mode.move` with `args = { to = "screen_middle" }` |
+| `Shift+L` | Move to Bottom of the Screen | `pane.copy_mode.move` with `args = { to = "screen_bottom" }` |
+| `Ctrl+U` | Move Half a Page Up | `pane.copy_mode.move` with `args = { to = "half_page_up" }` |
+| `Ctrl+D` | Move Half a Page Down | `pane.copy_mode.move` with `args = { to = "half_page_down" }` |
+| `Ctrl+B`, `PageUp` | Move a Page Up | `pane.copy_mode.move` with `args = { to = "page_up" }` |
+| `Ctrl+F`, `PageDown` | Move a Page Down | `pane.copy_mode.move` with `args = { to = "page_down" }` |
+| `Ctrl+Y` | Scroll Up a Line | `pane.copy_mode.move` with `args = { to = "scroll_up" }` |
+| `Ctrl+E` | Scroll Down a Line | `pane.copy_mode.move` with `args = { to = "scroll_down" }` |
+| `G` | Move to the Top | `pane.copy_mode.move` with `args = { to = "history_top" }` |
+| `Shift+G` | Move to the Bottom | `pane.copy_mode.move` with `args = { to = "history_bottom" }` |
+| `Shift+[` | Move to Previous Paragraph | `pane.copy_mode.move` with `args = { to = "paragraph_backward" }` |
+| `Shift+]` | Move to Next Paragraph | `pane.copy_mode.move` with `args = { to = "paragraph_forward" }` |
+| `Shift+5` | Move to Matching Bracket | `pane.copy_mode.move` with `args = { to = "matching_bracket" }` |
+| `Shift+Left` | Select to the Left | `pane.copy_mode.move` with `args = { to = "left", select = true }` |
+| `Shift+Right` | Select to the Right | `pane.copy_mode.move` with `args = { to = "right", select = true }` |
+| `Shift+Up` | Select to the Line Above | `pane.copy_mode.move` with `args = { to = "up", select = true }` |
+| `Shift+Down` | Select to the Line Below | `pane.copy_mode.move` with `args = { to = "down", select = true }` |
+| `Alt+Shift+Left` | Select to Previous Word | `pane.copy_mode.move` with `args = { to = "word_backward", select = true }` |
+| `Alt+Shift+Right` | Select to End of Word | `pane.copy_mode.move` with `args = { to = "word_end", select = true }` |
+| `Shift+Home` | Select to Line Start | `pane.copy_mode.move` with `args = { to = "line_start", select = true }` |
+| `Shift+End` | Select to Line End | `pane.copy_mode.move` with `args = { to = "line_end", select = true }` |
+| `Shift+PageUp` | Select a Page Up | `pane.copy_mode.move` with `args = { to = "page_up", select = true }` |
+| `Shift+PageDown` | Select a Page Down | `pane.copy_mode.move` with `args = { to = "page_down", select = true }` |
+| `Alt+Shift+Up` | Select to the Top | `pane.copy_mode.move` with `args = { to = "history_top", select = true }` |
+| `Alt+Shift+Down` | Select to the Bottom | `pane.copy_mode.move` with `args = { to = "history_bottom", select = true }` |
+| `V` | Select Characters | `pane.copy_mode.select` with `args = { mode = "char" }` |
+| `Shift+V` | Select Lines | `pane.copy_mode.select` with `args = { mode = "line" }` |
+| `Ctrl+V` | Select a Block | `pane.copy_mode.select` with `args = { mode = "block" }` |
+| `O` | Swap Ends of Copy Mode Selection | `pane.copy_mode.swap_ends` |
+| `Y` | Copy Selection, or the Line When Pressed Twice | `pane.copy_mode.yank` with `args = { lines = true }` |
+| `Enter` | Copy Selection of Copy Mode | `pane.copy_mode.yank` |
+| `Shift+Y` | Copy Lines in Copy Mode | `pane.copy_mode.yank_lines` |
+| `Shift+D` | Copy to Line End in Copy Mode | `pane.copy_mode.copy_to_line_end` |
+| `/` | Search Forward | `pane.copy_mode.search` with `args = { direction = "forward" }` |
+| `Shift+/` | Search Backward | `pane.copy_mode.search` with `args = { direction = "backward" }` |
+| `N` | Next Match | `pane.copy_mode.search_again` with `args = { direction = "same" }` |
+| `Shift+N` | Previous Match | `pane.copy_mode.search_again` with `args = { direction = "opposite" }` |
+| `F` | Find Character Forward | `pane.copy_mode.find` with `args = { direction = "forward" }` |
+| `Shift+F` | Find Character Backward | `pane.copy_mode.find` with `args = { direction = "backward" }` |
+| `T` | Find Character Forward, Stop Before It | `pane.copy_mode.find` with `args = { direction = "forward", till = true }` |
+| `Shift+T` | Find Character Backward, Stop Before It | `pane.copy_mode.find` with `args = { direction = "backward", till = true }` |
+| `;` | Find Character Again | `pane.copy_mode.find_again` with `args = { direction = "same" }` |
+| `,` | Find Character Again, Other Way | `pane.copy_mode.find_again` with `args = { direction = "opposite" }` |
+| `0` | Add 0 to the Count, or Move to Line Start | `pane.copy_mode.count` with `args = { digit = 0 }` |
+| `1` | Add 1 to the Count | `pane.copy_mode.count` with `args = { digit = 1 }` |
+| `2` | Add 2 to the Count | `pane.copy_mode.count` with `args = { digit = 2 }` |
+| `3` | Add 3 to the Count | `pane.copy_mode.count` with `args = { digit = 3 }` |
+| `4` | Add 4 to the Count | `pane.copy_mode.count` with `args = { digit = 4 }` |
+| `5` | Add 5 to the Count | `pane.copy_mode.count` with `args = { digit = 5 }` |
+| `6` | Add 6 to the Count | `pane.copy_mode.count` with `args = { digit = 6 }` |
+| `7` | Add 7 to the Count | `pane.copy_mode.count` with `args = { digit = 7 }` |
+| `8` | Add 8 to the Count | `pane.copy_mode.count` with `args = { digit = 8 }` |
+| `9` | Add 9 to the Count | `pane.copy_mode.count` with `args = { digit = 9 }` |
+| `Q` | Exit Copy Mode | `pane.copy_mode.exit` |
