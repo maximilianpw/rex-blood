@@ -240,6 +240,11 @@ remote_control = true
 - To reach a port of a host from this computer, run Forward Port… while one of its terminals has the focus, or
   Ctrl+click a link to `localhost` in it. Nothing needs to be set up for that. Programs on this computer then reach the
   port at 127.0.0.1, until you stop it on the Hosts page of the settings or the window closes.
+- A program on a host can open a link here too, with `rex open URL`. In a Rex terminal `$BROWSER` does that. The link
+  opens at once within 2 seconds after you pressed something in that pane, and otherwise rex-blood asks. It has to be
+  the pane that you work in, unless the host has `remote_control`.
+- A sign-in page that comes back to a `localhost` port of the host gets that port as well, for 10 minutes. If a program
+  on this computer has the same port, the page opens and the sign-in can't come back by itself.
 - Two hosts can't have the same address.
 - `remote_control = true` lets that server and its other clients run actions in this one, such as closing a tab. It is
   off unless you turn it on, because it trusts everyone who can use that server. While it is off and a program there

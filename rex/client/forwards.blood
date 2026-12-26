@@ -6,7 +6,8 @@ struct Forward {
     port: u16,
     program: str,
     listens_at: Option<u16> = .None,
-    links: Vec<LocalLink> = [],
+    links: Vec<Followed> = [],
+    ends_at: Option<u64> = .None,
 }
 
 @derive(Eq, Show)
@@ -23,6 +24,9 @@ pub struct ForwardRow {
 priv const MAX_FORWARDS: u64 = 64
 
 priv const MAX_WAITING_LINKS: u64 = 8
+
+priv const SIGN_IN_MINUTES: u64 = 10
+priv const SIGN_IN_TIME: u64 = SIGN_IN_MINUTES * 60 * SECOND
 
 pub fn Client.forward_port(mut c: Client, pane: rex.link.PaneId, port: u16, program: str, now: u64) needs { rex.link.Rex } {
     c.now = now
@@ -61,22 +65,25 @@ pub fn Client.follow_local(mut c: Client, spot: PaneAt, address: str, now: u64) 
     c.now = now
     let .Some(i) = c.host_at(spot.host) else { return false }
     if c.hosts[i].local { return false }
-    let .Some(link) = read_local(address) else { return false }
-    c.start_forward(spot, link.port, "", .Some(link))
+    let .Some(link) = read_followed(address) else { return false }
+    c.start_forward(spot, link.port(), "", .Some(link))
     c.settle()
     true
 }
 
-priv fn Client.start_forward(mut c: Client, spot: PaneAt, port: u16, program: str, followed: Option<LocalLink>) needs { rex.link.Rex } {
+priv fn Client.start_forward(mut c: Client, spot: PaneAt, port: u16, program: str, followed: Option<Followed>) needs { rex.link.Rex } {
     let .Some(i) = c.host_at(spot.host) else { return }
     let known = c.forwards.find_index { f => f.host == spot.host && f.port == port }
     if !c.hosts[i].is_online() && (known is .None || followed is .Some(_)) {
         c.say(.Error, "Port $port of ${c.hosts[i].name} can't be reached, because the host isn't connected.")
+        if followed is .Some(link) { c.open_without_port(link) }
         return
     }
+    let ends_at: Option<u64> = if followed is .Some(.SignIn { .. }) { .Some(c.now + SIGN_IN_TIME) } else { .None }
     if known is .Some(at) {
+        c.forwards[at].ends_at = if c.forwards[at].ends_at is .None { .None } else { ends_at }
         match (c.forwards[at].listens_at, followed) {
-            (.Some(here), .Some(link)) => c.effects.push(.OpenLocal { url: link.at(here) }),
+            (.Some(here), .Some(link)) => c.open_at(link, here, c.hosts[i].name),
             (.Some(here), .None) => c.say(.Info, "Port $port of ${c.hosts[i].name} is at 127.0.0.1:$here already."),
             (.None, .Some(link)) => if !c.forwards[at].links.contains(link) && c.forwards[at].links.len() < MAX_WAITING_LINKS {
                 c.forwards[at].links.push(link.clone())
@@ -87,6 +94,7 @@ priv fn Client.start_forward(mut c: Client, spot: PaneAt, port: u16, program: st
     }
     if c.forwards.len() >= MAX_FORWARDS {
         c.say(.Error, "Port $port of ${c.hosts[i].name} can't be forwarded, because $MAX_FORWARDS ports are already. Stop one of them first.")
+        if followed is .Some(link) { c.open_without_port(link) }
         return
     }
     let id = rex.link.ForwardId { raw: c.next.forward }
@@ -97,17 +105,51 @@ priv fn Client.start_forward(mut c: Client, spot: PaneAt, port: u16, program: st
         port,
         program: program.clone(),
         links: match followed { .Some(link) => [link.clone()], .None => [] },
+        ends_at,
     })
     rex.link.Rex.send(spot.host, .Forward { forward: id, session: spot.session.clone(), port })
 }
 
-fn Client.on_forward(mut c: Client, id: rex.link.ForwardId, event: rex.link.ForwardEvent) {
+priv fn Client.open_at(mut c: Client, link: Followed, here: u16, host: str) {
+    if link is .SignIn { port, .. } && here != port {
+        c.say(.Warning, "This sign-in can't come back by itself, because port $port is taken on this computer and $host waits there.")
+    }
+    c.effects.push(.OpenLocal { url: link.at(here) })
+}
+
+priv fn Client.open_without_port(mut c: Client, link: Followed) {
+    if link is .SignIn { address, .. } { c.effects.push(.OpenLocal { url: address.clone() }) }
+}
+
+fn Client.end_sign_ins(mut c: Client) needs { rex.link.Rex } {
+    while c.forwards.find_index({ f => f.ends_at is .Some(at) && at <= c.now }) is .Some(at) && c.forwards.try_remove(at) is .Some(f) {
+        rex.link.Rex.send(f.host, .StopForwarding { forward: f.id })
+        c.dirty = true
+    }
+}
+
+fn Client.sign_ins_due(c: Client) -> Option<u64> { rex.model.earliest([f.ends_at for f in c.forwards]) }
+
+fn Client.on_forward(mut c: Client, id: rex.link.ForwardId, event: rex.link.ForwardEvent) needs { rex.link.Rex } {
     let .Some(at) = c.forwards.find_index { f => f.id == id } else { return }
     match event {
         .Ready { port: here } => {
             c.forwards[at].listens_at = .Some(here)
             let which = c.port_of(c.forwards[at])
             let wanted = c.forwards[at].port
+            let host = match c.host_at(c.forwards[at].host) { .Some(i) => c.hosts[i].name.clone(), .None => "the host" }
+            let links = std.mem.take(mut c.forwards[at].links)
+            if c.forwards[at].ends_at is .Some(_) {
+                if here == wanted {
+                    c.say(.Info, "$which is at 127.0.0.1:$here for $SIGN_IN_MINUTES minutes, so that the sign-in can come back.")
+                } else {
+                    rex.link.Rex.send(c.forwards[at].host, .StopForwarding { forward: id })
+                    let _ = c.forwards.try_remove(at)
+                }
+                for link in links { c.open_at(link, here, host) }
+                c.dirty = true
+                return
+            }
             c.say(
                 .Success,
                 if here == wanted {
@@ -116,13 +158,14 @@ fn Client.on_forward(mut c: Client, id: rex.link.ForwardId, event: rex.link.Forw
                     "$which is at 127.0.0.1:$here now, because port $wanted can't be used on this computer."
                 },
             )
-            for link in std.mem.take(mut c.forwards[at].links) { c.effects.push(.OpenLocal { url: link.at(here) }) }
+            for link in links { c.open_at(link, here, host) }
         },
         .Ended { why } => if c.forwards.try_remove(at) is .Some(f) {
             if f.listens_at is .Some(_) {
                 c.say(.Warning, "${c.port_of(f)} isn't forwarded any more. $why")
             } else {
                 c.say(.Error, "${c.port_of(f)} can't be forwarded. $why")
+                for link in f.links { c.open_without_port(link) }
             }
         },
     }

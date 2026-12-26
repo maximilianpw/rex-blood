@@ -20,7 +20,7 @@ this client.
 | Several hosts at once, and changing between them: `client.host.switch` | done | |
 | Reconnecting | done | What you type while a pane isn't live is never sent later. Only what you type for a pane that is still opening waits, for at most ten seconds. |
 | Connecting and disconnecting: `client.host.connect`, `client.host.disconnect` | done | The first is called Reconnect Host and takes a name or an address. A shortcut without one tries every host that isn't connected, except those that you disconnected. A host that you disconnect stays so in the next window, and its programs run on. |
-| Forwarding ports: `client.host.forward_port`, `client.host.close_port_forward` | done | Forward Port… lists the ports that programs on another computer listen on, or takes a number. This computer reaches the port at 127.0.0.1 until the window closes. A `localhost` link in a remote terminal does the same. `rex forward` works on its own. |
+| Forwarding ports: `client.host.forward_port`, `client.host.close_port_forward` | done | Forward Port… lists the ports that programs on another computer listen on, or takes a number. This computer reaches the port at 127.0.0.1 until the window closes. A `localhost` link in a remote terminal does the same, and so does `rex open` there. A sign-in page gets the port that it comes back to for 10 minutes. The Mac closes that one when the sign-in is done. `rex forward` works on its own. |
 | Choosing the server to start with: `rex-blood --server`, `REX_SERVER` | done | Looked at with an address, a socket file and the name of a host in the config. |
 | Hosts that `rex hosts` lists | done | Those with only an HTTPS or SSH address are listed as not supported. |
 

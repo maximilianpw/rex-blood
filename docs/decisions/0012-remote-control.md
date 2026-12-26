@@ -16,6 +16,9 @@ without a word, while Rex for Mac has it on. Another host is different: everyone
 window on this computer. An address like `http://localhost:7297` may be anybody's server, so it gets no trust from its
 name. Asking each time would let a script on another host cover the window with questions.
 
+Opening a link (`client.url.open`, which `rex open` asks for) is the exception for every host. A server can already
+report a click on a link, so it follows [the same rules](../config.md#hosts-in-detail) as that.
+
 The shortcuts and actions of a host's `init.lua` come from someone who can write that file, not from the person at the
 keyboard. So the clipboard's text goes to nobody who asks, no address opens and no setting changes. A shortcut on a key
 that nobody presses to write may do everything else in the window, because the person sees it happen and can take it
