@@ -1,0 +1,104 @@
+namespace rex.app
+
+struct Theming {
+    themes: rex.look.Themes,
+    problems: Vec<rex.config.Problem>,
+    desktop_dark: bool,
+    previewed: Option<str> = .None,
+    theme: rex.look.Theme,
+    palette: rex.look.Palette,
+}
+
+fn Theming.new(config: rex.config.Config, themes: rex.look.Themes, problems: Vec<rex.config.Problem>, desktop_dark: bool) -> Theming {
+    let theme = rex.look.default_theme(desktop_dark)
+    let t = Theming { themes: themes.clone(), problems: problems.clone(), desktop_dark, palette: rex.look.Palette.new(theme), theme }
+    let _ = t.refresh(config)
+    t
+}
+
+fn Theming.refresh(mut t: Theming, config: rex.config.Config) -> bool {
+    let theme = t.wanted_theme(config)
+    if theme == t.theme { return false }
+    t.palette = rex.look.Palette.new(theme)
+    t.theme = theme
+    true
+}
+
+priv fn Theming.wanted_theme(t: Theming, config: rex.config.Config) -> rex.look.Theme {
+    if t.previewed is .Some(name) && t.themes.find(name) is .Some(theme) { return theme }
+    let dark = t.wants_dark(config)
+    let name = if dark { config.appearance.dark_theme.clone() } else { config.appearance.light_theme.clone() }
+    t.themes.find(name) ?? rex.look.default_theme(dark)
+}
+
+fn Theming.wants_dark(t: Theming, config: rex.config.Config) -> bool {
+    match config.appearance.mode { .Dark => true, .Light => false, .System => t.desktop_dark }
+}
+
+fn Theming.setting_in_use(t: Theming, config: rex.config.Config) -> str {
+    if t.wants_dark(config) { "appearance.dark_theme" } else { "appearance.light_theme" }
+}
+
+fn Theming.terminal_theme(t: Theming, config: rex.config.Config) -> rex.look.Theme {
+    match config.appearance.terminal_theme {
+        .FollowWindow | .FollowServer => t.theme.clone(),
+        .Named(name) => t.themes.find(name) ?? t.theme.clone(),
+    }
+}
+
+fn Theming.wire_colors(t: Theming, config: rex.config.Config) -> Option<rex.wire.ask.Theme> {
+    if config.appearance.terminal_theme is .FollowServer { return .None }
+    let theme = t.terminal_theme(config)
+    .Some(rex.wire.ask.Theme {
+        foreground: rex.look.hex(theme.terminal.fg),
+        background: rex.look.hex(theme.terminal.bg),
+        cursor: rex.look.hex(theme.terminal.cursor),
+        palette: rex.look.wire_palette(theme),
+        dark: theme.dark,
+    })
+}
+
+fn App.set_themes(mut a: App, files: ThemeFiles, now: u64) needs { rex.link.Rex } {
+    a.theming.themes = files.themes.clone()
+    a.theming.problems = files.problems.clone()
+    a.apply_theme(now)
+}
+
+fn App.set_desktop_dark(mut a: App, dark: bool, now: u64) needs { rex.link.Rex } {
+    if a.theming.desktop_dark == dark { return }
+    a.theming.desktop_dark = dark
+    a.apply_theme(now)
+}
+
+fn App.preview_theme(mut a: App, name: Option<str>, now: u64) needs { rex.link.Rex } {
+    a.theming.previewed = name.clone()
+    a.apply_theme(now)
+}
+
+fn App.apply_theme(mut a: App, now: u64) needs { rex.link.Rex } {
+    let has_changed = a.theming.refresh(a.config)
+    a.client.set_colors(a.theming.wire_colors(a.config), now)
+    let terminal_theme = a.theming.terminal_theme(a.config)
+    if !has_changed && terminal_theme == a.terminal_look.theme { return }
+    a.terminal_look.theme = terminal_theme
+    for terminal in mut a.terminals { terminal.screen.apply_look(a.terminal_look, now) }
+    a.stale = true
+}
+
+fn App.use_theme(mut a: App, name: str, now: u64) needs { rex.link.Rex, rex.desktop.Desktop } {
+    let found = a.theming.themes.matching(name)
+    if found.len() > 1 {
+        let facts = a.facts_now()
+        let requests: Vec<rex.panels.Request> = []
+        a.panels.choose_theme(name, [theme.id.clone() for theme in found], facts, mut requests)
+        a.close_filter(now)
+        a.perform(move requests, now)
+        return
+    }
+    let .Some(theme) = found.get_view(0) else {
+        a.say("There is no theme called $name.", .Warning, now)
+        a.client.window_failed(.ChooseTheme { name: .Some(name.clone()) }, "There is no theme called $name.")
+        return
+    }
+    a.change_setting(a.theming.setting_in_use(a.config), std.json.encode(theme.id), now)
+}
