@@ -39,6 +39,7 @@ Name `rex` in the `blood` commands. Without it they work on Blood's own packages
 - The UI thread never waits for a socket. Code that knows a protocol gets bytes and the time from a worker or a test.
 - Don't trust what a server or a program sends. Give it a limit, and clean its text before a person sees it.
 - Tests of `NAME.blood` go into `NAME_tests.blood`. A new setting also needs `docs/config.md` and both `docs/examples`.
+- Name files and folders after a topic, never `utils`. [Where a file goes](docs/development.md#where-a-file-goes).
 - Write no comment, unless a reader would get the code wrong without it.
 - No host names, tokens or terminal contents in code, tests, docs or pictures.
 - Docs are short and plain. Each fact is in one place, and other places link to it.

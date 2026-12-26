@@ -77,12 +77,26 @@ alejandra. Blood has no formatter.
 nix flake check -L
 ```
 
-It builds the package, runs `blood check`, `blood lint` and `blood test` on `rex`, compares what `rex/native` says
-about C with the headers of libghostty-vt and Lua, follows the links in the docs, and tries the Home Manager module.
-The tests have no display, no network and an empty home directory there. They have fonts and a software GPU, so they
-can draw a window that is never shown. Tangled runs the same command for pushes to `main` and for pull requests.
+It builds the package, runs `blood check`, `blood lint` and `blood test` on `rex`, counts the files of each folder,
+compares what `rex/native` says about C with the headers of libghostty-vt and Lua, follows the links in the docs, and
+tries the Home Manager module. The tests have no display, no network and an empty home directory there. They have fonts
+and a software GPU, so they can draw a window that is never shown. Tangled runs the same command for pushes to `main`
+and for pull requests.
 
 `nix/checks.nix` has the checks. This runs one of them: `nix build .#checks.x86_64-linux.test -L`.
+
+## Where a file goes
+
+A folder with a `package.blood` is a package. Any other folder only sorts the files of its package: Blood doesn't look
+at it, so moving a file into one changes no code.
+
+- When `NAME.blood` has a folder `NAME/` beside it, start in the file. The folder has the parts, so
+  `rex/client/panes.blood` is about panes and `rex/client/panes/clipboard.blood` about one thing that they do.
+- Name a file or a folder after its topic. There is no `utils`, `helpers` or `common`: such a function belongs beside
+  the type that it is about.
+- A folder has at most 25 files, without tests. `nix flake check` counts them.
+- Split a file because it has two topics, not because it is long.
+- Make a new package only for code that needs other packages or rights than the code around it.
 
 ## Names and tests
 

@@ -85,6 +85,25 @@ in {
     grep -q '^ok: 0 lint findings' lint.log
   '';
 
+  # The rule is in "Where a file goes" of docs/development.md.
+  folders = run "folders" ''
+    bad=0
+    while read -r folder; do
+      case ''${folder##*/} in
+        util | utils | misc | helpers | common | shared)
+          echo "$folder: name the folder after its topic"
+          bad=1
+          ;;
+      esac
+      count=$(find "$folder" -maxdepth 1 -name '*.blood' ! -name '*_tests.blood' ! -name package.blood | wc -l)
+      if [ "$count" -gt 25 ]; then
+        echo "$folder: $count files, and 25 is the limit. Move those of one topic into a folder"
+        bad=1
+      fi
+    done < <(find rex -type d)
+    [ "$bad" = 0 ]
+  '';
+
   # The links in the docs that lead to a file or a heading of this repository.
   links = pkgs.testers.lycheeLinkCheck {
     site = ../.;
