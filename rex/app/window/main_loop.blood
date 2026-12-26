@@ -1,0 +1,102 @@
+namespace rex.app
+
+priv struct Inbox {
+    links: Vec<rex.link.Event> = [],
+    desktop: Vec<rex.desktop.Event> = [],
+    transfers: Vec<rex.transfer.Event> = [],
+}
+
+/// `App` can't reach the window or the files, so it leaves a `WindowRequest`. Each step carries those out before it ends.
+fn run_loop(
+    mut window: Window,
+    mut files: Files,
+    close_signal: std.sync.Shared<std.sync.Mutex<CloseSignal>>,
+    server: Option<rex.wire.Endpoint>,
+)
+    needs {
+        ui.WindowHost, ui.LinuxHost, rex.link.Rex, rex.desktop.Desktop, rex.transfer.Carrier, LuaRunner, std.sys.Clock, std.sys.Env
+        std.sys.Fs, std.sys.Random, std.sys.Stdio
+    }
+{
+    let app = start_app(mut window, mut files, server)
+    let inbox = Inbox {}
+    while app.open {
+        window.handle_events(mut app, mut files, window.wakes_at(app, files))
+        let now = std.sys.Clock.now()
+        // The tick tells programs what became of what they asked for, so what the threads brought has to be done by then.
+        window.handle_threads(mut app, mut files, mut inbox, now)
+        window.handle_time(mut app, mut files, now)
+        window.present(mut app, now)
+        if std.sync.Shared.with_mutex(close_signal, { mut s => s is .Received }) { app.open = false }
+    }
+    app.leave()
+    for terminal in mut app.terminals { terminal.screen.release(mut window.host) }
+    if !window.options.contains("--app-id") && files.save_window_state(app, window.windowed_size) is .Some(why) {
+        std.sys.Stdio.eprintln(why)
+    }
+}
+
+priv fn start_app(mut window: Window, mut files: Files, server: Option<rex.wire.Endpoint>) -> App
+    needs { ui.WindowHost, ui.LinuxHost, rex.link.Rex, rex.desktop.Desktop, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random }
+{
+    let config = files.config()
+    let themes = files.theme_files.themes.clone()
+    let desktop_dark = config.appearance.mode != .System || is_desktop_dark()
+    let terminal_theme = Theming.new(config, themes, [], desktop_dark).terminal_theme(config)
+    let (look, missing) = window.bind_font(config.font, config, terminal_theme)
+    let now = std.sys.Clock.now()
+    let start = Startup {
+        config_file: files.parsed.clone(),
+        state: files.state.clone(),
+        themes,
+        theme_problems: files.theme_files.problems.clone(),
+        desktop_dark,
+        width: window.windowed_size.0,
+        height: window.windowed_size.1,
+        server: server.clone(),
+        info: files.info(),
+        faces: window.faces,
+        seed: rex.link.random_seed(),
+    }
+    let app = App.new(move start, look, now)
+    for why in [missing, files.state_problem.clone()] { if why is .Some(text) { app.say(text, .Warning, now) } }
+    files.next_check_at = now + FILE_CHECK_INTERVAL
+    app
+}
+
+priv fn Window.wakes_at(w: Window, app: App, files: Files) -> u64 needs { std.sys.Clock } {
+    let link_waits_until: Option<u64> = if w.pending_link is .Some((_, at)) { .Some(at) } else { .None }
+    let first = rex.model.earliest([
+        w.next_frame_at(app), w.view_state.deadline(), app.deadline(std.sys.Clock.now()), link_waits_until,
+    ])
+    std.num.min(first ?? files.next_check_at, files.next_check_at)
+}
+
+priv fn Window.handle_threads(mut w: Window, mut app: App, mut files: Files, mut inbox: Inbox, now: u64)
+    needs { ui.WindowHost, ui.LinuxHost, rex.link.Rex, rex.desktop.Desktop, rex.transfer.Carrier, LuaRunner, std.sys.Clock, std.sys.Fs }
+{
+    rex.link.Rex.drain(mut inbox.links)
+    for event in move std.mem.take(mut inbox.links) { app.on_link(move event, now) }
+    rex.desktop.Desktop.drain(mut inbox.desktop)
+    for event in move std.mem.take(mut inbox.desktop) { app.on_desktop(move event, now) }
+    rex.transfer.Carrier.drain(mut inbox.transfers)
+    for event in move std.mem.take(mut inbox.transfers) { app.on_transfer(move event, now) }
+    w.run_requests(mut app, mut files, now)
+}
+
+priv fn Window.handle_time(mut w: Window, mut app: App, mut files: Files, now: u64)
+    needs { ui.WindowHost, ui.LinuxHost, rex.link.Rex, rex.desktop.Desktop, rex.transfer.Carrier, LuaRunner, std.sys.Clock, std.sys.Fs }
+{
+    app.tick(now)
+    files.finish_run(mut app, now)
+    files.check_when_due(mut app, now)
+    w.run_requests(mut app, mut files, now)
+}
+
+priv const SCHEME_WAIT: u64 = 100_000_000
+
+priv fn is_desktop_dark() -> bool needs { rex.desktop.Desktop, std.sys.Clock } {
+    let until = std.sys.Clock.now() + SCHEME_WAIT
+    while rex.desktop.Desktop.scheme() is .Awaited && std.sys.Clock.now() < until { std.sys.Clock.sleep(std.time.millis(1)) }
+    rex.desktop.Desktop.scheme() != .Said(.Light)
+}

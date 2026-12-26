@@ -12,8 +12,6 @@ priv layer LinkAddresses(links: rex.link.Bridge): rex.transfer.Addresses {
     fn address_of(endpoint: rex.wire.Endpoint) -> Option<std.sys.SocketAddr> { links.address_of(endpoint) }
 }
 
-priv const FILE_CHECK_INTERVAL: u64 = 1_000_000_000
-priv const SCHEME_WAIT: u64 = 100_000_000
 priv const CARRIER_WAIT: u64 = 1_000_000_000
 priv const END_WAIT: u64 = 5_000_000_000
 
@@ -118,82 +116,4 @@ priv fn show_window(
         }
     }
     0
-}
-
-priv fn run_loop(
-    mut window: Window,
-    mut files: Files,
-    close_signal: std.sync.Shared<std.sync.Mutex<CloseSignal>>,
-    server: Option<rex.wire.Endpoint>,
-)
-    needs {
-        ui.WindowHost, ui.LinuxHost, rex.link.Rex, rex.desktop.Desktop, rex.transfer.Carrier, LuaRunner, std.sys.Clock, std.sys.Env
-        std.sys.Fs, std.sys.Random, std.sys.Stdio
-    }
-{
-    let config = files.config()
-    let themes = files.theme_files.themes.clone()
-    let desktop_dark = config.appearance.mode != .System || is_desktop_dark()
-    let terminal_theme = Theming.new(config, themes, [], desktop_dark).terminal_theme(config)
-    let (look, missing) = window.bind_font(config.font, config, terminal_theme)
-    let now = std.sys.Clock.now()
-    let start = Startup {
-        config_file: files.parsed.clone(),
-        state: files.state.clone(),
-        themes,
-        theme_problems: files.theme_files.problems.clone(),
-        desktop_dark,
-        width: window.windowed_size.0,
-        height: window.windowed_size.1,
-        server: server.clone(),
-        info: files.info(),
-        faces: window.faces,
-        seed: rex.link.random_seed(),
-    }
-    let app = App.new(move start, look, now)
-    for why in [missing, files.state_problem.clone()] { if why is .Some(text) { app.say(text, .Warning, now) } }
-    let next_check = now + FILE_CHECK_INTERVAL
-    let from_links: Vec<rex.link.Event> = []
-    let from_desktop: Vec<rex.desktop.Event> = []
-    let from_carrier: Vec<rex.transfer.Event> = []
-    while app.open {
-        let until = rex.model.earliest([
-            .Some(next_check)
-            window.next_frame_at(app)
-            window.view_state.deadline()
-            app.deadline(std.sys.Clock.now())
-            if window.pending_link is .Some((_, at)) { .Some(at) } else { .None }
-        ])
-        window.handle_events(mut app, mut files, until ?? next_check)
-        let now = std.sys.Clock.now()
-        window.finish_opening(now)
-        rex.link.Rex.drain(mut from_links)
-        for event in move std.mem.take(mut from_links) { app.on_link(move event, now) }
-        rex.desktop.Desktop.drain(mut from_desktop)
-        for event in move std.mem.take(mut from_desktop) { app.on_desktop(move event, now) }
-        rex.transfer.Carrier.drain(mut from_carrier)
-        for event in move std.mem.take(mut from_carrier) { app.on_transfer(move event, now) }
-        // `tick` tells programs what became of what they asked for, so that is done first.
-        window.run_requests(mut app, mut files, now)
-        app.tick(now)
-        files.finish_run(mut app, now)
-        if now >= next_check {
-            next_check = now + FILE_CHECK_INTERVAL
-            files.check_for_changes(mut app, false, now)
-        }
-        window.run_requests(mut app, mut files, now)
-        window.present(mut app, now)
-        if std.sync.Shared.with_mutex(close_signal, { mut s => s is .Received }) { app.open = false }
-    }
-    app.leave()
-    for terminal in mut app.terminals { terminal.screen.release(mut window.host) }
-    if !window.options.contains("--app-id") && files.save_window_state(app, window.windowed_size) is .Some(why) {
-        std.sys.Stdio.eprintln(why)
-    }
-}
-
-priv fn is_desktop_dark() -> bool needs { rex.desktop.Desktop, std.sys.Clock } {
-    let until = std.sys.Clock.now() + SCHEME_WAIT
-    while rex.desktop.Desktop.scheme() is .Awaited && std.sys.Clock.now() < until { std.sys.Clock.sleep(std.time.millis(1)) }
-    rex.desktop.Desktop.scheme() != .Said(.Light)
 }

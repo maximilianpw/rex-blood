@@ -9,6 +9,7 @@ This page says what the code can't say in one place. [AGENTS.md](../AGENTS.md#la
 ## Threads
 
 - The UI thread owns all state of the application and never waits for a socket.
+  [`run_loop`](../rex/app/window/main_loop.blood) shows what it does, one step after the other.
 - `rex.link.work` runs the connections of all hosts on one thread with one poller. What would hold it up goes to three
   threads of `rex.link.help`: looking up names and decoding snapshots. Names never take the last of the three.
 - `rex.desktop.work` and `rex.transfer.work` have a thread each, and so has a config in Lua ([The config](#the-config)).
