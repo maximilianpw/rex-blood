@@ -99,10 +99,10 @@ is connected.
 
 | Feature | State | Remarks |
 |---|---|---|
-| Sounds and their volume | missing | Nothing makes a sound, not even through the desktop's notifications. |
+| Sounds and their volume: `notifications.sounds`, `notifications.sound_volume` | partial | When a desktop notification would come, except for the messages of programs. The sounds can't be chosen. They need `pw-play` or `paplay`. |
 | Status on tabs (OSC 7501 and OSC 9;4): `notifications.show_in_tabs`, `notifications.show_working_in_tabs` | partial | A label such as Needs input, Error or Done, or a coloured dot where there is no room. A spinner while a program works, and a line for progress. What a program says shows in the tab's tooltip and in the activity view, not on the tab itself. Blocked tabs aren't animated. |
-| Choosing what to notify about: `notifications.working`, `notifications.blocked`, `notifications.error`, `notifications.done` | partial | Each turns only the notification on or off. The mark on the tab has no switch of its own, and there is no sound. |
-| Bell: `terminal.bell` | partial | A hidden tab says Bell. There is no sound or notification, and the window doesn't ask for attention. |
+| Choosing what to notify about: `notifications.working`, `notifications.blocked`, `notifications.error`, `notifications.done` | partial | Each turns the notification and its sound on or off together. The mark on the tab has no switch of its own. |
+| Bell: `terminal.bell`, `notifications.bell` | done | It makes a sound, a hidden tab says Bell, and the window asks for attention while another one is in front. |
 | Messages in the window: `client.notice.dismiss` | partial | They go away by themselves, errors after 15 seconds. Alt+Shift+period dismisses the newest one first. They are always at the top right. |
 | List of active programs: `pane.view_activity` | partial | There is no such action. The activity view and Go to Anything list the same programs. |
 | Activity view: `client.sidebar.activity.toggle`, `client.sidebar.activity.by_session`, `client.sidebar.activity.by_priority`, `sidebar.idle_in_activity` | done | Alt+period lists every program that reports its status, on every host. The window remembers the order that you chose. Idle programs are at the end, and the setting leaves them out. |
@@ -193,8 +193,7 @@ of new tabs: `interface.appearance.tint`, `interface.toolbar.auto_hide_toolbar`,
 `terminal.colors.display_p3`, `terminal.cursor.interval`, `terminal.cursor.shaders`, `terminal.cursor.shader`,
 `terminal.scrolling.smooth`, `terminal.resizing.smooth`, `terminal.selection.play_animation_on_copy`,
 `terminal.selection.foreground`, `terminal.selection.background`, `terminal.selection.corners`,
-`terminal.new_sessions.default_folder`, `notifications.overview.position`, `notifications.activity.sounds`,
-`notifications.activity.sound_volume`, `remote_hosts.ssh.agent`, `remote_hosts.ssh.custom_path`,
+`terminal.new_sessions.default_folder`, `notifications.overview.position`, `remote_hosts.ssh.agent`, `remote_hosts.ssh.custom_path`,
 `developer.mode.enabled`, `developer.experimental.terminal_anchor`, `developer.experimental.new_quick_switcher`.
 
 Doesn't apply:

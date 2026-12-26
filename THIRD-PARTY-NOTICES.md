@@ -30,6 +30,12 @@ Two fonts under the SIL Open Font License 1.1, unchanged and from their own rele
 - Maple Mono NF (© 2022 The Maple Mono Project Authors, <https://github.com/subframe7536/maple-font>), for
   terminals. It contains the icons of Nerd Fonts (<https://github.com/ryanoasis/nerd-fonts>).
 
+Five sounds of the freedesktop sound theme 0.8 (<https://www.freedesktop.org/wiki/Specifications/sound-theme-spec/>),
+unchanged. Its `CREDITS` file is installed too:
+
+- `bell` and `complete` (© Dr. Richard Boulanger et al, CC BY 3.0).
+- `dialog-information`, `dialog-warning` and `message` (© Ivica Bukvic, CC BY-SA).
+
 ## Loaded when it starts
 
 libghostty-vt, Lua, wgpu-native, wayland, libxcb, libxkbcommon, HarfBuzz, Fontconfig, FreeType, D-Bus and the

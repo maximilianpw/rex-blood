@@ -1,8 +1,11 @@
 namespace rex.desktop
 
+@derive(Eq, Show)
+priv enum StartedFor { OpenTarget(str), NewWindow, PlaySound }
+
 struct Opener {
     child: std.sys.IoChild,
-    target: Option<str>,
+    purpose: StartedFor,
     started_at: u64,
     look_at: u64,
 }
@@ -15,6 +18,9 @@ priv const FAILS_WITHIN: u64 = 30 * SECOND
 priv const MAX_TARGET_SHOWN: u64 = 120
 
 priv const TOKEN: str = "XDG_ACTIVATION_TOKEN"
+
+const PLAYERS: [str; 2] = ["pw-play", "paplay"]
+const NO_SOUND: str = "Sounds can't be played. They need pw-play or paplay, and a sound server that runs."
 
 fn environment() -> Vec<str> needs { std.sys.Env } {
     let entries: Vec<str> = []
@@ -34,7 +40,7 @@ fn Opener.open(program: str, target: str, environment: Vec<str>, token: Option<s
     let entries = environment.clone()
     if token is .Some(granted) { entries.push("$TOKEN=$granted") }
     command.env = .Some(entries)
-    try { .Ok(start(command, .Some(target.clone()), now)?) } catch {
+    try { .Ok(start(command, .OpenTarget(target.clone()), now)?) } catch {
         std.sys.IoError { kind: .NotFound, .. } => .Err("Nothing can be opened, because $program isn't installed."),
         std.sys.IoError { .. } => .Err("${shown(target)} can't be opened, because $program doesn't start."),
     }
@@ -46,16 +52,32 @@ fn Opener.new_window(program: str, args: Vec<str>, environment: Vec<str>, now: u
     let command = std.sys.command(program)
     command.args = args.clone()
     command.env = .Some(environment.clone())
-    try { .Ok(start(command, .None, now)?) } catch {
+    try { .Ok(start(command, .NewWindow, now)?) } catch {
         std.sys.IoError { .. } => .Err("A new window can't be opened, because $program doesn't start."),
     }
 }
 
-priv fn start(command: std.sys.Command, target: Option<str>, now: u64) -> Opener needs { std.sys.Process } fails { std.sys.IoError } {
+fn Opener.play_sound(players: [str], file: str, volume: f64, environment: Vec<str>, now: u64) -> Result<Opener, str>
+    needs { std.sys.Process }
+{
+    for player in players {
+        let command = std.sys.command(player)
+        command.args = if player.ends_with("paplay") {
+            ["--property=media.role=event", "--volume=${std.f64.round(volume * 65536.0).to_u64()}", file.clone()]
+        } else {
+            ["--media-role=Notification", "--volume=$volume", file.clone()]
+        }
+        command.env = .Some(environment.clone())
+        return try { .Ok(start(command, .PlaySound, now)?) } catch { std.sys.IoError { .. } => continue }
+    }
+    .Err(NO_SOUND)
+}
+
+priv fn start(command: std.sys.Command, move purpose: StartedFor, now: u64) -> Opener needs { std.sys.Process } fails { std.sys.IoError } {
     let options = std.sys.SpawnOptions {
         stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true,
     }
-    Opener { child: std.sys.spawn_io(command, options)?, target: target.clone(), started_at: now, look_at: now + FIRST_LOOK }
+    Opener { child: std.sys.spawn_io(command, options)?, purpose, started_at: now, look_at: now + FIRST_LOOK }
 }
 
 fn reap_openers(mut openers: Vec<Opener>, now: u64) -> Vec<str> needs { std.sys.Process } {
@@ -74,11 +96,12 @@ fn reap_openers(mut openers: Vec<Opener>, now: u64) -> Vec<str> needs { std.sys.
             continue
         }
         if age < FAILS_WITHIN {
-            match (exit, openers[i].target) {
+            match (exit, openers[i].purpose) {
                 (.Code { code: 0 } | .Unknown, _) => {},
-                (_, .None) => failures.push("The new window ended with an error."),
-                (.Code { code: 2 }, .Some(target)) => failures.push("${shown(target)} doesn't exist."),
-                (_, .Some(target)) => failures.push("No program could open ${shown(target)}."),
+                (_, .NewWindow) => failures.push("The new window ended with an error."),
+                (_, .PlaySound) => failures.push(NO_SOUND.clone()),
+                (.Code { code: 2 }, .OpenTarget(target)) => failures.push("${shown(target)} doesn't exist."),
+                (_, .OpenTarget(target)) => failures.push("No program could open ${shown(target)}."),
             }
         }
         if openers.try_remove(i) is .Some(opener) { opener.let_go() }

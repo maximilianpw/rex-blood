@@ -10,6 +10,7 @@
   lua5_1,
   makeDesktopItem,
   maple-mono,
+  sound-theme-freedesktop,
   versionCheckHook,
 }:
 stdenv.mkDerivation {
@@ -62,12 +63,18 @@ stdenv.mkDerivation {
     install -Dm644 ${inter}/share/fonts/truetype/InterVariable.ttf -t $out/share/rex-blood/fonts
     ln -s ${maple-mono.NF}/share/fonts/truetype $out/share/rex-blood/fonts/maple-mono
 
+    # The names are in rex/app/window/requests.blood.
+    for sound in bell complete dialog-information dialog-warning message; do
+      install -Dm644 ${sound-theme-freedesktop}/share/sounds/freedesktop/stereo/$sound.oga -t $out/share/rex-blood/sounds
+    done
+
     licenses=$out/share/licenses/rex-blood
     install -Dm644 LICENSE THIRD-PARTY-NOTICES.md -t $licenses
     install -Dm644 ${blood.src}/{LICENSE,THIRD-PARTY-NOTICES.md,UNICODE-LICENSE.txt} -t $licenses/blood
     install -Dm644 pkg/ui/linux/third_party/*-protocol.c -t $licenses/wayland-protocols
     install -Dm644 ${inter.src}/LICENSE.txt $licenses/inter/LICENSE.txt
     unzip -p ${maple-mono.NF.src} LICENSE.txt | install -Dm644 /dev/stdin $licenses/maple-mono/LICENSE.txt
+    tar -xOf ${sound-theme-freedesktop.src} sound-theme-freedesktop-${sound-theme-freedesktop.version}/CREDITS | install -Dm644 /dev/stdin $licenses/sound-theme-freedesktop/CREDITS
     tar -xOf ${lua5_1.src} lua-${lua5_1.version}/COPYRIGHT | install -Dm644 /dev/stdin $licenses/lua/COPYRIGHT
     find rex -name NOTICE.md -exec install -Dm644 {} $licenses/{} \;
     runHook postInstall

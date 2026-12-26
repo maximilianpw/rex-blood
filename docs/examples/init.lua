@@ -66,6 +66,9 @@ rex.set("notifications", {
   done = true,
   working = false,
   program_messages = true,
+  sounds = true,
+  sound_volume = 1.0,
+  bell = true,
 })
 
 rex.set("clipboard", {

@@ -131,6 +131,8 @@ args = { increase = 2 }
 | `notifications.activity.tab_activity` | `notifications.show_in_tabs` | true or false |
 | `notifications.activity.idle_in_activity` | `sidebar.idle_in_activity` | true or false |
 | `notifications.activity.system_notifications` | `notifications.desktop` | true or false |
+| `notifications.activity.sounds` | `notifications.sounds` | true or false |
+| `notifications.activity.sound_volume` | `notifications.sound_volume` | 0.05 to 1, in steps of 0.05 |
 | `notifications.activity.status_working` | `notifications.working`, `notifications.show_working_in_tabs` | `value`, `notifications`, `tabs` |
 | `notifications.activity.status_blocked` | `notifications.blocked` | `value`, `notifications` |
 | `notifications.activity.status_error` | `notifications.error` | `value`, `notifications` |

@@ -155,12 +155,15 @@ A floating pane has a header with every value of `panes.headers`, because it is 
 |---|---|---|---|
 | `notifications.show_in_tabs` | `true` | true or false | Shows on each tab what its agents and programs are doing. |
 | `notifications.show_working_in_tabs` | `false` | true or false | Also has the word “Working” beside the spinner, which turns either way. Needs `show_in_tabs`. |
-| `notifications.desktop` | `true` | true or false | Desktop notifications. Off turns off all of those below. |
+| `notifications.desktop` | `true` | true or false | Shows notifications on the desktop. Without it, `sounds` still plays for those below. |
 | `notifications.blocked` | `true` | true or false | Notifies when an agent needs you. |
 | `notifications.error` | `true` | true or false | Notifies when an agent or program fails. |
 | `notifications.done` | `true` | true or false | Notifies when one finishes. |
 | `notifications.working` | `false` | true or false | Notifies when one starts working. |
-| `notifications.program_messages` | `true` | true or false | Passes on notifications that programs send. |
+| `notifications.program_messages` | `true` | true or false | Passes on notifications that programs send. These make no sound. |
+| `notifications.sounds` | `true` | true or false | Plays a sound for what `blocked`, `error`, `done` and `working` choose, and for the bell. It needs `pw-play` or `paplay`, which come with PipeWire and PulseAudio. |
+| `notifications.sound_volume` | `1.0` | a number from 0.05 to 1 | How loud the sounds are. 1 is as loud as the desktop's own. |
+| `notifications.bell` | `true` | true or false | A program that rings the bell makes a sound. The window also asks for attention when it isn't in front. |
 
 ### Clipboard
 
