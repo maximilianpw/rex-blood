@@ -45,6 +45,13 @@ With Home Manager, add the flake as an input and import its module:
 }
 ```
 
+Both follow `main`. To stay on [a release](https://tangled.org/maximilian.pw/rex-blood/tags), add its tag to the
+address:
+
+```sh
+nix run 'git+https://tangled.org/maximilian.pw/rex-blood?ref=refs/tags/v0.1.0'
+```
+
 [docs/nix.md](docs/nix.md) has more examples. The same repository is on
 [GitHub](https://github.com/maximilianpw/rex-blood) as a mirror.
 

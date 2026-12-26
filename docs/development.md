@@ -85,6 +85,19 @@ and for pull requests.
 
 `nix/checks.nix` has the checks. This runs one of them: `nix build .#checks.x86_64-linux.test -L`.
 
+## Make a release
+
+A release is a signed tag on Tangled, with its notes as the message. People install it [as a flake](../README.md#install).
+
+1. Change the version in `nix/package.nix`, `rex/app/main.blood` and the README. The build stops when the first two
+   differ.
+2. Push `main` and wait until `tangled pipeline list` says `success` for that commit.
+3. Write the notes into a file: what is new for the person who uses it, and what they have to change.
+4. `git tag -s v0.1.0 -F NOTES COMMIT`, then `git push origin v0.1.0`.
+5. Try it: `nix run 'git+https://tangled.org/maximilian.pw/rex-blood?ref=refs/tags/v0.1.0' -- --version`
+
+Never move a tag that was pushed. Make a new version instead.
+
 ## Where a file goes
 
 A folder with a `package.blood` is a package. Any other folder only sorts the files of its package: Blood doesn't look
