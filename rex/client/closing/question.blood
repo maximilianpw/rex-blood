@@ -1,0 +1,111 @@
+namespace rex.client
+
+@derive(Eq, Show)
+pub struct Confirm {
+    pub title: str,
+    pub body: str,
+    pub accept: str,
+    pub destructive: bool,
+}
+
+pub fn Client.question(c: Client, asked: Closing) -> Option<Confirm> {
+    let what = c.session_if_last(asked)
+    let (i, j) = c.place_of(what)?
+    if !c.asks(i, j, what) { return .None }
+    let running = c.running_in(i, j, what)
+    let (title, accept) = match what {
+        .Pane(spot) => ("Close “${c.name_of(i, j, spot.block)}”?", "Close Pane"),
+        .Tab { window, .. } => ("Close the tab “${c.name_of_tab(i, j, window)}”?", "Close Tab"),
+        .Session { .. } => ("Close the session “${c.hosts[i].sessions[j].name()}”?", "Close Session"),
+        .Tabs { windows, .. } => if windows.len() == 1 {
+            ("Close the other tab?", "Close Tab")
+        } else {
+            ("Close the ${windows.len()} other tabs?", "Close Tabs")
+        },
+        .Panes { blocks, .. } => if blocks.len() == 1 {
+            ("Close the other pane?", "Close Pane")
+        } else {
+            ("Close the ${blocks.len()} other panes?", "Close Panes")
+        },
+    }
+    .Some(Confirm { title, body: "${running.sentence()} ${c.undo_sentence(i, what)}", accept, destructive: true })
+}
+
+fn Client.asks(c: Client, i: u64, j: u64, what: Closing) -> bool {
+    if c.is_being_closed(what) { return false }
+    match c.config.closing.confirm {
+        .Never => false,
+        .Always => true,
+        .IfProgram => c.running_in(i, j, what).busy,
+    }
+}
+
+priv fn Client.undo_sentence(c: Client, i: u64, what: Closing) -> str {
+    let several = what.parts().len() > 1
+    let seconds = c.undo_seconds(i, what)
+    if seconds == 0u32 { return if several { "They can't be brought back." } else { "It can't be brought back." } }
+    let time = match seconds {
+        1u32 => "1 second",
+        60u32 => "1 minute",
+        _ => if seconds % 60u32 == 0u32 { "${seconds / 60u32} minutes" } else { "$seconds seconds" },
+    }
+    if several { "You can bring them back one by one for $time." } else { "You can bring it back for $time." }
+}
+
+struct Running {
+    names: Vec<str> = [],
+    has_unnamed: bool = false,
+    shells: bool = false,
+    busy: bool = false,
+}
+
+priv const MOST_NAMED: u64 = 4
+
+fn Running.sentence(running: Running) -> str {
+    let count = running.names.len()
+    if count == 0 {
+        return if running.has_unnamed {
+            "Whatever runs in it will be stopped."
+        } else if running.shells {
+            "Nothing but a shell runs in it."
+        } else {
+            "Nothing runs in it."
+        }
+    }
+    let parts = running.names.clone()
+    if count > MOST_NAMED {
+        parts.truncate(MOST_NAMED - 1)
+        parts.push(if running.has_unnamed { "everything else in it" } else { "${count - MOST_NAMED + 1} more programs" })
+    } else if running.has_unnamed { parts.push("whatever else runs in it") }
+    let last = parts.try_pop() ?? ""
+    if parts.is_empty() { "$last will be stopped." } else { "${std.text.join(parts, ", ")} and $last will be stopped." }
+}
+
+priv fn Client.running_in(c: Client, i: u64, j: u64, what: Closing) -> Running {
+    let running = Running {}
+    let .Some(view) = c.shown_view(i, j) else { return Running { has_unnamed: true, busy: true } }
+    for block in blocks_in(view, what) {
+        if c.pane_of(c.hosts[i].id, block) is .Some(p) && c.panes[p].exited { continue }
+        let facts = c.hosts[i].sessions[j].facts.get_view(block)
+        let program = if facts is .Some(known) && known.program_at > 0 { rex.model.clean_text(known.program, 40) } else { "" }
+        let status = c.hosts[i].sessions[j].status.blocks([block.clone()])
+        if rex.wire.is_shell(program) && status.state == .Idle {
+            running.shells = true
+            continue
+        }
+        running.busy = running.busy || status.state != .Idle || !rex.model.is_idle(status)
+        if program.is_empty() { running.has_unnamed = true } else if !running.names.contains(program) { running.names.push(program) }
+    }
+    running
+}
+
+priv fn blocks_in(view: rex.wire.View, what: Closing) -> Vec<str> {
+    let blocks: Vec<str> = []
+    match what {
+        .Pane(spot) => blocks.push(spot.block.clone()),
+        .Tab { window, .. } => if tab_index(view, window) is .Some(t) { blocks = rex.model.blocks_of(view.tabs[t]) },
+        .Session { .. } => for tab in view.tabs { blocks.append_move(rex.model.blocks_of(tab)) },
+        .Tabs { .. } | .Panes { .. } => for part in what.parts() { blocks.append_move(blocks_in(view, part)) },
+    }
+    blocks
+}
