@@ -1,0 +1,123 @@
+namespace rex.client
+
+priv fn World.asked_blocks(mut w: World, method: str) -> Vec<str> {
+    let found: Vec<str> = []
+    for line in w.log {
+        if !line.starts_with("$method ") { continue }
+        let p = parsed(line[method.len() + 1..])
+        let many = texts(p, "block_ids")
+        found.push(if many.is_empty() { text(p, "block_id") } else { std.text.join(many, " ") })
+    }
+    w.log = []
+    found
+}
+
+fn World.take_from_us(mut w: World, blocks: [str]) needs { rex.link.Rex, rex.link.Rex.TestControl } {
+    let request = rex.wire.ask.own_blocks("work", blocks, .Take)
+    if request is .Some(take) { w.other(0, take) }
+}
+
+test "a window without the focus takes nothing, and takes what is on screen when it gets it" {
+    provide { rex.link.Rex.Memory } {
+        let w = world_with(setup(["desk"]))
+        w.client.set_focused(false, w.now)
+        w.start(0, two_sessions())
+        assert w.asked_blocks(OWN).is_empty()
+        w.take_from_us(["a"])
+        w.client.set_focused(true, w.now)
+        w.run()
+        assert w.asked_blocks(OWN) == ["a b"]
+    }
+}
+
+test "a pane that another client takes is left to it" {
+    provide { rex.link.Rex.Memory } {
+        let w = world(two_sessions())
+        w.log = []
+        w.take_from_us(["b"])
+        assert w.owner("b") == "client:other"
+        assert w.client.panes()[1].foreign && !w.client.panes()[0].foreign
+        w.client.set_panes_area(PanesArea { gap: 8.0, ..a_panes_area() }, w.now)
+        w.pass(SECOND)
+        assert w.asked_blocks(RESIZE) == ["a"]
+        assert w.owner("b") == "client:other"
+    }
+}
+
+test "a key takes the focused pane back, sizes it again and still comes after the taking" {
+    provide { rex.link.Rex.Memory } {
+        let w = world(two_sessions())
+        w.take_from_us(["a"])
+        w.log = []
+        let _ = w.type_key("x")
+        let lines = [line.clone() for line in w.log if !line.starts_with("session.view")]
+        assert lines[0].starts_with(OWN) && lines[1].starts_with("client.key") && lines[2].starts_with(RESIZE)
+        w.log = []
+        let _ = w.type_key("y")
+        assert w.asked_blocks(OWN).is_empty()
+    }
+}
+
+test "a click takes the pane under it, a wheel, a passing pointer and a terminal's own answer don't" {
+    provide { rex.link.Rex.Memory } {
+        let w = world(two_sessions())
+        w.take_from_us(["a", "b"])
+        w.log = []
+        assert w.client.wheel(w.pane("b"), 3u16, 4u16, 0, 1, w.now)
+        assert w.client.mouse(w.pane("b"), .Motion(.None), 3u16, 4u16, "", w.now)
+        assert w.client.answer_program(w.pane("b"), "answer", w.now)
+        w.run()
+        assert w.owner("b") == "client:other"
+        assert w.client.mouse(w.pane("b"), .Press(.Left), 3u16, 4u16, "", w.now)
+        w.run()
+        assert w.owner("b") == "client:me" && w.owner("a") == "client:other"
+    }
+}
+
+test "a paste takes the pane it goes to" {
+    provide { rex.link.Rex.Memory } {
+        let w = world(two_sessions())
+        w.take_from_us(["b"])
+        assert w.client.paste(w.pane("b"), "text", w.now)
+        w.run()
+        assert w.owner("b") == "client:me"
+    }
+}
+
+test "another tab is taken when this window shows it, not when another client does" {
+    provide { rex.link.Rex.Memory } {
+        let w = world(two_sessions())
+        w.take_from_us(["c"])
+        w.other(0, rex.wire.ask.focus_tab("work", "w2"))
+        assert w.window() == "w2" && w.owner("c") == "client:other"
+        w.go("work", .Some("w1"))
+        w.go("work", .Some("w2"))
+        assert w.owner("c") == "client:me"
+    }
+}
+
+test "a terminal that nobody owns is taken without asking twice" {
+    provide { rex.link.Rex.Memory } {
+        let w = world(two_sessions())
+        w.log = []
+        if rex.wire.ask.disown_blocks("work", ["a"]) is .Some(request) { w.other(0, request) }
+        assert w.asked_blocks(OWN) == ["a"]
+        w.servers[0].broken = [(OWN, "no")]
+        if rex.wire.ask.disown_blocks("work", ["a"]) is .Some(request) { w.other(0, request) }
+        w.pass(SECOND)
+        assert w.asked_blocks(OWN) == ["a"]
+    }
+}
+
+test "leaving gives every terminal back" {
+    provide { rex.link.Rex.Memory } {
+        let w = world(two_sessions())
+        w.go("work", .Some("w2"))
+        w.log = []
+        w.client.leave()
+        for asked in rex.link.Rex.TestControl.asked() {
+            if asked is .ForHost { order: .Call { request, .. }, .. } { w.log.push("${request.method} ${request.payload}") }
+        }
+        assert w.asked_blocks("session.disown_block") == ["a b c"]
+    }
+}

@@ -4,8 +4,6 @@ const CLIENT_LAYERS: [str; 3] = [rex.config.APP_LAYER, rex.keys.OWN_LAYER, rex.k
 
 fn is_client_layer(source: str) -> bool { CLIENT_LAYERS.any { name => name == source } }
 
-priv const KEYMAP_TIMEOUT: u64 = 8 * SECOND
-
 struct Keys {
     table: Option<rex.keys.Table> = .None,
     in_force: Vec<rex.wire.Binding> = [],
@@ -14,13 +12,6 @@ struct Keys {
     base: Option<rex.wire.Keymap> = .None,
     unknown_modes: Vec<(str, rex.wire.Diagnostic)> = [],
     unanswered: bool = false,
-}
-
-@derive(Copy)
-struct KeymapCalls {
-    awaited: Option<u64> = .None,
-    late_at: Option<u64> = .None,
-    asked_twice: bool = false,
 }
 
 struct OwnKeys {
@@ -42,13 +33,7 @@ priv fn Keys.set_layout(mut keys: Keys, layout: rex.keys.Layout) -> bool {
     changed
 }
 
-@derive(Copy, Eq, Show)
-enum Step {
-    Host,
-    Local,
-}
-
-priv fn default_layers(config: rex.config.Config) -> Vec<rex.wire.KeyLayer> {
+fn default_layers(config: rex.config.Config) -> Vec<rex.wire.KeyLayer> {
     if config.shortcuts.replace_defaults { [rex.keys.copy_mode_defaults()] } else { [rex.keys.linux_defaults()] }
 }
 
@@ -104,47 +89,6 @@ fn Client.confined_to(c: Client) -> Option<rex.link.HostId> {
 
 pub fn Client.shortcut_for(c: Client, action: str) -> str { c.table().shortcut_for(action, .Some("{}")) ?? "" }
 
-fn Client.want_keymap(mut c: Client, i: u64) needs { rex.link.Rex } {
-    if !c.hosts[i].is_online() { return }
-    c.ask_keymap(i, i, .Host, default_layers(c.config))
-}
-
-fn Client.ask_keymap(
-    mut c: Client,
-    i: u64,
-    server: u64,
-    step: Step,
-    defaults: Vec<rex.wire.KeyLayer>,
-) needs { rex.link.Rex } {
-    let .Some(request) = c.keymap_request(defaults) else {
-        c.say(.Error, "A shortcut in the config has arguments that can't be read.")
-        return
-    }
-    c.hosts[server].connection.keymap.asked_twice = c.hosts[server].connection.keymap.asked_twice || step == .Local
-        || c.is_asked_for_keymap(server)
-    let call = c.ask(server, .Keymap { for_host: c.hosts[i].id, step }, move request)
-    c.hosts[i].connection.keymap.awaited = .Some(call)
-    c.hosts[i].connection.keymap.late_at = .Some(c.now + KEYMAP_TIMEOUT)
-}
-
-priv fn Client.keymap_request(c: Client, defaults: Vec<rex.wire.KeyLayer>) -> Option<rex.wire.Request> {
-    try { .Some(rex.wire.ask.keymap(rex.keys.catalogue(), defaults, c.config.shortcuts.layers())?) } catch { std.json.Bad { .. } => .None }
-}
-
-priv fn Client.is_asked_for_keymap(c: Client, server: u64) -> bool {
-    let id = c.hosts[server].id
-    c.calls.any { asked => asked.host == id && asked.purpose is .Keymap { .. } }
-}
-
-/// A server goes by the last request for a keymap that it has finished, and it works on several at once and in any order.
-/// So when they crossed, ours goes out once more by itself, when all of those are answered.
-fn Client.ask_for_own_keymap_last(mut c: Client, server: u64) needs { rex.link.Rex } {
-    if !c.hosts[server].connection.keymap.asked_twice || !c.hosts[server].is_online() || c.is_asked_for_keymap(server) { return }
-    c.hosts[server].connection.keymap.asked_twice = false
-    let .Some(request) = c.keymap_request(default_layers(c.config)) else { return }
-    let _ = c.ask(server, .Keymap { for_host: c.hosts[server].id, step: .Host }, request)
-}
-
 fn Client.own_layers(c: Client) -> Vec<rex.wire.KeyLayer> {
     let layers = default_layers(c.config)
     layers.append_move(c.config.shortcuts.layers())
@@ -163,37 +107,7 @@ fn Client.is_bound_here(c: Client, keys: Vec<str>, mode: Option<str>, action: st
     }
 }
 
-fn Client.on_keymap(
-    mut c: Client,
-    host: rex.link.HostId,
-    step: Step,
-    call: u64,
-    result: Result<std.json.Value, rex.link.CallError>,
-) needs { rex.link.Rex } {
-    let .Some(i) = c.host_at(host) else { return }
-    if c.hosts[i].connection.keymap.awaited != .Some(call) { return }
-    c.hosts[i].connection.keymap.awaited = .None
-    c.hosts[i].connection.keymap.late_at = .None
-    c.take_keymap(i, step, result)
-    if step == .Local { return }
-    for j in 0..c.hosts.len() { if j == i || c.hosts[i].local { c.ask_combined_keymap(j) } }
-}
-
-priv fn Client.take_keymap(mut c: Client, i: u64, step: Step, result: Result<std.json.Value, rex.link.CallError>) {
-    let keymap = match result {
-        .Ok(answer) => try {
-            rex.wire.read_keymap(answer)?
-        } catch {
-            rex.wire.Malformed { .. } => return c.go_without(i, step, "its answer can't be read."),
-        },
-        .Err(.Lost) | .Err(.NotSent) => return,
-        .Err(why) => return c.go_without(i, step, c.reason(i, why)),
-    }
-    c.hosts[i].keys.unanswered = false
-    if step == .Local { c.take_combined_keymap(i, move keymap) } else { c.take_host_keymap(i, move keymap) }
-}
-
-priv fn Client.take_host_keymap(mut c: Client, i: u64, move keymap: rex.wire.Keymap) {
+fn Client.take_host_keymap(mut c: Client, i: u64, move keymap: rex.wire.Keymap) {
     c.hosts[i].keys.unknown_modes = take_unknown(mut keymap)
     if !c.hosts[i].is_trusted() { keymap = rex.keys.drop_untrusted(keymap, c.own_layers()) }
     c.hosts[i].keys.base = .Some(keymap.clone())
@@ -216,71 +130,6 @@ fn Client.use_keymap(mut c: Client, i: u64, given: rex.wire.Keymap, step: Step) 
     c.hosts[i].keys.table = .Some(move table)
     c.hosts[i].keys.keymap = .Some(keymap.clone())
     c.dirty = true
-}
-
-priv fn Client.go_without(mut c: Client, i: u64, step: Step, reason: str) {
-    let name = c.hosts[i].name.clone()
-    if step == .Local {
-        c.say(.Warning, "This computer's Rex server can't put its shortcuts together with those of $name: $reason")
-    } else if c.hosts[i].keys.table is .Some(_) {
-        c.say(.Warning, "$name keeps its earlier shortcuts: $reason")
-    } else if !c.hosts[i].keys.unanswered {
-        c.hosts[i].keys.unanswered = true
-        c.say(.Warning, "$name didn't say which shortcuts its Rex config has. Only rex-blood's own work there.")
-    }
-}
-
-fn Client.expire_keymaps(mut c: Client) {
-    for i in 0..c.hosts.len() {
-        let .Some(call) = c.hosts[i].connection.keymap.awaited else { continue }
-        if !(c.hosts[i].connection.keymap.late_at is .Some(at) && c.now >= at) { continue }
-        c.hosts[i].connection.keymap.late_at = .None
-        if c.calls.find({ asked => asked.id == call }) is .Some(asked) && asked.purpose is .Keymap { step, .. } {
-            c.go_without(i, step, "it hasn't answered.")
-        } else { c.hosts[i].connection.keymap.awaited = .None }
-    }
-}
-
-fn Client.keymaps_due(c: Client) -> Option<u64> {
-    rex.model.earliest([host.connection.keymap.late_at for host in c.hosts])
-}
-
-fn Client.on_keymap_changed(mut c: Client, i: u64, hash: str) needs { rex.link.Rex } {
-    let same = c.hosts[i].connection.keymap.awaited is .None && c.hosts[i].keys.base is .Some(base)
-        && base.config_hash == hash && !hash.is_empty()
-    if same { return }
-    if !c.hosts[i].local {
-        c.want_keymap(i)
-        return
-    }
-    c.want_keymaps()
-}
-
-fn Client.want_keymaps(mut c: Client) needs { rex.link.Rex } {
-    for i in 0..c.hosts.len() { c.want_keymap(i) }
-}
-
-@derive(Eq, Show)
-pub struct KeyState {
-    pub mode: Option<str>,
-    pub typed: Vec<str>,
-    pub hints: Vec<(str, str)>,
-    pub asked: bool,
-}
-
-pub fn Client.key_state(c: Client) -> Option<KeyState> {
-    let mode = c.keyboard.matcher.active_mode()
-    let typed = c.keyboard.matcher.pending_keys()
-    if mode is .None && typed.is_empty() { return .None }
-    let hints = if mode is .Some(name) && typed.is_empty() {
-        [(row.keys[0].clone(), rex.model.clean_text(row.title, 60)) for row in c.table_for_keys().mode_rows(name)]
-    } else {
-        [
-            (hint.key.clone(), match hint.next { .Continues => "more", .Runs { title, .. } => rex.model.clean_text(title, 60) })
-            for hint in c.keyboard.matcher.hints(c.table_for_keys())
-        ]
-    }
-    .Some(KeyState { mode, typed, hints, asked: c.keyboard.matcher.is_asked_for_hints() })
 }
 
 pub fn Client.config_path(c: Client) -> str {
