@@ -21,6 +21,7 @@ stdenv.mkDerivation {
     fileset = lib.fileset.unions [
       ../LICENSE
       ../THIRD-PARTY-NOTICES.md
+      ../blood-lint.json
       # Tests compare these with the code.
       ../docs/config.md
       ../docs/examples
