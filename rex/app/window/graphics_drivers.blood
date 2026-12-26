@@ -1,0 +1,50 @@
+namespace rex.app
+
+priv const GRAPHICS_DEVICES: str = "/sys/class/drm"
+
+priv const DRIVER_CHOICES: [str; 5] = [
+    "VK_DRIVER_FILES", "VK_ICD_FILENAMES", "VK_ADD_DRIVER_FILES", "VK_LOADER_DRIVERS_SELECT", "VK_LOADER_DRIVERS_DISABLE",
+]
+
+/// Vulkan starts every installed driver to find the one it needs, and the window waits for that. `None` lets it, because
+/// the person has chosen drivers or a graphics device isn't known here.
+fn drivers_in_use() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    for name in DRIVER_CHOICES { if std.sys.Env.var_non_empty(name) is .Some(_) { return .None } }
+    let entries = std.sys.Fs.list(GRAPHICS_DEVICES) catch { std.sys.IoError { .. } => return .None }
+    let patterns: Vec<str> = []
+    for entry in entries {
+        if !entry.name.starts_with("renderD") { continue }
+        let pattern = driver_files_of(kernel_driver(entry.name)?)?
+        if !patterns.contains(pattern) { patterns.push(pattern) }
+    }
+    if patterns.is_empty() { .None } else { .Some(std.text.join(patterns, ",")) }
+}
+
+priv fn kernel_driver(device: str) -> Option<str> needs { std.sys.Fs } {
+    let about = std.sys.Fs.read_text("$GRAPHICS_DEVICES/$device/device/uevent") catch { std.sys.IoError { .. } | std.Malformed { .. } => return .None }
+    for line in about.lines() { if (try std.text.strip_prefix(line, "DRIVER=")).ok() is .Some(name) { return .Some(name.clone()) } }
+    .None
+}
+
+priv fn driver_files_of(kernel_driver: str) -> Option<str> {
+    match kernel_driver {
+        "amdgpu" => .Some("*radeon*,*amd*"),
+        "i915" | "xe" => .Some("*intel*"),
+        "nouveau" => .Some("*nouveau*"),
+        "nvidia" => .Some("*nvidia*"),
+        _ => .None,
+    }
+}
+
+fn open_window(size: rex.config.WindowSize, app_id: str, options: Vec<str>) -> Option<Window>
+    needs { rex.native.DriverFilterSys, ui.WindowHost, ui.LinuxHost, std.sys.Env, std.sys.Fs }
+{
+    let (width, height) = (size.width.to_f32(), size.height.to_f32())
+    if drivers_in_use() is .Some(patterns) {
+        rex.native.limit_drivers(patterns)
+        let window = Window.open(width, height, true, app_id, options.clone())
+        rex.native.stop_limiting_drivers()
+        if window is .Some(_) { return window }
+    }
+    Window.open(width, height, true, app_id, options.clone())
+}
