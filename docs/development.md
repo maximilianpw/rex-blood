@@ -87,14 +87,16 @@ and for pull requests.
 
 ## Make a release
 
-A release is a signed tag on Tangled, with its notes as the message. People install it [as a flake](../README.md#install).
+A release is a signed tag on Tangled, with its notes as the message. The branch `release` is at the newest one, for
+people who [install it as a flake](../README.md#install).
 
-1. Change the version in `nix/package.nix`, `rex/app/main.blood` and the README. The build stops when the first two
-   differ.
+1. Change the version in `nix/package.nix` and `rex/app/main.blood`. The build stops when they differ.
 2. Push `main` and wait until `tangled pipeline list` says `success` for that commit.
 3. Write the notes into a file: what is new for the person who uses it, and what they have to change.
 4. `git tag -s v0.1.0 -F NOTES COMMIT`, then `git push origin v0.1.0`.
 5. Try it: `nix run 'git+https://tangled.org/maximilian.pw/rex-blood?ref=refs/tags/v0.1.0' -- --version`
+6. Move the branch: `git push origin 'v0.1.0^{commit}:refs/heads/release'`. Don't make a `jj` bookmark for it, because
+   `jj tug` could move that one too.
 
 Never move a tag that was pushed. Make a new version instead.
 

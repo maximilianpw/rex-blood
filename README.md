@@ -44,11 +44,11 @@ With Home Manager, add the flake as an input and import its module:
 }
 ```
 
-Both follow `main`. To stay on [a release](https://tangled.org/maximilian.pw/rex-blood/tags), add its tag to the
-address:
+Both follow `main`. Add `?ref=release` to the address to follow the
+[releases](https://tangled.org/maximilian.pw/rex-blood/tags) instead, or `?ref=refs/tags/` and a tag to stay on one:
 
 ```sh
-nix run 'git+https://tangled.org/maximilian.pw/rex-blood?ref=refs/tags/v0.1.1'
+nix run 'git+https://tangled.org/maximilian.pw/rex-blood?ref=release'
 ```
 
 [docs/nix.md](docs/nix.md) has more examples. The repository is also mirrored on
