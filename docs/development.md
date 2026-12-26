@@ -107,8 +107,8 @@ up for the tests, and `rex/desktop/fake_session_bus_tests.blood` a D-Bus session
 ## Change the config
 
 A new setting needs a field in `Config`, a line in a `walk_` function in `rex/config/settings.blood`, a row in
-`rex/panels/settings_pages.blood`, a row in [config.md](config.md) and a line in both files of `docs/examples`. The
-tests say what is missing. It works in TOML and in Lua then, because one piece of code reads both.
+`rex/panels/settings/settings_pages.blood`, a row in [config.md](config.md) and a line in both files of
+`docs/examples`. The tests say what is missing. It works in TOML and in Lua then, because one piece of code reads both.
 
 A new default shortcut, and a new setting that a shortcut can change, need a row in [shortcuts.md](shortcuts.md).
 
@@ -124,8 +124,8 @@ complains when you forget these:
 
 - What it does goes into `Client.perform` when the client can do it alone, `panel_for` when it opens a panel,
   `Screen.run` when one terminal can do it alone, and `App.run_window_command` otherwise.
-- `is_about_focus` in `rex/client/typed_ahead.blood` takes it for an action on the focused pane.
-- `icon_of` in `rex/panels/palette.blood` gives it no icon.
+- `is_about_focus` in `rex/client/keys/typed_ahead.blood` takes it for an action on the focused pane.
+- `icon_of` in `rex/panels/lists/palette.blood` gives it no icon.
 
 ## Take a feature out
 
