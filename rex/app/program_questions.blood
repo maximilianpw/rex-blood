@@ -1,31 +1,76 @@
 namespace rex.app
 
-struct ProgramQuestion {
+struct ProgramQuestions {
+    priv shown: Option<ShownQuestion> = .None,
+    priv reader: Option<ClipboardReader> = .None,
+    priv writer: Option<ClipboardWriter> = .None,
+}
+
+priv struct ShownQuestion {
     confirm: rex.client.Confirm,
     then: rex.panels.Request,
     readable_at: u64,
 }
 
+@derive(Copy)
+priv struct ClipboardReader { pane: rex.link.PaneId, question: rex.screen.ClipboardQuestion, last_asked_at: u64 }
+
+priv struct ClipboardWriter { spot: rex.client.PaneAt, last_asked_at: u64 }
+
 /// A yes this soon after the question came up, or after anything else was done in a panel, was meant for something else.
 priv const TOO_SOON: u64 = 600_000_000
 
+priv const SILENCE: u64 = 2_000_000_000
+
+fn ProgramQuestions.asks_to_read(mut q: ProgramQuestions, pane: rex.link.PaneId, question: rex.screen.ClipboardQuestion, now: u64) {
+    q.reader = .Some(ClipboardReader { pane, question, last_asked_at: now })
+}
+
+fn ProgramQuestions.keeps_asking_to_read(mut q: ProgramQuestions, pane: rex.link.PaneId, now: u64) -> bool {
+    let .Some(last) = q.reader else { return false }
+    if last.pane != pane || now >= last.last_asked_at + SILENCE { return false }
+    q.reader = .Some(ClipboardReader { last_asked_at: now, ..last })
+    true
+}
+
+fn ProgramQuestions.allow_reading(mut q: ProgramQuestions, pane: rex.link.PaneId) -> Option<rex.screen.ClipboardQuestion> {
+    let reader = q.reader.take()?
+    if reader.pane == pane { .Some(reader.question) } else { .None }
+}
+
+fn ProgramQuestions.asks_to_write(mut q: ProgramQuestions, spot: rex.client.PaneAt, now: u64) {
+    q.writer = .Some(ClipboardWriter { spot: spot.clone(), last_asked_at: now })
+}
+
+fn ProgramQuestions.keeps_asking_to_write(mut q: ProgramQuestions, spot: rex.client.PaneAt, now: u64) -> bool {
+    if !(q.writer is .Some(last) && last.spot == spot && now < last.last_asked_at + SILENCE) { return false }
+    q.asks_to_write(spot, now)
+    true
+}
+
+fn ProgramQuestions.allow_writing(mut q: ProgramQuestions) { q.writer = .None }
+
+priv fn ProgramQuestions.take_if_too_soon(mut q: ProgramQuestions, then: rex.panels.Request, now: u64) -> Option<ShownQuestion> {
+    if !(q.shown is .Some(shown) && shown.then == then) { return .None }
+    let shown = q.shown.take()?
+    if now >= shown.readable_at + TOO_SOON { .None } else { .Some(shown) }
+}
+
+fn ProgramQuestions.restart_guard(mut q: ProgramQuestions, now: u64) {
+    if q.shown.take() is .Some(shown) { q.shown = .Some(ShownQuestion { readable_at: now, ..shown }) }
+}
+
 fn App.guard_question(mut a: App, now: u64) {
-    a.program_question = match a.panels.confirming() {
-        .Some((confirm, then)) => .Some(ProgramQuestion { confirm, then, readable_at: now }),
+    a.program_questions.shown = match a.panels.confirming() {
+        .Some((confirm, then)) => .Some(ShownQuestion { confirm, then, readable_at: now }),
         .None => .None,
     }
     a.stale = true
 }
 
 fn App.asks_again(mut a: App, then: rex.panels.Request, now: u64) -> bool {
-    if !(a.program_question is .Some(asked) && asked.then == then) { return false }
-    let .Some(question) = a.program_question.take() else { return false }
-    if now >= question.readable_at + TOO_SOON { return false }
-    a.panels.confirm(question.confirm, question.then)
+    let .Some(shown) = a.program_questions.take_if_too_soon(then, now) else { return false }
+    a.panels.confirm(shown.confirm, shown.then)
     a.guard_question(now)
     true
-}
-
-fn App.restart_question_guard(mut a: App, now: u64) {
-    if a.program_question.take() is .Some(question) { a.program_question = .Some(ProgramQuestion { readable_at: now, ..question }) }
 }
