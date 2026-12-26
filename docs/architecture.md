@@ -70,8 +70,8 @@ terminal, notify, copy, ask. The tests run it against a small Rex server of thei
   appear when the server has them.
 - `Client.settle` compares what is on show with what was asked for. It attaches to the session, opens the terminals of
   the tab, claims them and gives them their size. What has to follow from any change is a step there.
-- The terminals shown last stay open, so going back to one is instant. After a reconnect the old picture stays until the
-  new one is there.
+- The terminals shown last stay open, so going back to one is instant. Only their pictures leave the GPU meanwhile:
+  the terminals on show share one `ImageRoom`. After a reconnect the old picture stays until the new one is there.
 - A host is known by its address, because two can have the same name. One that the person disconnected
   (`Phase.Disconnected`) stays so until they connect it.
 - What a program says about its state comes in events. What happened before the connection is read once for each

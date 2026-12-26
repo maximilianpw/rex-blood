@@ -30,16 +30,70 @@ test "a picture takes the rows that the server counted for it" {
     assert s.pane.term.cursor().row == 0
 }
 
-test "however many pictures a program shows, a terminal takes no more slots of the window than its part" {
+test "however many pictures a program shows, a terminal takes no more room in the window than it may" {
     let s = Screen.new(grid(20, 5), test_look(), 0)
     s.feed("\u{1b}[2;2H", 1)
-    for _ in 0..200 { s.feed("\u{1b}_Ga=T,C=1,f=24,s=2,v=1,q=2;/wAA/wAA\u{1b}\\", 1) }
+    for _ in 0..600 { s.feed("\u{1b}_Ga=T,C=1,f=24,s=2,v=1,q=2;/wAA/wAA\u{1b}\\", 1) }
     s.prepare_snapshot()
     let ops: Vec<ui.terminal.MediaGpuOp> = []
     s.pane.plan_media_sync(mut ops)
-    assert s.pane.term.kitty_placement_count() == 200
-    assert !ops.is_empty() && ops.len() <= IMAGE_SLOTS
-    assert 24 * (IMAGE_SLOTS + GLYPH_SLOTS) <= 256 - 16
+    assert s.pane.term.kitty_placement_count() == 600
+    assert ops.len() == PANE_IMAGES
+    assert WINDOW_IMAGES + 24 * GLYPH_SLOTS <= 4096 - 16
+}
+
+/// Does what `Screen.prepare` does, with a GPU that takes everything.
+priv fn draw_in(move room: ImageRoom, mut screens: Vec<Screen>) {
+    for s in screens { room.take(s) }
+    for s in mut screens {
+        s.prepare_snapshot()
+        room.offer(mut s)
+        let ops: Vec<ui.terminal.MediaGpuOp> = []
+        if s.pane.has_pending_media_sync() { s.pane.plan_media_sync(mut ops) }
+        let uploaded: Vec<ui.terminal.MediaUploadResult> = []
+        for op in ops {
+            if op is .Upload { slot_key, .. } {
+                uploaded.push(ui.terminal.MediaUploadResult { slot_key, image_id: ui.ImageId { raw: slot_key.id } })
+            }
+        }
+        if !uploaded.is_empty() { s.pane.commit_media_sync(uploaded) }
+        room.take(s)
+    }
+}
+
+priv fn pictures(count: u32) -> Screen {
+    let s = Screen.new(grid(20, 5), test_look(), 0)
+    for id in 1..count + 1 { s.feed("\u{1b}_Ga=T,C=1,i=$id,f=24,s=2,v=1,q=2;/wAA/wAA\u{1b}\\", 1) }
+    s
+}
+
+test "terminals share the window's room for pictures, and one that got too little gets more when another is hidden" {
+    for small in [ImageRoom { images: 5, bytes: WINDOW_BYTES }, ImageRoom { images: WINDOW_IMAGES, bytes: 5 * 2 * 4 }] {
+        let screens: Vec<Screen> = [pictures(4), pictures(3)]
+        for _ in 0..3 {
+            draw_in(small, mut screens)
+            assert screens[0].pane.media_cache.len() == 4 && screens[1].pane.media_cache.len() == 1
+        }
+        let hidden = screens.remove(0)?
+        provide { ui.WindowHost } { hidden.release(mut ui.Window.headless(.Dark)) }
+        assert hidden.pane.media_cache.len() == 0
+        draw_in(small, mut screens)
+        assert screens[0].pane.media_cache.len() == 3
+        screens.push(move hidden)
+        draw_in(small, mut screens)
+        assert screens[0].pane.media_cache.len() == 3 && screens[1].pane.media_cache.len() == 2
+    }
+}
+
+test "a browser that draws a page of a 4K screen as tiles over a background shows all of them" {
+    let s = Screen.new(grid(240, 68), test_look(), 0)
+    let tiles: u64 = 15 * 9
+    for id in 1..tiles + 2 { s.feed("\u{1b}_Ga=T,C=1,i=$id,p=1,f=24,s=2,v=1,q=2;/wAA/wAA\u{1b}\\", 1) }
+    s.prepare_snapshot()
+    let ops: Vec<ui.terminal.MediaGpuOp> = []
+    s.pane.plan_media_sync(mut ops)
+    assert ops.len() == tiles + 1
+    assert 2 * 3840 * 2160 * 4 <= PANE_BYTES
 }
 
 test "a terminal has room for the pictures of a snapshot and for those that hold the numbers of others meanwhile" {
