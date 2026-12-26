@@ -11,9 +11,14 @@ priv enum Fact { Status, Title, Program }
 @derive(Eq, Show)
 struct Read { session: str, block: str, fact: Fact, tries: u32 = 0u32 }
 
+priv struct WaitingRead { read: Read, not_before: u64 }
+
+@derive(Copy)
+priv struct OpenRead { call: u64, asked_at: u64 }
+
 struct Reads {
-    waiting: Vec<(Read, u64)> = [],
-    open: Vec<(u64, u64)> = [],
+    waiting: Vec<WaitingRead> = [],
+    open: Vec<OpenRead> = [],
     next_at: u64 = 0,
 }
 
@@ -29,8 +34,8 @@ fn Client.queue_reads(mut c: Client, i: u64, j: u64, view: rex.wire.View) {
             }
             if !is_new { continue }
             for fact in [Fact.Status, .Title, .Program] {
-                if c.hosts[i].connection.reads.waiting.any({ held => held.0.block == block && held.0.fact == fact }) { continue }
-                c.hosts[i].connection.reads.waiting.push((Read { session: session.clone(), block: block.clone(), fact }, 0))
+                if c.hosts[i].connection.reads.waiting.any({ held => held.read.block == block && held.read.fact == fact }) { continue }
+                c.hosts[i].connection.reads.waiting.push(WaitingRead { read: Read { session: session.clone(), block: block.clone(), fact }, not_before: 0 })
             }
         }
     }
@@ -40,8 +45,8 @@ priv fn Client.next_read(c: Client, i: u64) -> Option<u64> {
     let on_show = c.hosts[i].selected.clone() ?? ""
     let best: Option<(u64, u64)> = .None
     for r in 0..c.hosts[i].connection.reads.waiting.len() {
-        if c.now < c.hosts[i].connection.reads.waiting[r].1 { continue }
-        let read = c.hosts[i].connection.reads.waiting[r].0
+        if c.now < c.hosts[i].connection.reads.waiting[r].not_before { continue }
+        let read = c.hosts[i].connection.reads.waiting[r].read
         let rank = (if read.fact == .Status { 0 } else { 2 }) + (if read.session == on_show { 0 } else { 1 })
         if best is .None || best is .Some((least, _)) && rank < least { best = .Some((rank, r)) }
     }
@@ -54,7 +59,7 @@ fn Client.pump_reads(mut c: Client) needs { rex.link.Rex } {
         c.hosts[i].connection.reads.expire(c.now)
         while c.now >= c.hosts[i].connection.reads.next_at && c.hosts[i].connection.reads.open.len() < MAX_READS {
             let .Some(r) = c.next_read(i) else { break }
-            let .Some((read, _)) = c.hosts[i].connection.reads.waiting.try_remove(r) else { break }
+            let .Some(WaitingRead { read, .. }) = c.hosts[i].connection.reads.waiting.try_remove(r) else { break }
             if c.is_known(i, read) { continue }
             let request = match read.fact {
                 .Status => rex.wire.ask.program_status(read.session, read.block),
@@ -62,13 +67,13 @@ fn Client.pump_reads(mut c: Client) needs { rex.link.Rex } {
                 .Program => rex.wire.ask.program(read.session, read.block),
             }
             let call = c.ask(i, .Read(move read), move request)
-            c.hosts[i].connection.reads.open.push((call, c.now))
+            c.hosts[i].connection.reads.open.push(OpenRead { call, asked_at: c.now })
             c.hosts[i].connection.reads.next_at = c.now + READ_GAP
         }
     }
 }
 
-priv fn Reads.expire(mut r: Reads, now: u64) { r.open.retain { open => now < open.1 + READ_TIMEOUT } }
+priv fn Reads.expire(mut r: Reads, now: u64) { r.open.retain { open => now < open.asked_at + READ_TIMEOUT } }
 
 priv fn Client.is_known(c: Client, i: u64, read: Read) -> bool {
     let .Some(j) = c.session_at(i, read.session) else { return true }
@@ -81,9 +86,9 @@ fn Client.reads_due(c: Client) -> Option<u64> {
     for host in c.hosts {
         if !host.is_online() || host.connection.reads.waiting.is_empty() { continue }
         if host.connection.reads.open.len() < MAX_READS {
-            for held in host.connection.reads.waiting { times.push(.Some(std.num.max(held.1, host.connection.reads.next_at))) }
+            for held in host.connection.reads.waiting { times.push(.Some(std.num.max(held.not_before, host.connection.reads.next_at))) }
         } else {
-            for open in host.connection.reads.open { times.push(.Some(open.1 + READ_TIMEOUT)) }
+            for open in host.connection.reads.open { times.push(.Some(open.asked_at + READ_TIMEOUT)) }
         }
     }
     rex.model.earliest(times)
@@ -102,9 +107,10 @@ fn Client.on_read(
         let is_gone = result is .Err(.Refused(refusal)) && refusal.status == 404
         let learned = result is .Ok(value) && c.hosts[i].learn(j, read, clock, value)
         if !learned && !is_gone && read.tries + 1u32 < READ_TRIES {
-            c.hosts[i].connection.reads.waiting.push(
-                (Read { tries: read.tries + 1u32, ..read.clone() }, c.now + (SECOND << read.tries.to_u64())),
-            )
+            c.hosts[i].connection.reads.waiting.push(WaitingRead {
+                read: Read { tries: read.tries + 1u32, ..read.clone() },
+                not_before: c.now + (SECOND << read.tries.to_u64()),
+            })
         } else if !learned && read.fact == .Status { c.hosts[i].sessions[j].take_status(read.block, clock, []) }
         c.end_answered(i, j, read.block)
         c.dirty = true
@@ -112,7 +118,7 @@ fn Client.on_read(
     c.pump_reads()
 }
 
-priv fn Reads.close(mut r: Reads, call: u64) { r.open.retain { open => open.0 != call } }
+priv fn Reads.close(mut r: Reads, call: u64) { r.open.retain { open => open.call != call } }
 
 priv fn Host.learn(mut host: Host, j: u64, read: Read, clock: u64, answer: std.json.Value) -> bool {
     let at = host.sessions[j].facts.ensure_str(read.block, Facts {})
