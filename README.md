@@ -48,7 +48,7 @@ Both follow `main`. To stay on [a release](https://tangled.org/maximilian.pw/rex
 address:
 
 ```sh
-nix run 'git+https://tangled.org/maximilian.pw/rex-blood?ref=refs/tags/v0.1.0'
+nix run 'git+https://tangled.org/maximilian.pw/rex-blood?ref=refs/tags/v0.1.1'
 ```
 
 [docs/nix.md](docs/nix.md) has more examples. The repository is also mirrored on
