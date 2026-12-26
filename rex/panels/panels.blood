@@ -13,7 +13,14 @@ enum Panel {
     Arguments(ArgumentsPanel),
 }
 
-struct ConfirmPanel { confirm: rex.client.Confirm, then: Request }
+struct ConfirmPanel {
+    confirm: rex.client.Confirm,
+    then: Request,
+    always: Option<Always> = .None,
+    always_ringed: bool = false,
+}
+
+pub struct Always { pub label: str, pub then: Request }
 
 enum Next {
     Stay,
@@ -60,6 +67,8 @@ pub fn Panels.overlay(p: Panels, facts: Facts) -> Option<rex.chrome.Overlay> {
             body: asking.confirm.body.clone(),
             accept: asking.confirm.accept.clone(),
             destructive: asking.confirm.destructive,
+            always: if asking.always is .Some(always) { always.label.clone() } else { "" },
+            always_ringed: asking.always_ringed,
         }),
         .Entry(entry) => entry.overlay(facts),
         .Arguments(arguments) => arguments.overlay(),
@@ -178,10 +187,10 @@ pub fn Panels.open_menu(mut p: Panels, target: MenuTarget, x: f32, y: f32, facts
     if !menu.items(facts).is_empty() { p.stack.push(.Menu(move menu)) }
 }
 
-pub fn Panels.confirm(mut p: Panels, confirm: rex.client.Confirm, then: Request) {
+pub fn Panels.confirm(mut p: Panels, confirm: rex.client.Confirm, then: Request, move always: Option<Always> = .None) {
     p.close_menus()
     p.stack.retain { open => !(open is .Confirm(asking) && asking.then == then) }
-    p.stack.push(.Confirm(ConfirmPanel { confirm: confirm.clone(), then: then.clone() }))
+    p.stack.push(.Confirm(ConfirmPanel { confirm: confirm.clone(), then: then.clone(), always }))
 }
 
 pub fn Panels.confirming(p: Panels) -> Option<(rex.client.Confirm, Request)> {
@@ -322,10 +331,21 @@ pub fn Panels.on_intent(mut p: Panels, intent: rex.chrome.Intent, facts: Facts, 
         .Page { index } => p.handle(.Page { index }, facts, mut requests),
         .Change { id, to } => p.handle(.Change { id, to }, facts, mut requests),
         .SearchSettings => p.handle(.SearchSettings, facts, mut requests),
-        .Accept => p.handle(.Stroke(.Accept), facts, mut requests),
+        .Accept => p.click_answer(false, facts, mut requests),
+        .AcceptAlways => p.click_answer(true, facts, mut requests),
         .Dismiss => p.handle(.Stroke(.Dismiss), facts, mut requests),
         _ => {},
     }
+}
+
+priv fn Panels.click_answer(mut p: Panels, always: bool, facts: Facts, mut requests: Vec<Request>) {
+    let .Some(top) = p.stack.try_pop() else { return }
+    let answered: Panel = match move top {
+        .Confirm(asking) => .Confirm(ConfirmPanel { always_ringed: always, ..asking }),
+        other => other,
+    }
+    p.stack.push(move answered)
+    p.handle(.Stroke(.Accept), facts, mut requests)
 }
 
 priv fn Panels.handle(mut p: Panels, input: Input, facts: Facts, mut requests: Vec<Request>) {
@@ -358,8 +378,12 @@ priv fn handled(move panel: Panel, by: Input, facts: Facts, mut recent: Vec<str>
         .Entry(it) => changed(move it, { move x => .Entry(move x) }, { mut x => x.handle(by, facts, mut requests) }),
         .Arguments(it) => changed(move it, { move x => .Arguments(move x) }, { mut x => x.handle(by, mut requests) }),
         .Confirm(asking) => {
+            if by is .Stroke(.Tab { .. }) && asking.always is .Some(_) {
+                return (.Confirm(ConfirmPanel { always_ringed: !asking.always_ringed, ..asking }), .Stay)
+            }
             if by != .Stroke(.Accept) { return (.Confirm(move asking), .Stay) }
-            requests.push(.Confirmed(asking.then.clone()))
+            let then = if asking.always_ringed && asking.always is .Some(always) { always.then.clone() } else { asking.then.clone() }
+            requests.push(.Confirmed(then))
             (.Confirm(move asking), .Close)
         },
     }

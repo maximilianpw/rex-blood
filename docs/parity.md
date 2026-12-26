@@ -273,7 +273,7 @@ here.
 
 | Feature | State | Remarks |
 |---|---|---|
-| Trusted links | missing | The question about a link offers only Open and Cancel, so there is no list of links to trust. |
+| Trusted links: `terminal.trusted_links` | done | Always Open in the question adds one, unless a program asked for the link by itself. Settings lists them, and takes them back. |
 | Sending files, also by pasting an image or dropping files: `pane.insert_file` | partial | A terminal on this computer gets the paths of the files themselves, folders too. For another host up to 16 files at once are uploaded first, and that host types their paths. Folders are refused there. |
 | Downloading files | partial | A click on a link to a file on another host downloads and opens it, with progress and Cancel. No command downloads a file by its path. |
 | Go to Directory: `pane.go_to_directory` | partial | It changes the folder of the shell in the pane, but can't open one in a new tab. |

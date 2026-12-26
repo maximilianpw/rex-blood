@@ -89,6 +89,7 @@ rex.set("terminal", {
   links_open_apps = "ask_first",
   images = true,
   bold_is_bright = false,
+  trusted_links = {},
   links_open_files = "ask_first",
   recent_paths = true,
   -- Your shell.

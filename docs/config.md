@@ -185,6 +185,7 @@ A floating pane has a header with every value of `panes.headers`, because it is 
 | `terminal.scroll_multiplier` | `1.0` | a number from 0.25 to 5 | 2 scrolls twice as far. |
 | `terminal.ctrl_scroll_resizes_font` | `true` | true or false | Ctrl and the wheel change the font size until the window closes. Without it programs get the wheel then, too. |
 | `terminal.links_open_apps` | `"ask_first"` | "ask_first", "always_open" or "never_open" | What a link that opens another app does. Web and mail links always open. |
+| `terminal.trusted_links` | `[]` | a list of text in quotes | Links that open another app without a question while `links_open_apps` asks first, by what they start with, such as `zoommtg`. “Always Open” in the question adds one. |
 | `terminal.images` | `true` | true or false | Shows images that programs draw. Without it their room stays empty. |
 | `terminal.bold_is_bright` | `false` | true or false | Draws bold text in the bright one of its colour. |
 | `terminal.links_open_files` | `"ask_first"` | "ask_first", "always_open" or "never_open" | What a link to a file does. |
