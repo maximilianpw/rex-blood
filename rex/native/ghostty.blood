@@ -131,12 +131,13 @@ priv fn format_screen(
     check(GhosttySys.terminal_get_u16(terminal, TERMINAL_ROWS, mut rows))?
     check(GhosttySys.terminal_get_u64(terminal, TERMINAL_TOTAL_ROWS, mut total))?
     let ends = misleading_rows(terminal, rows.to_u64(), total)?
-    if ends.is_empty() && pictures.anchored.is_empty() && pictures.floating.is_empty() {
+    let marks = prompt_marks(terminal, rows.to_u64(), total)?
+    if ends.is_empty() && marks.is_empty() && pictures.anchored.is_empty() && pictures.floating.is_empty() {
         format(terminal, extras, .None, limit, mut out)?
         return
     }
 
-    let text = Text { terminal, extras_before: extras & EXTRAS_BEFORE_TEXT, forced_ends: move ends, next_row: 0 }
+    let text = Text { terminal, extras_before: extras & EXTRAS_BEFORE_TEXT, forced_ends: move ends, marks: move marks, next_mark: 0, next_row: 0 }
     // A picture goes right after the line it is on, because that line can be out of reach later.
     for placement in pictures.anchored {
         if placement.below() >= total { continue }
@@ -154,7 +155,33 @@ priv struct Text {
     terminal: u64,
     extras_before: i32,
     forced_ends: Vec<u64>,
+    marks: Vec<Mark>,
+    next_mark: u64,
     next_row: u64,
+}
+
+@derive(Copy)
+priv struct Mark { row: u64, is_prompt: bool }
+
+priv const MOST_MARKED_ROWS: u64 = 20_000
+
+/// Where prompts and the output after them start. The formatter leaves both out.
+priv fn prompt_marks(terminal: u64, rows: u64, total: u64) -> Vec<Mark> needs { GhosttySys } fails { Rejected } {
+    let cursor = 0u16
+    check(GhosttySys.terminal_get_u16(terminal, TERMINAL_CURSOR_ROW, mut cursor))?
+    let last = total.saturating_sub(rows) + cursor.to_u64()
+    let marks: Vec<Mark> = []
+    let in_prompt = false
+    for row in total.saturating_sub(MOST_MARKED_ROWS)..std.num.min(last + 1, total) {
+        let (content, kind) = (0u64, 0i32)
+        check(GhosttySys.grid_ref_row(grid_ref(terminal, 0, row)?, mut content))?
+        check(GhosttySys.row_get_i32(content, ROW_PROMPT, mut kind))?
+        let is_prompt = kind == PROMPT_STARTS
+        if (kind == 0 && !in_prompt) || !(kind == 0 || is_prompt) || row_flag(terminal, row, ROW_CONTINUES)? { continue }
+        in_prompt = is_prompt
+        marks.push(Mark { row, is_prompt })
+    }
+    marks
 }
 
 priv fn Text.write_to(mut t: Text, last: u64, limit: u64, mut out: Vec<u8>) needs { GhosttySys } fails { Rejected } {
@@ -162,6 +189,13 @@ priv fn Text.write_to(mut t: Text, last: u64, limit: u64, mut out: Vec<u8>) need
         let end = last
         if t.forced_ends.find_index({ row => row >= t.next_row && row < last }) is .Some(i) { end = t.forced_ends[i] }
         if t.next_row > 0 { out.push_str("\r\n") }
+        if t.next_mark < t.marks.len() && t.marks[t.next_mark].row == t.next_row {
+            // The primary screen's cursor can be anywhere, and a prompt that doesn't start a row goes to the next one.
+            if t.next_row == 0 { out.push_str("\x1b[H") }
+            out.push_str(if t.marks[t.next_mark].is_prompt { "\x1b]133;A\x1b\\" } else { "\x1b]133;C\x1b\\" })
+            t.next_mark += 1
+        }
+        if t.next_mark < t.marks.len() { end = std.num.min(end, t.marks[t.next_mark].row - 1) }
         format(t.terminal, if t.next_row == 0 { t.extras_before } else { 0 }, .Some((t.next_row, end)), limit, mut out)?
         t.next_row = end + 1
     }

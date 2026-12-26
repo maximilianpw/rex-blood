@@ -1,0 +1,62 @@
+Clearing the screen also forgets the prompts that were on it. Their marks stayed beside empty rows, and going from
+prompt to prompt stopped there.
+
+diff --git a/pkg/vt/marks_tests.blood b/pkg/vt/marks_tests.blood
+index 0df341a..c3482ab 100644
+--- a/pkg/vt/marks_tests.blood
++++ b/pkg/vt/marks_tests.blood
+@@ -666,3 +666,15 @@ test "PromptMarks skips sequence 0 and stays non-mono across u64 rollover evicti
+     m.record(mk_mark(5002, MAX_PROMPT_MARKS + 2, 0, .Output { exit_code: .Some(17) }))
+     assert m.exit_code_at(m.len() - 2) == .Some(17) && m.last_prompt_seq == 2
+ }
++
++test "erasing the screen drops the prompt marks on it, and keeps those above it" {
++    let t = Terminal.new(4, 20)
++    t.feed_str("\x1b]133;A\x07$ a\r\n1\r\n2\r\n\x1b]133;A\x07$ b\r\n3\r\n\x1b]133;A\x07$ ")
++    assert t.prompt_marks_len() == 3
++    t.feed_str("\x1b[3;1H\x1b[J")
++    assert t.prompt_marks_len() == 2
++    t.feed_str("\x1b[H\x1b[2J\x1b]133;A\x07$ ")
++    assert t.prompt_marks_len() == 2
++    assert mk_mark_at(t.primary.marks, 0).abs_row == 0
++    assert mk_mark_at(t.primary.marks, 1).abs_row == 2
++}
+diff --git a/pkg/vt/ops.blood b/pkg/vt/ops.blood
+index 8052868..61b5013 100644
+--- a/pkg/vt/ops.blood
++++ b/pkg/vt/ops.blood
+@@ -1157,6 +1157,11 @@ priv fn op_erase_display(mut s: Screen, mode: u64, kind: EraseKind) {
+     }
+     let r: u64 = if mode == 0u64 { s.cursor.row + 1u64 } else { 0u64 }
+     let stop: u64 = if mode == 1u64 { s.cursor.row } else { s.rows }
++    if kind is .All {
++        let first: u64 = if mode == 0u64 && s.cursor.col == 0u64 { s.cursor.row } else { r }
++        let (from, to) = (s.live_abs_row(first), s.live_abs_row(0u64) + stop)
++        s.marks.forget_rows(from, to)
++    }
+     while r < stop {
+         match kind {
+             .All => { screen_erase_row_reset_size(mut s, r, 0u64, s.cols) },
+diff --git a/pkg/vt/protocol/marks.blood b/pkg/vt/protocol/marks.blood
+index b5cd646..5b823f2 100644
+--- a/pkg/vt/protocol/marks.blood
++++ b/pkg/vt/protocol/marks.blood
+@@ -550,6 +550,18 @@ priv fn mk_shift_suffix_down(mut m: PromptMarks, from_abs: u64, n: u64, pages: P
+     }
+ }
+ 
++/// Drop the marks on rows `[from..to)`, whose text was erased.
++pub fn PromptMarks.forget_rows(mut m: PromptMarks, from: u64, to: u64) {
++    if m.count == 0 || from >= to || m.entries[mk_phys(m, m.count - 1)].abs_row < from { return }
++    let targets: Vec<Option<MarkTarget>> = Vec.with_capacity(m.count)
++    for i in 0..m.count {
++        let e = m.entries[mk_phys(m, i)]
++        let erased = e.abs_row >= from && e.abs_row < to
++        targets.push(if erased { .None } else { .Some(MarkTarget { abs_row: e.abs_row, col: e.col, row_id: e.row_id }) })
++    }
++    m.remap(targets[..])
++}
++
+ /// Update every entry in place from `targets` (1:1 with `0..len()`), dropping `.None` entries,
+ /// and restore ascending `(abs_row, col, seq)` order if remapping reordered any entries.
+ pub fn PromptMarks.remap(mut m: PromptMarks, targets: [Option<MarkTarget>]) {
