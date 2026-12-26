@@ -1,0 +1,118 @@
+namespace rex.app
+
+@derive(Eq, Show)
+priv struct TomlConfig {
+    found: FileContents,
+    has_rival: bool,
+}
+
+enum ConfigSource { Toml(TomlConfig), Lua(LuaConfig) }
+
+enum ConfigFound { Toml(TomlConfig), Lua { path: str } }
+
+fn ConfigFound.find(paths: Paths) -> ConfigFound needs { std.sys.Fs } {
+    if rex.config.is_lua(paths.config) { return .Lua { path: paths.config.clone() } }
+    let found = read_file(paths.config)
+    let .Some(path) = paths.lua else { return .Toml(TomlConfig { found, has_rival: false }) }
+    let has_rival = may_exist(path)
+    if found is .Missing && has_rival { .Lua { path: path.clone() } } else { .Toml(TomlConfig { found, has_rival }) }
+}
+
+fn ConfigSource.read(paths: Paths) -> ConfigSource needs { std.sys.Fs, rex.native.LuaSys } {
+    match ConfigFound.find(paths) {
+        .Toml(config) => .Toml(config),
+        .Lua { path } => .Lua(LuaConfig.read(path)),
+    }
+}
+
+fn ConfigSource.path(source: ConfigSource, paths: Paths) -> str {
+    if source is .Lua(config) { config.path() } else { paths.config.clone() }
+}
+
+fn ConfigSource.is_missing(source: ConfigSource) -> bool {
+    match source { .Toml(config) => config.found is .Missing, .Lua(config) => config.outcome is .Missing }
+}
+
+fn ConfigSource.notes(source: ConfigSource) -> Vec<str> { if source is .Lua(config) { config.notes() } else { [] } }
+
+fn ConfigSource.is_from_same(a: ConfigSource, b: ConfigSource) -> bool {
+    match (a, b) {
+        (.Toml(x), .Toml(y)) => x == y,
+        (.Lua(x), .Lua(y)) => x.files == y.files,
+        _ => false,
+    }
+}
+
+fn ConfigSource.parsed(
+    source: ConfigSource,
+    last: rex.config.Parsed,
+    in_force: rex.config.Config,
+    themes: rex.look.Themes,
+) -> rex.config.Parsed {
+    match source {
+        .Toml(config) => {
+            let parsed = read_toml(last, config.found, .Some(in_force.clone()), themes)
+            if config.has_rival {
+                parsed.problems.push(whole_file("rex-blood's init.lua isn't read as long as config.toml is there too. Keep only one of them."))
+            }
+            parsed
+        },
+        .Lua(config) => match config.outcome {
+            .Missing => rex.config.Parsed {},
+            .Ran(run) => {
+                let parsed = rex.config.reload_calls(last, in_force, run)
+                check_themes(mut parsed, in_force.appearance, themes)
+                parsed
+            },
+            .Failed { why } => rex.config.keep_previous(last, in_force, whole_file(why)),
+        },
+    }
+}
+
+priv fn whole_file(message: str) -> rex.config.Problem { rex.config.Problem { message: message.clone() } }
+
+fn read_toml(
+    last: rex.config.Parsed,
+    found: FileContents,
+    in_force: Option<rex.config.Config> = .None,
+    themes: rex.look.Themes = rex.look.Themes {},
+) -> rex.config.Parsed {
+    let current = in_force ?? last.config.clone()
+    match found {
+        .Missing => rex.config.Parsed {},
+        .Text(text) => {
+            let parsed = rex.config.reload(last, current, text)
+            check_themes(mut parsed, current.appearance, themes)
+            parsed
+        },
+        .Unreadable { why } => rex.config.keep_previous(last, current, whole_file(why)),
+    }
+}
+
+fn check_themes(mut parsed: rex.config.Parsed, current: rex.config.Appearance, themes: rex.look.Themes) {
+    let places = parsed.theme_places.clone()
+    let named = parsed.config.appearance.clone()
+    parsed.config.appearance.dark_theme = known_theme(mut parsed, "appearance.dark_theme", places.dark, named.dark_theme, current.dark_theme, themes)
+    parsed.config.appearance.light_theme = known_theme(mut parsed, "appearance.light_theme", places.light, named.light_theme, current.light_theme, themes)
+    if named.terminal_theme is .Named(name) && themes.find(name) is .None {
+        let _ = known_theme(mut parsed, "appearance.terminal_theme", places.terminal, name, "", themes)
+        parsed.config.appearance.terminal_theme = current.terminal_theme.clone()
+    }
+}
+
+priv fn known_theme(
+    mut parsed: rex.config.Parsed,
+    path: str,
+    place: Option<rex.config.Place>,
+    name: str,
+    current: str,
+    themes: rex.look.Themes,
+) -> str {
+    let .Some(at) = place else { return name.clone() }
+    if themes.find(name) is .Some(_) { return name.clone() }
+    let near = rex.config.suggestion(name, [theme.id.clone() for theme in themes.all()])
+    parsed.problems.push(rex.config.Problem {
+        place: at.clone(), path: path.clone(), message: "There is no theme called $name.$near",
+    })
+    current.clone()
+}

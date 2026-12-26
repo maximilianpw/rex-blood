@@ -1,0 +1,49 @@
+namespace rex.client
+
+fn Client.other_servers(c: Client, first: u64) -> Vec<rex.wire.ask.OtherServer> {
+    let servers: Vec<rex.wire.ask.OtherServer> = []
+    if !c.hosts[first].local { servers.push(c.hosts[first].as_server()) }
+    for host in c.hosts {
+        if host.local || !host.is_online() || servers.any({ server => server.name == host.name }) { continue }
+        servers.push(host.as_server())
+    }
+    servers
+}
+
+priv fn Host.as_server(host: Host) -> rex.wire.ask.OtherServer {
+    rex.wire.ask.OtherServer { name: host.name.clone(), id: "${host.id.raw}" }
+}
+
+/// An action that runs on this computer calls another host through this client. Only this computer's
+/// own server may, or one host could reach into another.
+fn Client.on_foreign_call(mut c: Client, i: u64, call: rex.wire.ForeignCall) needs { rex.link.Rex } {
+    let to = c.hosts.find_index { host => "${host.id.raw}" == call.server }
+    let why = if !c.hosts[i].local {
+        "Only this computer's Rex server can call other hosts through rex-blood."
+    } else if to is .Some(at) && c.hosts[at].is_online() {
+        ""
+    } else {
+        "That host isn't connected."
+    }
+    if to is .Some(at) && why.is_empty() {
+        let request = rex.wire.Request { method: call.method.clone(), payload: call.args.clone() }
+        let runs: Option<rex.wire.Perform> = match rex.wire.read_perform_request(call.args) {
+            .Some((client, wanted)) if c.hosts[i].remote_control && call.method == "client.perform"
+                && client == c.hosts[at].connection.client_id => .Some(wanted),
+            _ => .None,
+        }
+        let _ = c.ask(at, .Foreign { asker: c.hosts[i].id, call_id: call.call_id.clone(), runs }, move request)
+        return
+    }
+    let _ = c.ask(i, .Nothing, rex.wire.ask.reply_error(call.call_id, if c.hosts[i].local { "internal" } else { "refused" }, why))
+}
+
+fn Client.on_foreign_answer(mut c: Client, i: u64, asker: rex.link.HostId, call_id: str, result: Result<std.json.Value, rex.link.CallError>) needs { rex.link.Rex } {
+    let .Some(at) = c.host_at(asker) else { return }
+    let reply = match result {
+        .Ok(value) => try { rex.wire.ask.reply_result(call_id, value.encode())? } catch { std.json.Bad { .. } => return },
+        .Err(.Refused(error)) => rex.wire.ask.reply_error(call_id, error.code, error.message),
+        .Err(error) => rex.wire.ask.reply_error(call_id, "internal", c.reason(i, error)),
+    }
+    let _ = c.ask(at, .Nothing, move reply)
+}

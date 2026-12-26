@@ -1,0 +1,90 @@
+namespace rex.client
+
+priv const MOST_FOLLOWING: u64 = 32
+
+/// Another computer's action reaches the sessions of its own host while one of them is on show, and nothing else.
+priv fn Client.may_follow(c: Client, i: u64, command: rex.keys.Command) -> bool {
+    match command {
+        .SelectSession { session_id, .. } => c.session_at(i, session_id) is .Some(_),
+        .NextSession | .PreviousSession => true,
+        .ClearPane => false,
+        _ => command.reach() == .Sessions,
+    }
+}
+
+fn Client.sort_following(c: Client, i: u64, queued: Vec<rex.wire.QueuedAction>) -> (Vec<rex.keys.Command>, Vec<str>, Vec<str>) {
+    let is_trusted = c.hosts[i].is_trusted()
+    let allowed: Vec<rex.keys.Command> = []
+    let unknown: Vec<str> = []
+    let refused: Vec<str> = []
+    let most = if is_trusted { queued.len() } else { std.num.min(queued.len(), MOST_FOLLOWING) }
+    if queued.len() > most { refused.push("more than $MOST_FOLLOWING things at once") }
+    for next in queued.slice(0, most) {
+        let .Some(command) = rex.keys.Command.parse(next.action, next.args) else {
+            let name = rex.model.clean_text(next.action, 80)
+            if !unknown.contains(name) { unknown.push(name) }
+            continue
+        }
+        if is_trusted || c.may_follow(i, command) {
+            allowed.push(move command)
+            continue
+        }
+        let name = "“${rex.model.clean_text(command.title(), 40)}”"
+        if !refused.contains(name) { refused.push(name) }
+    }
+    (allowed, unknown, refused)
+}
+
+fn Client.follow_up(
+    mut c: Client,
+    i: u64,
+    move command: rex.keys.Command,
+    from: Option<UserAt>,
+    moves: u64,
+    moved_itself: bool,
+) -> bool needs { rex.link.Rex } {
+    let host = c.hosts[i].id
+    let is_trusted = c.hosts[i].is_trusted()
+    if !is_trusted && c.typed_at() != .Some(host) && !is_closing(command) { return false }
+    if !is_trusted && command is .NextSession | .PreviousSession {
+        c.step_session(if command is .NextSession { 1 } else { -1 }, .Some(i))
+        return true
+    }
+    if !is_about_focus(command) {
+        c.perform(move command)
+        return true
+    }
+    if moved_itself && (is_trusted || c.current == .Some(host)) {
+        c.perform_or_wait(move command, if is_trusted { .None } else { .Some(host) })
+        return true
+    }
+    if is_closing(command) {
+        let .Some(what) = c.closing_from(from, command) else { return false }
+        c.effects.push(.Close(what))
+        return true
+    }
+    if !c.is_still_at(from, moves) { return false }
+    c.perform(move command)
+    true
+}
+
+fn listed(names: Vec<str>) -> str {
+    if names.len() < 4 { std.text.join(names, ", ") } else { "${std.text.join(names.slice(0, 3), ", ")} and ${names.len() - 3} more" }
+}
+
+priv fn Client.closing_from(c: Client, from: Option<UserAt>, command: rex.keys.Command) -> Option<Closing> {
+    let .Some(here) = from else { return .None }
+    let what = c.closing_at(here, command)?
+    if c.place_of(what) is .Some(_) { .Some(what) } else { .None }
+}
+
+priv fn Client.is_still_at(c: Client, from: Option<UserAt>, moves: u64) -> bool {
+    if c.here() == from { return true }
+    let .Some(here) = from else { return false }
+    let .Some(i) = c.host_at(here.host) else { return false }
+    let .Some(j) = c.session_at(i, here.session) else { return false }
+    let .Some(view) = c.shown_view(i, j) else { return false }
+    let has_block = match here.block { .Some(block) => find_block(view, block) is .Some(_), .None => true }
+    let has_tab = match here.window { .Some(window) => tab_index(view, window) is .Some(_), .None => true }
+    c.current == .Some(here.host) && c.moves == moves && has_block && has_tab
+}
