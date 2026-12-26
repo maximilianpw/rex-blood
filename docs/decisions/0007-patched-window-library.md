@@ -6,7 +6,7 @@ primary selection, and repair faults. Each begins with what it does and why.
 
 **Alternatives.** Write a window host of our own in C; use GTK; wait for Blood.
 
-**Strongest objection.** This is the biggest upkeep in the repository: 9,900 lines, and over three quarters of the
+**Strongest objection.** This is the biggest upkeep in the repository: over 11,000 lines, and over three quarters of the
 changes are in five files of Blood. The step from Blood 0.0.19 to 0.0.23 had conflicts in 113 places. Blood takes issues and
 no pull requests from outside, so a patch stays until Blood itself does the same.
 

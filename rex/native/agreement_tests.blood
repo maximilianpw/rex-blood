@@ -6,29 +6,77 @@ priv const ROWS: u16 = 8
 priv const TERMINAL_CURSOR_X: i32 = 3
 priv const TERMINAL_CURSOR_Y: i32 = 4
 
-@derive(Copy, Eq, Show)
-priv struct Position {
+priv const CLUSTERS: str = "\x1b[?2027h"
+
+@derive(Eq, Show)
+priv struct Seen {
+    text: str,
     col: u64,
     row: u64,
     total_rows: u64,
 }
 
-priv fn on_server(bytes: [u8]) -> Position needs { GhosttySys, EncoderSys } {
+@derive(Copy, Show)
+priv struct Size {
+    cols: u16,
+    rows: u16,
+}
+
+priv fn on_server(input: str, sizes: Vec<Size>) -> Seen needs { GhosttySys, EncoderSys } {
     let terminal = server_terminal(COLS, ROWS)
     defer GhosttySys.terminal_free(terminal)
-    GhosttySys.terminal_vt_write(terminal, bytes)
+    set_limit(terminal, SCROLLBACK_MAX_BYTES, 1_000_000)
+    GhosttySys.terminal_vt_write(terminal, std.bytes.of_str(input))
+    for size in sizes { assert EncoderSys.terminal_resize(terminal, size.cols, size.rows, 10, 20) == 0 }
+    GhosttySys.terminal_vt_write(terminal, std.bytes.of_str("#"))
     let (col, row, total_rows) = (0u16, 0u16, 0u64)
     assert GhosttySys.terminal_get_u16(terminal, TERMINAL_CURSOR_X, mut col) == 0
     assert GhosttySys.terminal_get_u16(terminal, TERMINAL_CURSOR_Y, mut row) == 0
     assert GhosttySys.terminal_get_u64(terminal, TERMINAL_TOTAL_ROWS, mut total_rows) == 0
-    Position { col: col.to_u64(), row: row.to_u64(), total_rows }
+    Seen { text: text_on_server(terminal), col: col.to_u64(), row: row.to_u64(), total_rows }
 }
 
-priv fn on_client(bytes: [u8]) -> Position {
+priv fn text_on_server(terminal: u64) -> str needs { GhosttySys } {
+    let formatter = 0u64
+    assert GhosttySys.formatter_new(0, mut formatter, terminal) == 0
+    defer GhosttySys.formatter_free(formatter)
+    let (plain, unwrap, trim) = (0i32, 0u8, 1u8)
+    assert GhosttySys.formatter_set_i32(formatter, FORMATTER_EMIT, mut plain) == 0
+    assert GhosttySys.formatter_set_bool(formatter, FORMATTER_UNWRAP, mut unwrap) == 0
+    assert GhosttySys.formatter_set_bool(formatter, FORMATTER_TRIM, mut trim) == 0
+    let out: Vec<u8> = Vec.new()
+    out.resize_u8(100_000, 0)
+    let size = 0u64
+    assert GhosttySys.formatter_format(formatter, mut out[..], mut size) == 0
+    without_empty_ends(str.from_utf8_lossy(out[0..size]))
+}
+
+priv fn on_client(input: str, sizes: Vec<Size>) -> Seen {
     let term = client_terminal(COLS, ROWS)
-    term.feed(bytes)
+    term.feed(std.bytes.of_str(input))
+    for size in sizes { term.resize(size.rows.to_u64(), size.cols.to_u64()) }
+    term.feed(std.bytes.of_str("#"))
+    let lines = [term.scrollback_row_text(row) for row in 0..term.scrollback_len()]
+    let rows = if sizes.is_empty() { ROWS } else { sizes[sizes.len() - 1].rows }
+    for row in 0..rows.to_u64() { lines.push(term.row_text(row)) }
     let cursor = term.cursor()
-    Position { col: cursor.col, row: cursor.row, total_rows: term.total_rows() }
+    Seen { text: without_empty_ends(std.text.join(lines, "\n")), col: cursor.col, row: cursor.row, total_rows: term.total_rows() }
+}
+
+priv fn without_empty_ends(text: str) -> str {
+    // The server writes a space without the marks on it.
+    let plain = text.clone()
+    for mark in ["\u{200d}", "\u{301}", "\u{94d}"] { plain = plain.replace(" $mark", " ") }
+    let lines: Vec<str> = [line.trim_end().clone() for line in plain.lines()]
+    while !lines.is_empty() && lines[lines.len() - 1].is_empty() { lines.truncate(lines.len() - 1) }
+    std.text.join(lines, "\n")
+}
+
+priv fn agree(input: str, sizes: Vec<Size>) -> bool needs { GhosttySys, EncoderSys } {
+    let (server, client) = (on_server(input, sizes), on_client(input, sizes))
+    let same = server == client
+    if !same { let _ = dbg((input.clone(), sizes.clone(), server, client)) }
+    same
 }
 
 priv fn piece(mut t: std.Tape) -> str {
@@ -61,11 +109,76 @@ test "pictures and sixel data leave the cursor and the text where the server has
         verify.property(seed: 5, trials: 1500) { mut t =>
             let input = ""
             for _ in 0u64..t.uint_span(1, 10) { input.push(piece(mut t)) }
-            let server = on_server(std.bytes.of_str(input))
-            let client = on_client(std.bytes.of_str(input))
-            let same = server == client
-            if !same { let _ = dbg((server, client)) }
-            same
+            agree(input, [])
+        }
+    }
+}
+
+priv fn screen_piece(mut t: std.Tape) -> str {
+    let n = t.uint_span(1, 9)
+    let m = t.uint_span(1, 20)
+    match t.pick(30) {
+        0 | 1 | 2 => one_of(mut t, ["text ", "abc", "x", "a line of more than twenty letters"]),
+        3 | 4 => "\r\n",
+        5 => "\x1b[$n;${m}H",
+        6 => "\x1b[${t.uint_span(1, 3)};${t.uint_span(5, 8)}r",
+        7 => "\x1b[r",
+        8 => one_of(mut t, ["漢字", "é", "e\u{301}", "👩\u{200d}💻", "👍🏽", "🇫🇷", "⚠\u{fe0f}", "⌚\u{fe0e}", "☁", "a\u{fe0f}", "🇫", "a🏽", "क्र", "한"]),
+        9 => "\x1b[$n${one_of(mut t, ["A", "B", "C", "D", "E", "F", "G", "d"])}",
+        10 => "\x1b[$n${one_of(mut t, ["@", "P", "X", "L", "M", "S", "T"])}",
+        11 => "\x1b[${t.pick(3)}K",
+        12 => "\x1b[${t.pick(4)}J",
+        13 => "\t",
+        14 => one_of(mut t, ["\x1b7", "\x1b8", "\x1b[s", "\x1b[u"]),
+        15 => one_of(mut t, ["\x1b[?7l", "\x1b[?7h"]),
+        16 => one_of(mut t, ["\x1b[?1049h", "\x1b[?1049l", "\x1b[?47h", "\x1b[?47l", "\x1b[?1047h", "\x1b[?1047l"]),
+        17 => one_of(mut t, ["\x1b[?6h", "\x1b[?6l"]),
+        18 => one_of(mut t, ["\x1b[4h", "\x1b[4l"]),
+        19 => one_of(mut t, ["\x1bM", "\x1bD", "\x1bE"]),
+        20 => one_of(mut t, ["\x1b(0lqk\x1b(B", "\x0e", "\x0f"]),
+        21 => "\x1b[${n}b",
+        22 => "\x08",
+        23 => one_of(mut t, ["\x1bH", "\x1b[g", "\x1b[3g", "\x1b[${n}I", "\x1b[${n}Z"]),
+        24 => one_of(mut t, ["\x1b[?69h\x1b[$n;${m}s", "\x1b[?69l"]),
+        25 => one_of(mut t, ["\x1bc$CLUSTERS", "\x1b[!p"]),
+        26 => "\r",
+        27 => "\x1b#8",
+        28 => one_of(mut t, ["\x1b[1\"q", "\x1b[0\"q", "\x1b[?${t.pick(3)}K", "\x1b[?${t.pick(3)}J"]),
+        _ => "\n",
+    }
+}
+
+priv fn shell_piece(mut t: std.Tape) -> str {
+    one_of(mut t, [
+        "$ ls -la\r\n", "short\r\n", "word ", "\r\n", "\ttab\tstops\r\n", "e\u{301}"
+        "a line of more than twenty letters, and then some more of it\r\n"
+        "漢字かな漢字かな漢字かな\r\n", "👩\u{200d}💻👍🏽🇫🇷 ok\r\n"
+        "\x1b[31mred words here\x1b[0m ", "\x1b]133;A\x1b\\$ "
+    ])
+}
+
+priv fn one_of(mut t: std.Tape, pieces: Vec<str>) -> str { pieces[t.pick(pieces.len())].clone() }
+
+test "escape sequences leave the cursor and the text where the server has them" {
+    provide { GhosttySys, EncoderSys } {
+        verify.property(seed: 11, trials: 6000) { mut t =>
+            let input = CLUSTERS.clone()
+            for _ in 0u64..t.uint_span(1, 14) { input.push(screen_piece(mut t)) }
+            agree(input, [])
+        }
+    }
+}
+
+test "text wraps again as on the server when the terminal gets another size" {
+    provide { GhosttySys, EncoderSys } {
+        verify.property(seed: 23, trials: 3000) { mut t =>
+            let input = CLUSTERS.clone()
+            for _ in 0u64..t.uint_span(1, 14) { input.push(shell_piece(mut t)) }
+            let sizes: Vec<Size> = []
+            for _ in 0u64..t.uint_span(1, 3) {
+                sizes.push(Size { cols: t.uint_span(6, 45).to_u16(), rows: t.uint_span(3, 14).to_u16() })
+            }
+            agree(input, sizes)
         }
     }
 }

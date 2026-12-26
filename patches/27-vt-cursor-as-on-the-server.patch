@@ -1,0 +1,588 @@
+Tabs, wrapping, margins, joined characters at the edge and a restored cursor leave the cursor where libghostty-vt, the
+engine of the server, has it. A tab after a full line is the common case: it lost the space at the end of that line.
+
+diff --git a/pkg/vt/feed.blood b/pkg/vt/feed.blood
+index 5c2adab..3a686e4 100644
+--- a/pkg/vt/feed.blood
++++ b/pkg/vt/feed.blood
+@@ -1268,7 +1268,7 @@ priv fn widen_ascii_cells(mut cells: [u64], src: [u8], base: u64) {
+ priv fn emit_ascii_run(mut s: Screen, modes: Modes, data: [u8], i: u64, n: u64, has_link: bool) -> u64 {
+     if s.cursor.pending_wrap {
+         if modes.autowrap { wrap_cursor_row(mut s) }
+-        else { s.cursor.col = s.cols - 1u64; s.cursor.pending_wrap = false }
++        else { s.cursor.pending_wrap = false }
+     }
+     let cols: u64 = s.cols
+     let col: u64 = s.cursor.col
+@@ -1629,7 +1629,7 @@ priv fn utf8_run_e2(data: [u8], dn: u64, mut sl: [u64], sl_len: u64, start_i: u6
+ /// Returns the new byte offset `> start` on success, or `0` to fall back to `op_attach_to_prev`.
+ @overflow(wrap)
+ priv fn try_attach_zwj_run(mut s: Screen, modes: Modes, data: [u8], start: u64, dn: u64) -> u64 {
+-    if !modes.grapheme_cluster || s.cursor.pending_wrap || s.cursor.col < 2u64 { return 0u64 }
++    if !modes.grapheme_cluster || !modes.autowrap || s.cursor.pending_wrap || s.cursor.col < 2u64 { return 0u64 }
+     let d_lim: u64 = if dn < data.len() { dn } else { data.len() }
+     if start + 6u64 >= d_lim || data[start + 3u64] != 0xF0u8 || data[start + 4u64] != 0x9Fu8 { return 0u64 }
+     let loc: RowLoc = s.cursor_row_loc()
+@@ -1828,7 +1828,8 @@ priv fn try_fast_utf8(mut s: Screen, modes: Modes, data: [u8], start: u64, n: u6
+     let rip: u64 = loc.row_in_page.to_u64()
+     let meta: RowMeta = std.buf.get<RowMeta>(s.pages.pages[pid].meta, rip)
+     let no_ov: bool = (meta.flags & (ROW_HAS_WIDE | ROW_HAS_HYPERLINK)) == 0u16 || col >= meta.used_cols.to_u64()
+-    let prev_ok: bool = !gc || col == 0u64 || (no_ov && utf8_is_prev_safe_inline(s, pid, loc.cell_off, col - 1u64))
++    let joins_under_cursor: bool = gc && !modes.autowrap && col + 1u64 >= cols
++    let prev_ok: bool = !gc || col == 0u64 || (!joins_under_cursor && no_ov && utf8_is_prev_safe_inline(s, pid, loc.cell_off, col - 1u64))
+     if !no_ov || !prev_ok || col >= cols || (w0 >= 2u64 && col + 2u64 > cols) {
+         if no_ov && !prev_ok && gc && w0 == 2u64 && cp0 >= 0x1F000u32 && utf8_is_fast_emoji_wide(cp0)
+             && op_attach_to_prev(mut s, modes, cp0, true) {
+@@ -2162,7 +2163,6 @@ priv fn feed_active(mut s: Screen, mut modes: Modes, mut p: Parser, mut sink: Te
+             if b0 == 0x0Du8 { s.cursor.col = 0u64; s.cursor.pending_wrap = false; i += 1u64; continue }
+             if b0 == 0x08u8 { s.cursor.pending_wrap = false; if s.cursor.col > 0u64 { s.cursor.col -= 1u64 }; i += 1u64; continue }
+             if b0 == 0x09u8 {
+-                s.cursor.pending_wrap = false
+                 if s.cursor.col + 1u64 < s.cols {
+                     let tc: u64 = s.cursor.col + 1u64
+                     while tc + 1u64 < s.cols && !s.has_tab(tc) { tc += 1u64 }
+diff --git a/pkg/vt/format_tests.blood b/pkg/vt/format_tests.blood
+index c699983..7edb5e6 100644
+--- a/pkg/vt/format_tests.blood
++++ b/pkg/vt/format_tests.blood
+@@ -307,18 +307,12 @@ test "format_terminal_vt preserves narrow conjuncts, WideHead promoted graphemes
+     assert rconj.grapheme_at(0u64, 0u64) == "\u{0915}\u{094D}\u{0930}"
+     assert rconj.cell(0u64, 1u64).codepoint() == 0x58u32
+ 
+-    // Narrow VS16 heart at right edge stays narrow (?2027l), and narrow flag under ?7l stays narrow.
++    // Narrow VS16 heart at right edge stays narrow (?2027l).
+     let e_heart: Terminal = Terminal.new(2u64, 4u64)
+     e_heart.feed_str("\x1b[?2027l\x1b[1;4H\u{2764}\u{FE0F}")
+     let re_heart: Terminal = fm_test_roundtrip(e_heart, 0u64)
+     assert !re_heart.row_wrapped(0u64) && re_heart.cell(0u64, 3u64).width() == CellWidth.Narrow
+ 
+-    let e_flag: Terminal = Terminal.new(2u64, 4u64)
+-    e_flag.feed_str("\x1b[?7l\x1b[1;4H\u{1F1FA}\u{1F1F8}")
+-    let re_flag: Terminal = fm_test_roundtrip(e_flag, 0u64)
+-    assert !re_flag.row_wrapped(0u64) && re_flag.cell(0u64, 3u64).width() == CellWidth.Narrow
+-    assert re_flag.grapheme_at(0u64, 3u64) == "\u{1F1FA}\u{1F1F8}"
+-
+     // WideHead spacer followed by narrow-first promoted wide grapheme (heart + VS16).
+     let wh: Terminal = Terminal.new(2u64, 8u64)
+     wh.feed_str("abc\u{2764}\u{FE0F}X")
+@@ -407,13 +401,13 @@ test "format_terminal_vt preserves narrow conjuncts, WideHead promoted graphemes
+     rol2.feed_str("X")
+     assert rol2.cell(1u64, 0u64).codepoint() == 0x58u32
+ 
+-    // Interior narrow multi-scalar grapheme whose Unicode width is 2 (flag) stays narrow on replay.
++    // Interior narrow multi-scalar grapheme whose Unicode width is 2 (heart + VS16) stays narrow on replay.
+     let nf: Terminal = Terminal.new(2u64, 8u64)
+-    nf.feed_str("\x1b[?69h\x1b[2;4s\x1b[?7l\x1b[1;4H\u{1F1FA}\u{1F1F8}\x1b[1;5HX")
++    nf.feed_str("\x1b[?69h\x1b[2;4s\x1b[1;4H\x1b[?2027l\x1b[?7h\u{2764}\u{FE0F}\x1b[?2027h\x1b[?7l\x1b[1;5HX")
+     assert nf.cell(0u64, 3u64).width() == CellWidth.Narrow && nf.cell(0u64, 4u64).codepoint() == 0x58u32
+     let rnf: Terminal = fm_test_roundtrip(nf, 0u64)
+     assert rnf.cell(0u64, 3u64).width() == CellWidth.Narrow
+-    assert rnf.grapheme_at(0u64, 3u64) == "\u{1F1FA}\u{1F1F8}"
++    assert rnf.grapheme_at(0u64, 3u64) == "\u{2764}\u{FE0F}"
+     assert rnf.cell(0u64, 4u64).codepoint() == 0x58u32
+     assert !rnf.modes().autowrap
+ 
+@@ -503,33 +497,33 @@ test "format_terminal_vt handles WideTail straddling margins, full-width DECLRMM
+     rfw_no.feed_str("\x1b8")
+     assert rfw_no.cursor().row == 0u64 && rfw_no.cursor().col == 0u64 && !rfw_no.cursor().pending_wrap
+ 
+-    // Narrow Unicode-width-2 cluster pinned at col 0 on cols >= 2 (via DCH) stays narrow.
++    // A narrow cluster that is 2 wide under ?2027h, moved to col 0 by DCH, stays narrow.
+     let c0: Terminal = Terminal.new(2u64, 8u64)
+-    c0.feed_str("\x1b[?7l\x1b[1;8H\u{1F1FA}\u{1F1F8}\x1b[1;1H\x1b[7P\x1b[1;2HX")
++    c0.feed_str("\x1b[?2027l\x1b[?7l\x1b[1;8H\u{2764}\x1b[?7h\u{FE0F}\x1b[?7l\x1b[?2027h\x1b[1;1H\x1b[7P\x1b[1;2HX")
+     assert c0.cell(0u64, 0u64).width() == CellWidth.Narrow && c0.cell(0u64, 1u64).codepoint() == 0x58u32
+     let rc0: Terminal = fm_test_roundtrip(c0, 0u64)
+     assert rc0.cell(0u64, 0u64).width() == CellWidth.Narrow
+-    assert rc0.grapheme_at(0u64, 0u64) == "\u{1F1FA}\u{1F1F8}"
++    assert rc0.grapheme_at(0u64, 0u64) == "\u{2764}\u{FE0F}"
+     assert rc0.cell(0u64, 1u64).codepoint() == 0x58u32
+     assert !rc0.modes().autowrap
+ 
+-    // Col-0 narrow flag with colored bg on a soft-wrapped continuation row and inside scrollback.
++    // The same with colored bg on a soft-wrapped continuation row and inside scrollback.
+     let c0_sb: Terminal = Terminal.with_config(Config {
+         size: GridSize.new(1u64, 8u64),
+         scrollback: .Lines(10u64),
+         color_scheme: .Dark,
+     })
+-    c0_sb.feed_str("\x1b[?7l\x1b[1;8H\u{1F1FA}\u{1F1F8}\x1b[1;1H\x1b[7P\x1b[1;2HX\r\n")
+-    c0_sb.feed_str("\x1b[?7habcdefghY\x1b[?7l\x1b[1;8H\x1b[41m\u{1F1FA}\u{1F1F8}\x1b[0m\x1b[1;1H\x1b[7P\x1b[1;2HY")
++    c0_sb.feed_str("\x1b[1;8H\x1b[?2027l\x1b[?7h\u{2764}\u{FE0F}\x1b[?2027h\x1b[?7l\x1b[1;1H\x1b[7P\x1b[1;2HX\r\n")
++    c0_sb.feed_str("\x1b[?7habcdefghY\x1b[1;8H\x1b[41m\x1b[?2027l\x1b[?7h\u{2764}\u{FE0F}\x1b[?2027h\x1b[?7l\x1b[0m\x1b[1;1H\x1b[7P\x1b[1;2HY")
+     assert c0_sb.scrollback_len() == 2u64
+     let rc0_sb: Terminal = fm_test_roundtrip(c0_sb, 2u64)
+     assert rc0_sb.scrollback_len() == 2u64
+-    assert rc0_sb.scrollback_row_text(0u64) == "\u{1F1FA}\u{1F1F8}X"
++    assert rc0_sb.scrollback_row_text(0u64) == "\u{2764}\u{FE0F}X"
+     assert rc0_sb.scrollback_cell(0u64, 0u64).width_bits() == WIDE_NARROW
+     assert rc0_sb.scrollback_row_text(1u64) == "abcdefgh"
+     assert rc0_sb.primary.row_meta(1u64).is_wrapped()
+     assert rc0_sb.cell(0u64, 0u64).width() == CellWidth.Narrow
+-    assert rc0_sb.grapheme_at(0u64, 0u64) == "\u{1F1FA}\u{1F1F8}"
++    assert rc0_sb.grapheme_at(0u64, 0u64) == "\u{2764}\u{FE0F}"
+     assert rc0_sb.style_at(0u64, 0u64).bg() == Color.Indexed(1u8)
+     assert rc0_sb.cell(0u64, 1u64).codepoint() == 0x59u32
+     assert rc0_sb.style_at(0u64, 1u64).bg() == Color.Default
+diff --git a/pkg/vt/ops.blood b/pkg/vt/ops.blood
+index 61b5013..0f4b051 100644
+--- a/pkg/vt/ops.blood
++++ b/pkg/vt/ops.blood
+@@ -1063,7 +1063,7 @@ priv fn op_scroll_down_margins(mut s: Screen, modes: Modes, top: u64, bottom: u6
+ @inline(always)
+ priv fn op_carriage_return(mut s: Screen, modes: Modes) {
+     let left: u64 = s.effective_left(modes)
+-    s.cursor.col = if s.cursor.col >= left { left } else { 0u64 }
++    s.cursor.col = if modes.origin || s.cursor.col >= left { left } else { 0u64 }
+     s.cursor.pending_wrap = false
+ }
+ 
+@@ -1143,11 +1143,11 @@ priv fn op_erase_line(mut s: Screen, mode: u64, kind: EraseKind) {
+ /// unsupported `Ps` values are ignored without clearing `pending_wrap`.
+ priv fn op_erase_display(mut s: Screen, mode: u64, kind: EraseKind) {
+     if mode > 3u64 { return }
+-    s.cursor.pending_wrap = false
+     if mode == 3u64 {
+         op_erase_scrollback(mut s)
+         return
+     }
++    s.cursor.pending_wrap = false
+     if mode < 2u64 {
+         if (kind is .All) && mode == 0u64 && s.cursor.col == 0u64 {
+             screen_erase_row_reset_size(mut s, s.cursor.row, 0u64, s.cols)
+@@ -1194,25 +1194,16 @@ priv fn op_wrap_cursor_row(mut s: Screen, modes: Modes) {
+         wrap_cursor_row(mut s)
+         return
+     }
+-    let inside_right: bool = s.cursor.col <= right
++    let inside: bool = s.cursor.col >= left && s.cursor.col <= right
+     clear_abs_wrap(mut s, s.live_abs_row(s.cursor.row))
+     if s.cursor.row == s.scroll_bottom {
+-        if inside_right {
+-            op_scroll_up_rect(mut s, s.scroll_top, s.scroll_bottom, left, right, 1u64)
+-            s.cursor.col = left
+-        } else {
+-            s.cursor.col = 0u64
+-        }
+-        s.cursor.pending_wrap = false
++        if inside { op_scroll_up_rect(mut s, s.scroll_top, s.scroll_bottom, left, right, 1u64) }
+     } else if s.cursor.row + 1u64 < s.rows {
+         s.cursor.row += 1u64
+-        s.cursor.col = if inside_right { left } else { 0u64 }
+-        s.cursor.pending_wrap = false
+         s.invalidate_row_cache()
+-    } else {
+-        s.cursor.col = if inside_right { left } else { 0u64 }
+-        s.cursor.pending_wrap = false
+     }
++    s.cursor.col = left
++    s.cursor.pending_wrap = false
+     if s.has_double_width {
+         s.cursor.col = screen_clamp_col_dw(s, s.cursor.row, s.cursor.col)
+     }
+@@ -1266,7 +1257,6 @@ priv fn op_linefeed(mut s: Screen, modes: Modes, keep_bottom_wide_head: bool) {
+ }
+ 
+ priv fn screen_reverse_index(mut s: Screen, modes: Modes) {
+-    s.cursor.pending_wrap = false
+     if s.cursor.row == s.scroll_top {
+         let left: u64 = s.effective_left(modes)
+         let right: u64 = s.effective_right(modes)
+@@ -1275,6 +1265,7 @@ priv fn screen_reverse_index(mut s: Screen, modes: Modes) {
+             if s.has_double_width {
+                 op_clamp_cursor_dw(mut s)
+             }
++            return
+         }
+     } else if s.cursor.row > 0u64 {
+         s.cursor.row -= 1u64
+@@ -1283,6 +1274,7 @@ priv fn screen_reverse_index(mut s: Screen, modes: Modes) {
+             s.cursor.col = screen_clamp_col_dw(s, s.cursor.row, s.cursor.col)
+         }
+     }
++    s.cursor.pending_wrap = false
+ }
+ 
+ /// Shift cells right within `[col..end_col)` on live `row` by `count`, filling vacated slots with BCE.
+@@ -1712,7 +1704,7 @@ priv fn op_attach_combining_slow(mut s: Screen, modes: Modes, cp: u32) {
+ /// Caller guarantees `cp >= 0x0300u32 && cp <= 0x036Fu32` and `!modes.left_right_margin`.
+ @inline(always)
+ priv fn op_attach_combining_mark(mut s: Screen, modes: Modes, cp: u32) {
+-    if s.cursor.pending_wrap || s.cursor.col == 0u64 || (modes.width_method() is .UnicodeWide) {
++    if s.cursor.pending_wrap || s.cursor.col == 0u64 || !modes.autowrap || (modes.width_method() is .UnicodeWide) {
+         op_attach_combining_slow(mut s, modes, cp)
+         return
+     }
+@@ -1758,6 +1750,12 @@ priv fn op_attach_combining_mark(mut s: Screen, modes: Modes, cp: u32) {
+     s.mark_dirty_loc(s.cursor.row, loc, ROW_HAS_GRAPHEME, tc + 1u64)
+ }
+ 
++priv fn cell_has_text(mut s: Screen, col: u64) -> bool {
++    let loc: RowLoc = s.cursor_row_loc()
++    let c: Cell = Cell.from_raw(std.buf.get<u64>(s.pages.pages[loc.page_id.to_u64()].cells, loc.cell_off + col))
++    c.tag_bits() == TAG_GRAPHEME || (c.tag_bits() == TAG_CODEPOINT && c.codepoint() != 0u32)
++}
++
+ /// Attach a combining or cluster-joining scalar `cp` to the cell immediately preceding the cursor,
+ /// promoting narrow cells to wide when `modes.grapheme_cluster` (`WidthMethod.Unicode`) widens the
+ /// resulting cluster (e.g. VS16, ZWJ emoji sequences, regional-indicator flag pairs).
+@@ -1767,25 +1765,21 @@ priv fn op_attach_to_prev(mut s: Screen, modes: Modes, cp: u32, require_join: bo
+     if cp < 0x20u32 || (cp >= 0x7Fu32 && cp <= 0x9Fu32) { return false }
+     let left: u64 = s.effective_left(modes)
+     let right: u64 = s.effective_right(modes)
+-    if modes.left_right_margin && !s.cursor.pending_wrap && s.cursor.col == right + 1u64 {
+-        return false
+-    }
+-    let start_in_margin: bool = s.cursor.col >= left
+-    let target_col: u64 = if s.cursor.pending_wrap && (modes.autowrap || modes.grapheme_cluster) {
+-        s.cursor.col
+-    } else if s.cursor.col > left || (!start_in_margin && s.cursor.col > 0u64) {
+-        s.cursor.col - 1u64
++    let eff_right: u64 = if s.cursor.col <= right { right } else { s.cols - 1u64 }
++    if s.has_double_width { eff_right = screen_clamp_col_dw(s, s.cursor.row, eff_right) }
++    let on_cursor: bool = if modes.autowrap {
++        s.cursor.pending_wrap
+     } else {
+-        return false
++        modes.grapheme_cluster && s.cursor.col == eff_right && cell_has_text(mut s, s.cursor.col)
+     }
+-    let eff_right: u64 = if target_col <= right { right } else { s.cols - 1u64 }
+-    if s.has_double_width { eff_right = screen_clamp_col_dw(s, s.cursor.row, eff_right) }
++    if s.cursor.col == 0u64 && !on_cursor { return false }
++    let target_col: u64 = if on_cursor { s.cursor.col } else { s.cursor.col - 1u64 }
+     let loc: RowLoc = s.cursor_row_loc()
+     let pid: u64 = loc.page_id.to_u64()
+     let raw: u64 = std.buf.get<u64>(s.pages.pages[pid].cells, loc.cell_off + target_col)
+     let c: Cell = Cell.from_raw(raw)
+     if c.width_bits() == WIDE_TAIL {
+-        if target_col == 0u64 || (start_in_margin && target_col == left) { return false }
++        if target_col == 0u64 { return false }
+         target_col -= 1u64
+         raw = std.buf.get<u64>(s.pages.pages[pid].cells, loc.cell_off + target_col)
+         c = Cell.from_raw(raw)
+@@ -1797,6 +1791,7 @@ priv fn op_attach_to_prev(mut s: Screen, modes: Modes, cp: u32, require_join: bo
+     let pen: u64 = raw & CELL_PEN_MASK
+     let method: ui.tokens.WidthMethod = modes.width_method()
+     let need_width: bool = modes.grapheme_cluster && old_wb == WIDE_NARROW
++    let widening_is_stuck: bool = need_width && !modes.autowrap && target_col == eff_right
+     let new_w: u64 = 1u64
+     let new_gidx: u32 = 0u32
+     if tb == TAG_CODEPOINT {
+@@ -1817,6 +1812,7 @@ priv fn op_attach_to_prev(mut s: Screen, modes: Modes, cp: u32, require_join: bo
+                 }
+             }
+         }
++        if new_w >= 2u64 && widening_is_stuck { return true }
+         let .Some(gidx) = s.pages.pages[pid].push_grapheme_pair(base_cp, cp, s.cols) else { return true }
+         new_gidx = gidx
+     } else if tb == TAG_GRAPHEME {
+@@ -1842,6 +1838,7 @@ priv fn op_attach_to_prev(mut s: Screen, modes: Modes, cp: u32, require_join: bo
+             }
+             new_w = mw
+         }
++        if new_w >= 2u64 && widening_is_stuck { return true }
+         new_gidx = s.pages.pages[pid].append_grapheme(cur_idx, cp, s.cols)
+     } else {
+         return false
+@@ -1856,9 +1853,6 @@ priv fn op_attach_to_prev(mut s: Screen, modes: Modes, cp: u32, require_join: bo
+         && target_col == eff_right
+         && eff_right > eff_left
+     if can_promote {
+-        if modes.insert_mode {
+-            op_insert_chars_range(mut s, s.cursor.row, target_col + 1u64, eff_right + 1u64, 1u64, false)
+-        }
+         clear_cell_overlap(mut s, loc, target_col + 1u64)
+         let tail_link: bool = false
+         if has_link {
+@@ -1878,7 +1872,6 @@ priv fn op_attach_to_prev(mut s: Screen, modes: Modes, cp: u32, require_join: bo
+             s.cursor.pending_wrap = true
+         } else {
+             s.cursor.col = target_col + 2u64
+-            s.cursor.pending_wrap = false
+         }
+     } else if can_wrap_promote {
+         // Right-edge promotion under DECAWM moves the widened cluster to the next row
+@@ -1928,9 +1921,6 @@ priv fn op_attach_to_prev(mut s: Screen, modes: Modes, cp: u32, require_join: bo
+             s.mark_dirty(s.cursor.row)
+             op_wrap_cursor_row(mut s, modes)
+         }
+-        if modes.insert_mode {
+-            screen_insert_chars_ext(mut s, modes, 2u64, false)
+-        }
+         let dcol: u64 = s.cursor.col
+         let dpost_r: u64 = if dcol <= right { right } else { s.cols - 1u64 }
+         if s.has_double_width {
+@@ -2040,19 +2030,22 @@ priv fn screen_put_scalar_width(mut s: Screen, modes: Modes, cp_in: u32, width_o
+     if width_override == 0u64 && modes.grapheme_cluster && cp >= 0xA0u32 && op_attach_to_prev(mut s, modes, cp, true) {
+         return
+     }
++    s.last_cp = cp_in
+     let left: u64 = s.effective_left(modes)
+     let right: u64 = s.effective_right(modes)
+     let has_lr: bool = left > 0u64 || right + 1u64 < s.cols
+     if s.cursor.pending_wrap {
+-        let edge_r: u64 = if s.cursor.col <= right { right } else { s.cols - 1u64 }
+-        if s.has_double_width { edge_r = screen_clamp_col_dw(s, s.cursor.row, edge_r) }
+         if modes.autowrap {
+             op_wrap_cursor_row(mut s, modes)
+         } else {
+-            s.cursor.col = edge_r
+             s.cursor.pending_wrap = false
+         }
+     }
++    let eff_w: u64 = if w >= 2u64 { 2u64 } else { 1u64 }
++    if modes.insert_mode && s.cursor.col + eff_w < s.cols {
++        let check_pw: bool = !(s.cursor.col == 0u64 && eff_w == 2u64)
++        screen_insert_chars_ext(mut s, modes, eff_w, check_pw)
++    }
+     let row_right: u64 = if s.has_double_width { screen_clamp_col_dw(s, s.cursor.row, s.cols - 1u64) } else { s.cols - 1u64 }
+     if row_right + 1u64 < s.cols && s.cursor.col > row_right {
+         s.cursor.col = row_right
+@@ -2071,12 +2064,10 @@ priv fn screen_put_scalar_width(mut s: Screen, modes: Modes, cp_in: u32, width_o
+         blank_cell_and_unbind(mut s, loc, col)
+         recompute_used_cols(mut s, loc, s.cols)
+         s.mark_dirty(s.cursor.row)
+-        s.last_cp = cp_in
+         s.cursor.col = eff_r
+         s.cursor.pending_wrap = true
+         return
+     }
+-    let eff_w: u64 = if w >= 2u64 { 2u64 } else { 1u64 }
+     // Wide char at right edge: place a `WideHead` spacer (full-width only) and wrap, or ignore when DECAWM is off.
+     if eff_w == 2u64 && s.cursor.col + 1u64 > eff_r {
+         if modes.autowrap {
+@@ -2116,11 +2107,6 @@ priv fn screen_put_scalar_width(mut s: Screen, modes: Modes, cp_in: u32, width_o
+             return
+         }
+     }
+-    s.last_cp = cp_in
+-    if modes.insert_mode {
+-        let check_pw: bool = !(s.cursor.col == 0u64 && eff_w == 2u64)
+-        screen_insert_chars_ext(mut s, modes, eff_w, check_pw)
+-    }
+     let col: u64 = s.cursor.col
+     let post_r: u64 = if col <= right { right } else { s.cols - 1u64 }
+     if s.has_double_width {
+@@ -2218,20 +2204,8 @@ priv fn restore_cursor_from(mut s: Screen, mut modes: Modes, saved: Option<Saved
+         s.invalidate_row_cache()
+         return
+     }
+-    let rr: u64 = if sc.row >= s.rows { s.rows - 1u64 } else { sc.row }
+-    s.cursor.row = if sc.origin {
+-        if rr < s.scroll_top { s.scroll_top } else if rr > s.scroll_bottom { s.scroll_bottom } else { rr }
+-    } else {
+-        rr
+-    }
+-    let rc: u64 = if sc.col >= s.cols { s.cols - 1u64 } else { sc.col }
+-    s.cursor.col = if sc.origin {
+-        let left: u64 = s.effective_left(modes)
+-        let right: u64 = s.effective_right(modes)
+-        if rc < left { left } else if rc > right { right } else { rc }
+-    } else {
+-        rc
+-    }
++    s.cursor.row = std.num.min(sc.row, s.rows - 1u64)
++    s.cursor.col = std.num.min(sc.col, s.cols - 1u64)
+     if s.has_double_width {
+         s.cursor.col = screen_clamp_col_dw(s, s.cursor.row, s.cursor.col)
+     }
+@@ -2408,9 +2382,7 @@ priv fn screen_execute_c0(mut s: Screen, modes: Modes, mut sink: TermSink, b: u8
+             }
+         },
+         0x09u8 => {
+-            s.cursor.pending_wrap = false
+-            let right: u64 = s.effective_right(modes)
+-            let limit: u64 = if s.cursor.col <= right { right } else { s.cols - 1u64 }
++            let limit: u64 = s.effective_right(modes)
+             if s.has_double_width { limit = screen_clamp_col_dw(s, s.cursor.row, limit) }
+             if s.cursor.col < limit {
+                 let c: u64 = s.cursor.col + 1u64
+@@ -2483,8 +2455,8 @@ priv fn screen_dispatch_esc(mut s: Screen, mut modes: Modes, csi: CsiParams, mut
+             '>' => { modes.app_keypad = false },
+             'D' => { op_linefeed(mut s, modes, false) },
+             'E' => {
+-                op_carriage_return(mut s, modes)
+                 op_linefeed(mut s, modes, false)
++                op_carriage_return(mut s, modes)
+             },
+             'H' => { s.set_tab(s.cursor.col) },
+             'M' => { screen_reverse_index(mut s, modes) },
+@@ -2511,6 +2483,7 @@ priv fn screen_dispatch_esc(mut s: Screen, mut modes: Modes, csi: CsiParams, mut
+             s.scroll_bottom = s.rows - 1u64
+             s.scroll_left = 0u64
+             s.scroll_right = s.cols - 1u64
++            modes.origin = false
+             s.style.attrs = 0u16
+             s.style.set_underline(.None)
+             s.style.underline_color = PackedColor.default()
+@@ -2869,7 +2842,6 @@ priv fn screen_soft_reset(mut s: Screen, mut modes: Modes) {
+     s.g3 = .Ascii
+     s.active_charset = .G0
+     s.single_shift = .None
+-    s.cursor.pending_wrap = false
+ }
+ 
+ priv fn screen_dispatch_csi(mut s: Screen, mut modes: Modes, csi: CsiParams, mut sink: TermSink, pixel_size: Option<PixelSize>, final_b: u8) {
+@@ -3094,9 +3066,7 @@ priv fn screen_dispatch_csi(mut s: Screen, mut modes: Modes, csi: CsiParams, mut
+         },
+         'I' => {
+             let n: u64 = csi.primary_nz(0u64, 1u64)
+-            s.cursor.pending_wrap = false
+-            let right: u64 = s.effective_right(modes)
+-            let limit: u64 = if s.cursor.col <= right { right } else { s.cols - 1u64 }
++            let limit: u64 = s.effective_right(modes)
+             if s.has_double_width { limit = screen_clamp_col_dw(s, s.cursor.row, limit) }
+             let k: u64 = 0u64
+             while k < n && s.cursor.col < limit {
+@@ -3107,7 +3077,6 @@ priv fn screen_dispatch_csi(mut s: Screen, mut modes: Modes, csi: CsiParams, mut
+         'Z' => {
+             // CBT: stops at left margin only in origin mode; otherwise column 0.
+             let n: u64 = csi.primary_nz(0u64, 1u64)
+-            s.cursor.pending_wrap = false
+             let left: u64 = if modes.origin { s.effective_left(modes) } else { 0u64 }
+             let limit: u64 = if s.cursor.col >= left { left } else { 0u64 }
+             let k: u64 = 0u64
+@@ -4101,6 +4070,7 @@ priv fn term_apply_action(mut t: Terminal) {
+             if t.modes.screen is .Alternate {
+                 if clear_alt {
+                     clear_screen_bce(mut t.alt)
++                    t.alt.cursor.pending_wrap = false
+                     t.sink.kitty.clear_screen(true)
+                     t.alt.selection = .None
+                     t.alt.marks.clear()
+@@ -4144,6 +4114,7 @@ priv fn term_apply_action(mut t: Terminal) {
+             t.alt.scroll_bottom = t.primary.scroll_bottom
+             t.alt.scroll_left = t.primary.scroll_left
+             t.alt.scroll_right = t.primary.scroll_right
++            t.alt.tabs = t.primary.tabs.clone()
+             t.alt.selection = .None
+             t.alt.invalidate_row_cache()
+             t.alt.invalidate_style_cache()
+@@ -4160,6 +4131,7 @@ priv fn term_apply_action(mut t: Terminal) {
+             if t.primary.pages.deferred_scroll > 0u64 { t.primary.flush_sb0_ring() }
+             if clear_alt {
+                 clear_screen_bce(mut t.alt)
++                t.alt.cursor.pending_wrap = false
+                 t.sink.kitty.clear_screen(true)
+             }
+             t.modes.screen = .Primary
+@@ -4168,6 +4140,7 @@ priv fn term_apply_action(mut t: Terminal) {
+             t.primary.scroll_bottom = t.alt.scroll_bottom
+             t.primary.scroll_left = t.alt.scroll_left
+             t.primary.scroll_right = t.alt.scroll_right
++            t.primary.tabs = t.alt.tabs.clone()
+             t.primary.last_cp = t.alt.last_cp
+             let alt_shape: CursorShape = t.alt.cursor.shape
+             if restore_cursor {
+diff --git a/pkg/vt/ops_m2_tests.blood b/pkg/vt/ops_m2_tests.blood
+index 0488afa..b0bc642 100644
+--- a/pkg/vt/ops_m2_tests.blood
++++ b/pkg/vt/ops_m2_tests.blood
+@@ -724,7 +724,7 @@ test "WidthMethod (DEC 2027) and VS16, ZWJ, and flag width promotion" {
+     assert t.cell(3u64, 2u64).codepoint() == 0x1F1FAu32 && t.cell(3u64, 2u64).width() == CellWidth.Narrow
+ 
+     // VS16 at the last column wraps with a WideHead spacer under DECAWM (matching libghostty-vt),
+-    // and stays narrow without overflowing when DECAWM is off.
++    // and is ignored there when DECAWM is off.
+     let edge: Terminal = op_test_term(2u64, 4u64)
+     edge.feed_str("\x1b[1;4H\x1b]8;;https://h.test\x07\u{2764}\u{FE0F}\x1b]8;;\x07")
+     assert edge.row_wrapped(0u64) && edge.cell(0u64, 3u64).width() == CellWidth.WideHead
+@@ -739,7 +739,7 @@ test "WidthMethod (DEC 2027) and VS16, ZWJ, and flag width promotion" {
+     let edge_noawm: Terminal = op_test_term(2u64, 4u64)
+     edge_noawm.feed_str("\x1b[?7l\x1b[1;4H\u{2764}\u{FE0F}")
+     assert !edge_noawm.row_wrapped(0u64) && edge_noawm.cell(0u64, 3u64).width() == CellWidth.Narrow
+-    assert edge_noawm.grapheme_at(0u64, 3u64) == "\u{2764}\u{FE0F}"
++    assert edge_noawm.cell(0u64, 3u64).codepoint() == 0x2764u32
+ 
+     // Wcwidth mode (?2027l): no VS16 widening and no ZWJ clustering.
+     let wc: Terminal = op_test_term(3u64, 16u64)
+@@ -1112,36 +1112,34 @@ test "oracle parity: alt BCE clear, shared margins/last_cp, DECSTR cursor, CSI s
+     ts.feed_str("\x1b[1;1H\x1b[1M")
+     assert ts.scrollback_len() == 1u64
+ }
+-test "in-place grapheme promotion clears stale pending_wrap before eff_right" {
++test "in-place grapheme promotion keeps the pending_wrap of a margin that is gone" {
+     // pending_wrap outliving DECLRMM (?69l) at col 3 on an 8-col screen: VS16 widens col 3..=4
+-    // and advances cursor to col 5 (<= eff_right 7), clearing pending_wrap so a trailing combining
+-    // mark still attaches to col 3 and the next glyph stays on row 0 without wrapping.
++    // and advances the cursor to col 5, and the next glyph wraps, matching libghostty-vt.
+     let t: Terminal = op_test_term(2u64, 8u64)
+     t.feed_str("\x1b[?69h\x1b[2;4s\x1b[1;4H\u{2764}\x1b[?69l")
+     assert t.cursor().row == 0u64 && t.cursor().col == 3u64 && t.cursor().pending_wrap
+     t.feed_str("\u{FE0F}")
+     assert t.cell(0u64, 3u64).width() == CellWidth.Wide && t.cell(0u64, 4u64).width() == CellWidth.WideTail
+-    assert t.cursor().row == 0u64 && t.cursor().col == 5u64 && !t.cursor().pending_wrap
+-    t.feed_str("\u{0301}X")
+-    assert t.grapheme_at(0u64, 3u64) == "\u{2764}\u{FE0F}\u{0301}"
+-    assert t.cell(0u64, 5u64).codepoint() == 0x58u32 && !t.row_wrapped(0u64)
+-    assert t.cell(1u64, 0u64).codepoint() == 0u32
++    assert t.cursor().row == 0u64 && t.cursor().col == 5u64 && t.cursor().pending_wrap
++    t.feed_str("X")
++    assert t.grapheme_at(0u64, 3u64) == "\u{2764}\u{FE0F}"
++    assert t.cell(1u64, 0u64).codepoint() == 0x58u32
+ 
+-    // Same with DECAWM off: next glyph lands at col 5 instead of jumping to col 7.
++    // With DECAWM off the next glyph takes the cell under the cursor.
+     let noawm: Terminal = op_test_term(2u64, 8u64)
+     noawm.feed_str("\x1b[?7l\x1b[?69h\x1b[2;4s\x1b[1;4H\u{2764}\x1b[?69l\u{FE0F}X")
+-    assert noawm.cursor().row == 0u64 && noawm.cursor().col == 6u64 && !noawm.cursor().pending_wrap
+-    assert noawm.cell(0u64, 5u64).codepoint() == 0x58u32 && noawm.cell(0u64, 7u64).codepoint() == 0u32
++    assert noawm.cursor().row == 0u64 && noawm.cursor().col == 4u64 && !noawm.cursor().pending_wrap
++    assert noawm.cell(0u64, 3u64).codepoint() == 0x58u32 && noawm.cell(0u64, 7u64).codepoint() == 0u32
+ 
+-    // Promotion landing directly on the widened right margin (col 5 == eff_right) clears pending_wrap.
++    // The same after the right margin moved from col 3 to col 5.
+     let marg: Terminal = op_test_term(2u64, 8u64)
+-    marg.feed_str("\x1b[?69h\x1b[2;4s\x1b[1;4H\u{1F1FA}\x1b7\x1b[2;6s\x1b8")
++    marg.feed_str("\x1b[?69h\x1b[2;4s\x1b[1;4H\u{2764}\x1b7\x1b[2;6s\x1b8")
+     assert marg.cursor().col == 3u64 && marg.cursor().pending_wrap
+-    marg.feed_str("\u{1F1F8}")
+-    assert marg.cell(0u64, 3u64).width() == CellWidth.Wide && marg.grapheme_at(0u64, 3u64) == "\u{1F1FA}\u{1F1F8}"
+-    assert marg.cursor().col == 5u64 && !marg.cursor().pending_wrap
++    marg.feed_str("\u{FE0F}")
++    assert marg.cell(0u64, 3u64).width() == CellWidth.Wide && marg.grapheme_at(0u64, 3u64) == "\u{2764}\u{FE0F}"
++    assert marg.cursor().col == 5u64 && marg.cursor().pending_wrap
+     marg.feed_str("X")
+-    assert marg.cell(0u64, 5u64).codepoint() == 0x58u32 && marg.cursor().col == 5u64 && marg.cursor().pending_wrap
++    assert marg.cell(1u64, 1u64).codepoint() == 0x58u32 && marg.cursor().col == 2u64 && !marg.cursor().pending_wrap
+ 
+     // Promotion filling the final two columns (target_col + 2 > eff_right) stays pending_wrap at eff_right.
+     let edge: Terminal = op_test_term(2u64, 8u64)
+diff --git a/pkg/vt/vt_tests.blood b/pkg/vt/vt_tests.blood
+index 55b03e6..ed8763f 100644
+--- a/pkg/vt/vt_tests.blood
++++ b/pkg/vt/vt_tests.blood
+@@ -1010,7 +1010,7 @@ test "resize cursor remap, used_cols erase, tab preservation, DL/SU, REP, DECRC,
+ 
+     let dc: Terminal = vt_plain_term(4u64, 4u64)
+     dc.feed_str("\x1b[?6h\x1b7\x1b[2;4r\x1b8X")
+-    assert dc.cursor().row == 1u64 && dc.row_text(1u64) == "X"
++    assert dc.cursor().row == 0u64 && dc.row_text(0u64) == "X"
+ 
+     let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1100u64)
+     for _ in 0..1024u64 { b.push_byte(0x07u8) }
+@@ -1295,9 +1295,9 @@ test "round 6 regressions: refcounted single-slot link scroll, exact-4096 reuse,
+     c1.feed_str("abcd\x1b[IX")
+     let c2: Terminal = vt_plain_term(2u64, 4u64)
+     c2.feed_str("abcd\tX")
+-    assert c1.row_text(0u64) == "abcX" && c1.row_text(1u64) == ""
+-    assert c2.row_text(0u64) == "abcX" && c2.row_text(1u64) == ""
+-    assert c1.cursor().row == 0u64 && c1.cursor().col == 3u64
++    assert c1.row_text(0u64) == "abcd" && c1.row_text(1u64) == "X"
++    assert c2.row_text(0u64) == "abcd" && c2.row_text(1u64) == "X"
++    assert c1.cursor().row == 1u64 && c1.cursor().col == 1u64
+ }
+ 
+ test "round 7 regressions: LinkPool doubles near 70pct load and copy_row_between releases dst links" {
+@@ -1662,9 +1662,8 @@ test "wave 1 r2 regressions: WIDE_TAIL ZWJ, linked overwrite caps, deferred widt
+     let p3s: Terminal = Terminal.new(2u64, 4u64)
+     p3f.feed(p3[0u64..p3.len()])
+     vt_feed_slow_bytes(mut p3s, p3[0u64..p3.len()])
+-    assert p3f.cell(0u64, 3u64).width() == CellWidth.WideHead
+-    assert p3f.cell(1u64, 0u64).width() == CellWidth.Wide && p3f.cell(1u64, 1u64).width() == CellWidth.WideTail
+-    assert p3f.cursor().row == 1u64 && p3f.cursor().col == 2u64 && !p3f.cursor().pending_wrap
++    assert p3f.cell(0u64, 3u64).width() == CellWidth.Narrow && p3f.grapheme_at(0u64, 3u64) == "#\u{0301}"
++    assert p3f.cursor().row == 0u64 && p3f.cursor().col == 3u64 && p3f.cursor().pending_wrap
+     assert_terms_equal(mut p3s, mut p3f)
+ 
+     // 4. copy_row_between with copy_cols < dst.cols and nonzero BCE fill_raw (both plain and styled src)
