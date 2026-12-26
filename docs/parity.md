@@ -267,7 +267,7 @@ here.
 | Mouse for programs | done | Shift keeps the mouse for selecting text. |
 | Telling programs about the focus (DEC 1004) | done | |
 | Search: `client.find.open`, `client.find.next`, `client.find.previous` | done | Alt+F or Ctrl+Shift+F opens it, and Alt+G and Alt+Shift+G step while it is open. The rest of the terminal isn't dimmed. |
-| Titles, the directory and prompts: `client.prompt.previous`, `client.prompt.next` | done | Alt+Up and Alt+Down go from prompt to prompt. |
+| Titles, the directory and prompts: `client.prompt.previous`, `client.prompt.next` | done | Alt+Up and Alt+Down go from prompt to prompt. A mark beside each is green or red once its command ended, and needs a `panes.padding` of 7 or more. Prompts from before the window connected are not known. |
 | Compose key, dead keys and input methods | done | Text being composed shows in the terminal, in Find, in panels and in the sidebar's filter. Tried with fcitx5. |
 
 ## Links and files
