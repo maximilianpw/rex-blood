@@ -1,0 +1,81 @@
+namespace rex.link
+
+const MAX_LEAVING: u64 = 128
+const OPEN_TIMEOUT: u64 = 20 * SECOND
+priv const PROBE_SECONDS: i32 = 10
+
+fn Tunnels.pump(mut t: Tunnels, i: u64, now: u64) needs { std.sys.Net, std.os.Libc } {
+    t.connections[i].write_to_host()
+    while !t.connections[i].is_leaving() && !t.connections[i].relay.for_program().is_empty() {
+        match write_some(t.connections[i].program, t.connections[i].relay.for_program()) {
+            .Bytes { count } => t.connections[i].relay.program_took(count),
+            .WouldBlock => break,
+            .Broken { kind } => t.on_program_lost(i, kind == .BrokenPipe, now),
+        }
+    }
+    if t.connections[i].is_leaving() { t.connections[i].relay.drop_answer() }
+    if t.connections[i].stage != .Open || !t.connections[i].relay.has_delivered_all() { return }
+    t.connections[i].stage = .ProgramToldEnd
+    let _ = (try std.sys.Net.shutdown_write(t.connections[i].program)).is_ok()
+}
+
+/// A program that `had_ended` its direction before said all it wanted, and the host still gets that. The kernel tells so by
+/// EPIPE in place of ECONNRESET, even if there is more to read before that end, and only once.
+fn Tunnels.on_program_lost(mut t: Tunnels, i: u64, had_ended: bool, now: u64) needs { std.sys.Net, std.os.Libc } {
+    if had_ended || t.connections[i].relay.local_ended { t.detach_program(i, now) }
+    else if !t.connections[i].is_leaving() { t.connections[i].relay.abort_and_drop(mut t.rng) }
+}
+
+fn Tunnels.detach_program(mut t: Tunnels, i: u64, now: u64) needs { std.sys.Net, std.os.Libc } {
+    if t.connections[i].is_leaving() { return }
+    t.connections[i].stage = .Leaving { since: now, left: t.connections[i].left_for_host() }
+    t.connections[i].look_at = now + LOOK_FOR_PROGRESS_EVERY
+    t.room += 1
+    if t.connections.count({ c => c.is_leaving() && !c.relay.is_over() }) <= MAX_LEAVING { return }
+    let (longest, oldest) = (std.u64.MAX, i)
+    for k in 0u64..t.connections.len() {
+        if t.connections[k].relay.is_over() { continue }
+        t.connections[k].look_for_progress(now)
+        if t.connections[k].stage is .Leaving { since, .. } && since < longest {
+            longest = since
+            oldest = k
+        }
+    }
+    t.connections[oldest].relay.close(mut t.rng)
+    t.connections[oldest].write_to_host()
+}
+
+fn Tunnels.hear_program(mut t: Tunnels, i: u64, mut buffer: std.bytes.Bytes, now: u64) needs { std.sys.Net, std.os.Libc } {
+    if !t.connections[i].relay.hears_program() { return }
+    match read_some(t.connections[i].program, mut buffer) {
+        .Bytes { count } => {
+            t.budget = t.budget.saturating_sub(count)
+            t.connections[i].relay.on_program(buffer.view_of(), mut t.rng)
+        },
+        .WouldBlock => {},
+        .Broken { kind } => t.on_program_lost(i, kind == .BrokenPipe, now),
+    }
+}
+
+fn Tunnels.accept(mut t: Tunnels, i: u64, now: u64) needs { std.sys.Net, std.os.Libc } {
+    while t.accepts(t.forwards[i]) {
+        let taken: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.accept_nonblocking(t.forwards[i].listener)
+        match move taken {
+            .Ok(program) => {
+                probe(program, PROBE_SECONDS)
+                let number = t.new_number()
+                t.room -= 1
+                let forward = t.forwards[i].id
+                t.connections.push(ForwardedConnection { number, forward, program: move program, open_by: now + OPEN_TIMEOUT })
+                if t.forwards[i].block is .Some(block) {
+                    let request = rex.wire.ask.tunnel_stream(t.forwards[i].session, block, "$number")
+                    t.ask(.Ticket { connection: number }, move request)
+                }
+            },
+            .Err(e) => {
+                if e.kind != .WouldBlock { t.forwards[i].rests_until = now + SECOND }
+                return
+            },
+        }
+    }
+}
