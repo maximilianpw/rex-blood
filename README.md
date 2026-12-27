@@ -1,6 +1,6 @@
 # rex-blood
 
-A Linux desktop client for the [Rex](https://www.superlogical.com/rex) terminal multiplexer, written in
+A desktop client for the [Rex](https://www.superlogical.com/rex) terminal multiplexer on Linux and macOS, written in
 [Blood](https://github.com/anomalyco/blood).
 
 **This is an unofficial project.** It is not built, reviewed or supported by Superlogical, who make Rex and its
@@ -17,6 +17,9 @@ Both rex-blood and Blood are young. Expect rough edges, and see [what is missing
 
 You need x86-64 Linux with Wayland or X11, a Vulkan driver, a CPU with AVX2, and a server running Rex 1.0.1 or later.
 It has been tested mostly on Hyprland and Sway, and only briefly on X11. The package includes its default fonts.
+
+Or you need a Mac with Apple silicon and macOS 15 or later. The package has `Applications/rex-blood.app`, which is signed
+on the computer that builds it and not notarized. The Mac version is new and has been tried on one Mac.
 
 Try it with Nix:
 
@@ -66,7 +69,8 @@ Add more hosts with **Add host** at the bottom of the sidebar, or in the config.
 address or a plain HTTP server address. HTTP is unencrypted, so use it only over an encrypted network, such as a
 tailnet. HTTPS and SSH addresses are not supported.
 
-Where the official client uses Cmd and Option+Cmd, rex-blood uses Alt and Ctrl+Alt. No shortcut uses Super.
+Where the official client uses Cmd and Option+Cmd, rex-blood uses Alt and Ctrl+Alt on Linux, and the same keys as that
+client on a Mac. No shortcut uses Super. These are the ones on Linux:
 
 | Keys | |
 |---|---|

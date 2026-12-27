@@ -1,6 +1,6 @@
 # Development
 
-You need Nix with flakes on x86-64 Linux, and a CPU with AVX2. The flake pins everything else: Blood 0.0.23,
+You need Nix with flakes, on x86-64 Linux with AVX2 or on a Mac with Apple silicon. The flake pins everything else: Blood 0.0.23,
 libghostty-vt, Lua 5.1 and the window libraries.
 
 ## Build and run
@@ -24,7 +24,7 @@ nix develop
 both. Don't edit them: the next `vendor` replaces them, and `nix build` never looks at them.
 
 `nix develop` opens a shell with Blood in it. Its `BLOOD_CC` is a C compiler that knows where the libraries are
-(`nix/blood-cc.nix`). Outside this shell, Blood builds its window toolkit without windows and says nothing.
+(`nix/blood-cc.nix`, and `nix/blood-cc-darwin.nix` on a Mac). Outside this shell, Blood builds its window toolkit without windows and says nothing.
 
 ## Try a change
 
@@ -84,6 +84,12 @@ and a software GPU, so they can draw a window that is never shown. Tangled runs 
 and for pull requests.
 
 `nix/checks.nix` has the checks. This runs one of them: `nix build .#checks.x86_64-linux.test -L`.
+On a Mac it is `aarch64-darwin`.
+
+The check tries only the system it runs on, so a change that both have needs a run on each. Tests press the keys of the
+system they are on through `keys_here`. Those that spell out Linux's keys or need its kernel begin with
+`@target(os: "linux")`. Security software on a Mac can hold each new connection for up to a second, even one to the same
+computer: a test waits for it with `pass_dial` and `pass_loopback`, and counts no rounds.
 
 ## Make a release
 

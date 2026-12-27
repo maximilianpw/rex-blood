@@ -4,6 +4,8 @@
 font, the themes, the compact panes, the vertical tabs and the monochrome tab icons come from the author's own Rex
 setup. Agent status is shown on tabs, as well as on sessions.
 
+On a Mac the defaults have the keys of the official client (`rex/keys/defaults.blood`).
+
 **Alternatives.** Ctrl+Shift, as most terminals on Linux do; Super for Cmd.
 
 **Strongest objection.** Alt with a letter already means something in shells and editors: Alt+B, Alt+D and Alt+F move or

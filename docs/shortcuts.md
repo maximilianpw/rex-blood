@@ -177,6 +177,9 @@ args = { increase = 2 }
 
 ## rex-blood's own shortcuts
 
+These are the ones on Linux. On a Mac, Cmd takes the place of Alt, and Option+Cmd that of Ctrl+Alt. There full screen is
+Ctrl+Cmd+F, the filter of the sidebar is Option+Cmd+F, and those with Ctrl+Shift and a letter don't exist.
+
 You can write the keys in `config.toml` as they are here, or in lower case, with two exceptions. `Alt+Plus` is `alt++`.
 `Alt+0` to `Alt+9` are bound by their place on the keyboard, so that they work on every layout: to remove `Alt+1`, write
 `alt+[Digit1]`.
