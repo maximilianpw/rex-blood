@@ -206,9 +206,41 @@ fn Bench.release(move b: Bench) needs { std.sys.Net, std.sys.Poll } {
     let _ = (try std.sys.Poll.close(mut poller)).is_ok()
 }
 
-fn Bench.step(mut b: Bench) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
+/// Linux hands over at once what goes to this computer itself. A Mac does it a moment later, but in order: once a
+/// datagram has come, so has all that was sent before it.
+pub fn pass_loopback() needs { std.sys.Net, std.os.Libc } {
+    if std.os.target() is .Linux { return }
+    let opened: Option<std.os.Fd> = try std.sys.bind_udp(std.sys.SocketAddr.localhost(0))
+    let .Some(socket) = move opened else { return }
+    let _ = try {
+        std.sys.Net.send_to(socket, std.sys.SocketAddr.localhost(std.sys.Net.local_port(socket)?), b"x")?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    let coming = std.os.poll_batch(socket.borrow().raw_fd(), std.os.POLLIN)
+    let _ = (try std.os.Libc.poll(mut coming, std.ffi.CNfds.from_u64(1), 1000)).is_ok()
+    std.sys.Net.close_quiet(move socket)
+}
+
+/// Security software on a Mac may look at each new connection first, and takes up to a second for that.
+pub fn pass_dial(fd: std.os.Fd) needs { std.os.Libc } {
+    if std.os.target() is .Linux { return }
+    let made = std.os.poll_batch(fd.borrow().raw_fd(), std.os.POLLOUT)
+    let _ = (try std.os.Libc.poll(mut made, std.ffi.CNfds.from_u64(1), 5000)).is_ok()
+}
+
+fn Worker.pass_dials(w: Worker) needs { std.sys.Net, std.os.Libc } {
+    for host in w.hosts {
+        for socket in host.sockets { if !socket.connected { pass_dial(socket.fd) } }
+        for c in host.tunnels.connections { if !c.is_connected && c.host is .Some(fd) { pass_dial(fd) } }
+    }
+    pass_loopback()
+}
+
+fn Bench.step(mut b: Bench) needs { rex.native.MacCalls, std.sys.Net, std.sys.Poll, std.os.Libc } {
     let _ = b.worker.turn(mut b.poller, [], b.now)
+    b.worker.pass_dials()
     b.far.step(mut b.buffer)
+    pass_loopback()
     let count = std.sys.Poll.wait(mut b.poller, mut b.ready, .Some(SECOND / 2000)) ?? 0
     if count > 0 { b.worker.on_ready(b.ready, mut b.buffer, b.now) }
     for event in move std.mem.take(mut b.worker.events) {
@@ -216,24 +248,26 @@ fn Bench.step(mut b: Bench) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     }
 }
 
-fn Bench.run(mut b: Bench, steps: u64) needs { std.sys.Net, std.sys.Poll, std.os.Libc } { for _ in 0..steps { b.step() } }
+fn Bench.run(mut b: Bench, steps: u64) needs { rex.native.MacCalls, std.sys.Net, std.sys.Poll, std.os.Libc } { for _ in 0..steps { b.step() } }
 
-fn Bench.run_with(mut b: Bench, steps: u64, mut c: Caller) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
+fn Bench.run_with(mut b: Bench, steps: u64, mut c: Caller) needs { rex.native.MacCalls, std.sys.Net, std.sys.Poll, std.os.Libc } {
     for _ in 0u64..steps {
         b.step()
+        pass_loopback()
         c.step(mut b.buffer)
     }
 }
 
-fn Bench.run_to_end(mut b: Bench, mut c: Caller) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
+fn Bench.run_to_end(mut b: Bench, mut c: Caller) needs { rex.native.MacCalls, std.sys.Net, std.sys.Poll, std.os.Libc } {
     for _ in 0u64..4000 {
         b.step()
+        pass_loopback()
         c.step(mut b.buffer)
         if c.end is .Some(_) { return }
     }
 }
 
-fn Bench.pass_ends(mut b: Bench) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
+fn Bench.pass_ends(mut b: Bench) needs { rex.native.MacCalls, std.sys.Net, std.sys.Poll, std.os.Libc } {
     for _ in 0u64..10 {
         b.now += LOOK_FOR_PROGRESS_EVERY
         b.run(20)
@@ -248,7 +282,7 @@ fn Bench.carried(b: Bench) -> u64 { b.worker.hosts[0].tunnels.connections.len() 
 fn Bench.places(b: Bench) -> u64 { b.worker.hosts[0].tunnels.places() }
 
 fn Bench.forward(mut b: Bench, id: u64, port: u16) -> u16
-    needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.os.Libc }
+    needs { rex.native.MacCalls, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.os.Libc }
 {
     b.heard.clear()
     b.order(.Forward { forward: ForwardId { raw: id }, session: "session:one", port })

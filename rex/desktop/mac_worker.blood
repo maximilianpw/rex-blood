@@ -1,0 +1,120 @@
+namespace rex.desktop
+
+/// The desktop of a Mac, which `pkg/ui/mac/window_mac.inc` speaks to. Elsewhere nothing calls these.
+pub shareable extern service MacDesktopSys {
+    @target(os = "macos") priv fn open() -> u64 = "blood_mac_desktop_open";
+    @target(os = "macos") priv fn notify(key: [u8], summary: [u8], body: [u8], urgent: u64) = "blood_mac_desktop_notify";
+    @target(os = "macos") priv fn withdraw(key: [u8]) = "blood_mac_desktop_withdraw";
+    @target(os = "macos") priv fn choose_files(title: [u8]) = "blood_mac_desktop_choose_files";
+}
+
+priv const NEWS: std.sys.Token = std.sys.Token { raw: 1 }
+priv const MAC_OPENER: str = "/usr/bin/open"
+priv const MAC_PLAYERS: [str; 1] = ["/usr/bin/afplay"]
+
+struct MacNews {
+    unread: std.bytes.Bytes = std.bytes.Bytes.new(),
+    scheme: Preference = .Awaited,
+    events: Vec<Event> = [],
+}
+
+/// Takes in what came down the pipe: records that end in NUL, with their kind as the first letter.
+fn MacNews.receive(mut news: MacNews, bytes: [u8]) {
+    for byte in bytes {
+        if byte != 0 { news.unread.push_byte(byte); continue }
+        let record = str.from_utf8_lossy(std.mem.replace(mut news.unread, std.bytes.Bytes.new()).view_of())
+        if !record.is_empty() { news.take(record[..1].clone(), record[1..].clone()) }
+    }
+}
+
+priv fn MacNews.take(mut news: MacNews, kind: str, what: str) {
+    match kind {
+        "s" => {
+            let scheme: Scheme = if what == "1" { .Dark } else { .Light }
+            if news.scheme == .Said(scheme) { return }
+            news.scheme = .Said(scheme)
+            news.events.push(.SchemeChanged(.Some(scheme)))
+        },
+        "m" => news.events.push(.MotionChanged { reduced: what == "1" }),
+        // Any token will do, because macOS asks for none to bring a window forward.
+        "c" => news.events.push(.Clicked { key: what.clone(), token: .Some("click") }),
+        "f" => news.events.push(.Chosen { addresses: [address.clone() for address in what.split("\n") if !address.is_empty()] }),
+        "x" => news.events.push(.Failed { why: what.clone() }),
+        _ => {},
+    }
+}
+
+fn work_on_mac(bridge: Bridge, mut poller: std.sys.Poller, environment: Vec<str>)
+    needs { MacDesktopSys, Doorbell, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Process, std.os.Libc }
+{
+    let news = MacNews {}
+    let opened = if std.os.target() is .MacOs { MacDesktopSys.open() } else { 0 }
+    let pipe: Option<std.os.Fd> = if opened != 0 { .Some(std.os.from_raw((opened - 1).to_i32())) } else { .None }
+    if pipe is .Some(fd) {
+        if (try std.sys.Poll.register_fd(mut poller, fd.borrow(), NEWS, std.sys.Interest.of(.Readable))).is_err() { news.scheme = .Unsaid }
+    } else { news.scheme = .Unsaid }
+    let openers: Vec<Opener> = []
+    let ready: Vec<std.sys.PollEvent> = []
+    let buffer = std.bytes.Bytes.with_capacity(READ_SIZE)
+    let told: Vec<str> = []
+    loop {
+        if pipe is .Some(fd) {
+            buffer.clear()
+            let count = std.sys.Fs.read_some_max(fd, mut buffer, READ_SIZE) catch { std.sys.IoError { .. } => 0 }
+            if count > 0 { news.receive(buffer.view_of()) }
+        }
+        let (orders, closing) = std.sync.Shared.with_mutex(bridge.shared) { mut d => (std.mem.take(mut d.orders), d.closing) }
+        if closing { break }
+        let now = std.sys.Clock.now()
+        for order in move orders {
+            if carry_out_on_mac(move order, mut openers, environment, now) is .Some(why) { news.events.push(.Failed { why }) }
+        }
+        for why in reap_openers(mut openers, now) { news.events.push(.Failed { why: why.clone() }) }
+        // One that comes with each notification or sound is said once.
+        news.events.retain { event =>
+            let .Failed { why } = event else { return true }
+            if !(why == NO_SOUND || why.starts_with("Notifications ")) { return true }
+            if told.contains(why) { return false }
+            told.push(why.clone())
+            true
+        }
+        if hand_over(bridge, news.scheme, std.mem.take(mut news.events)) { Doorbell.ring() }
+        let next: Option<u64> = .None
+        for opener in openers { next = .Some(std.num.min(next ?? opener.look_at, opener.look_at)) }
+        let timeout: Option<u64> = next.map({ move at => at.saturating_sub(now) })
+        let _ = try { std.sys.Poll.wait(mut poller, mut ready, timeout)? } catch { std.sys.IoError { .. } => 0 }
+    }
+    if move pipe is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
+    for opener in move openers { opener.let_go() }
+}
+
+priv fn carry_out_on_mac(move order: Order, mut openers: Vec<Opener>, environment: Vec<str>, now: u64) -> Option<str>
+    needs { MacDesktopSys, std.sys.Process }
+{
+    let started = match move order {
+        .Notify(Note { key, summary, body, urgent }) => {
+            if std.os.target() is .MacOs {
+                MacDesktopSys.notify(std.bytes.of_str(key), std.bytes.of_str(summary), std.bytes.of_str(body), if urgent { 1 } else { 0 })
+            }
+            return .None
+        },
+        .Withdraw { key } => {
+            if std.os.target() is .MacOs { MacDesktopSys.withdraw(std.bytes.of_str(key)) }
+            return .None
+        },
+        .ChooseFiles { title } => {
+            if std.os.target() is .MacOs { MacDesktopSys.choose_files(std.bytes.of_str(title)) }
+            return .None
+        },
+        .Open { target, .. } => Opener.open(MAC_OPENER, target, environment, .None, now),
+        .NewWindow { program, args } => Opener.new_window(program, args, environment, now),
+        .PlaySound { file, volume } => {
+            if openers.count({ opener => opener.purpose == .PlaySound }) >= MOST_SOUNDS { return .None }
+            Opener.play_sound(MAC_PLAYERS[..], file, volume, environment, now)
+        },
+    }
+    match move started {
+        .Ok(opener) => { openers.push(move opener); .None },
+        .Err(why) => .Some(why),
+    }
+}

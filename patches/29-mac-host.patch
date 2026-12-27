@@ -1,0 +1,776 @@
+On a Mac, the app has what it uses on Linux: whole key events with the physical key, key releases, the other mouse
+buttons, dropped files, fonts by name and weight, notifications, the choice of files, and a window without a title bar.
+
+diff --git a/pkg/ui/mac/metal_mac.m b/pkg/ui/mac/metal_mac.m
+index fab58e3..cddb8b7 100644
+--- a/pkg/ui/mac/metal_mac.m
++++ b/pkg/ui/mac/metal_mac.m
+@@ -1148,6 +1148,16 @@ bool ui_metal_register_face(UiMetal *m, uint32_t face, const uint8_t *spec, uint
+     return desc != NULL;
+ }
+ 
++// Takes `desc`.
++bool ui_metal_set_face_desc(UiMetal *m, uint32_t face, CTFontDescriptorRef desc) {
++    if (!m || face < FACE_USER || face >= FACE_SLOTS) {
++        CFRelease(desc);
++        return false;
++    }
++    replace_face(m, (uint8_t)face, desc);
++    return true;
++}
++
+ static inline bool is_feature_ws(uint8_t b) {
+     return b == ' ' || b == '\t' || b == '\r' || b == '\n';
+ }
+diff --git a/pkg/ui/mac/shell_mac.m b/pkg/ui/mac/shell_mac.m
+index 2e59ade..a87aa16 100644
+--- a/pkg/ui/mac/shell_mac.m
++++ b/pkg/ui/mac/shell_mac.m
+@@ -23,7 +23,9 @@
+ #endif
+ #import <Cocoa/Cocoa.h>
+ #import <Carbon/Carbon.h>
++#import <CoreText/CoreText.h>
+ #import <QuartzCore/CAMetalLayer.h>
++#import <UserNotifications/UserNotifications.h>
+ #import <QuartzCore/CADisplayLink.h>
+ #import <QuartzCore/CATransaction.h>
+ #include <crt_externs.h>
+@@ -98,6 +100,8 @@ typedef struct MacShell {
+     uint64_t           handle;
+     bool               is_panel;
+     bool               is_overlay;
++    // Ctrl and the left button count as the right one until it is let go.
++    bool               left_is_right;
+     bool               no_key;
+     bool               ignores_mouse;
+     bool               activating;
+@@ -1368,6 +1372,9 @@ static _Thread_local bool     tl_test_ime_skip_saw_repeat = false;
+ @end
+ 
+ static uint32_t translate_mods(NSEventModifierFlags flags);
++static void add_own_fonts(void);
++static int32_t named_key_code(unsigned short kc);
++#include "window_mac.inc"
+ 
+ // Maps standard Edit menu responder actions to the EV_KEY chords Blood handles for keyboard
+ // shortcuts (shared by action dispatch and NSUserInterfaceValidations).
+@@ -1408,9 +1415,9 @@ static void dispatch_edit_action(NSView *view, uint64_t handle, SEL action) {
+         if (!s || ui_shell_core_is_closing(&s->core)) return;
+         HostEvent ev = {
+             .kind = UI_INBOX_EV_KEY,
+-            .mods = mods,
++            .mods = mods | (UI_MOD_SHIFT << UI_KEY_USED_SHIFT) | key_place((unsigned short)kc),
+             .a = ch,
+-            .b = kc,
++            .b = (mods & UI_MOD_SHIFT) != 0u ? ch - 32 : ch,
+             .t_ns = shell_now_ns(s),
+         };
+         bool pushed = inbox_push(s, ev);
+@@ -1450,9 +1457,11 @@ static void dispatch_edit_action(NSView *view, uint64_t handle, SEL action) {
+             s->pointer_on_sibling = false;
+             double inv_ui = (s->ui_scale > 0.0f) ? (1.0 / (double)s->ui_scale) : 1.0;
+             NSPoint pt = [self convertPoint:e.locationInWindow fromView:nil];
++            s->left_is_right = (e.modifierFlags & NSEventModifierFlagControl) != 0;
++            g_left_press = s->left_is_right ? nil : e;
+             inbox_push(s, (HostEvent){
+                 .kind = 4u,
+-                .mods = translate_mods(e.modifierFlags),
++                .mods = s->left_is_right ? UI_BUTTON_RIGHT << UI_BUTTON_SHIFT : translate_mods(e.modifierFlags),
+                 .a = (int32_t)lround(pt.x * inv_ui * 16.0),
+                 .b = (int32_t)lround(pt.y * inv_ui * 16.0),
+                 .t_ns = shell_now_ns(s),
+@@ -1461,6 +1470,44 @@ static void dispatch_edit_action(NSView *view, uint64_t handle, SEL action) {
+     }
+     [super mouseDown:e];
+ }
++// Otherwise a press at the height of the title bar would move the window, also on a button or a tab.
++- (BOOL)mouseDownCanMoveWindow { return NO; }
++
++- (void)pressed:(NSEvent *)e kind:(uint32_t)kind button:(uint32_t)button {
++    uint32_t mods = translate_mods(e.modifierFlags) | (button << UI_BUTTON_SHIFT);
++    push_point(self, self.shellHandle, kind, mods, e.locationInWindow);
++}
++- (void)rightMouseDown:(NSEvent *)e { [self pressed:e kind:UI_INBOX_EV_DOWN button:UI_BUTTON_RIGHT]; }
++- (void)rightMouseUp:(NSEvent *)e { [self pressed:e kind:UI_INBOX_EV_UP button:UI_BUTTON_RIGHT]; }
++- (void)rightMouseDragged:(NSEvent *)e { [self pressed:e kind:UI_INBOX_EV_MOVE button:0u]; }
++- (void)otherMouseDragged:(NSEvent *)e { [self pressed:e kind:UI_INBOX_EV_MOVE button:0u]; }
++- (void)otherMouseDown:(NSEvent *)e {
++    if (e.buttonNumber == 2) [self pressed:e kind:UI_INBOX_EV_DOWN button:UI_BUTTON_MIDDLE];
++    else if (e.buttonNumber == 3) push_point(self, self.shellHandle, UI_EV_NAVIGATE, UI_NAVIGATE_BACK, e.locationInWindow);
++    else if (e.buttonNumber == 4) push_point(self, self.shellHandle, UI_EV_NAVIGATE, UI_NAVIGATE_FORWARD, e.locationInWindow);
++}
++- (void)otherMouseUp:(NSEvent *)e {
++    if (e.buttonNumber == 2) [self pressed:e kind:UI_INBOX_EV_UP button:UI_BUTTON_MIDDLE];
++}
++
++- (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)info { return [self draggingUpdated:info]; }
++- (NSDragOperation)draggingUpdated:(id<NSDraggingInfo>)info {
++    uint32_t kind = pasteboard_kind(info.draggingPasteboard);
++    push_point(self, self.shellHandle, UI_EV_DRAG, kind, info.draggingLocation);
++    return kind == UI_DRAG_NONE ? NSDragOperationNone : NSDragOperationCopy;
++}
++- (void)draggingExited:(id<NSDraggingInfo>)info {
++    (void)info;
++    push_from_view(self.shellHandle, (HostEvent){ .kind = UI_EV_DRAG, .mods = UI_DRAG_NONE });
++}
++- (BOOL)performDragOperation:(id<NSDraggingInfo>)info {
++    NSPasteboard *pb = info.draggingPasteboard;
++    uint32_t kind = pasteboard_kind(pb);
++    if (kind == UI_DRAG_NONE) return NO;
++    g_dropped = kind == UI_DRAG_FILES ? pasteboard_files(pb) : [pb stringForType:NSPasteboardTypeString];
++    push_point(self, self.shellHandle, UI_EV_DROP, kind, info.draggingLocation);
++    return YES;
++}
+ 
+ - (void)updateTrackingAreas {
+     [super updateTrackingAreas];
+@@ -1650,6 +1697,12 @@ static void dispatch_edit_action(NSView *view, uint64_t handle, SEL action) {
+     pthread_mutex_lock(&s->mu);
+     bool pushed = false;
+     bool composed = s->ime_preedit_len > 0u || s->ime_had_preedit;
++    if (s->ime_in_key && !composed && scalar != 0u && raw_len <= 4u && [str isEqualToString:NSApp.currentEvent.characters]) {
++        // The input method left the key as it is, so the loop sends it as a key.
++        s->ime_handled_key = false;
++        pthread_mutex_unlock(&s->mu);
++        return;
++    }
+     bool repeat = s->ime_in_key && s->ime_key_repeat && !composed;
+     s->ime_had_preedit = false;
+     s->ime_key_repeat = false;
+@@ -2556,7 +2609,7 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
+ #pragma clang diagnostic pop
+                 toolbar.displayMode = NSToolbarDisplayModeIconOnly;
+                 if (@available(macOS 11.0, *)) {
+-                    win.toolbarStyle = NSWindowToolbarStyleUnified;
++                    win.toolbarStyle = NSWindowToolbarStyleUnifiedCompact;
+                 }
+                 win.toolbar = toolbar;
+                 [win setContentSize:rect.size];
+@@ -2614,6 +2667,8 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
+         // contentsGravity to top-left instead of kCAGravityResize (preventing frame stretch).
+         UiMetalView *mv = [[UiMetalView alloc] initWithFrame:rect];
+         mv.shellHandle = handle;
++        [mv registerForDraggedTypes:@[NSPasteboardTypeFileURL, NSPasteboardTypeString]];
++        add_own_fonts();
+         mv.layerContentsPlacement = NSViewLayerContentsPlacementTopLeft;
+         mv.layerContentsRedrawPolicy = NSViewLayerContentsRedrawDuringViewResize;
+         mv.wantsLayer = YES;
+@@ -3128,7 +3183,7 @@ static uint64_t blood_ui_poll_impl(
+                             if (dst->metal_view && !sibling_drag) {
+                                 dst->pointer_on_sibling = false;
+                                 NSPoint pt = [dst->metal_view convertPoint:e.locationInWindow fromView:nil];
+-                                inbox_push(dst, (HostEvent){ .kind = 3u, .a = (int32_t)lround(pt.x * inv_ui * 16.0), .b = (int32_t)lround(pt.y * inv_ui * 16.0), .t_ns = ts });
++                                inbox_push(dst, (HostEvent){ .kind = 3u, .mods = translate_mods(e.modifierFlags), .a = (int32_t)lround(pt.x * inv_ui * 16.0), .b = (int32_t)lround(pt.y * inv_ui * 16.0), .t_ns = ts });
+                             }
+                             // Forward standard-window motion to AppKit (matching LeftMouseDown/Up and
+                             // RightMouse*) so native resize-edge tracking, titlebar hover, and cursor
+@@ -3189,6 +3244,8 @@ static uint64_t blood_ui_poll_impl(
+                         }
+                     } else if (t == NSEventTypeLeftMouseUp) {
+                         uint8_t drag_owner = dst->left_drag_owner;
++                        uint32_t up_mods = dst->left_is_right ? UI_BUTTON_RIGHT << UI_BUTTON_SHIFT : translate_mods(e.modifierFlags);
++                        dst->left_is_right = false;
+                         dst->left_drag_owner = 0u;
+                         dst->left_drag_sibling = nil;
+                         bool over_overlay = overlay_active && shell_hit_view(dst, e.locationInWindow) == dst->overlay_metal_view;
+@@ -3204,7 +3261,7 @@ static uint64_t blood_ui_poll_impl(
+                             // drag that ended somewhere else.
+                             if (dst->metal_view) {
+                                 NSPoint pt = [dst->metal_view convertPoint:e.locationInWindow fromView:nil];
+-                                inbox_push(dst, (HostEvent){ .kind = 5u, .a = (int32_t)lround(pt.x * inv_ui * 16.0), .b = (int32_t)lround(pt.y * inv_ui * 16.0), .t_ns = ts });
++                                inbox_push(dst, (HostEvent){ .kind = 5u, .mods = up_mods, .a = (int32_t)lround(pt.x * inv_ui * 16.0), .b = (int32_t)lround(pt.y * inv_ui * 16.0), .t_ns = ts });
+                                 if (!NSPointInRect(pt, dst->metal_view.bounds)) {
+                                     inbox_push(dst, (HostEvent){ .kind = 3u, .a = -16, .b = -16, .t_ns = ts });
+                                 } else {
+@@ -3232,7 +3289,7 @@ static uint64_t blood_ui_poll_impl(
+                             if (dst->metal_view) {
+                                 dst->pointer_on_sibling = false;
+                                 NSPoint pt = [dst->metal_view convertPoint:e.locationInWindow fromView:nil];
+-                                inbox_push(dst, (HostEvent){ .kind = 3u, .a = (int32_t)lround(pt.x * inv_ui * 16.0), .b = (int32_t)lround(pt.y * inv_ui * 16.0), .t_ns = ts });
++                                inbox_push(dst, (HostEvent){ .kind = 3u, .mods = translate_mods(e.modifierFlags), .a = (int32_t)lround(pt.x * inv_ui * 16.0), .b = (int32_t)lround(pt.y * inv_ui * 16.0), .t_ns = ts });
+                             }
+                             bool precise = e.hasPreciseScrollingDeltas;
+                             // 640.0 (40 pt * 16) for discrete wheel steps (40 pt per notch at 1/16 pt fixed-point).
+@@ -3269,9 +3326,7 @@ static uint64_t blood_ui_poll_impl(
+                         }
+                     } else if (t == NSEventTypeKeyDown) {
+                         uint32_t mods = translate_mods(e.modifierFlags);
+-                        uint32_t key_mods = mods | (e.isARepeat ? UI_MOD_REPEAT : 0u);
+                         int32_t named = named_key_code(e.keyCode);
+-                        int32_t hw_kc = (int32_t)e.keyCode;
+                         // A Cmd chord the menu bar owns (Quit, Enter Full Screen, Minimize, Close) runs there
+                         // and nowhere else; Edit chords stay with Blood fields when no hosted sibling owns focus.
+                         // Release borrow before menu dispatch and re-borrow afterward in case the window closed.
+@@ -3288,7 +3343,7 @@ static uint64_t blood_ui_poll_impl(
+                             if (!by_menu) dst = borrow_shell(dst_handle);
+                         }
+                         bool by_ime = false;
+-                        if (dst && !by_menu && (mods & (1u | 8u)) == 0 && dst->metal_view) {
++                        if (dst && !by_menu && (mods & (1u | 8u)) == 0 && !((mods & 4u) != 0 && option_is_alt()) && dst->metal_view) {
+                             pthread_mutex_lock(&dst->mu);
+                             bool ime_on = dst->ime_cursor.active != 0u && (named == 0 || dst->ime_preedit_len > 0u);
+                             // Default to true so candidate-panel navigation keys consumed silently by
+@@ -3321,22 +3376,10 @@ static uint64_t blood_ui_poll_impl(
+                         }
+                         if (!dst || by_menu || by_ime) {
+                             // closed during dispatch, or handled by its menu item or NSTextInputClient IME
+-                        } else if (named != 0) {
+-                            inbox_push(dst, (HostEvent){ .kind = 7u, .mods = key_mods, .a = named, .b = hw_kc, .t_ns = ts });
+-                        } else if ((mods & (1u | 4u | 8u)) != 0) {
+-                            // Cmd, Option, or Ctrl chords name the unshifted base key, lowercase, so
+-                            // Cmd+Shift+] is ']' and Option+E is 'e' (active IME Option input ran above).
+-                            NSString *base = [e charactersByApplyingModifiers:0];
+-                            uint32_t ch = first_scalar(base.length ? base : e.charactersIgnoringModifiers);
+-                            if (ch >= 'A' && ch <= 'Z') ch += 32u;
+-                            if (ch >= 32u && ch < 0xF700u) inbox_push(dst, (HostEvent){ .kind = 7u, .mods = key_mods, .a = (int32_t)ch, .b = hw_kc, .t_ns = ts });
+                         } else {
+-                            // Typed text: the character with Shift and Option applied; AppKit's private-use
+-                            // function keys (F1, Home, ...) are not text.
+-                            uint32_t ch = first_scalar(e.characters);
+-                            if (ch >= 32u && ch != 127u && (ch < 0xF700u || ch > 0xF8FFu)) {
+-                                inbox_push(dst, (HostEvent){ .kind = 8u, .mods = key_mods, .b = (int32_t)ch, .t_ns = ts });
+-                            }
++                            MacKey key = read_mac_key(e);
++                            HostEvent ev = mac_key_event(&key, mods, e.isARepeat, ts);
++                            if (ev.a != 0 || ev.b != 0 || key.place != 0u) inbox_push(dst, ev);
+                         }
+                     } else if (t == NSEventTypeKeyUp) {
+                         if (shell_key_goes_to_sibling(dst, has_sibling, overlay_active)) {
+@@ -3347,16 +3390,9 @@ static uint64_t blood_ui_poll_impl(
+                             tl_live_poll.in_appkit_send = false;
+                         } else {
+                             uint32_t mods = translate_mods(e.modifierFlags);
+-                            int32_t named = named_key_code(e.keyCode);
+-                            int32_t hw_kc = (int32_t)e.keyCode;
+-                            int32_t a = named;
+-                            if (a == 0) {
+-                                NSString *base = [e charactersByApplyingModifiers:0];
+-                                uint32_t ch = first_scalar(base.length ? base : e.charactersIgnoringModifiers);
+-                                if (ch >= 'A' && ch <= 'Z') ch += 32u;
+-                                if (ch >= 32u && ch != 127u && (ch < 0xF700u || ch > 0xF8FFu)) a = (int32_t)ch;
+-                            }
+-                            inbox_push(dst, (HostEvent){ .kind = UI_EV_KEY_UP, .mods = mods, .a = a, .b = hw_kc, .t_ns = ts });
++                            MacKey key = read_mac_key(e);
++                            int32_t a = key.named != 0 ? key.named : (int32_t)key.unshifted;
++                            inbox_push(dst, (HostEvent){ .kind = UI_EV_KEY_UP, .mods = mods | key.place, .a = a, .t_ns = ts });
+                         }
+                     } else if (t == NSEventTypeFlagsChanged) {
+                         uint32_t mods = translate_mods(e.modifierFlags);
+@@ -6583,3 +6619,5 @@ bool ui_shell_test_modal_present_no_glyph_budget(void) {
+ 
+ uint64_t blood_ui_capabilities(void) { return UI_CAP_MAC_ALL; }
+ uint64_t blood_ui_now_ns(void) { return any_scripted_headless() ? 0uLL : mac_mono_ns(); }
++
++#include "window_mac.inc"
+diff --git a/pkg/ui/mac/ui_abi.h b/pkg/ui/mac/ui_abi.h
+index 0f3227b..ab25ad6 100644
+--- a/pkg/ui/mac/ui_abi.h
++++ b/pkg/ui/mac/ui_abi.h
+@@ -103,6 +103,9 @@ uint64_t ui_metal_render_frame(
+     float sidebar_w_pt, uint32_t flags
+ );
+ bool     ui_metal_register_face(UiMetal *m, uint32_t face, const uint8_t *spec, uint64_t spec_len, uint32_t weight);
++#ifdef __OBJC__
++bool     ui_metal_set_face_desc(UiMetal *m, uint32_t face, const struct __CTFontDescriptor *desc);
++#endif
+ bool     ui_metal_set_face_features(UiMetal *m, uint32_t face, const uint8_t *spec, uint64_t spec_len);
+ uint64_t ui_metal_field_offsets(UiMetal *m, const uint8_t *text, uint64_t len, float size, uint64_t face, const uint64_t *bytes, uint64_t count, float *out, uint64_t cap);
+ bool     ui_metal_measure_text_cached(UiMetal *m, const uint8_t *text, uint64_t text_len, float size_pt, uint32_t weight, float *width);
+diff --git a/pkg/ui/mac/window_mac.inc b/pkg/ui/mac/window_mac.inc
+new file mode 100644
+index 0000000..81d3ab7
+--- /dev/null
++++ b/pkg/ui/mac/window_mac.inc
+@@ -0,0 +1,478 @@
++// What `ui.LinuxHost` and `blood_mac_desktop_*` do on macOS. shell_mac.m includes it, once before the
++// view for the keys and once at its end for the rest.
++#ifndef UI_MAC_KEYS_ONCE
++#define UI_MAC_KEYS_ONCE
++
++// One key as the current layout reads it, in the form that the Linux host gives it.
++typedef struct MacKey {
++    int32_t  named;
++    uint32_t typed;
++    uint32_t unshifted;
++    uint32_t used_mods;
++    uint32_t place;
++} MacKey;
++
++static NSEvent *g_left_press;
++static NSString *g_dropped;
++
++static uint32_t printable_or_zero(uint32_t ch) {
++    bool printable = ch >= 32u && (ch < 127u || ch > 159u) && (ch < 0xD800u || ch > 0xDFFFu)
++                  && (ch < 0xF700u || ch > 0xF8FFu) && ch <= 0x10FFFFu;
++    return printable ? ch : 0u;
++}
++
++// The evdev code of the place on the keyboard, or 0. Those of the keypad also set UI_KEY_KEYPAD.
++static uint32_t key_place(unsigned short kc) {
++    static const uint8_t codes[128] = {
++        [kVK_ANSI_A] = 30, [kVK_ANSI_S] = 31, [kVK_ANSI_D] = 32, [kVK_ANSI_F] = 33, [kVK_ANSI_H] = 35, [kVK_ANSI_G] = 34,
++        [kVK_ANSI_Z] = 44, [kVK_ANSI_X] = 45, [kVK_ANSI_C] = 46, [kVK_ANSI_V] = 47, [kVK_ISO_Section] = 86, [kVK_ANSI_B] = 48,
++        [kVK_ANSI_Q] = 16, [kVK_ANSI_W] = 17, [kVK_ANSI_E] = 18, [kVK_ANSI_R] = 19, [kVK_ANSI_Y] = 21, [kVK_ANSI_T] = 20,
++        [kVK_ANSI_1] = 2, [kVK_ANSI_2] = 3, [kVK_ANSI_3] = 4, [kVK_ANSI_4] = 5, [kVK_ANSI_6] = 7, [kVK_ANSI_5] = 6,
++        [kVK_ANSI_Equal] = 13, [kVK_ANSI_9] = 10, [kVK_ANSI_7] = 8, [kVK_ANSI_Minus] = 12, [kVK_ANSI_8] = 9, [kVK_ANSI_0] = 11,
++        [kVK_ANSI_RightBracket] = 27, [kVK_ANSI_O] = 24, [kVK_ANSI_U] = 22, [kVK_ANSI_LeftBracket] = 26, [kVK_ANSI_I] = 23,
++        [kVK_ANSI_P] = 25, [kVK_Return] = 28, [kVK_ANSI_L] = 38, [kVK_ANSI_J] = 36, [kVK_ANSI_Quote] = 40, [kVK_ANSI_K] = 37,
++        [kVK_ANSI_Semicolon] = 39, [kVK_ANSI_Backslash] = 43, [kVK_ANSI_Comma] = 51, [kVK_ANSI_Slash] = 53, [kVK_ANSI_N] = 49,
++        [kVK_ANSI_M] = 50, [kVK_ANSI_Period] = 52, [kVK_Tab] = 15, [kVK_Space] = 57, [kVK_ANSI_Grave] = 41, [kVK_Delete] = 14,
++        [kVK_Escape] = 1, [kVK_JIS_Yen] = 124, [kVK_JIS_Underscore] = 89,
++        [kVK_ANSI_KeypadDecimal] = 83, [kVK_ANSI_KeypadMultiply] = 55, [kVK_ANSI_KeypadPlus] = 78, [kVK_ANSI_KeypadDivide] = 98,
++        [kVK_ANSI_KeypadEnter] = 96, [kVK_ANSI_KeypadMinus] = 74, [kVK_ANSI_KeypadEquals] = 117, [kVK_JIS_KeypadComma] = 121,
++        [kVK_ANSI_Keypad0] = 82, [kVK_ANSI_Keypad1] = 79, [kVK_ANSI_Keypad2] = 80, [kVK_ANSI_Keypad3] = 81, [kVK_ANSI_Keypad4] = 75,
++        [kVK_ANSI_Keypad5] = 76, [kVK_ANSI_Keypad6] = 77, [kVK_ANSI_Keypad7] = 71, [kVK_ANSI_Keypad8] = 72, [kVK_ANSI_Keypad9] = 73,
++        [kVK_LeftArrow] = 105, [kVK_RightArrow] = 106, [kVK_DownArrow] = 108, [kVK_UpArrow] = 103, [kVK_Home] = 102, [kVK_End] = 107,
++        [kVK_PageUp] = 104, [kVK_PageDown] = 109, [kVK_ForwardDelete] = 111, [kVK_Help] = 110,
++        [kVK_F1] = 59, [kVK_F2] = 60, [kVK_F3] = 61, [kVK_F4] = 62, [kVK_F5] = 63, [kVK_F6] = 64, [kVK_F7] = 65, [kVK_F8] = 66,
++        [kVK_F9] = 67, [kVK_F10] = 68, [kVK_F11] = 87, [kVK_F12] = 88,
++    };
++    uint32_t code = kc < 128u ? codes[kc] : 0u;
++    bool keypad = (kc >= kVK_ANSI_KeypadDecimal && kc <= kVK_ANSI_Keypad9 && code != 0u) || kc == kVK_JIS_KeypadComma;
++    return (code << UI_KEY_CODE_SHIFT) | (keypad ? UI_KEY_KEYPAD : 0u);
++}
++
++// On a US layout Option is the terminal's Alt key. On others it types characters people need, such as @ and |.
++static bool option_is_alt(void) {
++    TISInputSourceRef source = TISCopyCurrentKeyboardLayoutInputSource();
++    if (!source) return false;
++    NSString *name = (__bridge NSString *)TISGetInputSourceProperty(source, kTISPropertyInputSourceID);
++    bool us = [name isEqualToString:@"com.apple.keylayout.US"] || [name isEqualToString:@"com.apple.keylayout.ABC"]
++           || [name isEqualToString:@"com.apple.keylayout.USInternational-PC"];
++    CFRelease(source);
++    return us;
++}
++
++static uint32_t typed_with(NSEvent *e, NSEventModifierFlags flags) {
++    return printable_or_zero(first_scalar([e charactersByApplyingModifiers:flags]));
++}
++
++static MacKey read_mac_key(NSEvent *e) {
++    MacKey k = { .named = named_key_code(e.keyCode), .place = key_place(e.keyCode) };
++    NSEventModifierFlags flags = e.modifierFlags;
++    if (flags & NSEventModifierFlagCapsLock) k.place |= UI_KEY_CAPS_LOCK;
++    if (k.named == 0) {
++        static const uint8_t more[8] = { kVK_F13, kVK_F14, kVK_F15, kVK_F16, kVK_F17, kVK_F18, kVK_F19, kVK_F20 };
++        for (int32_t i = 0; i < 8; i++) if (more[i] == e.keyCode) k.named = UI_KEY_F13 + i;
++        if (e.keyCode == kVK_Help) k.named = UI_KEY_INSERT;
++    }
++    if (k.named != 0) {
++        if (k.named == UI_KEY_SPACE) k.typed = k.unshifted = UI_KEY_SPACE;
++        return k;
++    }
++    k.unshifted = typed_with(e, 0);
++    NSEventModifierFlags shifts = flags & (NSEventModifierFlagShift | NSEventModifierFlagCapsLock);
++    k.typed = typed_with(e, shifts);
++    bool chord = (flags & (NSEventModifierFlagCommand | NSEventModifierFlagControl)) != 0;
++    if ((flags & NSEventModifierFlagOption) != 0 && !chord && !option_is_alt()) {
++        uint32_t other = typed_with(e, shifts | NSEventModifierFlagOption);
++        if (other != 0u && other != k.typed) {
++            k.typed = other;
++            k.used_mods |= UI_MOD_OPT;
++        }
++    }
++    if (k.typed != 0u) k.used_mods |= UI_MOD_SHIFT;
++    if (k.unshifted == 0u) k.unshifted = k.typed;
++    return k;
++}
++
++static HostEvent mac_key_event(const MacKey *k, uint32_t mods, bool repeat, uint64_t t_ns) {
++    bool chord = (mods & ~k->used_mods & (UI_MOD_CMD | UI_MOD_OPT | UI_MOD_CTRL)) != 0u;
++    return (HostEvent){
++        .kind = k->named == 0 && k->typed != 0u && !chord ? UI_INBOX_EV_TEXT : UI_INBOX_EV_KEY,
++        .mods = mods | (repeat ? UI_MOD_REPEAT : 0u) | (k->used_mods << UI_KEY_USED_SHIFT) | k->place,
++        .a = k->named != 0 ? k->named : (int32_t)k->unshifted,
++        .b = (int32_t)k->typed,
++        .t_ns = t_ns,
++    };
++}
++
++static void push_from_view(uint64_t handle, HostEvent ev) {
++    bool wake = false;
++    {
++        BORROW_SHELL(s, handle);
++        if (!s || ui_shell_core_is_closing(&s->core)) return;
++        ev.t_ns = shell_now_ns(s);
++        wake = inbox_push(s, ev) && !s->headless && !tl_live_poll.in_appkit_send;
++    }
++    if (wake) post_wakeup_event();
++}
++
++static void push_point(NSView *view, uint64_t handle, uint32_t kind, uint32_t mods, NSPoint in_window) {
++    double inv_ui = 1.0;
++    {
++        BORROW_SHELL(s, handle);
++        if (!s) return;
++        if (s->ui_scale > 0.0f) inv_ui = 1.0 / (double)s->ui_scale;
++    }
++    NSPoint pt = [view convertPoint:in_window fromView:nil];
++    push_from_view(handle, (HostEvent){
++        .kind = kind, .mods = mods, .a = (int32_t)lround(pt.x * inv_ui * 16.0), .b = (int32_t)lround(pt.y * inv_ui * 16.0),
++    });
++}
++
++// The files or the text of a pasteboard, as a `text/uri-list` or as it is.
++static uint32_t pasteboard_kind(NSPasteboard *pb) {
++    if ([pb canReadObjectForClasses:@[NSURL.class] options:@{ NSPasteboardURLReadingFileURLsOnlyKey: @YES }]) return UI_DRAG_FILES;
++    return [pb availableTypeFromArray:@[NSPasteboardTypeString]] ? UI_DRAG_TEXT : UI_DRAG_NONE;
++}
++
++static NSString *pasteboard_files(NSPasteboard *pb) {
++    NSArray<NSURL *> *urls = [pb readObjectsForClasses:@[NSURL.class] options:@{ NSPasteboardURLReadingFileURLsOnlyKey: @YES }];
++    NSMutableString *list = [NSMutableString string];
++    for (NSURL *url in urls) [list appendFormat:@"%@\r\n", url.filePathURL.absoluteString ?: url.absoluteString];
++    return list.length > 0 ? list : nil;
++}
++
++static uint64_t copy_text(NSString *text, uint8_t *out, uint64_t cap) {
++    NSData *bytes = [text dataUsingEncoding:NSUTF8StringEncoding];
++    if (cap >= bytes.length && out && bytes.length > 0) memcpy(out, bytes.bytes, bytes.length);
++    return (uint64_t)bytes.length;
++}
++
++#else
++
++static NSString *text_of(const uint8_t *bytes, uint64_t len) {
++    if (len == 0u) return @"";
++    return [[NSString alloc] initWithBytes:bytes length:(NSUInteger)len encoding:NSUTF8StringEncoding] ?: @"";
++}
++
++uint64_t blood_linux_can_present(uint64_t host) {
++    BORROW_SHELL(s, host);
++    if (!s) return 0;
++    return !s->window || (s->window.occlusionState & NSWindowOcclusionStateVisible) != 0;
++}
++uint64_t blood_linux_set_app_id(uint64_t host, const uint8_t *id, uint64_t len) { (void)host; (void)id; return len > 0u && len < 256u; }
++
++uint64_t blood_linux_is_fullscreen(uint64_t host) {
++    BORROW_SHELL(s, host);
++    return s && s->window && (s->window.styleMask & NSWindowStyleMaskFullScreen) != 0;
++}
++uint64_t blood_linux_set_fullscreen(uint64_t host, uint64_t on) {
++    return blood_linux_is_fullscreen(host) != (on != 0u) ? blood_ui_toggle_fullscreen(host) : 1u;
++}
++
++uint64_t blood_linux_set_transparent(uint64_t host, uint64_t on) {
++    BORROW_SHELL(s, host);
++    if (!s || !s->window) return 0;
++    s->content_bg.hidden = on != 0u;
++    s->window.opaque = on == 0u;
++    s->window.backgroundColor = on != 0u ? NSColor.clearColor : NSColor.windowBackgroundColor;
++    return 1;
++}
++
++uint64_t blood_linux_activate(uint64_t host, const uint8_t *token, uint64_t len) {
++    (void)token;
++    NSWindow *window = nil;
++    { BORROW_SHELL(s, host); if (s) window = s->window; }
++    if (!window || len == 0u) return 0;
++    [NSApp activateIgnoringOtherApps:YES];
++    [window makeKeyAndOrderFront:nil];
++    return 1;
++}
++uint64_t blood_linux_ask_attention(uint64_t host) {
++    (void)host;
++    if (!NSApp.active) [NSApp requestUserAttention:NSInformationalRequest];
++    return 1;
++}
++// macOS lets a program that `open` starts come forward by itself.
++uint64_t blood_linux_request_token(uint64_t host) { (void)host; return 0; }
++uint64_t blood_linux_take_token(uint64_t host, uint8_t *out, uint64_t cap) { (void)host; (void)out; (void)cap; return 0; }
++
++static NSPasteboard *selection_pasteboard(void) { return [NSPasteboard pasteboardWithName:@"rex-blood.selection"]; }
++uint64_t blood_linux_primary_read(uint64_t host, uint8_t *out, uint64_t cap) {
++    (void)host;
++    return copy_text([selection_pasteboard() stringForType:NSPasteboardTypeString], out, cap);
++}
++uint64_t blood_linux_primary_write(uint64_t host, const uint8_t *text, uint64_t len) {
++    (void)host;
++    NSPasteboard *pb = selection_pasteboard();
++    [pb clearContents];
++    return len == 0u || [pb setString:text_of(text, len) forType:NSPasteboardTypeString];
++}
++
++uint64_t blood_linux_offer_read(uint64_t host, uint64_t dropped, uint8_t *out, uint64_t cap) {
++    (void)host;
++    uint64_t len = copy_text(dropped != 0u ? g_dropped : pasteboard_files(NSPasteboard.generalPasteboard), out, cap);
++    if (dropped != 0u && cap > 0u) g_dropped = nil;
++    return len;
++}
++
++uint64_t blood_linux_clipboard_image(uint64_t host) {
++    (void)host;
++    NSPasteboard *pb = NSPasteboard.generalPasteboard;
++    NSData *png = [pb dataForType:NSPasteboardTypePNG];
++    if (!png) {
++        NSData *tiff = [pb dataForType:NSPasteboardTypeTIFF];
++        png = tiff ? [[NSBitmapImageRep imageRepWithData:tiff] representationUsingType:NSBitmapImageFileTypePNG properties:@{}] : nil;
++    }
++    int ends[2];
++    if (!png || pipe(ends) != 0) return 0;
++    for (int i = 0; i < 2; i++) (void)fcntl(ends[i], F_SETFD, FD_CLOEXEC);
++    (void)fcntl(ends[0], F_SETFL, O_NONBLOCK);
++    (void)fcntl(ends[1], F_SETNOSIGPIPE, 1);
++    int to = ends[1];
++    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
++        const uint8_t *bytes = png.bytes;
++        size_t left = png.length;
++        while (left > 0u) {
++            ssize_t n = write(to, bytes, left);
++            if (n < 0 && errno == EINTR) continue;
++            if (n <= 0) break;
++            bytes += n;
++            left -= (size_t)n;
++        }
++        close(to);
++    });
++    return (uint64_t)ends[0] + 1u;
++}
++
++// Fonts the program brings along, in share/NAME/fonts next to bin/ or in an app's Resources.
++static void add_own_fonts_in(NSString *folder, int depth) {
++    NSFileManager *files = NSFileManager.defaultManager;
++    for (NSString *name in [files contentsOfDirectoryAtPath:folder error:nil]) {
++        NSString *path = [folder stringByAppendingPathComponent:name].stringByResolvingSymlinksInPath;
++        BOOL is_folder = NO;
++        if (![files fileExistsAtPath:path isDirectory:&is_folder]) continue;
++        if (is_folder) {
++            if (depth > 0) add_own_fonts_in(path, depth - 1);
++        } else if ([@[@"ttf", @"otf", @"ttc"] containsObject:path.pathExtension.lowercaseString]) {
++            CTFontManagerRegisterFontsForURL((__bridge CFURLRef)[NSURL fileURLWithPath:path], kCTFontManagerScopeProcess, NULL);
++        }
++    }
++}
++static void add_own_fonts(void) {
++    static dispatch_once_t once;
++    dispatch_once(&once, ^{
++        NSString *exe = NSBundle.mainBundle.executablePath.stringByResolvingSymlinksInPath;
++        NSString *above = exe.stringByDeletingLastPathComponent.stringByDeletingLastPathComponent;
++        add_own_fonts_in([above stringByAppendingPathComponent:@"Resources/fonts"], 1);
++        add_own_fonts_in([above stringByAppendingFormat:@"/share/%@/fonts", exe.lastPathComponent], 1);
++    });
++}
++
++static NSMutableArray *g_fallbacks;
++
++static CTFontDescriptorRef styled_family(NSString *family, uint64_t weight, bool italic) {
++    static const double traits[9] = { -0.8, -0.6, -0.4, 0.0, 0.23, 0.3, 0.4, 0.56, 0.62 };
++    NSDictionary *want = @{
++        (__bridge id)kCTFontFamilyNameAttribute: family,
++        (__bridge id)kCTFontTraitsAttribute: @{
++            (__bridge id)kCTFontWeightTrait: @(traits[(weight - 100u) / 100u]),
++            (__bridge id)kCTFontSymbolicTrait: @(italic ? kCTFontTraitItalic : 0u),
++            (__bridge id)kCTFontSlantTrait: @(italic ? 0.07 : 0.0),
++        },
++    };
++    CTFontDescriptorRef asked = CTFontDescriptorCreateWithAttributes((__bridge CFDictionaryRef)want);
++    NSSet *must = [NSSet setWithObject:(__bridge id)kCTFontFamilyNameAttribute];
++    CTFontDescriptorRef found = CTFontDescriptorCreateMatchingFontDescriptor(asked, (__bridge CFSetRef)must);
++    CFRelease(asked);
++    if (!found || g_fallbacks.count == 0u) return found;
++    NSDictionary *more = @{ (__bridge id)kCTFontCascadeListAttribute: g_fallbacks };
++    CTFontDescriptorRef with = CTFontDescriptorCreateCopyWithAttributes(found, (__bridge CFDictionaryRef)more);
++    CFRelease(found);
++    return with;
++}
++
++uint64_t blood_linux_font_style(uint64_t host, uint64_t face, const uint8_t *spec, uint64_t len, uint64_t weight, uint64_t italic, uint64_t ligatures) {
++    BORROW_SHELL(s, host);
++    if (!s || !s->metal || len == 0u || weight < 100u || weight > 900u) return 0;
++    CTFontDescriptorRef desc = styled_family(text_of(spec, len), weight, italic != 0u);
++    if (!desc) return 0;
++    if (!ui_metal_set_face_desc(s->metal, (uint32_t)face, desc)) return 0;
++    static const char apart[] = "-liga,-clig,-calt,-dlig";
++    (void)ui_metal_set_face_features(s->metal, (uint32_t)face, (const uint8_t *)apart, ligatures != 0u ? 0u : sizeof(apart) - 1u);
++    return 1;
++}
++uint64_t blood_linux_clear_fallbacks(uint64_t host) { (void)host; g_fallbacks = nil; return 1; }
++uint64_t blood_linux_add_fallback(uint64_t host, const uint8_t *spec, uint64_t len) {
++    (void)host;
++    CTFontDescriptorRef desc = len > 0u ? styled_family(text_of(spec, len), 400u, false) : NULL;
++    if (!desc) return 0;
++    if (!g_fallbacks) g_fallbacks = [NSMutableArray array];
++    [g_fallbacks addObject:(__bridge_transfer id)desc];
++    return 1;
++}
++
++uint64_t blood_linux_font_families(uint8_t *out, uint64_t cap) {
++    static NSString *list;
++    if (cap == 0u || !list) {
++        add_own_fonts();
++        NSMutableString *found = [NSMutableString string];
++        NSArray *families = (__bridge_transfer NSArray *)CTFontManagerCopyAvailableFontFamilyNames();
++        for (NSString *family in families) {
++            if ([family hasPrefix:@"."]) continue;
++            CTFontRef font = CTFontCreateWithName((__bridge CFStringRef)family, 12.0, NULL);
++            bool mono = font && (CTFontGetSymbolicTraits(font) & kCTFontTraitMonoSpace) != 0;
++            if (font) CFRelease(font);
++            [found appendFormat:@"%c%@\n", mono ? 'm' : 'p', family];
++        }
++        list = found;
++    }
++    return copy_text(list, out, cap);
++}
++
++// Lets the press that the app got last move the window, or a double click do what the settings say.
++uint64_t blood_mac_drag_window(uint64_t host) {
++    NSWindow *window = nil;
++    { BORROW_SHELL(s, host); if (s) window = s->window; }
++    NSEvent *press = g_left_press;
++    g_left_press = nil;
++    if (!window || !press || (NSEvent.pressedMouseButtons & 1u) == 0u) return 0;
++    if (press.clickCount == 2) {
++        NSString *action = [NSUserDefaults.standardUserDefaults stringForKey:@"AppleActionOnDoubleClick"];
++        if ([action isEqualToString:@"Minimize"]) [window performMiniaturize:nil];
++        else if (![action isEqualToString:@"None"]) [window performZoom:nil];
++        return 0;
++    }
++    [window performWindowDragWithEvent:press];
++    return 1;
++}
++
++uint64_t blood_mac_show_window_buttons(uint64_t host, uint64_t shown) {
++    BORROW_SHELL(s, host);
++    if (!s || !s->window) return 0;
++    static const NSWindowButton all[] = { NSWindowCloseButton, NSWindowMiniaturizeButton, NSWindowZoomButton };
++    for (int i = 0; i < 3; i++) [s->window standardWindowButton:all[i]].hidden = shown == 0u;
++    return 1;
++}
++
++// The desktop: what happens goes down a pipe as records that end in NUL, their kind first.
++static int g_desktop_pipe = -1;
++
++static void tell(char kind, NSString *what) {
++    NSMutableData *record = [NSMutableData dataWithBytes:&kind length:1u];
++    [record appendData:[what dataUsingEncoding:NSUTF8StringEncoding]];
++    [record appendBytes:"" length:1u];
++    const uint8_t *bytes = record.bytes;
++    size_t left = record.length;
++    while (left > 0u && g_desktop_pipe >= 0) {
++        ssize_t n = write(g_desktop_pipe, bytes, left);
++        if (n < 0 && errno == EINTR) continue;
++        if (n <= 0) break;
++        bytes += n;
++        left -= (size_t)n;
++    }
++}
++
++@interface UiDesktop : NSObject <UNUserNotificationCenterDelegate>
++@end
++@implementation UiDesktop
++- (void)tellScheme:(NSNotification *)n {
++    (void)n;
++    [NSUserDefaults.standardUserDefaults synchronize];
++    tell('s', [[NSUserDefaults.standardUserDefaults stringForKey:@"AppleInterfaceStyle"] isEqualToString:@"Dark"] ? @"1" : @"0");
++}
++- (void)tellMotion:(NSNotification *)n {
++    (void)n;
++    tell('m', NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion ? @"1" : @"0");
++}
++- (void)userNotificationCenter:(UNUserNotificationCenter *)center willPresentNotification:(UNNotification *)notification
++         withCompletionHandler:(void (^)(UNNotificationPresentationOptions))done {
++    (void)center; (void)notification;
++    done(UNNotificationPresentationOptionBanner | UNNotificationPresentationOptionList);
++}
++- (void)userNotificationCenter:(UNUserNotificationCenter *)center didReceiveNotificationResponse:(UNNotificationResponse *)response
++         withCompletionHandler:(void (^)(void))done {
++    (void)center;
++    NSString *key = response.notification.request.identifier;
++    if ([response.actionIdentifier isEqualToString:UNNotificationDefaultActionIdentifier]) {
++        dispatch_async(dispatch_get_main_queue(), ^{ tell('c', key); });
++    }
++    done();
++}
++@end
++
++static UiDesktop *g_desktop;
++
++// The system has notifications only for an app, and throws when a plain program asks.
++static UNUserNotificationCenter *notification_center(void) {
++    bool is_app = NSBundle.mainBundle.bundleIdentifier && [NSBundle.mainBundle.bundlePath hasSuffix:@".app"];
++    return is_app ? UNUserNotificationCenter.currentNotificationCenter : nil;
++}
++
++// Starts it and answers the pipe's reading end plus one, or 0. From any thread.
++uint64_t blood_mac_desktop_open(void) {
++    int ends[2];
++    if (pipe(ends) != 0) return 0;
++    for (int i = 0; i < 2; i++) (void)fcntl(ends[i], F_SETFD, FD_CLOEXEC);
++    (void)fcntl(ends[0], F_SETFL, O_NONBLOCK);
++    (void)fcntl(ends[1], F_SETNOSIGPIPE, 1);
++    g_desktop_pipe = ends[1];
++    UiDesktop *desktop = [[UiDesktop alloc] init];
++    [desktop tellScheme:nil];
++    dispatch_async(dispatch_get_main_queue(), ^{
++        g_desktop = desktop;
++        [NSDistributedNotificationCenter.defaultCenter addObserver:desktop selector:@selector(tellScheme:)
++            name:@"AppleInterfaceThemeChangedNotification" object:nil suspensionBehavior:NSNotificationSuspensionBehaviorDeliverImmediately];
++        [NSWorkspace.sharedWorkspace.notificationCenter addObserver:desktop selector:@selector(tellMotion:)
++            name:NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification object:nil];
++        [desktop tellMotion:nil];
++        notification_center().delegate = desktop;
++    });
++    return (uint64_t)ends[0] + 1u;
++}
++
++void blood_mac_desktop_notify(const uint8_t *key, uint64_t key_len, const uint8_t *summary, uint64_t summary_len,
++                              const uint8_t *body, uint64_t body_len, uint64_t urgent) {
++    NSString *id = text_of(key, key_len);
++    UNMutableNotificationContent *content = [[UNMutableNotificationContent alloc] init];
++    content.title = text_of(summary, summary_len);
++    content.body = text_of(body, body_len);
++    if (urgent != 0u) content.interruptionLevel = UNNotificationInterruptionLevelTimeSensitive;
++    dispatch_async(dispatch_get_main_queue(), ^{
++        UNUserNotificationCenter *center = notification_center();
++        if (!center) {
++            tell('x', @"Notifications can't be shown, because rex-blood doesn't run as an app. Start rex-blood.app.");
++            return;
++        }
++        [center requestAuthorizationWithOptions:UNAuthorizationOptionAlert completionHandler:^(BOOL granted, NSError *error) {
++            (void)error;
++            if (!granted) {
++                dispatch_async(dispatch_get_main_queue(), ^{
++                    tell('x', @"Notifications can't be shown. Allow them for rex-blood in System Settings, under Notifications.");
++                });
++                return;
++            }
++            [center addNotificationRequest:[UNNotificationRequest requestWithIdentifier:id content:content trigger:nil]
++                     withCompletionHandler:nil];
++        }];
++    });
++}
++void blood_mac_desktop_withdraw(const uint8_t *key, uint64_t key_len) {
++    NSString *id = text_of(key, key_len);
++    dispatch_async(dispatch_get_main_queue(), ^{ [notification_center() removeDeliveredNotificationsWithIdentifiers:@[id]]; });
++}
++
++void blood_mac_desktop_choose_files(const uint8_t *title, uint64_t title_len) {
++    NSString *words = text_of(title, title_len);
++    dispatch_async(dispatch_get_main_queue(), ^{
++        NSOpenPanel *panel = [NSOpenPanel openPanel];
++        panel.message = words;
++        panel.allowsMultipleSelection = YES;
++        void (^done)(NSModalResponse) = ^(NSModalResponse answer) {
++            NSMutableArray *addresses = [NSMutableArray array];
++            if (answer == NSModalResponseOK) for (NSURL *url in panel.URLs) [addresses addObject:url.absoluteString];
++            tell('f', [addresses componentsJoinedByString:@"\n"]);
++        };
++        NSWindow *window = NSApp.mainWindow;
++        if (window) [panel beginSheetModalForWindow:window completionHandler:done]; else [panel beginWithCompletionHandler:done];
++    });
++}
++#endif
+diff --git a/pkg/ui/package.blood b/pkg/ui/package.blood
+index ce00934..95dc614 100644
+--- a/pkg/ui/package.blood
++++ b/pkg/ui/package.blood
+@@ -22,7 +22,7 @@ Package {
+             c_sources: ["linux/wayland_stubs.c", "mac/shell_mac.m", "mac/metal_mac.m", "mac/a11y_mac.m"]
+             include_dirs: ["mac"]
+             c_flags: ["-std=c23", "-fobjc-arc"]
+-            frameworks: ["AppKit", "Metal", "QuartzCore", "CoreText", "CoreGraphics", "ImageIO", "UniformTypeIdentifiers", "Carbon", "CoreVideo", "IOSurface"]
++            frameworks: ["AppKit", "Metal", "QuartzCore", "CoreText", "CoreGraphics", "ImageIO", "UniformTypeIdentifiers", "Carbon", "CoreVideo", "IOSurface", "UserNotifications"]
+         }
+         // Optional Linux desktop libraries emitted via ELF `.deplibs` (`UI_LINUX_DEP_LIB`) only
+         // when their headers exist via `__has_include`. `optional=<lib>` allowlists `.deplibs`

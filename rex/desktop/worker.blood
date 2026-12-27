@@ -17,7 +17,7 @@ pub struct Bridge {
     priv waker: std.sys.Waker,
 }
 
-priv const MOST_SOUNDS: u64 = 4
+const MOST_SOUNDS: u64 = 4
 
 priv const WAKE: std.sys.Token = std.sys.Token { raw: 0 }
 
@@ -61,18 +61,46 @@ pub layer Desktop.Live(bridge: Bridge): Desktop {
 }
 
 pub fn work(move bridge: Bridge, caller: u64)
+    needs { MacDesktopSys, Doorbell, std.sys.Poll, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Process, std.os.Libc }
+{
+    if std.os.target() is .MacOs { work_beside_mac(move bridge, caller) } else { work_beside_bus(move bridge, caller) }
+}
+
+priv fn work_beside_mac(move bridge: Bridge, caller: u64)
+    needs { MacDesktopSys, Doorbell, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Process, std.os.Libc }
+{
+    defer Bridge.release(move bridge)
+    let .Some(poller) = bridge.take_poller(caller) else { return }
+    let environment = std.sync.Shared.with_mutex(bridge.shared) { mut d => std.mem.take(mut d.environment) }
+    work_on_mac(bridge, mut poller, environment)
+    let _ = (try std.sys.Poll.close(mut poller)).is_ok()
+}
+
+/// Nothing when the only thread there is belongs to the caller, who can't wait for a desktop.
+priv fn Bridge.take_poller(bridge: Bridge, caller: u64) -> Option<std.sys.Poller> needs { std.sys.Poll } {
+    let taken = std.sync.Shared.with_mutex(bridge.shared) { mut d => std.mem.take(mut d.poller) }
+    let .Some(poller) = move taken else { return .None }
+    if std.perf.thread_id() != caller { return .Some(move poller) }
+    let _ = hand_over(bridge, .Unsaid, [])
+    let _ = (try std.sys.Poll.close(mut poller)).is_ok()
+    .None
+}
+
+fn work_beside_bus(move bridge: Bridge, caller: u64)
     needs { Doorbell, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Process, std.os.Libc }
 {
     defer Bridge.release(move bridge)
-    let (taken, addresses, environment) = std.sync.Shared.with_mutex(bridge.shared) { mut d =>
-        (std.mem.take(mut d.poller), std.mem.take(mut d.addresses), std.mem.take(mut d.environment))
+    let .Some(poller) = bridge.take_poller(caller) else { return }
+    let (addresses, environment) = std.sync.Shared.with_mutex(bridge.shared) { mut d =>
+        (std.mem.take(mut d.addresses), std.mem.take(mut d.environment))
     }
-    let .Some(poller) = move taken else { return }
-    if std.perf.thread_id() == caller {
-        let _ = hand_over(bridge, .Unsaid, [])
-        let _ = (try std.sys.Poll.close(mut poller)).is_ok()
-        return
-    }
+    work_on_bus(bridge, mut poller, addresses, environment)
+    let _ = (try std.sys.Poll.close(mut poller)).is_ok()
+}
+
+fn work_on_bus(bridge: Bridge, mut poller: std.sys.Poller, addresses: Vec<BusAddress>, environment: Vec<str>)
+    needs { Doorbell, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Process, std.os.Libc }
+{
     let bus = BusConnection.new(std.os.current_euid() ?? 0, !addresses.is_empty())
     let socket = BusSocket {}
     let openers: Vec<Opener> = []
@@ -108,7 +136,6 @@ pub fn work(move bridge: Bridge, caller: u64)
     let BusSocket { fd, .. } = move socket
     if move fd is .Some(open) { std.sys.Net.close_quiet(move open) }
     for opener in move openers { opener.let_go() }
-    let _ = (try std.sys.Poll.close(mut poller)).is_ok()
 }
 
 priv fn carry_out(move order: Order, mut bus: BusConnection, mut openers: Vec<Opener>, environment: Vec<str>, now: u64)
@@ -128,7 +155,7 @@ priv fn carry_out(move order: Order, mut bus: BusConnection, mut openers: Vec<Op
     match move started { .Ok(opener) => openers.push(move opener), .Err(why) => bus.events.push(.Failed { why }) }
 }
 
-priv fn hand_over(bridge: Bridge, scheme: Preference, move events: Vec<Event>) -> bool {
+fn hand_over(bridge: Bridge, scheme: Preference, move events: Vec<Event>) -> bool {
     std.sync.Shared.with_mutex(bridge.shared) { mut d =>
         d.scheme = scheme
         if events.is_empty() { return false }

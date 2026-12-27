@@ -1,0 +1,55 @@
+namespace rex.native
+
+/// What only the kernel of a Mac has, or has in another shape. Elsewhere nothing calls these.
+pub shareable extern service MacCalls {
+    @target(os = "macos") priv fn set_linger(fd: i32, level: i32, name: i32, value: std.os.SockValue, size: u32) -> i32 = "setsockopt";
+    @target(os = "macos") priv fn disconnect(fd: i32, association: u32, connection: u32) -> i32 = "disconnectx";
+    @target(os = "macos") priv fn get_path(fd: i32, command: i32, ...mut path: MacPath) -> i32 = "fcntl";
+    @target(os = "macos") priv fn get_limit(resource: i32, mut limit: MacLimit) -> i32 = "getrlimit";
+    @target(os = "macos") priv fn set_limit(resource: i32, limit: MacLimit) -> i32 = "setrlimit";
+}
+
+@repr(C)
+@derive(Copy)
+priv struct MacLimit { now: u64, most: u64 }
+
+priv const RLIMIT_NOFILE: i32 = 8
+/// `OPEN_MAX`, above which a Mac may refuse
+priv const ENOUGH_FILES: u64 = 10_240
+
+/// Finder starts a program with room for 256 open files. As many forwarded connections take twice that.
+pub fn allow_many_files() needs { MacCalls } {
+    if std.os.target() is .MacOs {
+        let limit = MacLimit { now: 0, most: 0 }
+        if MacCalls.get_limit(RLIMIT_NOFILE, mut limit) != 0 || limit.now >= ENOUGH_FILES { return }
+        limit.now = std.num.min(ENOUGH_FILES, limit.most)
+        let _ = MacCalls.set_limit(RLIMIT_NOFILE, limit)
+    }
+}
+
+/// `MAXPATHLEN` bytes
+@repr(C)
+priv struct MacPath { bytes: [u8; 1024] }
+
+priv const SO_LINGER: i32 = 0x80
+priv const F_GETPATH: i32 = 50
+
+/// Resets a TCP connection, which a Mac does for one that is disconnected without any time to linger.
+pub fn reset_connection(fd: i32) needs { MacCalls } {
+    if std.os.target() is .MacOs {
+        let linger = std.os.SockValue { bytes: [0; 128] }
+        std.os.SockValue.put_u32_le(mut linger, 0, 1)
+        let _ = MacCalls.set_linger(fd, std.os.SOL_SOCKET, SO_LINGER, linger, 8)
+        let _ = MacCalls.disconnect(fd, 0, 0)
+    }
+}
+
+/// Where the open file is now.
+pub fn path_of_open_file(fd: i32) -> Option<str> needs { MacCalls } {
+    if std.os.target() is .MacOs {
+        let path = MacPath { bytes: [0; 1024] }
+        if MacCalls.get_path(fd, F_GETPATH, mut path) != 0 { return .None }
+        let length = path.bytes[..].find_index({ byte => byte == 0 }) ?? return .None
+        try { .Some(std.text.from_utf8_slice(path.bytes[..length])?) } catch { std.Malformed => .None }
+    } else { .None }
+}

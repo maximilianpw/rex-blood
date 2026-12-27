@@ -114,25 +114,30 @@ in {
     {
       sed -nE 's/^(priv )?const ([A-Z_]+): i32 = (.+)$/#define REX_\2 (\3)/p' rex/native/*.blood
       cat ${./native-abi.c}
-    } | clang -I pkg/ui -Werror=unused-macros -fsyntax-only -xc -
+    } | clang -I pkg/ui -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -Werror=unused-macros -fsyntax-only -xc -
   '';
 
   test =
     (run "test" ''
+      # Socket files have to fit in 104 bytes on a Mac.
+      ${pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isDarwin "export TMPDIR=$(mktemp -d /tmp/rb.XXXXXX)"}
       blood test rex | tee test.log
       grep -q ' picked=[1-9]' test.log
     '').overrideAttrs
-    {
-      # Blood stops a test after 30 seconds, which the random ones can need on a busy machine.
-      BLOOD_TEST_TIMEOUT_MS = "120000";
-      # A software GPU draws the windows, which are never shown. Only fontconfig's own rules turn
-      # "monospace" into a font.
-      VK_DRIVER_FILES = "${pkgs.mesa}/share/vulkan/icd.d/lvp_icd.x86_64.json";
-      FONTCONFIG_FILE = pkgs.makeFontsConf {
-        fontDirectories = [pkgs.dejavu_fonts];
-        includes = ["${pkgs.fontconfig.out}/etc/fonts/conf.d"];
-      };
-    };
+    ({
+        # Blood stops a test after 30 seconds, which the random ones can need on a busy machine.
+        BLOOD_TEST_TIMEOUT_MS = "120000";
+        __darwinAllowLocalNetworking = true;
+      }
+      // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+        # A software GPU draws the windows, which are never shown. Only fontconfig's own rules turn
+        # "monospace" into a font.
+        VK_DRIVER_FILES = "${pkgs.mesa}/share/vulkan/icd.d/lvp_icd.x86_64.json";
+        FONTCONFIG_FILE = pkgs.makeFontsConf {
+          fontDirectories = [pkgs.dejavu_fonts];
+          includes = ["${pkgs.fontconfig.out}/etc/fonts/conf.d"];
+        };
+      });
 
   home-module = let
     someone = home {

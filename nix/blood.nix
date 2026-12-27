@@ -1,4 +1,4 @@
-# nixpkgs' recipe for Blood, for x86-64 Linux only. nixpkgs itself took it out again, because Blood calls
+# nixpkgs' recipe for Blood, for x86-64 Linux and Macs with Apple silicon. nixpkgs itself took it out again, because Blood calls
 # itself pre-alpha.
 {
   lib,
@@ -9,13 +9,28 @@
   patchelf,
   llvmPackages,
   versionCheckHook,
+  apple-sdk_15,
+  darwinMinVersionHook,
 }: let
   version = "0.0.23";
 
   # Blood's compiler is written in Blood, so a release of it compiles it. The seed is only used for that.
+  seeds = {
+    x86_64-linux = {
+      host = "linux-x86_64";
+      cpu = "x86-64-v3";
+      hash = "sha256-Irx7SJZgffwNadq5HbVEFrlDZ7gWRud9EgVPaChm7Jo=";
+    };
+    aarch64-darwin = {
+      host = "macos-arm64";
+      cpu = "apple-m1";
+      hash = "sha256-8hGHioWeLCMKlSCSoQsHl5eDr8GNaKsyH06pJ8PjQ1U=";
+    };
+  };
+  seedInfo = seeds.${stdenv.hostPlatform.system} or (throw "Blood isn't packaged for ${stdenv.hostPlatform.system}");
   seed = fetchurl {
-    url = "https://github.com/anomalyco/blood/releases/download/v${version}/blood-${version}-linux-x86_64.tar.gz";
-    hash = "sha256-Irx7SJZgffwNadq5HbVEFrlDZ7gWRud9EgVPaChm7Jo=";
+    url = "https://github.com/anomalyco/blood/releases/download/v${version}/blood-${version}-${seedInfo.host}.tar.gz";
+    inherit (seedInfo) hash;
   };
 
   # Blood compiles through Clang and links with lld. The nixpkgs Clang wrapper lets the linker find libc
@@ -24,6 +39,17 @@
     llvmPackages.clang
     llvmPackages.lld
   ];
+  inherit (stdenv.hostPlatform) isDarwin isLinux;
+
+  # Blood's programs need macOS 15.
+  sdkVariables = {
+    DEVELOPER_DIR = apple-sdk_15;
+    "DEVELOPER_DIR_${llvmPackages.clang.suffixSalt}" = apple-sdk_15;
+    SDKROOT = apple-sdk_15.sdkroot;
+    MACOSX_DEPLOYMENT_TARGET = "15.0";
+    "MACOSX_DEPLOYMENT_TARGET_${llvmPackages.clang.suffixSalt}" = "15.0";
+  };
+  sdkFlags = lib.optionalString isDarwin (lib.concatMapAttrsStringSep "" (name: value: " --set ${name} ${value}") sdkVariables);
 in
   stdenv.mkDerivation (finalAttrs: {
     pname = "blood";
@@ -39,11 +65,17 @@ in
     strictDeps = true;
     __structuredAttrs = true;
 
-    nativeBuildInputs = [
-      makeBinaryWrapper
-      patchelf
-      llvmPackages.clang
-      llvmPackages.lld
+    nativeBuildInputs =
+      [
+        makeBinaryWrapper
+        llvmPackages.clang
+        llvmPackages.lld
+      ]
+      ++ lib.optional isLinux patchelf;
+
+    buildInputs = lib.optionals isDarwin [
+      apple-sdk_15
+      (darwinMinVersionHook "15.0")
     ];
 
     dontConfigure = true;
@@ -62,18 +94,18 @@ in
       export XDG_STATE_HOME=$TMPDIR/state
       export BLOOD_CC=${lib.getExe llvmPackages.clang}
       export BLOOD_JOBS=$NIX_BUILD_CORES
-      export BLOOD_CPU=x86-64-v3
+      export BLOOD_CPU=${seedInfo.cpu}
       export BLOOD_CALLS=off BLOOD_STD_STORE=0 BLOOD_OBJ_CACHE=0 BLOOD_DIRECT_LD=0
       mkdir -p $HOME
 
       mkdir -p $TMPDIR/seed
       tar -xzf ${seed} -C $TMPDIR/seed
-      patchelf --set-interpreter "$(cat $NIX_CC/nix-support/dynamic-linker)" $TMPDIR/seed/blood
+      ${lib.optionalString isLinux ''patchelf --set-interpreter "$(cat $NIX_CC/nix-support/dynamic-linker)" $TMPDIR/seed/blood''}
 
       mkdir -p stage
       sh tools/stage-bootstrap-ws.sh $TMPDIR/bootstrap-ws "$PWD"
       (cd $TMPDIR/bootstrap-ws && BLOOD_LTO=thin $TMPDIR/seed/blood --db $TMPDIR/stage1-db build blood.drive.main -o "$OLDPWD/stage/blood")
-      strip --strip-all stage/blood
+      ${lib.optionalString isLinux "strip --strip-all stage/blood"}
 
       stage/blood build --std-store stage/std-store
 
@@ -83,7 +115,7 @@ in
       cp -R apps/bdev $TMPDIR/bdev-src/apps/bdev
       echo 'Workspace { members: ["std", "pkg/binfmt", "pkg/tar", "apps/bdev"] }' > $TMPDIR/bdev-src/workspace.blood
       (cd $TMPDIR/bdev-src && "$OLDPWD/stage/blood" --db $TMPDIR/bdev-db build bdev.main -o "$OLDPWD/stage/blood-dev")
-      strip --strip-all stage/blood-dev
+      ${lib.optionalString isLinux "strip --strip-all stage/blood-dev"}
 
       sh tools/stage-compiler-share.sh --stage --root "$PWD" --version ${finalAttrs.version} \
         --bdev stage/blood-dev --share-out stage/share --readme-out stage/README.md \
@@ -103,7 +135,7 @@ in
       for prog in blood blood-dev; do
         makeWrapper $out/lib/blood/$prog $out/bin/$prog \
           --set-default BLOOD_CC ${lib.getExe llvmPackages.clang} \
-          --suffix PATH : ${toolchainPath}
+          --suffix PATH : ${toolchainPath}${sdkFlags}
       done
 
       runHook postInstall
@@ -119,6 +151,6 @@ in
       license = lib.licenses.mit;
       sourceProvenance = [lib.sourceTypes.fromSource];
       mainProgram = "blood";
-      platforms = ["x86_64-linux"];
+      platforms = lib.attrNames seeds;
     };
   })

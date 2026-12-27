@@ -1,5 +1,6 @@
 // Blood trusts what rex/native says about C, so this compares it with the headers. nix/checks.nix makes a
 // macro REX_NAME of every `const NAME: i32` there, `priv` or not.
+#include <fcntl.h>
 #include <ghostty/vt.h>
 #include <lauxlib.h>
 #include <lua.h>
@@ -7,6 +8,8 @@
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
+#include <sys/socket.h>
 #include <termios.h>
 #include "ui_host_abi_gen.h"
 
@@ -58,7 +61,17 @@ SAME(REX_ROW_PROMPT, GHOSTTY_ROW_DATA_SEMANTIC_PROMPT);
 SAME(REX_PROMPT_STARTS, GHOSTTY_ROW_SEMANTIC_PROMPT);
 SAME(REX_RENDER_CURSOR_STYLE, GHOSTTY_RENDER_STATE_DATA_CURSOR_VISUAL_STYLE);
 SAME(REX_RENDER_CURSOR_BLINKING, GHOSTTY_RENDER_STATE_DATA_CURSOR_BLINKING);
+#ifdef __APPLE__
+SAME(REX_MAC_TCOFLUSH, TCOFLUSH);
+SAME(REX_SO_LINGER, SO_LINGER);
+SAME(REX_F_GETPATH, F_GETPATH);
+SAME(REX_RLIMIT_NOFILE, RLIMIT_NOFILE);
+#else
 SAME(REX_TCOFLUSH, TCOFLUSH);
+#endif
+// Each system leaves out what only the other has.
+#if REX_TCOFLUSH && REX_MAC_TCOFLUSH && REX_SO_LINGER && REX_F_GETPATH && REX_RLIMIT_NOFILE
+#endif
 
 _Static_assert(sizeof(GhosttyPoint) == 24 && offsetof(GhosttyPoint, value) == 8, "GridPoint");
 _Static_assert(sizeof(GhosttyGridRef) == 16 && offsetof(GhosttyGridRef, x) == 8 && offsetof(GhosttyGridRef, y) == 10, "GridRef");
@@ -80,6 +93,8 @@ void lua_pushlstring(lua_State *lua, const char *text, size_t len);
 int lua_pcall(lua_State *lua, int arguments, int results, int handler);
 const char *lua_tolstring(lua_State *lua, int index, size_t *len);
 void lua_close(lua_State *lua);
+// A macro on a Mac
+#undef memcpy
 void *memcpy(void *into, const void *from, size_t count);
 void *calloc(size_t count, size_t size);
 void *realloc(void *at, size_t size);
