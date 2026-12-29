@@ -75,7 +75,8 @@ You don't need to touch this file, and rex-blood keeps it safe:
 
 ## Settings
 
-Font sizes are in points, which are 1/72 inch. There are 96 pixels to the inch, so 14.5 points are about 19.3 pixels.
+Font sizes are in points, which are 1/72 inch. On Linux there are 96 pixels to the inch, so 14.5 points are about 19.3
+pixels. On a Mac a point is one logical pixel, or two device pixels on a 2× display.
 The sizes of the window's own parts are in pixels. Both grow with the scale of your display.
 
 Every setting can be written under its table or in one line: `[font]` and then `size = 13` is the same as
@@ -134,7 +135,7 @@ Characters that none of these fonts has, such as Chinese or emoji, come from the
 | Setting | Default | Use | What it does |
 |---|---|---|---|
 | `panes.density` | `"compact"` | "compact" or "comfortable" | Panes edge to edge, or with space around them. |
-| `panes.headers` | `"auto"` | "auto", "always", "hidden" or "hover" | `auto` shows a header on every pane of a split and on floating ones, and none on a pane alone. `hover` shows one over the top of a pane while the pointer rests there. |
+| `panes.headers` | `"always"` | "auto", "always", "hidden" or "hover" | `auto` shows a header on every pane of a split and on floating ones, and none on a pane alone. `hover` shows one over the top of a pane while the pointer rests there. |
 | `panes.padding` | `8.0` | a number from 0 to 32 | Space around the terminal, in pixels. |
 | `panes.padding_vertical` | none | a number from 0 to 32 | Space above and below, when it differs from `panes.padding`. |
 | `panes.fill_padding` | `true` | true or false | Gives the padding the background that a program gave the cells next to it. |

@@ -1,10 +1,13 @@
 {
   writeShellApplication,
+  coreutils,
   blood,
   blood-packages,
 }:
 writeShellApplication {
   name = "vendor-blood";
+  # The cp of a Mac has no --no-preserve.
+  runtimeInputs = [coreutils];
   text = ''
     if [ ! -f workspace.blood ] || [ ! -d rex ]; then
       echo "This isn't the top of a rex-blood checkout: workspace.blood or rex/ is missing. Nothing was changed." >&2

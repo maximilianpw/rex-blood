@@ -1,27 +1,47 @@
 namespace rex.app
 
-priv struct Inbox {
+struct Inbox {
     links: Vec<rex.link.Event> = [],
     desktop: Vec<rex.desktop.Event> = [],
     transfers: Vec<rex.transfer.Event> = [],
+}
+
+/// What the servers and the desktop said. Both are asked during a live resize as well.
+fn Inbox.hand_over(mut inbox: Inbox, mut app: App, now: u64) needs { rex.link.Rex, rex.desktop.Desktop } {
+    rex.link.Rex.drain(mut inbox.links)
+    for event in move std.mem.take(mut inbox.links) { app.on_link(move event, now) }
+    rex.desktop.Desktop.drain(mut inbox.desktop)
+    for event in move std.mem.take(mut inbox.desktop) { app.on_desktop(move event, now) }
 }
 
 /// `App` can't reach the window or the files, so it leaves a `WindowRequest`. Each step carries those out before it ends.
 fn run_loop(
     mut window: Window,
     mut files: Files,
+    links: rex.link.Bridge,
+    desk: rex.desktop.Bridge,
     close_signal: std.sync.Shared<std.sync.Mutex<CloseSignal>>,
     server: Option<rex.wire.Endpoint>,
 )
     needs {
-        ui.WindowHost, ui.LinuxHost, rex.link.Rex, rex.desktop.Desktop, rex.transfer.Carrier, LuaRunner, rex.native.MacWindowSys, std.sys.Clock, std.sys.Env
+        ui.WindowHost, ui.LinuxHost, rex.link.Rex, rex.desktop.Desktop, rex.transfer.Carrier, LuaRunner, rex.native.MacWindowSys, LiveResizeSys, std.sys.Clock, std.sys.Env
         std.os.Libc, std.sys.Fs, std.sys.Random, std.sys.Stdio
     }
 {
     let app = start_app(mut window, mut files, server)
     let inbox = Inbox {}
+    let events: buf<ui.engine.HostEvent> = std.buf.filled(MAX_EVENTS, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
     while app.open {
-        window.handle_events(mut app, mut files, window.wakes_at(app, files))
+        let wait = milliseconds_until(window.wakes_at(app, files))
+        let live = LiveResize { window: move window, app: move app, inbox: move inbox, links: links.share(), desk: desk.share() }
+        let (polled, count) = (move live).poll(wait, mut std.buf.slice_mut(mut events, 0, MAX_EVENTS))
+        let LiveResize { window: same_window, app: same_app, inbox: same_inbox, links: lent_links, desk: lent_desk } = move polled
+        window = move same_window
+        app = move same_app
+        inbox = move same_inbox
+        lent_links.release()
+        lent_desk.release()
+        window.handle_events(mut app, mut files, std.buf.slice(events, 0, count))
         let now = std.sys.Clock.now()
         // The tick tells programs what became of what they asked for, so what the threads brought has to be done by then.
         window.handle_threads(mut app, mut files, mut inbox, now)
@@ -64,6 +84,14 @@ priv fn start_app(mut window: Window, mut files: Files, server: Option<rex.wire.
     app
 }
 
+priv const MAX_EVENTS: u64 = 128
+priv const MILLISECOND: u64 = 1_000_000
+
+priv fn milliseconds_until(at: u64) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if at <= now { 0 } else { (at - now + MILLISECOND - 1) / MILLISECOND }
+}
+
 priv fn Window.wakes_at(w: Window, app: App, files: Files) -> u64 needs { std.sys.Clock } {
     let link_waits_until: Option<u64> = if w.pending_link is .Some(link) { .Some(link.until) } else { .None }
     let first = rex.model.earliest([
@@ -75,10 +103,7 @@ priv fn Window.wakes_at(w: Window, app: App, files: Files) -> u64 needs { std.sy
 priv fn Window.handle_threads(mut w: Window, mut app: App, mut files: Files, mut inbox: Inbox, now: u64)
     needs { ui.WindowHost, ui.LinuxHost, rex.link.Rex, rex.desktop.Desktop, rex.transfer.Carrier, LuaRunner, rex.native.MacWindowSys, std.sys.Clock, std.sys.Fs, std.os.Libc }
 {
-    rex.link.Rex.drain(mut inbox.links)
-    for event in move std.mem.take(mut inbox.links) { app.on_link(move event, now) }
-    rex.desktop.Desktop.drain(mut inbox.desktop)
-    for event in move std.mem.take(mut inbox.desktop) { app.on_desktop(move event, now) }
+    inbox.hand_over(mut app, now)
     rex.transfer.Carrier.drain(mut inbox.transfers)
     for event in move std.mem.take(mut inbox.transfers) { app.on_transfer(move event, now) }
     w.run_requests(mut app, mut files, now)

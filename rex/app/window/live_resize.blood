@@ -1,0 +1,65 @@
+namespace rex.app
+
+/// While a person drags an edge of a window, a Mac keeps the program inside `poll` and only calls back. So what the
+/// window needs to follow the edge is in a box for as long as `poll` runs.
+struct LiveResize {
+    window: Window,
+    app: App,
+    inbox: Inbox,
+    links: rex.link.Bridge,
+    desk: rex.desktop.Bridge,
+}
+
+pub shareable extern service LiveResizeSys {
+    @c_symbol("rex_live_resize") priv fn on_live_event() -> std.ffi.CFn<ui.LiveEventCAbi>;
+}
+
+fn LiveResize.poll(move live: LiveResize, wait: u64, mut into: [ui.engine.HostEvent]) -> (LiveResize, u64)
+    needs { ui.WindowHost, LiveResizeSys }
+{
+    if std.os.target() is .MacOs {
+        let host = live.window.host.host_handle()
+        match std.hot.try_box_new<LiveResize>(move live) {
+            .Ok(lent) => {
+                let count = ui.poll_live(host, wait, mut into, LiveResizeSys.on_live_event(), lent)
+                let polled = std.hot.box_into_inner<LiveResize>(lent)
+                if std.mem.replace(mut polled.window.is_followed, false) { polled.app.stale = true }
+                (move polled, count)
+            },
+            .Err(kept) => {
+                let count = kept.window.host.poll(wait, mut into)
+                (move kept, count)
+            },
+        }
+    } else {
+        let count = live.window.host.poll(wait, mut into)
+        (move live, count)
+    }
+}
+
+@c_fn("rex_live_resize")
+priv fn on_live_event(host: u64, event: ui.engine.HostEvent, lent: u64) -> u64 {
+    if event.kind != ui.engine.EV_RESIZE && event.kind != ui.engine.EV_TICK { return 0 }
+    let live = std.hot.box_take<LiveResize>(lent)
+    let LiveResize { window, app, inbox, links, desk } = move live
+    provide {
+        ui.WindowHost, ui.LinuxHost, rex.native.MacWindowSys, std.sys.Clock.Live, rex.link.Rex.Live(links), rex.desktop.Desktop.Live(desk)
+    } { window.follow(mut app, mut inbox, event, std.sys.Clock.now()) }
+    std.hot.box_put<LiveResize>(lent, LiveResize { window: move window, app: move app, inbox: move inbox, links: move links, desk: move desk })
+    1
+}
+
+/// Requests other than the font's wait until `poll` returns.
+fn Window.follow(mut w: Window, mut app: App, mut inbox: Inbox, event: ui.engine.HostEvent, now: u64)
+    needs { ui.WindowHost, ui.LinuxHost, rex.native.MacWindowSys, rex.link.Rex, rex.desktop.Desktop }
+{
+    w.is_followed = true
+    if event.kind == ui.engine.EV_RESIZE {
+        w.resize(mut app, event, now)
+        w.presented_at = .None
+    }
+    inbox.hand_over(mut app, now)
+    app.tick(now)
+    let _ = w.tick(mut app, now)
+    w.present(mut app, now)
+}

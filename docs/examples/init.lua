@@ -41,7 +41,7 @@ rex.set("tabs", {
 
 rex.set("panes", {
   density = "compact",
-  headers = "auto",
+  headers = "always",
   padding = 8,
   -- The same as padding.
   -- padding_vertical = 8,

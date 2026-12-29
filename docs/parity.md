@@ -77,7 +77,7 @@ is connected.
 | Moving a pane, also by its header: `pane.move`, `pane.move.left`, `pane.move.right`, `pane.move.up`, `pane.move.down`, `pane.move_to_tab`, `pane.move_to_new_tab` | done | Ctrl+Alt+Shift with an arrow changes places with the neighbour. A header can be dropped near an edge of another pane to split that one, in its middle to change places, or on another tab of the session. Escape or the right button leaves the pane where it was. |
 | Zoom: `pane.zoom` | done | Alt+Shift+Enter. |
 | Floating panes: `pane.float`, `pane.new_floating`, `pane.minimize_floating`, `pane.minimize_all_floating` | done | Ctrl+Alt+Enter floats a pane. Ctrl+Alt+M minimises it, or brings back the last one when none is on show, and Ctrl+Alt+Shift+Enter minimises them all. Drag the header to move one, and an edge or a corner to size it. |
-| Headers: `panes.headers`, `client.pane_headers.toggle`, `client.pane_header.reveal` | done | Always, on hover, hidden, or `auto`, the default, which leaves the header out when a pane is alone. |
+| Headers: `panes.headers`, `client.pane_headers.toggle`, `client.pane_header.reveal` | done | Always, the default, on hover, hidden, or `auto`, which leaves the header out when a pane is alone. |
 | Space around panes: `panes.density` | done | Compact by default. |
 | One client decides the size of a pane | done | A small sign in the lower right corner says that another client does. Click it to size the pane here. |
 | Blocks that aren't terminals | done | Their pane shows the name of their kind. |

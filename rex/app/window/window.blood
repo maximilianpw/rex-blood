@@ -3,7 +3,6 @@ namespace rex.app
 struct Window {
     host: ui.Window,
     scene: ui.Scene<rex.chrome.Intent>,
-    events: buf<ui.engine.HostEvent> = std.buf.filled(MAX_EVENTS, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 }),
     composed: buf<u8> = std.buf.filled(MAX_COMPOSED, 0u8),
     faces: rex.chrome.Faces,
     view_state: rex.chrome.ViewState = rex.chrome.ViewState.new(),
@@ -16,16 +15,16 @@ struct Window {
     pending_link: Option<PendingLink> = .None,
     could_present_at: u64 = 0,
     is_shown: bool = false,
+    /// Whether an edge is being dragged, so that frames keep coming while it rests.
+    is_followed: bool = false,
 }
 
-priv const MAX_EVENTS: u64 = 128
 priv const MAX_COMPOSED: u64 = 4096
 priv const FRAME_INTERVAL: u64 = 8_000_000
 priv const UNSEEN_FRAME_INTERVAL: u64 = 1_000_000_000
 priv const IN_FLIGHT: u64 = 250_000_000
 /// How far the red, yellow and green buttons of a Mac reach into the window.
 priv const WINDOW_BUTTONS: f32 = 72.0
-priv const MILLISECOND: u64 = 1_000_000
 
 fn Window.open(width: f32, height: f32, dark: bool, app_id: str, move options: Vec<str>) -> Option<Window>
     needs { ui.WindowHost, ui.LinuxHost }
@@ -72,20 +71,20 @@ fn Window.bind_font(mut w: Window, font: rex.config.Font, config: rex.config.Con
     (look, fonts.missing)
 }
 
-fn Window.handle_events(mut w: Window, mut app: App, mut files: Files, until: u64)
+fn Window.bind_app_font(mut w: Window, mut app: App, now: u64) needs { ui.WindowHost, ui.LinuxHost, rex.link.Rex } {
+    let theme = app.theming.terminal_theme(app.config)
+    let (look, missing) = w.bind_font(app.font_zoom.applied_to(app.config.font), app.config, theme)
+    app.set_terminal_look(look, now)
+    if missing is .Some(why) { app.say(why, .Warning, now) }
+}
+
+fn Window.handle_events(mut w: Window, mut app: App, mut files: Files, events: [ui.engine.HostEvent])
     needs { ui.WindowHost, ui.LinuxHost, rex.link.Rex, rex.desktop.Desktop, rex.transfer.Carrier, LuaRunner, rex.native.MacWindowSys, std.sys.Clock, std.sys.Fs, std.os.Libc }
 {
     let now = std.sys.Clock.now()
-    let wait = if until <= now { 0 } else { (until - now + MILLISECOND - 1) / MILLISECOND }
-    let count = w.host.poll(wait, mut std.buf.slice_mut(mut w.events, 0, MAX_EVENTS))
-    let now = std.sys.Clock.now()
-    for i in 0..count {
-        let event = w.events.get(i)
+    for event in events {
         let text = w.composed_text(event.kind)
-        let scale = window_scale(w.host)
-        if event.kind == ui.engine.EV_RESIZE && scale != app.terminal_look.cells.scale_factor { app.window_requests.push(.BindFont) }
-        w.dispatch(mut app, event, text, now)
-        if event.kind == ui.engine.EV_RESIZE && !w.host.is_fullscreen() { w.windowed_size = (app.width, app.height) }
+        if event.kind == ui.engine.EV_RESIZE { w.resize(mut app, event, now) } else { w.dispatch(mut app, event, text, now) }
         w.run_requests(mut app, mut files, now)
     }
     if app.wants_fonts() {
@@ -93,8 +92,16 @@ fn Window.handle_events(mut w: Window, mut app: App, mut files: Files, until: u6
         app.stale = true
     }
     if w.host.can_present() { w.could_present_at = now }
-    if w.tick(mut app, now) || count > 0 { w.sync_cursor(app) }
+    if w.tick(mut app, now) || events.len > 0 { w.sync_cursor(app) }
     w.finish_opening(now)
+}
+
+fn Window.resize(mut w: Window, mut app: App, event: ui.engine.HostEvent, now: u64)
+    needs { ui.WindowHost, ui.LinuxHost, rex.native.MacWindowSys, rex.link.Rex, rex.desktop.Desktop }
+{
+    if window_scale(w.host) != app.terminal_look.cells.scale_factor { w.bind_app_font(mut app, now) }
+    w.dispatch(mut app, event, "", now)
+    if !w.host.is_fullscreen() { w.windowed_size = (app.width, app.height) }
 }
 
 fn Window.dispatch(mut w: Window, mut app: App, event: ui.engine.HostEvent, text: str, now: u64)
@@ -187,7 +194,7 @@ fn Window.present(mut w: Window, mut app: App, now: u64) needs { ui.WindowHost, 
         if app.has_new_drop_target() { app.stale = true }
     }
     if kind is .Idle && !waiting { return }
-    let _ = w.host.present(mut w.scene, kind, false)
+    let _ = w.host.present(mut w.scene, kind, w.is_followed)
     w.presented_at = .Some(now)
     if w.host.has_pending_submit() { return }
     for i in 0..app.terminals.len() { if app.is_pane_shown(app.terminals[i].id) { app.terminals[i].screen.presented() } }

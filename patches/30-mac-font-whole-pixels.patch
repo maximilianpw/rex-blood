@@ -1,0 +1,86 @@
+On a Mac too, the letters of a monospace font are a whole number of pixels apart, which is the width that programs are
+told. Before, a pane was drawn narrower or wider than the columns that it had.
+
+diff --git a/pkg/ui/mac/metal_mac.m b/pkg/ui/mac/metal_mac.m
+--- a/pkg/ui/mac/metal_mac.m
++++ b/pkg/ui/mac/metal_mac.m
+@@ -1036,6 +1036,29 @@
+         m->txb_frames[i] = (CTFrameCacheEntry){ 0 };
+     }
+     os_unfair_lock_unlock(&m->txb_frame_mu);
++}
++
++// { font } and, for a monospace one, what its letters are moved apart by, so that a cell is whole pixels wide.
++static CFDictionaryRef create_font_attrs(CTFontRef font, float scale) {
++    const void *keys[2] = { kCTFontAttributeName, kCTKernAttributeName };
++    const void *vals[2] = { font, NULL };
++    UniChar ends[2] = { 'i', 'M' };
++    CGGlyph glyphs[2] = { 0, 0 };
++    CGSize steps[2] = { CGSizeZero, CGSizeZero };
++    CFNumberRef apart = NULL;
++    if (scale > 0.0f && CTFontGetGlyphsForCharacters(font, ends, glyphs, 2)) {
++        CTFontGetAdvancesForGlyphs(font, kCTFontOrientationHorizontal, glyphs, steps, 2);
++        double cell = steps[1].width;
++        if (cell > 0.0 && fabs(steps[0].width - cell) < 0.001) {
++            double more = fmax(1.0, round(cell * (double)scale)) / (double)scale - cell;
++            if (fabs(more) > 0.0001) apart = CFNumberCreate(NULL, kCFNumberDoubleType, &more);
++        }
++    }
++    vals[1] = apart;
++    CFDictionaryRef attrs = CFDictionaryCreate(NULL, keys, vals, apart ? 2 : 1,
++        &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
++    if (apart) CFRelease(apart);
++    return attrs;
+ }
+ 
+ // Caller holds font_mu. Drops every cached CTFontRef built from slot `face`.
+@@ -1490,7 +1513,7 @@
+     NSString *string = [[NSString alloc] initWithBytes:text length:len encoding:NSUTF8StringEncoding];
+     if (!string) { CFRelease(font); return 0; }
+     NSAttributedString *attr = [[NSAttributedString alloc] initWithString:string
+-        attributes:@{ (__bridge NSString *)kCTFontAttributeName: (__bridge id)font }];
++        attributes:(__bridge_transfer NSDictionary *)create_font_attrs(font, m->scale)];
+     CTLineRef line = attr ? CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)attr) : NULL;
+     if (!line) { CFRelease(font); return 0; }
+ 
+@@ -1796,9 +1819,7 @@
+         CFRelease(font);
+         return 0.0f;
+     }
+-    const void *keys[1] = { kCTFontAttributeName };
+-    const void *vals[1] = { font };
+-    CFDictionaryRef attrs = CFDictionaryCreate(NULL, keys, vals, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
++    CFDictionaryRef attrs = create_font_attrs(font, m->scale);
+     CFAttributedStringRef astr = attrs ? CFAttributedStringCreate(NULL, str, attrs) : NULL;
+     CTLineRef line = astr ? CTLineCreateWithAttributedString(astr) : NULL;
+     double tw = line ? CTLineGetTypographicBounds(line, NULL, NULL, NULL) : 0.0;
+@@ -2489,7 +2510,7 @@
+     return NULL;
+ }
+ 
+-// Returns a borrowed { kCTFontAttributeName: font } dictionary owned by FontIdEntry (render-thread
++// Returns the borrowed create_font_attrs dictionary owned by FontIdEntry (render-thread
+ // only; valid until the next font_id_for_ctfont eviction or clear_font_ids). Caller does not release.
+ static CFDictionaryRef font_attrs_for_ctfont(UiMetal *m, CTFontRef font) {
+     uint32_t fid = font_id_for_ctfont(m, font);
+@@ -2497,10 +2518,7 @@
+     for (uint32_t i = 0; i < m->font_id_count; i++) {
+         if (m->font_ids[i].id == fid) {
+             if (!m->font_ids[i].attrs) {
+-                const void *keys[1] = { kCTFontAttributeName };
+-                const void *vals[1] = { m->font_ids[i].font };
+-                m->font_ids[i].attrs = CFDictionaryCreate(NULL, keys, vals, 1,
+-                    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
++                m->font_ids[i].attrs = create_font_attrs(m->font_ids[i].font, m->scale);
+             }
+             return m->font_ids[i].attrs;
+         }
+@@ -5390,7 +5408,7 @@
+         atomic_fetch_or_explicit(&m->atlas_reset_bits, ATLAS_RESET_OTHER, memory_order_release);
+         if (m->icon_atlas_tex) atomic_store_explicit(&m->icon_atlas_full, true, memory_order_release);
+         m->scale = next_scale;
+-        txb_frame_cache_clear(m);
++        invalidate_face_caches(m);
+     }
+     m->width_pt = width_pt;
+     m->height_pt = height_pt;

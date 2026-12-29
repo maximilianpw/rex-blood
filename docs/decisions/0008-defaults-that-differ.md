@@ -15,13 +15,12 @@ delete by words in readline, and the default shortcuts take Alt+D and Alt+F.
 with a letter works, but moves every shortcut of the Mac client to other fingers. A shortcut is given back to the
 terminal with an entry in `shortcuts.removals`, and `shortcuts.replace_defaults` drops all of them.
 
-**Font sizes.** `font.size` is in points of 1/72 inch, at 96 pixels to the inch. Ghostty and other terminals on Linux
-read a size this way, so one copied from them looks the same. On a Mac 14.5 points are 14.5 logical pixels. Here they
-are about 19.3, so the same number gives a larger font. The alternatives were to read the number as pixels, or to have a
-smaller default. The setting's description says what a point is.
+**Font sizes.** `font.size` follows the platform. On Linux we use 96 pixels per inch, as Ghostty does. On macOS we use
+logical points, as the official Rex client does. See [font sizes](../config.md#settings).
 
-**Pane headers.** With `panes.headers = "auto"` every pane of a split has a header in both densities. A lone pane has
-none, and a floating pane always has one, because it is moved by it. In the official client the density and the headers
-are two settings as well, and compact makes the headers lower. Rex Rune has none with compact panes, which leaves more
-rows for the terminals. But then nothing says which program or folder a pane belongs to. `panes.headers = "hidden"`
-leaves out all but those of floating panes.
+**Shape of the tabs.** The official client draws the current row of its sidebar as a pill. Here rows, tabs and the tiles
+behind their icons use continuous corners so that the ends are flatter.
+
+**Pane headers.** By default even a lone pane has a header so you can see its program and folder. Compact density
+shortens the header rather than hiding it. To leave more rows for the terminal, set
+[`panes.headers`](../config.md#panes) to `"auto"` or `"hidden"`.
