@@ -12,6 +12,8 @@ rex-blood is unofficial. Rex belongs to its owners, who have no part in this pro
   [rex/look/NOTICE.md](rex/look/NOTICE.md) says what came from where and has the licence text.
 - [rex/keys/recorded_keymap_tests.blood](rex/keys/recorded_keymap_tests.blood): a keymap that Rex Rune (MIT, © 2026
   shuv) recorded from a Rex server. The licence text is the same.
+- The logo, in `nix/rex-blood.svg`: drawn for this project after Rexie, the mascot of Rex. Rexie belongs to
+  Superlogical, and our MIT licence gives no rights to it.
 
 ## Compiled into the program
 

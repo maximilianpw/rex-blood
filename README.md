@@ -1,10 +1,37 @@
-# rex-blood
+<p align="center">
+  <img src="nix/rex-blood.svg" alt="" width="180" height="180">
+</p>
 
-A desktop client for the [Rex](https://www.superlogical.com/rex) terminal multiplexer on Linux and macOS, written in
-[Blood](https://github.com/anomalyco/blood).
+<h1 align="center">rex-blood</h1>
 
-**This is an unofficial project.** It is not built, reviewed or supported by Superlogical, who make Rex and its
-official apps.
+<p align="center">
+  A desktop client for the <a href="https://www.superlogical.com/rex">Rex</a> terminal multiplexer on Linux and macOS, written in
+  <a href="https://github.com/anomalyco/blood">Blood</a>.
+</p>
+
+<p align="center">
+  <a href="https://tangled.org/maximilian.pw/rex-blood"><img src="https://img.shields.io/badge/official_repo-Tangled-e8203a?style=for-the-badge&labelColor=3a0210" alt="Official repository: Tangled"></a>
+  <a href="https://github.com/maximilianpw/rex-blood"><img src="https://img.shields.io/badge/mirror-GitHub-a50a26?style=for-the-badge&labelColor=3a0210" alt="Mirror: GitHub"></a>
+  <a href="docs/nix.md"><img src="https://img.shields.io/badge/runs_with-Nix-a50a26?style=for-the-badge&labelColor=3a0210" alt="Runs with Nix"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/licence-MIT-a50a26?style=for-the-badge&labelColor=3a0210" alt="Licence: MIT"></a>
+</p>
+
+<p align="center">
+  <b><a href="#install">Install</a></b> ·
+  <b><a href="#use">Use</a></b> ·
+  <b><a href="#configure">Configure</a></b> ·
+  <b><a href="#speed">Speed</a></b> ·
+  <b><a href="#compared-with-the-official-client">Compared</a></b> ·
+  <b><a href="#documentation">Documentation</a></b>
+</p>
+
+> [!IMPORTANT]
+> **This is an unofficial project.** It is not built, reviewed or supported by Superlogical, who make Rex and its
+> official apps.
+
+> [!NOTE]
+> **The official repository is on [Tangled](https://tangled.org/maximilian.pw/rex-blood).** The one on
+> [GitHub](https://github.com/maximilianpw/rex-blood) is a mirror of it.
 
 rex-blood shows the hosts, sessions, tabs and panes from your Rex servers in a native window. Everything stays on the
 servers: closing rex-blood detaches, and all programs keep running.
@@ -12,6 +39,8 @@ servers: closing rex-blood detaches, and all programs keep running.
 ![Three panes with an editor, a test run and a server. In the sidebar an agent on another host needs input.](docs/pictures/dark.png)
 
 Both rex-blood and Blood are young. Expect rough edges, and see [what is missing](#compared-with-the-official-client).
+
+<img src="docs/pictures/drips.svg" alt="" width="100%">
 
 ## Install
 
@@ -54,8 +83,7 @@ Both follow `main`. Add `?ref=release` to the address to follow the
 nix run 'git+https://tangled.org/maximilian.pw/rex-blood?ref=release'
 ```
 
-[docs/nix.md](docs/nix.md) has more examples. The repository is also mirrored on
-[GitHub](https://github.com/maximilianpw/rex-blood).
+[docs/nix.md](docs/nix.md) has more examples.
 
 ## Use
 
@@ -74,16 +102,16 @@ client on a Mac. No shortcut uses Super. These are the ones on Linux:
 
 | Keys | |
 |---|---|
-| `Alt+Shift+P` | Command palette |
-| `Alt+P`, `Alt+K` | Go to anything, switch session |
-| `Alt+N`, `Alt+T`, `Alt+W` | New session, new tab, close |
-| `Alt+Shift+T` | Undo close |
-| `Alt+D`, `Alt+Shift+D` | Split right, split down |
-| `Ctrl+Alt` with an arrow | Move to the pane in that direction |
-| `Alt+Shift+Enter`, `Ctrl+Alt+Enter` | Zoom pane, float pane |
-| `Alt+1` to `Alt+8`, `Alt+9` | Go to tab, go to last tab |
-| `Alt+F`, `Alt+Shift+C` | Find, copy mode |
-| `Alt+,` | Settings (includes all shortcuts) |
+| <kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>P</kbd> | Command palette |
+| <kbd>Alt</kbd>+<kbd>P</kbd>, <kbd>Alt</kbd>+<kbd>K</kbd> | Go to anything, switch session |
+| <kbd>Alt</kbd>+<kbd>N</kbd>, <kbd>Alt</kbd>+<kbd>T</kbd>, <kbd>Alt</kbd>+<kbd>W</kbd> | New session, new tab, close |
+| <kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>T</kbd> | Undo close |
+| <kbd>Alt</kbd>+<kbd>D</kbd>, <kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>D</kbd> | Split right, split down |
+| <kbd>Ctrl</kbd>+<kbd>Alt</kbd> with an arrow | Move to the pane in that direction |
+| <kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>Enter</kbd>, <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>Enter</kbd> | Zoom pane, float pane |
+| <kbd>Alt</kbd>+<kbd>1</kbd> to <kbd>Alt</kbd>+<kbd>8</kbd>, <kbd>Alt</kbd>+<kbd>9</kbd> | Go to tab, go to last tab |
+| <kbd>Alt</kbd>+<kbd>F</kbd>, <kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>C</kbd> | Find, copy mode |
+| <kbd>Alt</kbd>+<kbd>,</kbd> | Settings (includes all shortcuts) |
 
 [docs/shortcuts.md](docs/shortcuts.md#rex-bloods-own-shortcuts) has the full list. Shortcuts, key modes and actions
 from Rex's `init.lua` work as in the official client. When two shortcuts use the same keys,
@@ -109,6 +137,8 @@ By default, the window follows your desktop's light or dark appearance, and the 
 
 If you're coming from [Rex Rune](https://github.com/shuv1337/rex-rune), `rex-blood import-rune` generates a config
 from its settings and shortcuts.
+
+<img src="docs/pictures/drips.svg" alt="" width="100%">
 
 ## Speed
 
@@ -137,6 +167,8 @@ Much of what Rex 1.0.1 for Mac does works here too. The larger gaps are:
 - animations, touchpad gestures and screen readers
 
 [docs/parity.md](docs/parity.md) lists every feature and what each one lacks.
+
+<img src="docs/pictures/drips.svg" alt="" width="100%">
 
 ## Documentation
 
