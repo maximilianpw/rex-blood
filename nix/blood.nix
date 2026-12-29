@@ -12,19 +12,19 @@
   apple-sdk_15,
   darwinMinVersionHook,
 }: let
-  version = "0.0.23";
+  version = "0.0.26";
 
   # Blood's compiler is written in Blood, so a release of it compiles it. The seed is only used for that.
   seeds = {
     x86_64-linux = {
       host = "linux-x86_64";
       cpu = "x86-64-v3";
-      hash = "sha256-Irx7SJZgffwNadq5HbVEFrlDZ7gWRud9EgVPaChm7Jo=";
+      hash = "sha256-SNhVlUCDERKuNdVpnbmQ7sUXZWbu6OOsKVBf005iweY=";
     };
     aarch64-darwin = {
       host = "macos-arm64";
       cpu = "apple-m1";
-      hash = "sha256-8hGHioWeLCMKlSCSoQsHl5eDr8GNaKsyH06pJ8PjQ1U=";
+      hash = "sha256-0FepiXMal11o2jIqXO5Ua3Lf9aBVOumn3wvzzb4r8Cg=";
     };
   };
   seedInfo = seeds.${stdenv.hostPlatform.system} or (throw "Blood isn't packaged for ${stdenv.hostPlatform.system}");
@@ -59,7 +59,7 @@ in
       owner = "anomalyco";
       repo = "blood";
       tag = "v${finalAttrs.version}";
-      hash = "sha256-C40fsI6Ntp9S4sW0sI/bCtBG4T1dXuRvnLr0YodxAQE=";
+      hash = "sha256-HQdj0UvUekbx+k2jWiTTFpbZkV0RNyBfunzKDUxFvcw=";
     };
 
     strictDeps = true;

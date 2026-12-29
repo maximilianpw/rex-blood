@@ -3,7 +3,7 @@ which screens with many colours reach. A window holds 4096 pictures in place of 
 draws its page as many small ones.
 
 diff --git a/pkg/ui/linux/wgpu_linux.c b/pkg/ui/linux/wgpu_linux.c
-index 5cef131..23d3862 100644
+index c26ccbd..afc07b2 100644
 --- a/pkg/ui/linux/wgpu_linux.c
 +++ b/pkg/ui/linux/wgpu_linux.c
 @@ -27,12 +27,15 @@ UI_LINUX_DEP_LIB("wgpu_native");
@@ -17,23 +17,23 @@ index 5cef131..23d3862 100644
  _Static_assert(MAX_CLIPS == UI_CLIP_CAP, "MAX_CLIPS must match ui_clips.h UI_CLIP_CAP");
 +// Every text run adds a clip to the frame's own, and a glyph names its clip in 16 bits.
 +#define CLIP_SLOTS      65536u
- #define MAX_IMAGE_INSTS 1024u
+ #define INITIAL_IMAGE_INSTS 1024u
  // Image ids are 1..MAX_IMAGES; 0 names none.
 -#define MAX_IMAGES      256u
 +#define MAX_IMAGES      4096u
  
  // One uploaded image: its texture and the bind group image_fs reads it through. Releasing them
  // while a submitted frame still reads them is safe: wgpu keeps a resource alive for its work.
-@@ -109,7 +112,7 @@ struct UiGpu {
+@@ -110,7 +113,7 @@ struct UiGpu {
      WGPUBuffer          readback_buf;
      uint64_t            readback_cap;
      // Instances that fit each buffer and its CPU copy, and the largest storage buffer a shader may read.
--    uint32_t            quad_cap, tri_cap, stroke_cap;
-+    uint32_t            quad_cap, tri_cap, stroke_cap, glyph_cap, clip_cap;
+-    uint32_t            quad_cap, tri_cap, stroke_cap, image_cap;
++    uint32_t            quad_cap, tri_cap, stroke_cap, image_cap, glyph_cap, clip_cap;
      uint64_t            max_storage;
      // The largest buffer the device makes.
      uint64_t            max_buffer;
-@@ -633,6 +636,19 @@ static void reserve_frame(UiGpu *g, uint64_t quads, uint64_t tris, uint64_t stro
+@@ -649,6 +652,19 @@ static void reserve_frame(
      }
  }
  
@@ -53,10 +53,10 @@ index 5cef131..23d3862 100644
  // A buffer to copy from and the memory to fill it through, or NULL when there is no memory for it. The
  // caller unmaps it before the copy and releases it. wgpuQueueWriteBuffer and wgpuQueueWriteTexture
  // allocate the same staging memory, but running out there loses the device, and wgpu-native aborts on
-@@ -692,9 +708,11 @@ static bool make_resources(UiGpu *g) {
-     g->quad_cap = INITIAL_QUADS;
+@@ -709,9 +725,11 @@ static bool make_resources(UiGpu *g) {
      g->tri_cap = INITIAL_TRIS;
      g->stroke_cap = INITIAL_STROKES;
+     g->image_cap = INITIAL_IMAGE_INSTS;
 +    g->glyph_cap = INITIAL_GLYPHS;
 +    g->clip_cap = MAX_CLIPS;
      g->uni_buf = make_buffer(g, WGPUBufferUsage_Uniform, sizeof(FrameUniforms));
@@ -66,16 +66,16 @@ index 5cef131..23d3862 100644
      g->clip_buf = make_buffer(g, WGPUBufferUsage_Storage, (uint64_t)MAX_CLIPS * sizeof(ClipRect));
      g->tri_buf = make_buffer(g, WGPUBufferUsage_Storage, (uint64_t)INITIAL_TRIS * sizeof(TriInst));
      g->stroke_buf = make_buffer(g, WGPUBufferUsage_Storage, (uint64_t)INITIAL_STROKES * sizeof(StrokeInst));
-@@ -724,7 +742,7 @@ static bool make_resources(UiGpu *g) {
+@@ -745,7 +763,7 @@ static bool make_resources(UiGpu *g) {
      g->frame_bg = make_frame_group(g);
  
      g->quads = calloc(INITIAL_QUADS, sizeof(QuadInst));
 -    g->glyphs = calloc(MAX_GLYPHS, sizeof(GlyphInst));
 +    g->glyphs = calloc(INITIAL_GLYPHS, sizeof(GlyphInst));
      g->clips = calloc(MAX_CLIPS, sizeof(ClipRect));
-     g->imgs = calloc(MAX_IMAGE_INSTS, sizeof(ImageInst));
+     g->imgs = calloc(INITIAL_IMAGE_INSTS, sizeof(ImageInst));
      return g->frame_bg && g->quads && g->glyphs && g->clips && g->imgs;
-@@ -1119,16 +1137,15 @@ static void upload_rows(UiGpu *g, WGPUTexture tex, const UiAtlasRows *rows, uint
+@@ -1148,16 +1166,15 @@ static void upload_rows(UiGpu *g, WGPUTexture tex, const UiAtlasRows *rows, uint
  }
  
  static uint32_t shape_layer_glyphs(
@@ -96,7 +96,7 @@ index 5cef131..23d3862 100644
      }
      memset(g_first, 0, (UI_MAX_DRAW_BAND + 1u) * sizeof(uint32_t));
      memset(g_count, 0, (UI_MAX_DRAW_BAND + 1u) * sizeof(uint32_t));
-@@ -1136,10 +1153,10 @@ static uint32_t shape_layer_glyphs(
+@@ -1165,10 +1182,10 @@ static uint32_t shape_layer_glyphs(
      for (uint32_t b = ui_band_mask_next(g_mask, 0u); b <= UI_MAX_DRAW_BAND; b = ui_band_mask_next(g_mask, b + 1u)) {
          uint32_t pos = start + total;
          g_first[b] = pos;
@@ -111,9 +111,9 @@ index 5cef131..23d3862 100644
          g_count[b] = wrote;
          total += wrote;
      }
-@@ -1332,6 +1349,12 @@ uint64_t ui_gpu_render_scene(
-     bool sidebar = isfinite(sidebar_w_pt) && sidebar_w_pt > 0.0f;
-     reserve_frame(g, (quads ? (uint64_t)quad_count : 0u) + sidebar, tris ? tri_count : 0u, strokes ? stroke_count : 0u);
+@@ -1365,6 +1382,12 @@ uint64_t ui_gpu_render_scene(
+         tris ? tri_count : 0u, strokes ? stroke_count : 0u, img_need
+     );
      if (is_device_lost(g)) return 0;
 +    // The frame's own clips take slots 0..fb_cn; the clips ui_text_shape appends for TextRuns
 +    // follow them, so neither overwrites the other.
@@ -124,7 +124,7 @@ index 5cef131..23d3862 100644
      bool fresh = ui_text_begin_frame(g->text);
  
      uint32_t base_mask[UI_BAND_MASK_WORDS] = { 0 };
-@@ -1350,10 +1373,6 @@ uint64_t ui_gpu_render_scene(
+@@ -1383,10 +1406,6 @@ uint64_t ui_gpu_render_scene(
          g->quads[qn++] = bg;
          ui_band_mask_set(base_mask, 0u);
      }
@@ -135,7 +135,7 @@ index 5cef131..23d3862 100644
  
      uint32_t part_base_q = 0u, ov_q = 0u, base_q_max = 0u, ov_q_max = 0u;
      uint32_t q_cap = (g->quad_cap > qn) ? (g->quad_cap - qn) : 0u;
-@@ -1453,7 +1472,7 @@ uint64_t ui_gpu_render_scene(
+@@ -1486,7 +1505,7 @@ uint64_t ui_gpu_render_scene(
      uint32_t base_ig_count[UI_MAX_DRAW_BAND + 1u];
      uint32_t ov_ig_first[UI_MAX_DRAW_BAND + 1u];
      uint32_t ov_ig_count[UI_MAX_DRAW_BAND + 1u];
@@ -144,7 +144,7 @@ index 5cef131..23d3862 100644
      // priority; draw_layer emits the icon glyph ranges ahead of caller glyphs in each band.
      const TextRun *caller_runs = runs ? (runs + ic_prefix) : NULL;
      uint32_t caller_rn = run_count - ic_prefix;
-@@ -1463,19 +1482,19 @@ uint64_t ui_gpu_render_scene(
+@@ -1496,19 +1515,19 @@ uint64_t ui_gpu_render_scene(
      // what fits, since another try would end the same way.
      do {
          cn = fb_cn;
@@ -172,19 +172,18 @@ index 5cef131..23d3862 100644
                  ov_max_band ? ov_ig_first : NULL, ov_max_band ? ov_ig_count : NULL);
          }
      } while (!fresh && (fresh = ui_text_begin_frame(g->text)));
-@@ -1507,7 +1526,7 @@ uint64_t ui_gpu_render_scene(
+@@ -1544,7 +1563,6 @@ uint64_t ui_gpu_render_scene(
+     // From the pixels, not width_pt: the two differ by a fraction, which would stretch every glyph.
      FrameUniforms u = { .viewport_pt = { (float)g->px_w / g->scale, (float)g->px_h / g->scale }, .scale = g->scale, .frame_ix = g->frame_ix++ };
      wgpuQueueWriteBuffer(g->queue, g->uni_buf, 0, &u, sizeof(u));
-     if (in_n) wgpuQueueWriteBuffer(g->queue, g->image_buf, 0, g->imgs, (size_t)in_n * sizeof(ImageInst));
 -    if (gn) wgpuQueueWriteBuffer(g->queue, g->glyph_buf, 0, g->glyphs, (size_t)gn * sizeof(GlyphInst));
-+
      if (upload_cn) wgpuQueueWriteBuffer(g->queue, g->clip_buf, 0, g->clips, (size_t)upload_cn * sizeof(ClipRect));
      pop_scopes(g, &failed);
      if (failed) {
-@@ -1529,6 +1548,13 @@ uint64_t ui_gpu_render_scene(
-     if (qn && !upload_instances(g, enc, g->quad_buf, g->quads, (size_t)qn * sizeof(QuadInst), "quads")) base_q = ov_q = 0u;
-     if (tn && !upload_instances(g, enc, g->tri_buf, g->tris, (size_t)tn * sizeof(TriInst), "triangles")) base_t = ov_t = 0u;
-     if (sn && !upload_instances(g, enc, g->stroke_buf, s_src, (size_t)sn * sizeof(StrokeInst), "strokes")) base_s = ov_s = 0u;
+@@ -1569,6 +1587,13 @@ uint64_t ui_gpu_render_scene(
+     if (in_n && !upload_instances(
+         g, enc, g->image_buf, g->imgs, (size_t)in_n * sizeof(ImageInst), "images"
+     )) base_i = ov_i = 0u;
 +    if (gn && !upload_instances(g, enc, g->glyph_buf, g->glyphs, (size_t)gn * sizeof(GlyphInst), "text")) {
 +        base_g = ov_g = base_ig = ov_ig = 0u;
 +        memset(base_g_mask, 0, sizeof(base_g_mask));
@@ -196,10 +195,10 @@ index 5cef131..23d3862 100644
          wgpuCommandEncoderRelease(enc);
          pop_scopes(g, &failed);
 diff --git a/pkg/ui/linux_shell_tests.blood b/pkg/ui/linux_shell_tests.blood
-index 407e50c..7e8b64a 100644
+index 946b430..da877da 100644
 --- a/pkg/ui/linux_shell_tests.blood
 +++ b/pkg/ui/linux_shell_tests.blood
-@@ -5423,6 +5423,71 @@ int main(void) {
+@@ -7794,6 +7794,71 @@ int main(void) {
      }
  }
  
@@ -271,7 +270,7 @@ index 407e50c..7e8b64a 100644
  test "a Linux image as large as the device allows draws, and a larger or refused one is turned away" {
      if std.os.target_os() != 0 { return }
      provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
-@@ -8073,8 +8138,8 @@ test "Linux shell lowers IconRun entries to centered TextRuns with safe clip/tex
+@@ -11219,8 +11284,8 @@ test "Linux shell lowers IconRun entries to centered TextRuns with safe clip/tex
          assert gpu.contains("uint32_t            icon_run_prefix;")
          assert gpu.contains("uint32_t ic_prefix = g->icon_run_prefix;\n    g->icon_run_prefix = 0u;")
          assert gpu.contains("draw(rp, g->glyph_pso, ig_start, ig_count);\n        draw(rp, g->glyph_pso, g_start, g_count);")

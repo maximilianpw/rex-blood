@@ -2,10 +2,10 @@ Input methods work on Wayland, through text-input-v3. Blood had code for it but 
 lost what was being composed whenever the cursor moved.
 
 diff --git a/pkg/ui/linux/shell_linux.h b/pkg/ui/linux/shell_linux.h
-index 7dd29ea..fe58324 100644
+index aceef4b..47c2fe0 100644
 --- a/pkg/ui/linux/shell_linux.h
 +++ b/pkg/ui/linux/shell_linux.h
-@@ -190,6 +190,9 @@ typedef struct LinuxShell {
+@@ -186,6 +186,9 @@ typedef struct LinuxShell {
  #if UI_LINUX_HAS_TEXT_INPUT
      struct zwp_text_input_manager_v3 *ti_mgr;
      struct zwp_text_input_v3         *ti;
@@ -14,13 +14,13 @@ index 7dd29ea..fe58324 100644
 +    bool                              ti_enabled;
      bool                              ti_pending_preedit;
      bool                              ti_pending_commit;
-     char                              ti_preedit_pend[UI_IME_BUF_CAP];
+     bool                              ti_commit_failed;
 diff --git a/pkg/ui/linux/wayland_linux.c b/pkg/ui/linux/wayland_linux.c
-index c60cd71..bb77f60 100644
+index 4a58c05..f5f3221 100644
 --- a/pkg/ui/linux/wayland_linux.c
 +++ b/pkg/ui/linux/wayland_linux.c
-@@ -785,12 +785,48 @@ static void ti_copy_str(char *dst, uint32_t *len_out, const char *src) {
-     *len_out = (uint32_t)n;
+@@ -1097,12 +1097,48 @@ static bool ti_copy_str(UiImeBuf *dst, const char *src) {
+     return ui_ime_buf_set(dst, (const uint8_t *)src, strlen(src));
  }
  
 +// Tells the input method where the text goes. Enabling it again would throw away what is being
@@ -67,30 +67,42 @@ index c60cd71..bb77f60 100644
 +    }
 +    s->ti_here = false;
 +    s->ti_enabled = false;
-     s->ti_pending_preedit = false;
-     s->ti_preedit_pend_len = 0u;
-     s->ti_pending_commit = false;
-@@ -828,14 +864,14 @@ static void ti_done(void *d, struct zwp_text_input_v3 *ti, uint32_t serial) {
-         if (s->ti_commit_pend_len > 0u) {
-             ui_linux_ime_queue_commit_locked(s, (const uint8_t *)s->ti_commit_pend, s->ti_commit_pend_len, s->ime_preedit_len > 0u, ts);
-         }
--        if (!s->ti_pending_preedit && s->ime_preedit_len > 0u) {
--            s->ime_preedit_len = 0u;
--            s->ime_preedit[0] = '\0';
--            (void)ui_linux_push_locked(s, (HostEvent){ .kind = UI_EV_PREEDIT, .mods = 0u, .a = 0, .b = 0, .t_ns = ts });
+     pthread_mutex_lock(&s->mu);
+     ui_linux_ti_clear_pending_locked(s);
+     bool had = s->ime_preedit.len > 0u;
+@@ -1159,21 +1195,16 @@ static void ti_done(void *d, struct zwp_text_input_v3 *ti, uint32_t serial) {
+     pthread_mutex_lock(&s->mu);
+     bool commit_ok = !s->ti_commit_failed;
+     if (commit_ok && s->ti_pending_commit && s->ti_commit_pend.len > 0u) {
+-        if (ui_linux_ime_queue_commit_locked(
+-                s,
+-                (const uint8_t *)ui_ime_buf_data(&s->ti_commit_pend),
+-                s->ti_commit_pend.len,
+-                s->ime_preedit.len > 0u,
+-                ts)) {
+-            if (!s->ti_pending_preedit && s->ime_preedit.len > 0u) {
+-                ui_ime_buf_clear(&s->ime_preedit);
+-                (void)ui_linux_push_locked(s, (HostEvent){
+-                    .kind = UI_EV_PREEDIT, .mods = 0u, .a = 0, .b = 0, .t_ns = ts,
+-                });
+-            }
+-        } else {
+-            commit_ok = false;
 -        }
-         s->ti_pending_commit = false;
-         s->ti_commit_pend_len = 0u;
-     }
-+    if (!s->ti_pending_preedit && s->ime_preedit_len > 0u) {
-+        s->ime_preedit_len = 0u;
-+        s->ime_preedit[0] = '\0';
-+        (void)ui_linux_push_locked(s, (HostEvent){ .kind = UI_EV_PREEDIT, .mods = 0u, .a = 0, .b = 0, .t_ns = ts });
++        commit_ok = ui_linux_ime_queue_commit_locked(
++            s,
++            (const uint8_t *)ui_ime_buf_data(&s->ti_commit_pend),
++            s->ti_commit_pend.len,
++            s->ime_preedit.len > 0u,
++            ts);
 +    }
-     if (s->ti_pending_preedit) {
-         uint32_t plen = s->ti_preedit_pend_len;
-         if (plen > 0u) memcpy(s->ime_preedit, s->ti_preedit_pend, plen);
-@@ -1441,24 +1477,10 @@ UI_LINUX_INTERNAL uint64_t fill_wayland_display(const LinuxShell *s, UiDisplayMe
++    if (commit_ok && !s->ti_pending_preedit && s->ime_preedit.len > 0u) {
++        ui_ime_buf_clear(&s->ime_preedit);
++        (void)ui_linux_push_locked(s, (HostEvent){ .kind = UI_EV_PREEDIT, .mods = 0u, .a = 0, .b = 0, .t_ns = ts });
+     }
+     if (commit_ok && s->ti_pending_preedit) {
+         // UiImeBuf has no self-pointers; swap so a committed batch cannot leave stale preedit
+@@ -1878,24 +1909,10 @@ UI_LINUX_INTERNAL uint64_t fill_wayland_display(const LinuxShell *s, UiDisplayMe
  #if UI_LINUX_HAS_TEXT_INPUT
  UI_LINUX_INTERNAL uint64_t wayland_sync_ime_cursor(LinuxShell *s, UiImeCursor next) {
      if (!s->ti) return 0u;
@@ -120,10 +132,10 @@ index c60cd71..bb77f60 100644
  }
  #endif
 diff --git a/pkg/ui/linux_shell_tests.blood b/pkg/ui/linux_shell_tests.blood
-index e282e34..908a14a 100644
+index 2b50d84..57be0b7 100644
 --- a/pkg/ui/linux_shell_tests.blood
 +++ b/pkg/ui/linux_shell_tests.blood
-@@ -6281,6 +6281,88 @@ test "a see-through window keeps text, pictures and opaque fills whole and hands
+@@ -8668,6 +8668,88 @@ test "a see-through window keeps text, pictures and opaque fills whole and hands
      }
  }
  

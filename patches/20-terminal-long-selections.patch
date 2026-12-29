@@ -1,44 +1,10 @@
-A selection of very many rows no longer slows each frame down: its text isn't copied for every frame, and a
-compressed page of the history isn't unpacked again for each row.
+A selection of very many rows no longer slows each frame down: its text isn't copied for every frame.
 
 diff --git a/pkg/ui/terminal/session.blood b/pkg/ui/terminal/session.blood
-index 44318f6..9af3cdb 100644
+index ab27c79..aaac269 100644
 --- a/pkg/ui/terminal/session.blood
 +++ b/pkg/ui/terminal/session.blood
-@@ -846,15 +846,6 @@ priv fn se_rebuild_snap_unmerged_ri(
-     }
- }
- 
--priv fn se_screen_row_wrapped(term: vt.Terminal, abs_row: u64) -> bool {
--    let total: u64 = term.total_rows()
--    if abs_row >= total { return false }
--    match term.modes.screen {
--        .Primary => term.primary.row_meta(abs_row).is_wrapped(),
--        .Alternate => term.alt.row_meta(abs_row).is_wrapped(),
--    }
--}
--
- priv fn se_compute_line_range_term(term: vt.Terminal, sel: vt.Selection) -> (u64, u64) {
-     let (sa, ea) = sel.ordered()
-     let total: u64 = term.total_rows()
-@@ -862,13 +853,10 @@ priv fn se_compute_line_range_term(term: vt.Terminal, sel: vt.Selection) -> (u64
-     let max_r: u64 = total - 1u64
-     let sr: u64 = if sa.abs_row > max_r { max_r } else { sa.abs_row }
-     let er: u64 = if ea.abs_row > max_r { max_r } else { ea.abs_row }
--    while sr > 0u64 && se_screen_row_wrapped(term, sr - 1u64) {
--        sr -= 1u64
--    }
--    while er + 1u64 < total && se_screen_row_wrapped(term, er) {
--        er += 1u64
-+    match term.modes.screen {
-+        .Primary => vt.whole_line_rows(term.primary, sr, er),
-+        .Alternate => vt.whole_line_rows(term.alt, sr, er),
-     }
--    (sr, er)
- }
- 
- priv fn se_sync_sel_line_range(mut state: PaneState, from_snap: bool) {
-@@ -915,12 +903,29 @@ priv fn se_extract_term_html(term: vt.Terminal, sel: vt.Selection, palette: vt.P
+@@ -899,12 +899,27 @@ priv fn se_extract_term_html(term: vt.Terminal, sel: vt.Selection, palette: vt.P
      }
  }
  
@@ -48,15 +14,13 @@ index 44318f6..9af3cdb 100644
 +
 +priv fn se_is_long_selection(term: vt.Terminal, sel: vt.Selection) -> bool {
 +    let (start, end) = sel.ordered()
-+    if !(sel.kind is vt.SelectionKind.Line) { return end.abs_row - start.abs_row >= se_PUBLISHED_TEXT_MAX_ROWS }
-+    let (first, last) = se_compute_line_range_term(term, sel)
-+    last - first >= se_PUBLISHED_TEXT_MAX_ROWS || (first > 0u64 && se_is_cold_row(term, first - 1u64)) || se_is_cold_row(term, last + 1u64)
-+}
-+
-+priv fn se_is_cold_row(term: vt.Terminal, abs_row: u64) -> bool {
-+    let pages: view vt.PageList = term.primary.pages
-+    if term.is_alt_screen() || pages.cold_count == 0u64 || abs_row >= pages.total_rows { return false }
-+    pages.pages[pages.locate(abs_row).page_id.to_u64()].is_cold()
++    let (first, last) = if sel.kind is vt.SelectionKind.Line {
++        (match term.modes.screen {
++            .Primary => term.primary.selection_line_range(sel),
++            .Alternate => term.alt.selection_line_range(sel),
++        }) ?? (start.abs_row, end.abs_row)
++    } else { (start.abs_row, end.abs_row) }
++    last - first >= se_PUBLISHED_TEXT_MAX_ROWS
 +}
 +
  priv fn se_sync_published_selection_text(mut state: PaneState) {
@@ -70,7 +34,7 @@ index 44318f6..9af3cdb 100644
          }
          .None => {
              state.published_selection_text = .None
-@@ -937,6 +942,11 @@ priv fn se_snapshot_pre_hold_selection(mut state: PaneState) {
+@@ -921,6 +936,11 @@ priv fn se_snapshot_pre_hold_selection(mut state: PaneState) {
          return
      }
      state.held_anchor_row_id = se_abs_row_id(state.term, sel.anchor.abs_row)
@@ -83,10 +47,10 @@ index 44318f6..9af3cdb 100644
          .Some(txt) => txt.len(),
          .None => {
 diff --git a/pkg/ui/terminal/session_tests.blood b/pkg/ui/terminal/session_tests.blood
-index 19ac0d9..5b04197 100644
+index 692b103..1cac583 100644
 --- a/pkg/ui/terminal/session_tests.blood
 +++ b/pkg/ui/terminal/session_tests.blood
-@@ -2586,3 +2586,17 @@ test "While output is held back, a selection reads the picture on show" {
+@@ -3363,3 +3363,17 @@ test "While output is held back, a selection reads the picture on show" {
      set_feed_str(mut s, "\x1b[?2026l", 4u64, mut actions)
      assert s.held_text(word) == .None
  }
@@ -103,59 +67,4 @@ index 19ac0d9..5b04197 100644
 +        assert se_current_selected_text(s).ends_with("row\nrow\nend")
 +        set_feed_str(mut s, "\x1b[Hrow\r\nrow\r\nend\x1b[?2026l", 4u64, mut actions)
 +    }
-+}
-diff --git a/pkg/vt/screen/select.blood b/pkg/vt/screen/select.blood
-index a4036ba..6890d55 100644
---- a/pkg/vt/screen/select.blood
-+++ b/pkg/vt/screen/select.blood
-@@ -147,6 +147,25 @@ priv fn sl_word_class(s: Screen, mut cache: PageReadCache, abs_row: u64, col: u6
-     if is_word { 1u64 } else { 2u64 }
- }
- 
-+/// The rows of the whole lines that rows `first..=last` belong to. Compressed pages are read only between those rows
-+/// and the screen, and each is unpacked once: past the screen the answer ends where one begins.
-+pub fn whole_line_rows(s: Screen, first: u64, last: u64) -> (u64, u64) {
-+    let cache: PageReadCache = cm_cache_new()
-+    let top: u64 = s.viewport_abs_row(0u64)
-+    let from: u64 = first
-+    let to: u64 = last
-+    while from > 0u64 && (from > top || !sl_is_cold(s, from - 1u64)) && cm_cache_row_meta(mut cache, s.pages, from - 1u64).is_wrapped() { from -= 1u64 }
-+    while to + 1u64 < s.pages.total_rows && (to + 1u64 < top + s.rows || !sl_is_cold(s, to)) && cm_cache_row_meta(mut cache, s.pages, to).is_wrapped() {
-+        to += 1u64
-+    }
-+    cm_cache_release(mut cache)
-+    (from, to)
-+}
-+
-+priv fn sl_is_cold(s: Screen, row: u64) -> bool {
-+    s.pages.cold_count > 0u64 && s.pages.pages[s.pages.locate(row).page_id.to_u64()].is_cold()
-+}
-+
- priv fn sl_bounds(s: Screen, mut cache: PageReadCache, sel: Selection) -> (u64, u64, u64, u64, SelectionKind) {
-     let total: u64 = s.pages.total_rows
-     let kind: SelectionKind = sel.kind
-diff --git a/pkg/vt/select_tests.blood b/pkg/vt/select_tests.blood
-index df8d713..efc030d 100644
---- a/pkg/vt/select_tests.blood
-+++ b/pkg/vt/select_tests.blood
-@@ -212,3 +212,20 @@ test "selection HTML omits empty spans when non-default style emits no CSS" {
-     assert sl_t_html(v, sl_t_sel(0, 0, 0, 2, .Char), pal)
-         == "<pre><span style=\"font-weight:bold\">A</span>B<span style=\"font-weight:bold\">C</span></pre>"
- }
-+
-+test "Whole lines are followed to their ends, but not on into compressed pages past the screen" {
-+    let t: Terminal = Terminal.new(3u64, 5u64)
-+    t.feed_str("aaaaabbbbbcccccdddddeeeee\r\nx")
-+    assert whole_line_rows(t.primary, 4u64, 4u64) == (0u64, 4u64)
-+    assert whole_line_rows(t.primary, 1u64, 1u64) == (0u64, 4u64)
-+    assert whole_line_rows(t.primary, 5u64, 5u64) == (5u64, 5u64)
-+
-+    let long: Terminal = Terminal.new(3u64, 80u64)
-+    long.feed_str("a".repeat(160_000u64))
-+    let _ = long.compress_cold_scrollback(100u64)
-+    assert long.primary.pages.cold_count > 0u64 && long.primary.pages.total_rows == 2000u64
-+    let (from, to) = whole_line_rows(long.primary, 1999u64, 1999u64)
-+    assert from > 0u64 && from < 1997u64 && to == 1999u64
-+    assert sl_is_cold(long.primary, from - 1u64) && !sl_is_cold(long.primary, from)
-+    assert whole_line_rows(long.primary, 0u64, 0u64) == (0u64, 1999u64)
 +}

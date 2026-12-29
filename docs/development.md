@@ -1,6 +1,6 @@
 # Development
 
-You need Nix with flakes, on x86-64 Linux with AVX2 or on a Mac with Apple silicon. The flake pins everything else: Blood 0.0.23,
+You need Nix with flakes, on x86-64 Linux with AVX2 or on a Mac with Apple silicon. The flake pins everything else: Blood 0.0.26,
 libghostty-vt, Lua 5.1 and the window libraries.
 
 ## Build and run
@@ -225,8 +225,14 @@ Make the commits of [the patches](#change-bloods-packages) first, with the old v
 2. Change `toolchain` in `workspace.blood`.
 3. In the folder with the commits, start `git rebase -i --root` and mark the first commit with `edit`. Replace its
    `std` and `pkg` by the new ones, from `nix build .#blood.src` in the checkout. Then `git add -Af`,
-   `git commit --amend` and `git rebase --continue`. Git stops at each patch that no longer applies.
-4. Write the patches again and run `vendor`.
+   `git commit --amend` and `git rebase --continue`. Git stops at each patch that no longer applies. Where Blood now
+   does the same itself, keep Blood's code and make the patch smaller, or leave it out.
+4. Run Blood's own tests, `blood test pkg/ui` and `blood test pkg/vt`, with the patches and without. Some fail without
+   them too, so only a new failure counts.
+5. Write the patches again and run `vendor`.
+
+If your Git has a merge driver of its own for all files, such as mergiraf, turn it off with
+`git -c core.attributesFile=/dev/null rebase`. Mergiraf changes the line ends in one of Blood's tests.
 
 ## Change libghostty-vt's version
 
