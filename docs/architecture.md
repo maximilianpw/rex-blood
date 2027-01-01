@@ -81,9 +81,9 @@ terminal, notify, copy, ask. The tests run it against a small Rex server of thei
 
 ## Size and ownership
 
-A terminal has the size that its owner gives it. The window claims the panes on show once, when it gets the focus or
-shows another tab, and it claims a pane that gets a key, a click or a paste. Releasing a button, scrolling, selecting
-and hovering claim nothing. Losing a pane to another client claims nothing either, or the two would fight over it. While
+A terminal has the size that its owner gives it. The window claims the panes on show once, when it gets the focus, shows
+another tab or is resized with the focus, and it claims a pane that gets a key, a click or a paste. Releasing a button,
+scrolling, selecting and hovering claim nothing. Losing a pane to another client claims nothing either, or the two would fight over it. While
 the window has the focus, a pane on show that nobody owns is claimed too. Only an owner sends a size. Anyone else draws
 the grid as it is.
 
